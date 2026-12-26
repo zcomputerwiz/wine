@@ -546,7 +546,8 @@ BOOL WINAPI AdjustTokenPrivileges( HANDLE token, BOOL disable, PTOKEN_PRIVILEGES
  * CheckTokenMembership    (kernelbase.@)
  *
  * This is an access check with a single entry for the SID: the token's user counts as well, what is there for denial
- * only does not, and a restricted token needs the SID in both of its lists.
+ * only does not, and a restricted token needs the SID in both of its lists. The token of an AppContainer is a member of
+ * nothing (only CheckTokenMembershipEx can be told to look at it).
  */
 BOOL WINAPI CheckTokenMembership( HANDLE token, PSID sid_to_check, PBOOL is_member )
 {
@@ -558,6 +559,7 @@ BOOL WINAPI CheckTokenMembership( HANDLE token, PSID sid_to_check, PBOOL is_memb
     SECURITY_DESCRIPTOR sd;
     PRIVILEGE_SET privs;
     ULONG granted, size = sizeof(privs);
+    DWORD container = 0, container_size;
     NTSTATUS status, access_status;
     BOOL ret;
 
@@ -576,9 +578,11 @@ BOOL WINAPI CheckTokenMembership( HANDLE token, PSID sid_to_check, PBOOL is_memb
 
     if (!token)
     {
-        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread_token))
+        /* the process's token only when the thread has none: a client's token that cannot be opened is still not ours */
+        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, FALSE, &thread_token))
         {
             HANDLE process_token;
+            if (GetLastError() != ERROR_NO_TOKEN) return FALSE;
             ret = OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &process_token);
             if (!ret) return FALSE;
             ret = DuplicateTokenEx(process_token, TOKEN_QUERY, NULL, SecurityImpersonation,
@@ -590,9 +594,10 @@ BOOL WINAPI CheckTokenMembership( HANDLE token, PSID sid_to_check, PBOOL is_memb
     }
 
     status = NtAccessCheck( &sd, token, 1, (GENERIC_MAPPING *)&mapping, &privs, &size, &granted, &access_status );
+    if (!status) status = NtQueryInformationToken( token, TokenIsAppContainer, &container, sizeof(container), &container_size );
     if (thread_token) CloseHandle( thread_token );
     if (status) return set_ntstatus( status );
-    *is_member = !access_status;
+    *is_member = !access_status && !container;
     return TRUE;
 }
 

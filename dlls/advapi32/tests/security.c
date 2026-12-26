@@ -5561,9 +5561,11 @@ static void test_CheckTokenMembership(void)
     char user_buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE], everyone[SECURITY_MAX_SID_SIZE];
     char owner_rights[SECURITY_MAX_SID_SIZE];
     PTOKEN_GROUPS token_groups;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa) };
     HANDLE restricted;
+    NTSTATUS status;
     PSID user;
-    DWORD size;
+    DWORD size, error;
     HANDLE process_token, token;
     BOOL is_member;
     BOOL ret;
@@ -5660,6 +5662,71 @@ static void test_CheckTokenMembership(void)
     ret = CheckTokenMembership(token, everyone, &is_member);
     ok(!ret && GetLastError() == ERROR_BAD_IMPERSONATION_LEVEL, "got %d, error %ld\n", ret, GetLastError());
     ok(!is_member, "CheckTokenMembership should have cleared is_member\n");
+    CloseHandle(token);
+
+    /* without a token it is the thread's that counts, and the process's only when the thread has none */
+    is_member = 0xdead;
+    ret = CheckTokenMembership(NULL, user, &is_member);
+    ok(ret, "CheckTokenMembership failed with error %ld\n", GetLastError());
+    ok(is_member == TRUE, "got %d\n", is_member);
+
+    ret = ImpersonateAnonymousToken(GetCurrentThread());
+    ok(ret, "ImpersonateAnonymousToken failed with error %ld\n", GetLastError());
+    is_member = 0xdead;
+    ret = CheckTokenMembership(NULL, user, &is_member);
+    error = GetLastError();
+    RevertToSelf();
+    ok(ret, "CheckTokenMembership failed with error %ld\n", error);
+    ok(!is_member, "got %d\n", is_member);
+
+    ret = ImpersonateSelf(SecurityAnonymous);
+    ok(ret, "ImpersonateSelf failed with error %ld\n", GetLastError());
+    is_member = 0xdead;
+    ret = CheckTokenMembership(NULL, user, &is_member);
+    error = GetLastError();
+    RevertToSelf();
+    ok(!ret && error == ERROR_CANT_OPEN_ANONYMOUS, "got %d, error %ld\n", ret, error);
+    ok(!is_member, "got %d\n", is_member);
+
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(D;;GA;;;WD)", SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL);
+    ret = DuplicateTokenEx(process_token, TOKEN_IMPERSONATE, &sa, SecurityImpersonation, TokenImpersonation, &token);
+    ok(ret, "DuplicateTokenEx failed with error %ld\n", GetLastError());
+    LocalFree(sa.lpSecurityDescriptor);
+    ret = SetThreadToken(NULL, token);
+    ok(ret, "SetThreadToken failed with error %ld\n", GetLastError());
+    is_member = 0xdead;
+    ret = CheckTokenMembership(NULL, user, &is_member);
+    error = GetLastError();
+    RevertToSelf();
+    ok(!ret && error == ERROR_ACCESS_DENIED, "got %d, error %ld\n", ret, error);
+    ok(!is_member, "got %d\n", is_member);
+
+    /* the token of an AppContainer is a member of nothing */
+    if (pNtCreateLowBoxToken)
+    {
+        SID_AND_ATTRIBUTES capability = { NULL, SE_GROUP_ENABLED };
+        PSID sids[4];
+
+        CloseHandle(token);
+        ConvertStringSidToSidA("S-1-15-2-1-2-3-4-5-6-7", &sids[0]);
+        ConvertStringSidToSidA("S-1-15-3-1", &sids[1]);
+        ConvertStringSidToSidA("S-1-15-2-1", &sids[2]);
+        sids[3] = user;
+        capability.Sid = sids[1];
+        status = pNtCreateLowBoxToken(&restricted, process_token, TOKEN_ALL_ACCESS, NULL, sids[0], 1, &capability, 0, NULL);
+        ok(!status, "NtCreateLowBoxToken failed with status %#lx\n", status);
+        ret = DuplicateTokenEx(restricted, TOKEN_QUERY, NULL, SecurityIdentification, TokenImpersonation, &token);
+        ok(ret, "DuplicateTokenEx failed with error %ld\n", GetLastError());
+        CloseHandle(restricted);
+        for (i = 0; i < ARRAY_SIZE(sids); i++)
+        {
+            is_member = 0xdead;
+            ret = CheckTokenMembership(token, sids[i], &is_member);
+            ok(ret, "%lu: CheckTokenMembership failed with error %ld\n", i, GetLastError());
+            ok(!is_member, "%lu: got %d\n", i, is_member);
+        }
+        for (i = 0; i < 3; i++) LocalFree(sids[i]);
+    }
 
     free(token_groups);
     CloseHandle(token);
