@@ -12177,6 +12177,254 @@ static void test_stored_sd_confined(void)
     CloseHandle( process_token );
 }
 
+/* the integrity RID of a file's or folder's mandatory label (its own or inherited) and its ACE flags; 0 for none */
+static DWORD label_of( const WCHAR *path, BYTE *flags )
+{
+    union { SECURITY_DESCRIPTOR_RELATIVE sd; char buf[512]; } u;
+    SYSTEM_MANDATORY_LABEL_ACE *ace;
+    BOOL present, defaulted;
+    HANDLE file;
+    DWORD size;
+    PACL sacl;
+
+    *flags = 0;
+    file = CreateFileW( path, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS, NULL );
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    if (!GetKernelObjectSecurity( file, LABEL_SECURITY_INFORMATION, &u, sizeof(u), &size ) ||
+        !GetSecurityDescriptorSacl( &u, &present, &sacl, &defaulted ) || !present || !sacl || !sacl->AceCount ||
+        !GetAce( sacl, 0, (void **)&ace ) || ace->Header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE)
+    {
+        CloseHandle( file );
+        return 0;
+    }
+    CloseHandle( file );
+    *flags = ace->Header.AceFlags;
+    return *GetSidSubAuthority( &ace->SidStart, *GetSidSubAuthorityCount( &ace->SidStart ) - 1 );
+}
+
+/* give a file or folder a mandatory label; the Win32 error, 0 when done */
+static DWORD set_label( const WCHAR *path, DWORD rid, BYTE flags )
+{
+    SID_IDENTIFIER_AUTHORITY auth = { SECURITY_MANDATORY_LABEL_AUTHORITY };
+    SECURITY_DESCRIPTOR sd;
+    char acl_buf[64];
+    PACL acl = (PACL)acl_buf;
+    DWORD err = 0;
+    HANDLE file;
+    PSID sid;
+
+    file = CreateFileW( path, WRITE_OWNER, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS, NULL );
+    if (file == INVALID_HANDLE_VALUE) return GetLastError();
+    AllocateAndInitializeSid( &auth, 1, rid, 0, 0, 0, 0, 0, 0, 0, &sid );
+    InitializeAcl( acl, sizeof(acl_buf), ACL_REVISION );
+    AddMandatoryAce( acl, ACL_REVISION, flags, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, sid );
+    InitializeSecurityDescriptor( &sd, SECURITY_DESCRIPTOR_REVISION );
+    SetSecurityDescriptorSacl( &sd, TRUE, acl, FALSE );
+    if (!SetKernelObjectSecurity( file, LABEL_SECURITY_INFORMATION, &sd )) err = GetLastError();
+    FreeSid( sid );
+    CloseHandle( file );
+    return err;
+}
+
+/* B369: a thread of low integrity may read what has no label, but not write, change or delete it, nor add to such a folder
+ * (no write up: Windows treats an object without a label as Medium). A folder labelled Low, and what it holds, it may
+ * change; what it makes gets its label. MAXIMUM_ALLOWED gives the smaller mask. As measured on Windows 11 */
+static void test_low_integrity_files(void)
+{
+    static const char data[] = "data";
+    static const DWORD write_rights = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
+                                      FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER;
+    SID_IDENTIFIER_AUTHORITY label_auth = { SECURITY_MANDATORY_LABEL_AUTHORITY };
+    WCHAR dir[MAX_PATH], med[MAX_PATH], low[MAX_PATH], lowni[MAX_PATH], path[MAX_PATH], sub[MAX_PATH];
+    TOKEN_MANDATORY_LABEL label;
+    HANDLE process_token, low_token, file;
+    DWORD rid, len, err;
+    PSID low_sid;
+    BYTE flags;
+    BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &process_token );
+    ok( ret, "OpenProcessToken error %lu\n", GetLastError() );
+    ret = DuplicateTokenEx( process_token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &low_token );
+    ok( ret, "DuplicateTokenEx error %lu\n", GetLastError() );
+    AllocateAndInitializeSid( &label_auth, 1, SECURITY_MANDATORY_LOW_RID, 0, 0, 0, 0, 0, 0, 0, &low_sid );
+    label.Label.Sid = low_sid;
+    label.Label.Attributes = SE_GROUP_INTEGRITY;
+    ret = SetTokenInformation( low_token, TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid( low_sid ) );
+    ok( ret, "TokenIntegrityLevel error %lu\n", GetLastError() );
+
+    GetTempPathW( MAX_PATH, dir );
+    swprintf( dir + wcslen( dir ), MAX_PATH - wcslen( dir ), L"wexlow%lu", GetCurrentProcessId() );
+    ret = CreateDirectoryW( dir, NULL );
+    ok( ret, "CreateDirectory error %lu\n", GetLastError() );
+    swprintf( med, MAX_PATH, L"%ls\\med", dir );
+    swprintf( low, MAX_PATH, L"%ls\\low", dir );
+    swprintf( lowni, MAX_PATH, L"%ls\\lowni", dir );
+    CreateDirectoryW( med, NULL );
+    CreateDirectoryW( low, NULL );
+    CreateDirectoryW( lowni, NULL );
+    err = set_label( low, SECURITY_MANDATORY_LOW_RID, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE );
+    ok( !err, "label low: error %lu\n", err );
+    err = set_label( lowni, SECURITY_MANDATORY_LOW_RID, 0 );
+    ok( !err, "label lowni: error %lu\n", err );
+    swprintf( path, MAX_PATH, L"%ls\\f.txt", med );
+    put_file( path, data );
+    swprintf( path, MAX_PATH, L"%ls\\f.txt", low );
+    put_file( path, data );
+
+    /* read back: none on what has no label, an inherited one on what a Low folder holds */
+    rid = label_of( med, &flags );
+    ok( !rid, "med: label %#lx\n", rid );
+    rid = label_of( low, &flags );
+    ok( rid == SECURITY_MANDATORY_LOW_RID && (flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) ==
+        (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE), "low: label %#lx flags %#x\n", rid, flags );
+    rid = label_of( path, &flags );
+    ok( rid == SECURITY_MANDATORY_LOW_RID && !(flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)),
+        "low\\f.txt: label %#lx flags %#x\n", rid, flags );
+
+    /* a label above the caller's own integrity (High for an elevated process, which may set High) */
+    {
+        BYTE il_buf[64];
+        TOKEN_MANDATORY_LABEL *il = (TOKEN_MANDATORY_LABEL *)il_buf;
+        DWORD own = 0;
+
+        if (GetTokenInformation( process_token, TokenIntegrityLevel, il_buf, sizeof(il_buf), &len ))
+            own = *GetSidSubAuthority( il->Label.Sid, *GetSidSubAuthorityCount( il->Label.Sid ) - 1 );
+        rid = own < SECURITY_MANDATORY_HIGH_RID ? SECURITY_MANDATORY_HIGH_RID : SECURITY_MANDATORY_SYSTEM_RID;
+        err = set_label( med, rid, 0 );
+        ok( err == ERROR_INVALID_LABEL, "label %#lx above %#lx: error %lu\n", rid, own, err );
+    }
+
+    ret = SetThreadToken( NULL, low_token );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+
+    /* a file without a label: read, never write */
+    swprintf( path, MAX_PATH, L"%ls\\f.txt", med );
+    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "med read: error %lu\n", GetLastError() );
+    CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "med write: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "med attributes: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( path, DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "med delete: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( path, WRITE_DAC, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "med WRITE_DAC: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    ret = DeleteFileW( path );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "med DeleteFile: got %d error %lu\n", ret, GetLastError() );
+    file = CreateFileW( path, MAXIMUM_ALLOWED, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "med maximum: error %lu\n", GetLastError() );
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        ACCESS_MASK access = granted_access( file );
+        ok( (access & FILE_READ_DATA) && !(access & write_rights), "med maximum: granted %#lx\n", access );
+        CloseHandle( file );
+    }
+    err = set_label( path, SECURITY_MANDATORY_LOW_RID, 0 );
+    ok( err == ERROR_ACCESS_DENIED, "med label: error %lu\n", err );
+    /* a hard link to it in a Low folder would make it writable by its new name */
+    swprintf( sub, MAX_PATH, L"%ls\\link.txt", low );
+    SetLastError( 0xdeadbeef );
+    ret = CreateHardLinkW( sub, path, NULL );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "med hard link: got %d error %lu\n", ret, GetLastError() );
+    if (ret) DeleteFileW( sub );
+    swprintf( path, MAX_PATH, L"%ls\\g.txt", med );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "med create: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    swprintf( sub, MAX_PATH, L"%ls\\sub", med );
+    SetLastError( 0xdeadbeef );
+    ret = CreateDirectoryW( sub, NULL );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "med directory: got %d error %lu\n", ret, GetLastError() );
+
+    /* a folder labelled Low: all of it, and what is made there is Low */
+    swprintf( path, MAX_PATH, L"%ls\\f.txt", low );
+    file = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "low write: error %lu\n", GetLastError() );
+    CloseHandle( file );
+    err = set_label( path, SECURITY_MANDATORY_LOW_RID, 0 );
+    ok( !err, "low label: error %lu\n", err );
+    err = set_label( path, SECURITY_MANDATORY_MEDIUM_RID, 0 );
+    ok( err == ERROR_INVALID_LABEL, "low Medium label: error %lu\n", err );
+    swprintf( path, MAX_PATH, L"%ls\\g.txt", low );
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "low create: error %lu\n", GetLastError() );
+    ret = WriteFile( file, data, 4, &len, NULL );
+    ok( ret, "low WriteFile error %lu\n", GetLastError() );
+    CloseHandle( file );
+    file = CreateFileW( path, MAXIMUM_ALLOWED, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "low maximum: error %lu\n", GetLastError() );
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        ACCESS_MASK access = granted_access( file );
+        ok( (access & (FILE_WRITE_DATA | DELETE)) == (FILE_WRITE_DATA | DELETE), "low maximum: granted %#lx\n", access );
+        CloseHandle( file );
+    }
+    rid = label_of( path, &flags );
+    ok( rid == SECURITY_MANDATORY_LOW_RID, "low\\g.txt: label %#lx\n", rid );
+    swprintf( sub, MAX_PATH, L"%ls\\link.txt", low );
+    ret = CreateHardLinkW( sub, path, NULL );
+    ok( ret, "low hard link: error %lu\n", GetLastError() );
+    ret = DeleteFileW( sub );
+    ok( ret, "low hard link delete: error %lu\n", GetLastError() );
+    ret = DeleteFileW( path );
+    ok( ret, "low delete: error %lu\n", GetLastError() );
+    swprintf( sub, MAX_PATH, L"%ls\\sub", low );
+    ret = CreateDirectoryW( sub, NULL );
+    ok( ret, "low directory: error %lu\n", GetLastError() );
+    rid = label_of( sub, &flags );
+    ok( rid == SECURITY_MANDATORY_LOW_RID && (flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) ==
+        (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE), "low\\sub: label %#lx flags %#x\n", rid, flags );
+    swprintf( path, MAX_PATH, L"%ls\\h.txt", sub );
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "low\\sub create: error %lu\n", GetLastError() );
+    CloseHandle( file );
+    ret = DeleteFileW( path );
+    ok( ret, "low\\sub delete: error %lu\n", GetLastError() );
+    ret = RemoveDirectoryW( sub );
+    ok( ret, "low\\sub remove: error %lu\n", GetLastError() );
+
+    /* a Low folder whose label is not inherited: what a Low thread makes there still gets its label */
+    swprintf( path, MAX_PATH, L"%ls\\n.txt", lowni );
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "lowni create: error %lu\n", GetLastError() );
+    CloseHandle( file );
+    rid = label_of( path, &flags );
+    ok( rid == SECURITY_MANDATORY_LOW_RID, "lowni\\n.txt: label %#lx\n", rid );
+    ret = DeleteFileW( path );
+    ok( ret, "lowni delete: error %lu\n", GetLastError() );
+
+    ret = SetThreadToken( NULL, NULL );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+
+    swprintf( path, MAX_PATH, L"%ls\\f.txt", med );
+    ok( file_size_of( path ) == strlen( data ), "med\\f.txt has %lu bytes\n", file_size_of( path ) );
+    DeleteFileW( path );
+    swprintf( path, MAX_PATH, L"%ls\\f.txt", low );
+    DeleteFileW( path );
+    RemoveDirectoryW( med );
+    RemoveDirectoryW( low );
+    RemoveDirectoryW( lowni );
+    ret = RemoveDirectoryW( dir );
+    ok( ret, "RemoveDirectory error %lu\n", GetLastError() );
+    FreeSid( low_sid );
+    CloseHandle( low_token );
+    CloseHandle( process_token );
+}
+
 /* B369: the child of test_restricted_token_dup. Its primary token is restricted to the null SID; its first thread runs
  * with a token restricted to the user and the groups (as Chromium starts a renderer), opens its own handle, then drops
  * that token. Neither its own handle nor an inherited one may be duplicated with more rights than it has: there is no
@@ -12921,6 +13169,7 @@ START_TEST(security)
     test_CreateRestrictedToken();
     test_restricted_token_user();
     test_restricted_token_files();
+    test_low_integrity_files();
     test_restricted_token_requests();
     test_restricted_token_startup();
     test_stored_sd_confined();

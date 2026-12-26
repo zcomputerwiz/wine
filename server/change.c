@@ -360,6 +360,7 @@ static int dir_set_sd( struct object *obj, const struct security_descriptor *sd,
     struct dir *dir = (struct dir *)obj;
     struct security_descriptor *before;
     struct stat st;
+    unsigned int status;
     mode_t final;
     int unix_fd, ret;
 
@@ -368,6 +369,12 @@ static int dir_set_sd( struct object *obj, const struct security_descriptor *sd,
     unix_fd = get_dir_unix_fd( dir );
 
     if (unix_fd == -1 || fstat( unix_fd, &st ) == -1) return 1;
+    /* step 3: a label above the caller's own level is refused (ERROR_INVALID_LABEL, as on Windows) */
+    if ((status = stored_sd_check_label_set( sd, set_info )))
+    {
+        set_error( status );
+        return 0;
+    }
 
     /* WineExplorer stored descriptors (session 0): the read-back before the change, merged with it afterwards */
     before = stored_sd_before_set( unix_fd, &st, obj->sd );

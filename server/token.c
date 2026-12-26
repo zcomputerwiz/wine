@@ -1622,11 +1622,25 @@ static int token_is_unrestricted_primary( const struct token *token )
 }
 
 /* WineExplorer B369 (docs/SANDBOX_STEP_B.md): a token whose file and socket requests the server checks for it, as
- * Windows does: one with restricting SIDs (a write-restricted one too) or a user that filtering left for deny only,
- * whether or not it is also a container's. What a container's or a Low token alone may do is later work */
+ * Windows does: one with restricting SIDs (a write-restricted one too), a user that filtering left for deny only, or
+ * below Medium (step 3: such a token may not write what has no label), whether or not it is also a container's. What a
+ * container's token alone may do is later work */
 int token_is_confined( const struct token *token )
 {
-    return token && (token->is_restricted || !list_empty( &token->restricted_sids ) || token->user_deny_only);
+    return token && (token->is_restricted || !list_empty( &token->restricted_sids ) || token->user_deny_only ||
+                     token->integrity_rid < SECURITY_MANDATORY_MEDIUM_RID);
+}
+
+unsigned int token_get_integrity( const struct token *token )
+{
+    return token->integrity_rid;
+}
+
+/* may token set a mandatory label of level rid on an object it holds with WRITE_OWNER: at most its own, unless
+ * SeRelabelPrivilege is enabled */
+int token_may_label( struct token *token, unsigned int rid )
+{
+    return rid <= token->integrity_rid || token_has_privilege( token, SeRelabelPrivilege );
 }
 
 /* the current thread's effective token (its own, else its process's) is confined; 0 for the server's own work */
@@ -2441,7 +2455,7 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
 {
     struct generic_map mapping;
     struct security_descriptor *sd;
-    unsigned int status, limit, pipe_instance = 0;
+    unsigned int status, limit, pipe_instance = 0, label_denied = 0, maximum = 0;
     int res;
 
     if (!token)
@@ -2496,6 +2510,16 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
         /* step 3 (stored_sd_inherited): the made one, of an entry without a descriptor of its own below a folder with one */
         if (sd == obj->sd && (inherited = stored_sd_object_inherited( obj )))
             sd = (struct security_descriptor *)inherited;
+        /* step 3: below Medium, a file without a label counts as Medium with no write up (stored_sd_label_denied) */
+        if ((label_denied = stored_sd_label_denied( sd, token->integrity_rid )))
+        {
+            if (map_access( *access, &obj->ops->type->mapping ) & label_denied & ~MAXIMUM_ALLOWED)
+            {
+                set_error( STATUS_ACCESS_DENIED );
+                return FALSE;
+            }
+            maximum = *access & MAXIMUM_ALLOWED;
+        }
     }
     /* a local pipe client end is checked against its pipe's descriptor (B159), by Windows' client rules (B179):
      * FILE_CREATE_PIPE_INSTANCE is not checked but granted, SYNCHRONIZE | FILE_READ_ATTRIBUTES always are */
@@ -2557,6 +2581,7 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
 
     if (!res) set_error( STATUS_ACCESS_DENIED );
     else *access |= pipe_instance;
+    if (res && maximum) *access &= ~label_denied;
     return res;
 }
 

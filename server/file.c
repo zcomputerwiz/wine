@@ -246,7 +246,11 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     {
         if ((stored = stored_sd_for_create( stored_root, name, !!(options & FILE_DIRECTORY_FILE), sd )))
         {
-            if (session0_server) sd = stored;
+            int has_dacl = 0;
+
+            /* a label alone (no DACL) leaves the mode as it is made; the DACL comes from it (stored_sd_store) */
+            sd_get_dacl( stored, &has_dacl );
+            if (session0_server && has_dacl) sd = stored;
         }
         else if (get_error() == STATUS_BAD_INHERITANCE_ACL)
         {
@@ -736,6 +740,7 @@ static int file_set_sd( struct object *obj, const struct security_descriptor *sd
     struct security_descriptor *before;
     struct stat st;
     mode_t final;
+    unsigned int status;
     int unix_fd, ret;
     int managed;
 
@@ -746,6 +751,12 @@ static int file_set_sd( struct object *obj, const struct security_descriptor *sd
     if (managed) { set_error( STATUS_ACCESS_DENIED ); return 0; }
 
     if (unix_fd == -1 || fstat( unix_fd, &st ) == -1) return 1;
+    /* step 3: a label above the caller's own level is refused (ERROR_INVALID_LABEL, as on Windows) */
+    if ((status = stored_sd_check_label_set( sd, set_info )))
+    {
+        set_error( status );
+        return 0;
+    }
 
     /* WineExplorer stored descriptors (session 0): the read-back before the change, merged with it afterwards */
     before = stored_sd_before_set( unix_fd, &st, obj->sd );

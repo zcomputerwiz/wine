@@ -2103,6 +2103,24 @@ unsigned int fd_confined_access( struct fd *fd )
  * makes it), never against the name it was asked by. The check is token_access_check's, unchanged. Everybody else never
  * comes here. */
 
+static unsigned int current_integrity(void)
+{
+    return token_get_integrity( current->token ? current->token : current->process->token );
+}
+
+/* step 3: the rights that the mandatory label of the object pinned as unix_fd (its own stored descriptor's, else what it
+ * inherits, else Medium) refuses the current thread; 0 at Medium and above, which never look */
+static unsigned int confined_label_denied( int unix_fd, const struct stat *st )
+{
+    unsigned int integrity = current_integrity();
+    const struct security_descriptor *sd;
+    struct stat st_now = *st;
+
+    if (integrity >= SECURITY_MANDATORY_MEDIUM_RID) return 0;
+    if (!(sd = stored_sd_get( unix_fd, &st_now ))) sd = stored_sd_inherited( unix_fd, st );
+    return stored_sd_label_denied( sd, integrity );
+}
+
 /* the rights of *access that the current thread gets on the object pinned as unix_fd; *access becomes the granted mask
  * for MAXIMUM_ALLOWED. 0 with STATUS_ACCESS_DENIED */
 static int confined_granted( int unix_fd, const struct stat *st, unsigned int *access )
@@ -2110,6 +2128,7 @@ static int confined_granted( int unix_fd, const struct stat *st, unsigned int *a
     static const struct object_ops ops = { .type = &file_type, .map_access = default_map_access };
     struct object obj = { .ops = &ops };
     struct security_descriptor *made = NULL;
+    unsigned int denied, want;
     int managed, ok;
 
     /* the order of file_get_sd and dir_get_sd, so that check_object_access judges a handle to it the same way: the
@@ -2131,7 +2150,17 @@ static int confined_granted( int unix_fd, const struct stat *st, unsigned int *a
         set_error( STATUS_NO_MEMORY );
         return 0;
     }
+    /* step 3: below Medium, the label refuses writing up; no label counts as Medium (stored_sd_label_denied) */
+    denied = stored_sd_label_denied( obj.sd, current_integrity() );
+    if (map_access( *access, &file_type.mapping ) & denied & ~MAXIMUM_ALLOWED)
+    {
+        free( made );
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
+    want = *access;
     ok = check_object_access( NULL, &obj, access );
+    if (ok && (want & MAXIMUM_ALLOWED)) *access &= ~denied;
     free( made );
     return ok;
 }
@@ -2216,7 +2245,10 @@ static int confined_entry_access( int pin, const struct stat *st, int parent, co
         missing = maximum ? by_parent & ~*granted : want & by_parent;
     }
 
-    if (parent != -1 && leaf && *leaf && strcmp( leaf, "." ) && strcmp( leaf, ".." ) &&
+    /* never what the object's own label refuses (Windows 11, measured: a Low program may not delete a Medium file, whatever
+     * its folder grants) */
+    missing &= ~confined_label_denied( pin, st );
+    if (missing && parent != -1 && leaf && *leaf && strcmp( leaf, "." ) && strcmp( leaf, ".." ) &&
         confined_leaf_is( parent, leaf, st ))
     {
         for (i = 0; i < ARRAY_SIZE(implied); i++)
@@ -4225,8 +4257,15 @@ DECL_HANDLER(set_fd_name_info)
         set_error( STATUS_ACCESS_DENIED );
     else if ((fd = get_unlimited_fd_obj( current->process, req->handle, 0 )))
     {
-        set_fd_name( fd, root_fd, (const char *)get_req_data() + req->namelen,
-                     get_req_data_size() - req->namelen, nt_name, req->link, req->flags );
+        struct stat st;
+
+        /* step 3: a hard link by a program of low integrity to a file whose label it may not write: refused, as on Windows
+         * 11 (measured), since by its new name in a Low folder the file would seem to be the folder's */
+        if (req->link && current_is_confined() && fd->unix_fd != -1 && !fstat( fd->unix_fd, &st ) &&
+            (confined_label_denied( fd->unix_fd, &st ) & FILE_WRITE_ATTRIBUTES))
+            set_error( STATUS_ACCESS_DENIED );
+        else set_fd_name( fd, root_fd, (const char *)get_req_data() + req->namelen,
+                          get_req_data_size() - req->namelen, nt_name, req->link, req->flags );
         release_object( fd );
     }
     if (root_fd) release_object( root_fd );

@@ -397,6 +397,9 @@ static int has_stored_sd( int unix_fd )
 static struct security_descriptor *last_read;  /* the descriptor returned by the last stored_sd_get */
 
 static const struct security_descriptor *read_stored_sd( int unix_fd, struct stat *st, int check_mac );
+static struct acl *label_acl( unsigned int rid, unsigned char flags, unsigned int policy );
+static struct security_descriptor *with_mode_dacl( const struct security_descriptor *sd, const struct stat *st );
+static int sd_label( const struct security_descriptor *sd, unsigned int *rid, unsigned int *policy, unsigned char *flags );
 
 /* step 3: the POSIX ACL of a file lets nobody write but its owner and the system group: no named user, others without
  * write, the owning group and named groups with write only when that group is the system group. 1 with no ACL */
@@ -611,9 +614,10 @@ static int write_stored_sd( int unix_fd, const struct security_descriptor *sd, c
 int stored_sd_store( int unix_fd, const struct security_descriptor *sd, const mode_t *final )
 {
     const mode_t perm = S_IRWXU | S_IRWXG | S_IRWXO;
+    struct security_descriptor *completed = NULL;
     struct stat st;
     mode_t now, mode;
-    int stale = 0;
+    int stale = 0, present = 0;
 
     if (unix_fd == -1 || fstat( unix_fd, &st ) || !stored_sd_applies( &st )) return 1;
     now = st.st_mode & 07777;
@@ -621,8 +625,11 @@ int stored_sd_store( int unix_fd, const struct security_descriptor *sd, const mo
     if (!(now & S_IWUSR) && !sysrun_fchmod( unix_fd, now | S_IWUSR )) now |= S_IWUSR;
 
     st.st_mode = (st.st_mode & ~07777) | mode;
+    if (sd && (completed = with_mode_dacl( sd, &st ))) sd = completed;  /* a label alone */
+    else if (sd && !sd_get_dacl( sd, &present ) && !present) sd = NULL;
     if (!sd || !write_stored_sd( unix_fd, sd, &st ))  /* an older one must not outlive the change */
         stale = remove_attr( unix_fd ) == -1 && errno != ENODATA && errno != ENOTSUP && errno != ENOSYS;
+    free( completed );
 
     if (now != mode && sysrun_fchmod( unix_fd, mode ) == -1)
     {
@@ -658,11 +665,13 @@ int stored_sd_after_set( int unix_fd, const struct security_descriptor *before,
                          const struct security_descriptor *sd, unsigned int set_info, mode_t final )
 {
     static const struct object_ops ops = { .type = &file_type };
-    const unsigned int kept = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    const unsigned int kept = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                              LABEL_SECURITY_INFORMATION;
     struct object tmp = { .ops = &ops };
     struct security_descriptor *packed;
     const struct sid *owner, *group;
     const struct acl *dacl;
+    struct acl *labels;
     struct stat st;
     int present, ret;
     char *ptr;
@@ -672,19 +681,33 @@ int stored_sd_after_set( int unix_fd, const struct security_descriptor *before,
     if (before && !(tmp.sd = memdup( before, sd_size( before ) ))) goto failed;
     if (!set_sd_defaults_from_token( &tmp, sd, set_info & kept, current->process->token )) goto failed;
 
-    /* kept without a SACL: owner, group and DACL only */
+    /* kept: owner, group, DACL and of the SACL the mandatory label only (step 3) */
     owner = sd_get_owner( tmp.sd );
     group = sd_get_group( tmp.sd );
     dacl = sd_get_dacl( tmp.sd, &present );
-    if (!(packed = mem_alloc( sizeof(*packed) + tmp.sd->owner_len + tmp.sd->group_len + tmp.sd->dacl_len )))
+    {
+        unsigned int rid, policy;
+        unsigned char flags;
+
+        labels = sd_label( tmp.sd, &rid, &policy, &flags ) ? label_acl( rid, flags, policy ) : NULL;
+    }
+    if (!(packed = mem_alloc( sizeof(*packed) + tmp.sd->owner_len + tmp.sd->group_len +
+                              (labels ? labels->size : 0) + tmp.sd->dacl_len )))
         goto failed;
     *packed = *tmp.sd;
     packed->control &= ~SE_SACL_PRESENT;
     packed->sacl_len = 0;
+    if (labels)
+    {
+        packed->control |= SE_SACL_PRESENT;
+        packed->sacl_len = labels->size;
+    }
     ptr = (char *)(packed + 1);
     ptr = mem_append( ptr, owner, packed->owner_len );
     ptr = mem_append( ptr, group, packed->group_len );
+    if (labels) ptr = mem_append( ptr, labels, labels->size );
     mem_append( ptr, dacl, packed->dacl_len );
+    free( labels );
     ret = stored_sd_store( unix_fd, packed, &final );
     free( packed );
     free( tmp.sd );
@@ -713,22 +736,152 @@ static const struct sid creator_owner_sid = { SID_REVISION, 1, SECURITY_CREATOR_
 static const struct sid creator_group_sid = { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY, { SECURITY_CREATOR_GROUP_RID } };
 
 static struct security_descriptor *build_sd( unsigned int control, const struct sid *owner, const struct sid *group,
-                                             const struct acl *dacl )
+                                             const struct acl *dacl, const struct acl *sacl )
 {
     struct security_descriptor *sd;
     char *ptr;
 
-    if (!(sd = mem_alloc( sizeof(*sd) + sid_len( owner ) + sid_len( group ) + dacl->size ))) return NULL;
-    sd->control = control;
+    if (!(sd = mem_alloc( sizeof(*sd) + sid_len( owner ) + sid_len( group ) + (sacl ? sacl->size : 0) +
+                          (dacl ? dacl->size : 0) )))
+        return NULL;
+    sd->control = (control & ~(SE_SACL_PRESENT | SE_DACL_PRESENT)) | (sacl ? SE_SACL_PRESENT : 0) |
+                  (dacl ? SE_DACL_PRESENT : 0);
     sd->owner_len = sid_len( owner );
     sd->group_len = sid_len( group );
-    sd->sacl_len = 0;
-    sd->dacl_len = dacl->size;
+    sd->sacl_len = sacl ? sacl->size : 0;
+    sd->dacl_len = dacl ? dacl->size : 0;
     ptr = (char *)(sd + 1);
     ptr = mem_append( ptr, owner, sd->owner_len );
     ptr = mem_append( ptr, group, sd->group_len );
-    mem_append( ptr, dacl, dacl->size );
+    if (sacl) ptr = mem_append( ptr, sacl, sacl->size );
+    if (dacl) mem_append( ptr, dacl, dacl->size );
     return sd;
+}
+
+/* step 3: a descriptor that carries a label and no DACL (what is made in a folder whose label, and nothing else, is
+ * inherited) takes its DACL from the mode, the one an ordinary check uses; NULL when sd has a DACL or on failure. A
+ * descriptor without a DACL is never stored or judged by as it is: no DACL would grant everything */
+static struct security_descriptor *with_mode_dacl( const struct security_descriptor *sd, const struct stat *st )
+{
+    struct security_descriptor *made, *ret;
+    const struct acl *dacl, *sacl;
+    int present = 0;
+
+    sd_get_dacl( sd, &present );
+    if (present) return NULL;  /* a NULL DACL is a DACL */
+    if (!(made = mode_to_sd( st->st_mode, sd_get_owner( sd ), sd_get_group( sd ) ))) return NULL;
+    dacl = sd_get_dacl( made, &present );
+    if (!present || !dacl)
+    {
+        free( made );
+        return NULL;
+    }
+    sacl = sd_get_sacl( sd, &present );
+    ret = build_sd( SE_DACL_PRESENT, sd_get_owner( sd ), sd_get_group( sd ), dacl, present ? sacl : NULL );
+    free( made );
+    return ret;
+}
+
+/* step 3, mandatory labels: the only part of a SACL that is stored. A label ACE (type, flags, policy, the label SID) */
+static struct acl *label_acl( unsigned int rid, unsigned char flags, unsigned int policy )
+{
+    struct sid sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { rid } };
+    struct acl *acl;
+    struct ace *ace;
+    size_t size = sizeof(*acl) + sizeof(*ace) + sid_len( &sid );
+
+    if (!(acl = mem_alloc( size ))) return NULL;
+    acl->revision = ACL_REVISION;
+    acl->pad1 = 0;
+    acl->size = size;
+    acl->count = 1;
+    acl->pad2 = 0;
+    ace = (struct ace *)(acl + 1);
+    ace->type = SYSTEM_MANDATORY_LABEL_ACE_TYPE;
+    ace->flags = flags;
+    ace->size = sizeof(*ace) + sid_len( &sid );
+    ace->mask = policy;
+    copy_sid( (struct sid *)(ace + 1), &sid );
+    return acl;
+}
+
+/* the label of sd that applies to the object itself (not inherit-only): 1 with *rid, *policy and *flags */
+static int sd_label( const struct security_descriptor *sd, unsigned int *rid, unsigned int *policy, unsigned char *flags )
+{
+    const struct acl *sacl;
+    const struct ace *ace;
+    unsigned int i;
+    int present;
+
+    if (!sd || !(sacl = sd_get_sacl( sd, &present )) || !present) return 0;
+    for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
+    {
+        const struct sid *sid = (const struct sid *)(ace + 1);
+
+        if (ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE || (ace->flags & INHERIT_ONLY_ACE) || sid->sub_count != 1)
+            continue;
+        *rid = sid->sub_auth[0];
+        *policy = ace->mask;
+        if (flags) *flags = ace->flags;
+        return 1;
+    }
+    return 0;
+}
+
+/* the label ACE a new entry inherits from parent's SACL (object-inherit for a file, container-inherit for a folder, which
+ * keeps the inherit flags unless no-propagate); NULL when none */
+static struct acl *inherit_label( const struct security_descriptor *parent, int is_dir )
+{
+    const struct acl *sacl;
+    const struct ace *ace;
+    unsigned int i;
+    int present;
+
+    if (!parent || !(sacl = sd_get_sacl( parent, &present )) || !present) return NULL;
+    for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
+    {
+        const struct sid *sid = (const struct sid *)(ace + 1);
+        unsigned char flags;
+
+        if (ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE || sid->sub_count != 1) continue;
+        if (!(ace->flags & (is_dir ? CONTAINER_INHERIT_ACE : OBJECT_INHERIT_ACE))) continue;
+        if (!is_dir || (ace->flags & NO_PROPAGATE_INHERIT_ACE)) flags = INHERITED_ACE;
+        else flags = (ace->flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) | INHERITED_ACE;
+        return label_acl( sid->sub_auth[0], flags, ace->mask );
+    }
+    return NULL;
+}
+
+/* step 3: what the label of the descriptor a confined token is judged by refuses a token of integrity integrity, as
+ * token_access_check does for a label it finds; no label counts as Medium with no write up, as on Windows (measured on
+ * Windows 11: a Low program may read a Medium file as its DACL says, not write, delete, change attributes or the
+ * descriptor, or add to a folder). 0 at Medium and above */
+unsigned int stored_sd_label_denied( const struct security_descriptor *sd, unsigned int integrity )
+{
+    unsigned int rid = SECURITY_MANDATORY_MEDIUM_RID, policy = SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, denied = 0;
+
+    if (integrity >= SECURITY_MANDATORY_MEDIUM_RID) return 0;
+    sd_label( sd, &rid, &policy, NULL );
+    if (integrity >= rid) return 0;
+    /* measured on Windows 11: no write up refuses FILE_DELETE_CHILD too, also on a file */
+    if (!policy || (policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP))
+        denied |= FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE |
+                  WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    if (policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP) denied |= FILE_GENERIC_READ & ~SYNCHRONIZE;
+    if (policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP) denied |= FILE_GENERIC_EXECUTE & ~(READ_CONTROL | SYNCHRONIZE);
+    return denied;
+}
+
+/* step 3: a label set on a file may be at most the caller's own level, unless SeRelabelPrivilege is enabled (Windows 11,
+ * measured: 1299, also for a Medium program setting High); only labels are kept of a SACL */
+unsigned int stored_sd_check_label_set( const struct security_descriptor *sd, unsigned int set_info )
+{
+    struct token *token = current->token ? current->token : current->process->token;
+    unsigned int rid, policy;
+
+    if (!(set_info & LABEL_SECURITY_INFORMATION) || !sd_label( sd, &rid, &policy, NULL )) return STATUS_SUCCESS;
+    if (!token_may_label( token, rid )) return STATUS_INVALID_LABEL;
+    return STATUS_SUCCESS;
 }
 
 /* append an ACE (sid may replace the original's) when out is not NULL; returns its size */
@@ -878,13 +1031,19 @@ static struct security_descriptor *inherit_sd( const struct security_descriptor 
     struct security_descriptor *ret;
     const struct acl *dacl;
     unsigned int count;
-    struct acl *acl;
+    struct acl *acl, *labels;
     int present = 0;
-    size_t size;
+    size_t size = 0;
 
-    if (!(dacl = sd_get_dacl( parent, &present )) || !present) return NULL;
-    size = inherit_aces( dacl, is_dir, owner, group, NULL, &count );
-    if (!count) return NULL;  /* nothing inheritable: the made descriptor, as before */
+    if (!(dacl = sd_get_dacl( parent, &present )) || !present) count = 0;
+    else size = inherit_aces( dacl, is_dir, owner, group, NULL, &count );
+    if (!count)  /* nothing inheritable: the made descriptor, as before, with the label if one is inherited */
+    {
+        if (!(labels = inherit_label( parent, is_dir ))) return NULL;
+        ret = build_sd( 0, owner, group, NULL, labels );
+        free( labels );
+        return ret;
+    }
     if (sizeof(*acl) + size > 0xffff)  /* acl->size is 16 bits, and one ACE can become two */
     {
         if (report) set_error( STATUS_BAD_INHERITANCE_ACL );
@@ -897,8 +1056,38 @@ static struct security_descriptor *inherit_sd( const struct security_descriptor 
     acl->count = count;
     acl->pad2 = 0;
     inherit_aces( dacl, is_dir, owner, group, (char *)(acl + 1), &count );
-    ret = build_sd( SE_DACL_PRESENT, owner, group, acl );
+    labels = inherit_label( parent, is_dir );
+    ret = build_sd( SE_DACL_PRESENT, owner, group, acl, labels );
+    free( labels );
     free( acl );
+    return ret;
+}
+
+/* step 3: what a program below Medium makes carries its own level when it gets no label otherwise, as on Windows (an
+ * object made by a Low token is labelled Low, no write up) */
+static struct security_descriptor *creator_label( struct security_descriptor *sd, const struct sid *owner,
+                                                  const struct sid *group )
+{
+    struct token *token = current->token ? current->token : current->process->token;
+    unsigned int integrity = token_get_integrity( token ), rid, policy;
+    const struct acl *dacl = NULL;
+    struct security_descriptor *ret;
+    struct acl *label;
+    int present = 0;
+
+    if (integrity >= SECURITY_MANDATORY_MEDIUM_RID || (sd && sd_label( sd, &rid, &policy, NULL ))) return sd;
+    if (!(label = label_acl( integrity, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP ))) return sd;
+    if (sd)
+    {
+        dacl = sd_get_dacl( sd, &present );
+        if (!present) dacl = NULL;
+        owner = sd_get_owner( sd );
+        group = sd_get_group( sd );
+    }
+    ret = build_sd( sd ? sd->control : 0, owner, group, dacl, label );  /* without a DACL: the mode's (with_mode_dacl) */
+    free( label );
+    if (!ret) return sd;
+    free( sd );
     return ret;
 }
 
@@ -926,17 +1115,23 @@ struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, 
 
     if (sd && (dacl = sd_get_dacl( sd, &present )) && present)
     {
+        unsigned int rid, policy;
+        unsigned char flags;
+        struct acl *labels = sd_label( sd, &rid, &policy, &flags ) ? label_acl( rid, flags, policy ) : NULL;
+
         if (!(acl = map_dacl( dacl, &file_type ))) return NULL;
-        ret = build_sd( SE_DACL_PRESENT | SE_DACL_PROTECTED, owner, group, acl );
+        ret = build_sd( SE_DACL_PRESENT | SE_DACL_PROTECTED, owner, group, acl, labels );
+        free( labels );
         free( acl );
-        return ret;
+        return creator_label( ret, owner, group );
     }
 
     /* step 2: inheritance from a parent with a stored descriptor */
     if (!(parent = parent_stored_sd( dir_fd, name ))) return NULL;
     ret = inherit_sd( parent, is_dir, owner, group, 1 );
     free( parent );
-    return ret;
+    if (!ret && get_error() == STATUS_BAD_INHERITANCE_ACL) return NULL;
+    return creator_label( ret, owner, group );
 }
 
 /* WineExplorer step 3 (docs/STORED_FILE_DESCRIPTORS.md): THE ONE PLACE that decides what a confined token
@@ -962,7 +1157,7 @@ const struct security_descriptor *stored_sd_inherited( int unix_fd, const struct
     unsigned int levels = 0, i;
     struct stat st_dir;
     ssize_t len;
-    int dir;
+    int dir, present = 0;
 
     free( last_inherited );
     last_inherited = NULL;
@@ -1009,6 +1204,16 @@ const struct security_descriptor *stored_sd_inherited( int unix_fd, const struct
                            token_get_primary_group( current->process->token ), 0 );
         free( cur );
         cur = next;
+    }
+    if (cur && (next = with_mode_dacl( cur, st )))
+    {
+        free( cur );
+        cur = next;
+    }
+    else if (cur && !sd_get_dacl( cur, &present ) && !present)
+    {
+        free( cur );
+        cur = NULL;
     }
     return last_inherited = cur;
 }
