@@ -523,28 +523,17 @@ static HRESULT WINAPI winrt_map_view_HasKey( IMapView_HSTRING_IInspectable *ifac
     return S_OK;
 }
 
-static HRESULT winrt_map_view_create( struct winrt_map *map, UINT first, UINT count,
-                                      IMapView_HSTRING_IInspectable **out );
-
+/* Windows 11 splits no view of a PropertySet, a ValueSet or a StringMap, whatever its size */
 static HRESULT WINAPI winrt_map_view_Split( IMapView_HSTRING_IInspectable *iface,
                                             IMapView_HSTRING_IInspectable **first,
                                             IMapView_HSTRING_IInspectable **second )
 {
     struct winrt_map_view *impl = winrt_map_view_from_iface( iface );
-    HRESULT hr;
 
     TRACE( "iface %p, first %p, second %p\n", iface, first, second );
 
     *first = *second = NULL;
-    if (FAILED(hr = winrt_map_view_check_serial( impl ))) return hr;
-    if (FAILED(hr = winrt_map_view_create( impl->map, 0, impl->size / 2, first ))) return hr;
-    if (FAILED(hr = winrt_map_view_create( impl->map, impl->size / 2, impl->size - impl->size / 2, second )))
-    {
-        IMapView_HSTRING_IInspectable_Release( *first );
-        *first = NULL;
-    }
-
-    return hr;
+    return winrt_map_view_check_serial( impl );
 }
 
 static const struct IMapView_HSTRING_IInspectableVtbl winrt_map_view_vtbl =
@@ -634,13 +623,12 @@ static const struct IIterable_IKeyValuePair_HSTRING_IInspectableVtbl winrt_map_i
     winrt_map_iterable_view_First,
 };
 
-static HRESULT winrt_map_view_create( struct winrt_map *map, UINT first, UINT count,
-                                      IMapView_HSTRING_IInspectable **out )
+static HRESULT winrt_map_view_create( struct winrt_map *map, IMapView_HSTRING_IInspectable **out )
 {
     struct winrt_map_view *view;
     UINT32 i;
 
-    if (!(view = calloc( 1, offsetof( struct winrt_map_view, entries[count] ) ))) return E_OUTOFMEMORY;
+    if (!(view = calloc( 1, offsetof( struct winrt_map_view, entries[map->size] ) ))) return E_OUTOFMEMORY;
     view->IMapView_HSTRING_IInspectable_iface.lpVtbl = &winrt_map_view_vtbl;
     view->IIterable_IKeyValuePair_HSTRING_IInspectable_iface.lpVtbl = &winrt_map_iterable_view_vtbl;
     view->ref = 1;
@@ -649,7 +637,7 @@ static HRESULT winrt_map_view_create( struct winrt_map *map, UINT first, UINT co
     view->map = map;
     view->serial = map->serial;
 
-    for (i = 0; i < count; ++i) winrt_map_entry_copy( view->entries + view->size++, map->entries + first + i );
+    for (i = 0; i < map->size; ++i) winrt_map_entry_copy( view->entries + view->size++, map->entries + i );
 
     *out = &view->IMapView_HSTRING_IInspectable_iface;
     return S_OK;
@@ -822,7 +810,7 @@ static HRESULT WINAPI winrt_map_GetView( IMap_HSTRING_IInspectable *iface, IMapV
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
-    return winrt_map_view_create( impl, 0, impl->size, value );
+    return winrt_map_view_create( impl, value );
 }
 
 /* The changes below hand the entries they take out back to the caller, which clears them once the map is consistent

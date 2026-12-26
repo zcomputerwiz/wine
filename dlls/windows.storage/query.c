@@ -1954,7 +1954,6 @@ struct query_result
     struct query_options *options;
     struct handlers contents_changed;
     struct handlers options_changed;
-    INT64 next_token;
     struct watcher *watcher;         /* while ContentsChanged has handlers */
 };
 

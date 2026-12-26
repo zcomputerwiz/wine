@@ -301,7 +301,8 @@ static const IAsyncActionCompletedHandlerVtbl test_action_handler_vtbl =
     test_action_handler_Invoke,
 };
 
-static void check_completed_action( IAsyncAction *action )
+/* what a finished operation answers, as measured on Windows 11 with those of other classes */
+static void check_completed_action( IAsyncAction *action, BOOL no_handler )
 {
     struct test_action_handler completed = { { &test_action_handler_vtbl }, 1, 0 };
     IAsyncActionCompletedHandler *got_handler = (void *)0xdeadbeef;
@@ -310,6 +311,7 @@ static void check_completed_action( IAsyncAction *action )
     HSTRING name = NULL;
     const WCHAR *buf;
     UINT32 len = 0;
+    UINT32 id, id2;
     HRESULT err, hr;
 
     hr = IAsyncAction_GetRuntimeClassName( action, &name );
@@ -329,16 +331,19 @@ static void check_completed_action( IAsyncAction *action )
     hr = IAsyncAction_GetResults( action );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
-    hr = IAsyncAction_put_Completed( action, NULL );
-    ok( hr == E_INVALIDARG, "put_Completed(NULL) got hr %#lx.\n", hr );
-    hr = IAsyncAction_put_Completed( action, &completed.IAsyncActionCompletedHandler_iface );
-    ok( hr == S_OK && completed.invoked == 1, "put_Completed got hr %#lx, invoked %ld.\n", hr, completed.invoked );
+    /* no handler is one too */
+    hr = IAsyncAction_put_Completed( action, no_handler ? NULL : &completed.IAsyncActionCompletedHandler_iface );
+    ok( hr == S_OK && completed.invoked == !no_handler, "put_Completed got hr %#lx, invoked %ld.\n", hr, completed.invoked );
     ok( completed.ref == 1, "handler ref kept after completion: %ld.\n", completed.ref );
     hr = IAsyncAction_get_Completed( action, &got_handler );
     ok( hr == S_OK && !got_handler, "get_Completed got hr %#lx, handler %p.\n", hr, got_handler );
     if (got_handler) IAsyncActionCompletedHandler_Release( got_handler );
     hr = IAsyncAction_put_Completed( action, &completed.IAsyncActionCompletedHandler_iface );
     ok( hr == E_ILLEGAL_DELEGATE_ASSIGNMENT, "second put_Completed got hr %#lx.\n", hr );
+    ok( completed.invoked == !no_handler, "invoked %ld times.\n", completed.invoked );
+    id = 0;
+    hr = IAsyncInfo_get_Id( info, &id );
+    ok( hr == S_OK && id, "got hr %#lx, id %u.\n", hr, id );
 
     hr = IAsyncInfo_Close( info );
     ok( hr == S_OK, "Close got hr %#lx.\n", hr );
@@ -347,7 +352,15 @@ static void check_completed_action( IAsyncAction *action )
     hr = IAsyncInfo_get_ErrorCode( info, &err );
     ok( hr == E_ILLEGAL_METHOD_CALL, "get_ErrorCode after Close got hr %#lx.\n", hr );
     hr = IAsyncInfo_Cancel( info );
-    ok( hr == E_ILLEGAL_METHOD_CALL, "Cancel after Close got hr %#lx.\n", hr );
+    ok( hr == S_OK, "Cancel after Close got hr %#lx.\n", hr );
+    id2 = 0;
+    hr = IAsyncInfo_get_Id( info, &id2 );
+    ok( hr == E_ILLEGAL_METHOD_CALL && id2 == id, "get_Id after Close got hr %#lx, id %u, was %u.\n", hr, id2, id );
+    got_handler = (void *)0xdeadbeef;
+    hr = IAsyncAction_get_Completed( action, &got_handler );
+    ok( hr == E_ILLEGAL_METHOD_CALL && !got_handler, "get_Completed after Close got hr %#lx, handler %p.\n", hr, got_handler );
+    hr = IAsyncInfo_Close( info );
+    ok( hr == S_OK, "second Close got hr %#lx.\n", hr );
     hr = IAsyncAction_GetResults( action );
     ok( hr == E_ILLEGAL_METHOD_CALL, "GetResults after Close got hr %#lx.\n", hr );
     hr = IAsyncAction_put_Completed( action, &completed.IAsyncActionCompletedHandler_iface );
@@ -419,13 +432,13 @@ static void test_AccountsSettingsPane(void)
 
     hr = IAccountsSettingsPaneStatics2_ShowAddAccountAsync( statics2, &action );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    check_completed_action( action );
+    check_completed_action( action, FALSE );
     IAsyncAction_Release( action );
     ok( handler.invoked == 2, "handler invoked %ld times.\n", handler.invoked );
 
     hr = IAccountsSettingsPaneStatics2_ShowManageAccountsAsync( statics2, &action );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    check_completed_action( action );
+    check_completed_action( action, TRUE );
     IAsyncAction_Release( action );
     ok( handler.invoked == 3, "handler invoked %ld times.\n", handler.invoked );
 
@@ -468,7 +481,7 @@ static void test_AccountsSettingsPane(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IAccountsSettingsPaneInterop_ShowAddAccountForWindowAsync( interop, window, &IID_IAsyncAction, (void **)&action );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    check_completed_action( action );
+    check_completed_action( action, FALSE );
     IAsyncAction_Release( action );
     ok( handler.invoked == 6, "handler invoked %ld times.\n", handler.invoked );
     ok( handler.last_sender == window_pane, "got sender %p.\n", handler.last_sender );

@@ -1222,6 +1222,10 @@ SOURCES = \
 	wine/wingdi16.h \
 	wine/winhttp_priv.h \
 	wine/winnet16.h \
+	wine/winrt_async.h \
+	wine/winrt_events.h \
+	wine/winrt_map.h \
+	wine/winrt_vector.h \
 	wine/winuser16.h \
 	winerror.h \
 	winevt.h \

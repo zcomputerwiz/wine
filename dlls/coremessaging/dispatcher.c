@@ -46,13 +46,6 @@ struct work_item
     IDispatcherQueueHandler *handler;
 };
 
-struct event_handler
-{
-    struct list entry;
-    IUnknown *handler;
-    EventRegistrationToken token;
-};
-
 struct shutdown_waiter
 {
     IUnknown IUnknown_iface;
@@ -100,7 +93,6 @@ struct dispatcher_queue_timer
     struct list tick_handlers;
 };
 
-static LONG64 next_token;
 static DWORD queue_tls = TLS_OUT_OF_INDEXES;
 static INIT_ONCE queue_init_once = INIT_ONCE_STATIC_INIT;
 static const WCHAR queue_class_name[] = L"Wine_SystemDispatcherQueue";
@@ -323,7 +315,6 @@ static void timer_apply( struct dispatcher_queue_timer *timer );
 static void queue_run_shutdown( struct dispatcher_queue *queue )
 {
     IDispatcherQueue *iface = &queue->IDispatcherQueue_iface;
-    struct event_handler *handler;
     struct list *head;
     struct dispatcher_queue_timer *timer, *next;
     struct shutdown_starting_args *args;

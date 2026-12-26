@@ -90,7 +90,7 @@ enum media_event
 };
 
 /* all handlers are called alike, with the object and one more or none, so one type stands for all of them */
-#include "wine/list.h"
+#include "wine/winrt_events.h"
 
 struct handler_list
 {

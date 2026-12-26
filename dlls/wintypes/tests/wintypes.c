@@ -1827,8 +1827,8 @@ static void test_map_iteration(void)
     IActivationFactory *factory;
     IMap_HSTRING_IInspectable *map;
     IInspectable *inspectable, *got;
-    UINT32 count, i, size1 = 0, size2 = 0;
-    boolean replaced, in1, in2;
+    UINT32 count, i;
+    boolean replaced;
     HSTRING name, keys[3];
     HRESULT hr;
 
@@ -1884,24 +1884,11 @@ static void test_map_iteration(void)
 
     hr = IMap_HSTRING_IInspectable_GetView( map, &view );
     ok( hr == S_OK, "got %#lx\n", hr );
-    first = second = NULL;
+    /* Windows 11 splits none of these maps, whatever its size */
+    first = second = (void *)0xdeadbeef;
     hr = IMapView_HSTRING_IInspectable_Split( view, &first, &second );
     ok( hr == S_OK, "got %#lx\n", hr );
-    if (first && second)
-    {
-        IMapView_HSTRING_IInspectable_get_Size( first, &size1 );
-        IMapView_HSTRING_IInspectable_get_Size( second, &size2 );
-        ok( size1 + size2 == 3, "got sizes %u and %u\n", size1, size2 );
-        for (i = 0; i < 3; ++i)
-        {
-            in1 = in2 = FALSE;
-            IMapView_HSTRING_IInspectable_HasKey( first, keys[i], &in1 );
-            IMapView_HSTRING_IInspectable_HasKey( second, keys[i], &in2 );
-            ok( in1 != in2, "key %u: in the first view %d, in the second %d\n", i, in1, in2 );
-        }
-    }
-    if (first) IMapView_HSTRING_IInspectable_Release( first );
-    if (second) IMapView_HSTRING_IInspectable_Release( second );
+    ok( !first && !second, "got views %p and %p\n", first, second );
     IMapView_HSTRING_IInspectable_Release( view );
 
     test_map_reentrant_release( map );

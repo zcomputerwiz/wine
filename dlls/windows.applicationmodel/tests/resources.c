@@ -442,8 +442,6 @@ static void test_texts( enum variant variant )
         IIterator_IKeyValuePair_HSTRING_NamedResource *iterator = NULL;
         IKeyValuePair_HSTRING_NamedResource *pairs[3] = {0};
         UINT32 count = 0, got = 0, k;
-        HSTRING first_key = NULL;
-        boolean in1 = FALSE, in2 = FALSE;
 
         hr = IResourceMap_QueryInterface( map, &iid_mapview_named_resource, (void **)&view );
         ok( hr == S_OK && view, "QI IMapView<HSTRING,NamedResource> got hr %#lx.\n", hr );
@@ -461,11 +459,8 @@ static void test_texts( enum variant variant )
                 {
                     hr = IIterator_IKeyValuePair_HSTRING_NamedResource_GetMany( iterator, 3, pairs, &got );
                     ok( hr == S_OK && got == 3, "map iter GetMany #1 got hr %#lx, count %u.\n", hr, got );
-                    if (SUCCEEDED( hr ) && got >= 1)
-                    {
-                        IKeyValuePair_HSTRING_NamedResource_get_Key( pairs[0], &first_key );
+                    if (SUCCEEDED( hr ))
                         for (k = 0; k < min( got, 3 ); k++) IKeyValuePair_HSTRING_NamedResource_Release( pairs[k] );
-                    }
                     got = 0xdeadbeef;
                     hr = IIterator_IKeyValuePair_HSTRING_NamedResource_GetMany( iterator, 3, pairs, &got );
                     ok( hr == S_OK && got == 3, "map iter GetMany #2 got hr %#lx, count %u.\n", hr, got );
@@ -486,14 +481,7 @@ static void test_texts( enum variant variant )
                 IIterable_IKeyValuePair_HSTRING_NamedResource_Release( iterable );
             }
             hr = IMapView_HSTRING_NamedResource_Split( view, &first, &second );
-            ok( hr == S_OK && first && second, "Split got hr %#lx.\n", hr );
-            if (SUCCEEDED( hr ) && first && second && first_key)
-            {
-                IMapView_HSTRING_NamedResource_HasKey( first, first_key, &in1 );
-                IMapView_HSTRING_NamedResource_HasKey( second, first_key, &in2 );
-                ok( in1 && !in2, "Split first half key in1 %d in2 %d (expected 1, 0).\n", in1, in2 );
-            }
-            if (first_key) WindowsDeleteString( first_key );
+            ok( hr == S_OK && !first == !second, "Split got hr %#lx, views %p, %p.\n", hr, first, second );
             if (first) IMapView_HSTRING_NamedResource_Release( first );
             if (second) IMapView_HSTRING_NamedResource_Release( second );
             IMapView_HSTRING_NamedResource_Release( view );

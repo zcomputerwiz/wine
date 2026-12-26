@@ -26,9 +26,12 @@
  * All locking is performed by the caller (via the *_cs / *_srw convenience wrappers or directly
  * around the *_unlocked helpers).
  *
- * Note: handlers registered with winrt_event_add_agile_* are stored directly when they implement
- * IAgileObject, or wrapped via RoGetAgileReference otherwise, so they can safely be invoked from
- * thread-pool threads.
+ * No handler is called or released, and no agile reference resolved, under the lock: each may run
+ * code of the program, or wait for a thread that waits for the lock.
+ *
+ * With WINRT_EVENTS_AGILE: handlers registered with winrt_event_add_agile_cs are stored directly when
+ * they implement IAgileObject, or as an agile reference otherwise, so that they can be invoked from
+ * thread-pool threads. Such a list is read with winrt_event_snapshot_agile_cs.
  */
 
 #include "wine/list.h"
@@ -92,9 +95,9 @@ static inline HRESULT winrt_event_add_unlocked( struct list *list, UINT32 tag, I
     HRESULT hr;
 
     if (FAILED(hr = winrt_event_entry_alloc( tag, handler, token, &entry ))) return hr;
+    *token = entry->token;
     winrt_event_ensure_init( list );
     list_add_tail( list, &entry->entry );
-    *token = entry->token;
     return S_OK;
 }
 
@@ -126,20 +129,10 @@ static inline IUnknown **winrt_event_snapshot_unlocked( struct list *list, UINT3
     if (!n || !(handlers = calloc( n, sizeof(*handlers) ))) return NULL;
     LIST_FOR_EACH_ENTRY( entry, list, struct winrt_event_entry, entry )
     {
-        IUnknown *resolved = NULL;
-
         if (match_tag && entry->tag != tag) continue;
-        if (entry->handler)
-        {
-            resolved = entry->handler;
-            IUnknown_AddRef( resolved );
-        }
-#ifdef WINRT_EVENTS_AGILE
-        else if (entry->reference &&
-                 FAILED(IAgileReference_Resolve( entry->reference, entry->iid, (void **)&resolved )))
-            continue;
-#endif
-        if (resolved) handlers[(*count)++] = resolved;
+        if (!entry->handler) continue;
+        IUnknown_AddRef( entry->handler );
+        handlers[(*count)++] = entry->handler;
     }
     return handlers;
 }
@@ -173,11 +166,11 @@ static inline HRESULT winrt_event_add_cs( struct list *list, CRITICAL_SECTION *c
     HRESULT hr;
 
     if (FAILED(hr = winrt_event_entry_alloc( tag, handler, token, &entry ))) return hr;
+    *token = entry->token;  /* the entry may be gone once the lock is released */
     EnterCriticalSection( cs );
     winrt_event_ensure_init( list );
     list_add_tail( list, &entry->entry );
     LeaveCriticalSection( cs );
-    *token = entry->token;
     return S_OK;
 }
 
@@ -207,11 +200,11 @@ static inline HRESULT winrt_event_add_agile_cs( struct list *list, CRITICAL_SECT
         return hr;
     }
     entry->token.value = winrt_event_next_token();
+    *token = entry->token;  /* the entry may be gone once the lock is released */
     EnterCriticalSection( cs );
     winrt_event_ensure_init( list );
     list_add_tail( list, &entry->entry );
     LeaveCriticalSection( cs );
-    *token = entry->token;
     return S_OK;
 }
 #endif
@@ -239,6 +232,56 @@ static inline IUnknown **winrt_event_snapshot_cs( struct list *list, CRITICAL_SE
     return handlers;
 }
 
+#ifdef WINRT_EVENTS_AGILE
+/* the handlers of a list filled with winrt_event_add_agile_cs, for the calling thread */
+static inline IUnknown **winrt_event_snapshot_agile_cs( struct list *list, CRITICAL_SECTION *cs, unsigned int *count )
+{
+    struct
+    {
+        IUnknown *handler;
+        IAgileReference *reference;
+        const GUID *iid;
+    } *items = NULL;
+    struct winrt_event_entry *entry;
+    unsigned int i, n = 0;
+    IUnknown **handlers;
+
+    *count = 0;
+    EnterCriticalSection( cs );
+    if (list->next && (n = list_count( list )) && (items = calloc( n, sizeof(*items) )))
+    {
+        i = 0;
+        LIST_FOR_EACH_ENTRY( entry, list, struct winrt_event_entry, entry )
+        {
+            if ((items[i].handler = entry->handler)) IUnknown_AddRef( entry->handler );
+            if ((items[i].reference = entry->reference)) IAgileReference_AddRef( entry->reference );
+            items[i++].iid = entry->iid;
+        }
+    }
+    LeaveCriticalSection( cs );
+    if (!items) return NULL;
+
+    /* resolving may call the thread the handler belongs to, which may be waiting for the lock */
+    handlers = calloc( n, sizeof(*handlers) );
+    for (i = 0; i < n; i++)
+    {
+        IUnknown *handler = items[i].handler;
+
+        if (items[i].reference)
+        {
+            if (!handlers || FAILED(IAgileReference_Resolve( items[i].reference, items[i].iid, (void **)&handler )))
+                handler = NULL;
+            IAgileReference_Release( items[i].reference );
+        }
+        if (!handler) continue;
+        if (handlers) handlers[(*count)++] = handler;
+        else IUnknown_Release( handler );
+    }
+    free( items );
+    return handlers;
+}
+#endif
+
 /* SRWLOCK helpers */
 
 static inline HRESULT winrt_event_add_srw( struct list *list, SRWLOCK *lock, UINT32 tag,
@@ -248,11 +291,11 @@ static inline HRESULT winrt_event_add_srw( struct list *list, SRWLOCK *lock, UIN
     HRESULT hr;
 
     if (FAILED(hr = winrt_event_entry_alloc( tag, handler, token, &entry ))) return hr;
+    *token = entry->token;
     AcquireSRWLockExclusive( lock );
     winrt_event_ensure_init( list );
     list_add_tail( list, &entry->entry );
     ReleaseSRWLockExclusive( lock );
-    *token = entry->token;
     return S_OK;
 }
 

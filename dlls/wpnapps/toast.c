@@ -36,9 +36,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
 #define WINRT_EVENTS_AGILE
 #include "wine/winrt_events.h"
 
-/* The handlers of the three events have the same Invoke but for the type of the arguments. */
-typedef ITypedEventHandler_ToastNotification_IInspectable toast_handler;
-
 struct toast
 {
     IToastNotification IToastNotification_iface;
@@ -684,7 +681,7 @@ static void CALLBACK raise_callback( TP_CALLBACK_INSTANCE *instance, void *conte
                                                    (IInspectable *)&args->IToastDismissedEventArgs_iface;
 
         /* they are called without the lock: a handler may remove itself */
-        handlers = winrt_event_snapshot_cs( &toast->handlers[raise->event], &toast->cs, 0, FALSE, &count );
+        handlers = winrt_event_snapshot_agile_cs( &toast->handlers[raise->event], &toast->cs, &count );
         winrt_event_invoke_snapshot( handlers, count, (IInspectable *)&toast->IToastNotification_iface, arguments );
         IToastDismissedEventArgs_Release( &args->IToastDismissedEventArgs_iface );
     }

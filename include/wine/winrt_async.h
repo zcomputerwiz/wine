@@ -34,15 +34,13 @@
  *   - The operation is already in Completed (SUCCEEDED(hr)) or Error (FAILED(hr)) when created.
  *   - GetIids returns { <main IID>, IID_IAsyncInfo }.
  *   - GetRuntimeClassName returns the class name without the terminating NUL in its length.
- *   - put_Completed: E_ILLEGAL_METHOD_CALL if closed; E_INVALIDARG if handler is NULL;
- *     E_ILLEGAL_DELEGATE_ASSIGNMENT on a second call; invokes handler synchronously and does not
- *     retain a reference to it afterwards.
- *   - get_Completed: returns NULL (handler is not retained after invocation).
- *   - PROBE-WINDOWS: confirm on Windows whether put_Completed(NULL) returns E_INVALIDARG or S_OK,
- *     whether get_Completed returns NULL after completion, and whether get_Id returns
- *     E_ILLEGAL_METHOD_CALL or the id after Close.
- *   - GetResults / get_Status / get_ErrorCode / Cancel: E_ILLEGAL_METHOD_CALL after Close.
- *   - get_Id returns a unique nonzero id (unchanged after Close, matching existing twinapi.appcore).
+ *   - The rest as measured on Windows 11 26100 with finished operations of DataPackageView, StorageFile,
+ *     InMemoryRandomAccessStream, Launcher and JumpList:
+ *     put_Completed calls the handler at once, on the calling thread, and does not keep it. It can be
+ *     called once (E_ILLEGAL_DELEGATE_ASSIGNMENT after that); NULL is accepted and counts as that call.
+ *     get_Completed returns no handler.
+ *     After Close, Close and Cancel still return S_OK and everything else E_ILLEGAL_METHOD_CALL;
+ *     get_Id stores the id all the same.
  */
 
 static inline HRESULT winrt_async_create_name( const WCHAR *text, HSTRING *name )
@@ -143,18 +141,20 @@ static HRESULT WINAPI winrt_completed_action_put_Completed( IAsyncAction *iface,
 
     TRACE( "iface %p, handler %p.\n", iface, handler );
     if (impl->closed) return E_ILLEGAL_METHOD_CALL;
-    if (!handler) return E_INVALIDARG;
     if (InterlockedExchange( &impl->handler_set, 1 )) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
-    IAsyncActionCompletedHandler_Invoke( handler, iface, SUCCEEDED(impl->hr) ? Completed : Error );
+    if (handler)
+        IAsyncActionCompletedHandler_Invoke( handler, iface, SUCCEEDED(impl->hr) ? Completed : Error );
     return S_OK;
 }
 
 static HRESULT WINAPI winrt_completed_action_get_Completed( IAsyncAction *iface,
                                                             IAsyncActionCompletedHandler **handler )
 {
+    struct winrt_completed_action *impl = winrt_completed_action_from_iface( iface );
+
     TRACE( "iface %p, handler %p.\n", iface, handler );
     *handler = NULL;
-    return S_OK;
+    return impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
 }
 
 static HRESULT WINAPI winrt_completed_action_GetResults( IAsyncAction *iface )
@@ -214,8 +214,10 @@ static HRESULT WINAPI winrt_completed_action_info_GetTrustLevel( IAsyncInfo *ifa
 
 static HRESULT WINAPI winrt_completed_action_info_get_Id( IAsyncInfo *iface, UINT32 *id )
 {
-    *id = winrt_completed_action_from_info( iface )->id;
-    return S_OK;
+    struct winrt_completed_action *impl = winrt_completed_action_from_info( iface );
+
+    *id = impl->id;
+    return impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
 }
 
 static HRESULT WINAPI winrt_completed_action_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
@@ -238,7 +240,6 @@ static HRESULT WINAPI winrt_completed_action_info_get_ErrorCode( IAsyncInfo *ifa
 
 static HRESULT WINAPI winrt_completed_action_info_Cancel( IAsyncInfo *iface )
 {
-    if (winrt_completed_action_from_info( iface )->closed) return E_ILLEGAL_METHOD_CALL;
     return S_OK;
 }
 
@@ -373,18 +374,20 @@ static HRESULT WINAPI winrt_completed_op_value_put_Completed(
 
     TRACE( "iface %p, handler %p.\n", iface, handler );
     if (impl->closed) return E_ILLEGAL_METHOD_CALL;
-    if (!handler) return E_INVALIDARG;
     if (InterlockedExchange( &impl->handler_set, 1 )) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
-    IAsyncOperationCompletedHandler_IInspectable_Invoke( handler, iface, SUCCEEDED(impl->hr) ? Completed : Error );
+    if (handler)
+        IAsyncOperationCompletedHandler_IInspectable_Invoke( handler, iface, SUCCEEDED(impl->hr) ? Completed : Error );
     return S_OK;
 }
 
 static HRESULT WINAPI winrt_completed_op_value_get_Completed(
         IAsyncOperation_IInspectable *iface, IAsyncOperationCompletedHandler_IInspectable **handler )
 {
+    struct winrt_completed_op_value *impl = winrt_completed_op_value_from_iface( iface );
+
     TRACE( "iface %p, handler %p.\n", iface, handler );
     *handler = NULL;
-    return S_OK;
+    return impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
 }
 
 static HRESULT WINAPI winrt_completed_op_value_GetResults( IAsyncOperation_IInspectable *iface,
@@ -449,8 +452,10 @@ static HRESULT WINAPI winrt_completed_op_value_info_GetTrustLevel( IAsyncInfo *i
 
 static HRESULT WINAPI winrt_completed_op_value_info_get_Id( IAsyncInfo *iface, UINT32 *id )
 {
-    *id = winrt_completed_op_value_from_info( iface )->id;
-    return S_OK;
+    struct winrt_completed_op_value *impl = winrt_completed_op_value_from_info( iface );
+
+    *id = impl->id;
+    return impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
 }
 
 static HRESULT WINAPI winrt_completed_op_value_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
@@ -473,7 +478,6 @@ static HRESULT WINAPI winrt_completed_op_value_info_get_ErrorCode( IAsyncInfo *i
 
 static HRESULT WINAPI winrt_completed_op_value_info_Cancel( IAsyncInfo *iface )
 {
-    if (winrt_completed_op_value_from_info( iface )->closed) return E_ILLEGAL_METHOD_CALL;
     return S_OK;
 }
 
@@ -616,18 +620,20 @@ static HRESULT WINAPI winrt_completed_op_u32_put_Completed( IAsyncOperation_UINT
 
     TRACE( "iface %p, handler %p.\n", iface, handler );
     if (impl->closed) return E_ILLEGAL_METHOD_CALL;
-    if (!handler) return E_INVALIDARG;
     if (InterlockedExchange( &impl->handler_set, 1 )) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
-    IAsyncOperationCompletedHandler_UINT32_Invoke( handler, iface, SUCCEEDED(impl->hr) ? Completed : Error );
+    if (handler)
+        IAsyncOperationCompletedHandler_UINT32_Invoke( handler, iface, SUCCEEDED(impl->hr) ? Completed : Error );
     return S_OK;
 }
 
 static HRESULT WINAPI winrt_completed_op_u32_get_Completed( IAsyncOperation_UINT32 *iface,
                                                             IAsyncOperationCompletedHandler_UINT32 **handler )
 {
+    struct winrt_completed_op_u32 *impl = winrt_completed_op_u32_from_iface( iface );
+
     TRACE( "iface %p, handler %p.\n", iface, handler );
     *handler = NULL;
-    return S_OK;
+    return impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
 }
 
 static HRESULT WINAPI winrt_completed_op_u32_GetResults( IAsyncOperation_UINT32 *iface, UINT32 *results )
@@ -690,8 +696,10 @@ static HRESULT WINAPI winrt_completed_op_u32_info_GetTrustLevel( IAsyncInfo *ifa
 
 static HRESULT WINAPI winrt_completed_op_u32_info_get_Id( IAsyncInfo *iface, UINT32 *id )
 {
-    *id = winrt_completed_op_u32_from_info( iface )->id;
-    return S_OK;
+    struct winrt_completed_op_u32 *impl = winrt_completed_op_u32_from_info( iface );
+
+    *id = impl->id;
+    return impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
 }
 
 static HRESULT WINAPI winrt_completed_op_u32_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
@@ -714,7 +722,6 @@ static HRESULT WINAPI winrt_completed_op_u32_info_get_ErrorCode( IAsyncInfo *ifa
 
 static HRESULT WINAPI winrt_completed_op_u32_info_Cancel( IAsyncInfo *iface )
 {
-    if (winrt_completed_op_u32_from_info( iface )->closed) return E_ILLEGAL_METHOD_CALL;
     return S_OK;
 }
 

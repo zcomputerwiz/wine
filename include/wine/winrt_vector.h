@@ -603,7 +603,7 @@ static HRESULT WINAPI winrt_vector_hstring_InsertAt( IVector_HSTRING *iface, UIN
 
     if (impl->size == impl->capacity)
     {
-        capacity = impl->capacity ? impl->capacity * 3 / 2 : 32;
+        capacity = max( 32, impl->capacity * 3 / 2 );
         if (!(elements = realloc( impl->elements, capacity * sizeof(*elements) )))
         {
             WindowsDeleteString( tmp );
@@ -1378,7 +1378,7 @@ static HRESULT WINAPI winrt_vector_inspectable_InsertAt( IVector_IInspectable *i
     if (index > impl->size) return E_BOUNDS;
     if (impl->size == impl->capacity)
     {
-        capacity = impl->capacity ? impl->capacity * 3 / 2 : 32;
+        capacity = max( 32, impl->capacity * 3 / 2 );
         if (!(elements = realloc( impl->elements, capacity * sizeof(*elements) ))) return E_OUTOFMEMORY;
         impl->elements = elements;
         impl->capacity = capacity;

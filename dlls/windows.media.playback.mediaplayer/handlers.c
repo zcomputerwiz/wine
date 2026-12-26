@@ -18,7 +18,6 @@
 #include "private.h"
 
 #include "wine/debug.h"
-#include "wine/winrt_events.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
 
