@@ -7144,6 +7144,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
                   set_entry( &entry_SMCAPTIONLOGFONT, 0, &nm->lfSmCaptionFont, winini ) &&
                   set_entry( &entry_STATUSLOGFONT, 0, &nm->lfStatusFont, winini ) &&
                   set_entry( &entry_MESSAGELOGFONT, 0, &nm->lfMessageFont, winini );
+            invalidate_menu_font();
         }
         break;
     }
@@ -8244,6 +8245,7 @@ void reload_nonclient_metrics(void)
     unsigned int i;
 
     for (i = 0; i < ARRAY_SIZE( entries ); i++) entries[i]->hdr.loaded = FALSE;
+    invalidate_menu_font();
 }
 
 HBRUSH get_sys_color_brush( unsigned int index )

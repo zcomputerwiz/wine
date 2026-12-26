@@ -2753,12 +2753,15 @@ static void update_frame_size( HWND hwnd )
         NCCALCSIZE_PARAMS params = { .rgrc = { rects.window, rects.window, rects.client }, .lppos = &pos };
 
         send_message( hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&params );
-        if (!EqualRect( &params.rgrc[0], &rects.client ))
+        if (!EqualRect( &params.rgrc[0], &rects.client ) || has_menu( hwnd, style ))
         {
             if (!(style & WS_MAXIMIZE) && ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME)))
             {
-                /* the bottom border is as wide as the left one, and what the scroll bars take does not count */
-                border = params.rgrc[0].left - rects.client.left;
+                /* the borders of the left, right and bottom have one width, and what the scroll bars take does not count */
+                if ((style & WS_VSCROLL) && (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LEFTSCROLLBAR))
+                    border = rects.client.right - params.rgrc[0].right;
+                else
+                    border = params.rgrc[0].left - rects.client.left;
                 width += 2 * border;
                 height += border + params.rgrc[0].top - rects.client.top;
                 if (width > 0 && height > 0) flags &= ~SWP_NOSIZE;
@@ -2772,6 +2775,31 @@ static void update_frame_size( HWND hwnd )
     free( list );
 }
 
+/* a sum of what the layout of windows depends on: the sizes of frames, menus and scroll bars, and the font of the menus */
+static UINT get_frame_sizes(void)
+{
+    static const int metrics[] = { SM_CXFRAME, SM_CXPADDEDBORDER, SM_CXDLGFRAME, SM_CYCAPTION, SM_CYSMCAPTION, SM_CYMENU,
+                                   SM_CXVSCROLL, SM_CYHSCROLL };
+    NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
+    UINT sizes = 2 + has_wide_captions();
+
+    for (int i = 0; i < ARRAY_SIZE(metrics); i++) sizes = sizes * 31 + NtUserGetSystemMetricsForDpi( metrics[i], USER_DEFAULT_SCREEN_DPI );
+    if (NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0 ))
+    {
+        sizes = (sizes * 31 + ncm.lfMenuFont.lfHeight) * 31 + ncm.lfMenuFont.lfWeight;
+        for (int i = 0; i < LF_FACESIZE && ncm.lfMenuFont.lfFaceName[i]; i++) sizes = sizes * 31 + ncm.lfMenuFont.lfFaceName[i];
+    }
+    return sizes ? sizes : 1;
+}
+
+/* called when a window is made: the first one of a thread is laid out for these sizes */
+void init_frame_sizes(void)
+{
+    struct user_thread_info *info = get_user_thread_info();
+
+    if (!info->frame_sizes) info->frame_sizes = get_frame_sizes();
+}
+
 /***********************************************************************
  *           update_frame_sizes
  *
@@ -2780,15 +2808,12 @@ static void update_frame_size( HWND hwnd )
  */
 void update_frame_sizes(void)
 {
-    static const int metrics[] = { SM_CXFRAME, SM_CXPADDEDBORDER, SM_CXDLGFRAME, SM_CYCAPTION, SM_CYSMCAPTION, SM_CYMENU,
-                                   SM_CXVSCROLL, SM_CYHSCROLL };
     struct user_thread_info *info = get_user_thread_info();
     UINT context, sizes;
     HWND *list;
 
     dwm_frame_effects = dwm_aero_frames = -1;
-    sizes = 2 + has_wide_captions();
-    for (int i = 0; i < ARRAY_SIZE(metrics); i++) sizes = sizes * 31 + NtUserGetSystemMetricsForDpi( metrics[i], USER_DEFAULT_SCREEN_DPI );
+    sizes = get_frame_sizes();
     if (sizes == info->frame_sizes) return;
     info->frame_sizes = sizes;
 

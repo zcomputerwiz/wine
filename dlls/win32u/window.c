@@ -6640,6 +6640,7 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
                                       &cs, ansi, style, ex_style )))
         return 0;
     hwnd = win->handle;
+    init_frame_sizes();
 
     /* Fill the window structure */
 

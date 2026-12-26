@@ -69,6 +69,8 @@ extern BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_sty
 extern BOOL has_modern_frames(void);
 extern BOOL has_wide_captions(void);
 extern void update_frame_sizes(void);
+extern void init_frame_sizes(void);
+extern void invalidate_menu_font(void);
 extern BOOL is_high_contrast(void);
 extern void invalidate_high_contrast(void);
 extern BOOL is_pre_vista_program(void);
