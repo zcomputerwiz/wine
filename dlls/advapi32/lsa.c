@@ -389,10 +389,43 @@ NTSTATUS WINAPI LsaLookupNames(
     OUT PLSA_REFERENCED_DOMAIN_LIST* ReferencedDomains,
     OUT PLSA_TRANSLATED_SID* Sids)
 {
-    FIXME("(%p,0x%08lx,%p,%p,%p) stub\n", PolicyHandle, Count, Names,
-          ReferencedDomains, Sids);
+    PLSA_TRANSLATED_SID2 sids2 = NULL;
+    PLSA_TRANSLATED_SID out;
+    NTSTATUS status;
+    ULONG i;
 
-    return STATUS_NONE_MAPPED;
+    TRACE("(%p,0x%08lx,%p,%p,%p)\n", PolicyHandle, Count, Names, ReferencedDomains, Sids);
+
+    if (!Sids) return STATUS_INVALID_PARAMETER;
+    *Sids = NULL;
+    status = LsaLookupNames2(PolicyHandle, 0, Count, Names, ReferencedDomains, &sids2);
+    if (!sids2) return status;
+
+    if (!(out = malloc(Count * sizeof(*out))))
+    {
+        LsaFreeMemory(sids2);
+        if (ReferencedDomains && *ReferencedDomains)
+        {
+            LsaFreeMemory(*ReferencedDomains);
+            *ReferencedDomains = NULL;
+        }
+        return STATUS_NO_MEMORY;
+    }
+    for (i = 0; i < Count; i++)
+    {
+        out[i].Use = sids2[i].Use;
+        out[i].DomainIndex = sids2[i].DomainIndex;
+        if (sids2[i].Use != SidTypeUnknown && sids2[i].Sid && IsValidSid(sids2[i].Sid))
+        {
+            UCHAR sub_count = *GetSidSubAuthorityCount(sids2[i].Sid);
+            out[i].RelativeId = sub_count ? *GetSidSubAuthority(sids2[i].Sid, sub_count - 1) : 0;
+        }
+        else
+            out[i].RelativeId = 0;
+    }
+    LsaFreeMemory(sids2);
+    *Sids = out;
+    return status;
 }
 
 static BOOL lookup_name( LSA_UNICODE_STRING *name, SID *sid, DWORD *sid_size, WCHAR *domain,

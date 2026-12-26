@@ -54,6 +54,9 @@ int accounts_own_sid( uid_t uid, unsigned int subauth[5] );
  * name is without the domain, *domain says a domain account. 1 when found, 0 when the map was read and has no such
  * active account, -1 when the map cannot be read (any server may ask; the names are cached by file identity) */
 int accounts_name_of_sid( const unsigned int subauth[5], char *name, size_t size, int *domain );
+/* Reverse direction: SID subauthorities (after S-1-5) of an active account in the map by name (case-insensitive).
+ * want_domain: 0 local only, 1 domain only (name is DOMAIN\user), -1 local then joined domain only. */
+int accounts_sid_of_name( const char *name, int want_domain, unsigned int subauth[5], int *domain );
 /* WO 2 (docs/DOMAIN_LOGON.md): the user's SID, and its recorded domain groups (RIDs), when it is a domain account */
 int accounts_own_domain( uid_t uid, unsigned int subauth[5], uint32_t *rids, unsigned int max, unsigned int *count );
 

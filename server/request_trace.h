@@ -4195,6 +4195,18 @@ static void dump_get_protect_key_result_reply( const struct get_protect_key_resu
     dump_varargs_bytes( " out=", cur_size );
 }
 
+static void dump_lookup_account_name_request( const struct lookup_account_name_request *req )
+{
+    fprintf( stderr, " domain=%d", req->domain );
+    dump_varargs_unicode_str( ", name=", cur_size );
+}
+
+static void dump_lookup_account_name_reply( const struct lookup_account_name_reply *req )
+{
+    fprintf( stderr, " domain=%d", req->domain );
+    dump_varargs_sid( ", sid=", cur_size );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4562,6 +4574,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_set_owned_file_info_request,
     (dump_func)dump_get_protect_key_request,
     (dump_func)dump_get_protect_key_result_request,
+    (dump_func)dump_lookup_account_name_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4929,6 +4942,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_get_protect_key_reply,
     (dump_func)dump_get_protect_key_result_reply,
+    (dump_func)dump_lookup_account_name_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -5296,6 +5310,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "set_owned_file_info",
     "get_protect_key",
     "get_protect_key_result",
+    "lookup_account_name",
 };
 
 static const struct

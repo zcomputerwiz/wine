@@ -837,6 +837,8 @@ static struct
 {
     int valid;
     struct stat st;
+    uint32_t domain_sid[3];
+    char domain_name[16];
     unsigned int count;
     struct name_record *records;
 } name_cache;
@@ -872,6 +874,8 @@ static int name_cache_load( const char *path, const struct stat *st )
     if (read_policy( dir, &policy ) || read_protected( dir, "accounts.map", policy.system_gid, &buf, &length ))
         goto done;
     if (!(map = malloc( sizeof(*map) )) || parse_map( buf, map )) goto done;
+    memcpy( name_cache.domain_sid, map->domain, sizeof(name_cache.domain_sid) );
+    memcpy( name_cache.domain_name, map->domain_name, sizeof(name_cache.domain_name) );
     if (!(name_cache.records = malloc( (map->count ? map->count : 1) * sizeof(*name_cache.records) ))) goto done;
     for (i = 0; i < map->count; i++)
     {
@@ -934,6 +938,78 @@ int accounts_name_of_sid( const unsigned int subauth[5], char *name, size_t size
         *domain = r->domain;
         result = 1;
         break;
+    }
+done:
+    sysrun_drop( raised );
+    return result;
+}
+
+/* Reverse direction of accounts_name_of_sid, using the exact same protected name cache (active records only, no uid
+ * or key, no winbind). want_domain: 0 = local only, 1 = domain only (DOMAIN\user), -1 = local then joined domain only.
+ * Returns 1 when found, 0 when the map was read and no active account matched, -1 when the map cannot be read. */
+int accounts_sid_of_name( const char *name, int want_domain, unsigned int subauth[5], int *domain )
+{
+    char path[PATH_MAX];
+    struct stat st;
+    unsigned int i;
+    int result = -1, raised;
+
+    if (!name || !name[0]) return 0;
+    snprintf( path, sizeof(path), "%s/accounts.map", account_directory );
+    raised = sysrun_raise();
+    if (stat( path, &st ))
+    {
+        name_cache_drop();
+        goto done;
+    }
+    if ((!name_cache.valid || !same_file( &name_cache.st, &st )) && name_cache_load( path, &st )) goto done;
+    result = 0;
+    if (want_domain != 1)
+    {
+        for (i = 0; i < name_cache.count; i++)
+        {
+            const struct name_record *r = &name_cache.records[i];
+            if (r->domain || strcasecmp( r->name, name )) continue;
+            subauth[0] = 21;
+            subauth[1] = r->sid[0];
+            subauth[2] = r->sid[1];
+            subauth[3] = r->sid[2];
+            subauth[4] = r->rid;
+            *domain = 0;
+            result = 1;
+            goto done;
+        }
+    }
+    if (want_domain != 0)
+    {
+        size_t joined_len = strlen( name_cache.domain_name );
+        for (i = 0; i < name_cache.count; i++)
+        {
+            const struct name_record *r = &name_cache.records[i];
+            const char *match = r->name;
+
+            if (!r->domain) continue;
+            if (want_domain == -1)
+            {
+                const char *sep;
+                /* S1: a bare name may only match an account of the domain this computer is a member of. */
+                if (!joined_len) continue;
+                if (memcmp( r->sid, name_cache.domain_sid, sizeof(r->sid) )) continue;
+                if (!(sep = strchr( match, '\\' ))) continue;
+                if ((size_t)(sep - match) != joined_len || strncasecmp( match, name_cache.domain_name, joined_len ))
+                    continue;
+                match = sep + 1;
+            }
+            if (strcasecmp( match, name )) continue;
+            subauth[0] = 21;
+            subauth[1] = r->sid[0];
+            subauth[2] = r->sid[1];
+            subauth[3] = r->sid[2];
+            subauth[4] = r->rid;
+            *domain = 1;
+            result = 1;
+            goto done;
+        }
     }
 done:
     sysrun_drop( raised );

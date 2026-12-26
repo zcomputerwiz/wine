@@ -7281,6 +7281,24 @@ struct get_protect_key_result_reply
 };
 
 
+/* WineExplorer (docs/SID_TO_NAME.md, reverse direction): the SID of an active account of the machine's account map
+   by name (case-insensitive; bare name matches local or joined domain only, DOMAIN\user matches domain accounts).
+   STATUS_NOT_SUPPORTED when the map cannot be read, STATUS_NONE_MAPPED when no active account matches. */
+struct lookup_account_name_request
+{
+    struct request_header __header;
+    int            domain;
+    /* VARARG(name,unicode_str); */
+};
+struct lookup_account_name_reply
+{
+    struct reply_header __header;
+    int            domain;
+    /* VARARG(sid,sid); */
+    char __pad_12[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7646,6 +7664,7 @@ enum request
     REQ_set_owned_file_info,
     REQ_get_protect_key,
     REQ_get_protect_key_result,
+    REQ_lookup_account_name,
     REQ_NB_REQUESTS
 };
 
@@ -8016,6 +8035,7 @@ union generic_request
     struct set_owned_file_info_request set_owned_file_info_request;
     struct get_protect_key_request get_protect_key_request;
     struct get_protect_key_result_request get_protect_key_result_request;
+    struct lookup_account_name_request lookup_account_name_request;
 };
 union generic_reply
 {
@@ -8384,6 +8404,7 @@ union generic_reply
     struct set_owned_file_info_reply set_owned_file_info_reply;
     struct get_protect_key_reply get_protect_key_reply;
     struct get_protect_key_result_reply get_protect_key_result_reply;
+    struct lookup_account_name_reply lookup_account_name_reply;
 };
 
 #define SERVER_PROTOCOL_VERSION 1024
