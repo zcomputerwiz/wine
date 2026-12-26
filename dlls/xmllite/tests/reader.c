@@ -2150,7 +2150,21 @@ static void test_read_charref(void)
 {
     static const char testA[] = "<a b=\"c\">&#x1f3;&#x103;&gt;</a>";
     static const WCHAR chardataW[] = {0x01f3,0x0103,'>',0};
+    static const struct
+    {
+        const char *xml;
+        const WCHAR *text;
+        HRESULT hr;
+    }
+    bad_entities[] =
+    {
+        { "<a>p&amp;q&foo;r</a>", L"p&q", WC_E_UNDECLAREDENTITY },
+        { "<a>a & b</a>", L"a ", WC_E_NAMECHARACTER },
+        { "<a>a &foo b</a>", L"a ", WC_E_SEMICOLON },
+        { "<a>a &1;</a>", L"a ", WC_E_NAMECHARACTER },
+    };
     const WCHAR *value;
+    unsigned int i;
     IXmlReader *reader;
     XmlNodeType type;
     HRESULT hr;
@@ -2214,23 +2228,28 @@ static void test_read_charref(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ok(type == XmlNodeType_EndElement, "Unexpected node type %d\n", type);
 
-    /* the text in front of an entity that is not known comes first, then the error */
-    set_input_string(reader, "<a>p&amp;q&foo;r</a>");
+    /* the text in front of a bad entity comes first, then the error */
+    for (i = 0; i < ARRAY_SIZE(bad_entities); i++)
+    {
+        winetest_push_context("%s", bad_entities[i].xml);
+        set_input_string(reader, bad_entities[i].xml);
 
-    hr = IXmlReader_Read(reader, &type);
-    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-    ok(type == XmlNodeType_Element, "Unexpected node type %d\n", type);
+        hr = IXmlReader_Read(reader, &type);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(type == XmlNodeType_Element, "Unexpected node type %d\n", type);
 
-    hr = IXmlReader_Read(reader, &type);
-    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-    ok(type == XmlNodeType_Text, "Unexpected node type %d\n", type);
+        hr = IXmlReader_Read(reader, &type);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(type == XmlNodeType_Text, "Unexpected node type %d\n", type);
 
-    hr = IXmlReader_GetValue(reader, &value, NULL);
-    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
-    ok(!lstrcmpW(value, L"p&q"), "Text value : %s\n", wine_dbgstr_w(value));
+        hr = IXmlReader_GetValue(reader, &value, NULL);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(!lstrcmpW(value, bad_entities[i].text), "Text value : %s\n", wine_dbgstr_w(value));
 
-    hr = IXmlReader_Read(reader, &type);
-    ok(hr == WC_E_UNDECLAREDENTITY, "Unexpected hr %#lx.\n", hr);
+        hr = IXmlReader_Read(reader, &type);
+        ok(hr == bad_entities[i].hr, "Unexpected hr %#lx.\n", hr);
+        winetest_pop_context();
+    }
 
     IXmlReader_Release(reader);
 }

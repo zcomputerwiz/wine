@@ -2483,13 +2483,14 @@ static HRESULT reader_parse_chardata(xmlreader *reader)
             UINT cur = reader_get_cur(reader);
             HRESULT hr;
 
-            /* at the end of what has been read so far nothing can be said */
-            if (FAILED(hr = reader_parse_reference(reader)) && *reader_get_ptr(reader))
+            /* At the end of what has been read so far nothing can be said. The stream is not asked again: with data at this
+             * second question, a reference that it cut off would be taken for a bad one. */
+            if (FAILED(hr = reader_parse_reference(reader)) && *reader_get_ptr2(reader, reader_get_cur(reader)))
             {
                 strval value;
 
-                /* The text in front of an entity that is not known is a node of its own, and the next one is the error;
-                 * only white space is not. */
+                /* The text in front of a bad entity (not known, without a name or without a semicolon) is a node of its own,
+                 * and the next one is the error; only white space is not, and nothing is in front of a bad number. */
                 if (type != XmlNodeType_Text || cur == start || *reader_get_ptr2(reader, cur + 1) == '#') return hr;
                 reader->input->buffer->utf16.cur = cur;
                 reader->position = before;
