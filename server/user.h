@@ -252,6 +252,7 @@ static inline int point_in_rect( const struct rectangle *rect, int x, int y )
 static inline int scale_dpi( int val, unsigned int dpi_from, unsigned int dpi_to )
 {
     unsigned int num = dpi_to, den = dpi_from;
+    if (!num || !den) return val;  /* no DPI known, nothing to scale */
     if (val >= 0) return (val * num + (den / 2)) / den;
     return ((__int64)val * num - (den / 2)) / den;
 }
