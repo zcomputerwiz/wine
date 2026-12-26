@@ -13666,6 +13666,29 @@ static void test_window_placement_monitors(void)
         ok(EqualRect(&rect, &normal), "got window rect %s, expected %s\n", wine_dbgstr_rect(&rect), wine_dbgstr_rect(&normal));
         DestroyWindow(other);
 
+        /* one that is maximized already stays where it is, on its own monitor */
+        if (shows[j] == SW_SHOWMAXIMIZED)
+        {
+            other = CreateWindowExA(ex_style, "MainWindowClass", "wp", WS_OVERLAPPEDWINDOW, monitors.info[0].rcMonitor.left + 50,
+                                    monitors.info[0].rcMonitor.top + 50, 300, 200, 0, 0, 0, 0);
+            ok(!!other, "failed to create window, error %lu\n", GetLastError());
+            ShowWindow(other, SW_SHOWMAXIMIZED);
+            flush_events(TRUE);
+            GetWindowRect(other, &expect);
+            wp.flags = 0;
+            wp.ptMaxPosition.x = wp.ptMaxPosition.y = 0;
+            ret = SetWindowPlacement(other, &wp);
+            ok(ret, "failed to set window placement, error %lu\n", GetLastError());
+            flush_events(TRUE);
+            GetWindowRect(other, &rect);
+            ok(EqualRect(&rect, &expect), "got maximized rect %s, expected %s\n", wine_dbgstr_rect(&rect), wine_dbgstr_rect(&expect));
+            ShowWindow(other, SW_RESTORE);
+            flush_events(TRUE);
+            GetWindowRect(other, &rect);
+            ok(EqualRect(&rect, &normal), "got window rect %s, expected %s\n", wine_dbgstr_rect(&rect), wine_dbgstr_rect(&normal));
+            DestroyWindow(other);
+        }
+
         /* minimized, to be maximized when it is restored: on the monitor of its normal position */
         if (shows[j] == SW_SHOWMINIMIZED)
         {
