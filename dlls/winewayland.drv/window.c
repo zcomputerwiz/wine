@@ -260,6 +260,34 @@ void wayland_win_data_release(struct wayland_win_data *data)
     win_data_unlock();
 }
 
+/* Whether a maximized window has a size of its own, from the program's WM_GETMINMAXINFO or because the program moved or sized
+ * it: win32u's rule (update_maximized_pos), in the window's own pixels. xdg_toplevel's maximized windows have the
+ * compositor's size, so for the compositor such a window is an ordinary one. */
+static BOOL misses_work_area(HWND hwnd)
+{
+    UINT context = NtUserSetThreadDpiAwarenessContext(NtUserGetWindowDpiAwarenessContext(hwnd));
+    MONITORINFO mi = {.cbSize = sizeof(mi)};
+    BOOL ret = FALSE;
+    RECT rect;
+
+    if (NtUserGetWindowRect(hwnd, &rect, NtUserCallHwnd(hwnd, NtUserCallHwnd_GetDpiForWindow)) &&
+        NtUserGetMonitorInfo(NtUserMonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi))
+        ret = rect.left > mi.rcWork.left || rect.top > mi.rcWork.top ||
+              rect.right < mi.rcWork.right || rect.bottom < mi.rcWork.bottom;
+    NtUserSetThreadDpiAwarenessContext(context);
+    return ret;
+}
+
+/* The compositor's maximized size can miss the work area too: rounded at a fractional scale, or before the work area has
+ * followed a new scale. win32u may round the rectangle again for a window that is not DPI-aware. */
+static BOOL is_maximized_config_rect(const struct wayland_win_data *data, const RECT *rect)
+{
+    const RECT *config = &data->maximized_config_rect;
+
+    return !IsRectEmpty(config) && abs(rect->left - config->left) <= 2 && abs(rect->top - config->top) <= 2 &&
+           abs(rect->right - config->right) <= 2 && abs(rect->bottom - config->bottom) <= 2;
+}
+
 static void wayland_win_data_get_config(struct wayland_win_data *data,
                                         struct wayland_window_config *conf)
 {
@@ -282,7 +310,7 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
         else if (!(style & WS_MINIMIZE))
             window_state |= WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
     }
-    else if (style & WS_MAXIMIZE)
+    else if ((style & WS_MAXIMIZE) && !data->own_maximized_size)
     {
         window_state |= WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
     }
@@ -675,6 +703,8 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
     BOOL dpi_toplevel = FALSE, was_minimized, reapply = FALSE, expose = FALSE;
     struct wayland_surface *retired = NULL;
+    BOOL maximized, own_size;
+    DWORD style;
 
     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
 
@@ -683,7 +713,15 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
      * acquire the lock itself internally. */
     if (!(managed = is_window_managed(hwnd, swp_flags, fullscreen)) && surface) owner = owner_hint;
 
+    style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+    maximized = (style & WS_MAXIMIZE) && !(style & WS_MINIMIZE);
+    own_size = maximized && misses_work_area(hwnd);
+
     if (!(data = wayland_win_data_get(hwnd))) return;
+    /* Only a change of the window counts: when the work area has changed, the window is about to be maximized again. */
+    if (!maximized || !data->maximized || !EqualRect(&data->rects.window, &new_rects->window))
+        data->own_maximized_size = own_size && !is_maximized_config_rect(data, &new_rects->window);
+    data->maximized = maximized;
     owner_data = owner && owner != hwnd ? wayland_win_data_get(owner) : NULL;
     owner_surface = owner_data ? owner_data->wayland_surface : NULL;
 
@@ -765,7 +803,7 @@ static void wayland_configure_window(HWND hwnd)
     BOOL needs_enter_size_move = FALSE;
     BOOL needs_exit_size_move = FALSE;
     BOOL restoring_from_minimize = FALSE;
-    BOOL move_to_work_area = FALSE;
+    BOOL move_to_work_area = FALSE, own_maximized_size;
     struct wayland_win_data *data;
     RECT rect, surface_rect;
 
@@ -798,6 +836,18 @@ static void wayland_configure_window(HWND hwnd)
                                    WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) != WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
     {
         TRACE("hwnd=%p no longer maximized, returning\n", hwnd);
+        memset(&surface->requested, 0, sizeof(surface->requested));
+        wayland_win_data_release(data);
+        return;
+    }
+
+    /* The program has changed its mind since: this is the answer to an earlier request, and the one to the last request
+     * follows. wexcomp answers each; another compositor may refuse one, and then this would wait for ever. */
+    if (surface->state_asked && surface->wex_window && surface->current.serial && !surface->requested.acked &&
+        !(surface->requested.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+        ((surface->requested.state ^ surface->asked_state) & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
+    {
+        TRACE("hwnd=%p state %#x is not the one asked for, %#x\n", hwnd, surface->requested.state, surface->asked_state);
         memset(&surface->requested, 0, sizeof(surface->requested));
         wayland_win_data_release(data);
         return;
@@ -953,6 +1003,8 @@ static void wayland_configure_window(HWND hwnd)
         }
     }
 
+    if (state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) data->maximized_config_rect = rect;
+    own_maximized_size = data->own_maximized_size;
     wayland_win_data_release(data);
 
     TRACE("processing=%dx%d,%#x\n", width, height, state);
@@ -965,7 +1017,10 @@ static void wayland_configure_window(HWND hwnd)
     if (rect.left == rect.right || rect.bottom == rect.top) flags |= SWP_NOSIZE;
 
     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
-    if (!(state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) != !(style & WS_MAXIMIZE)
+    /* maximized with a size of its own: an ordinary window for the compositor, and it stays maximized for the program */
+    if (own_maximized_size && !(state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
+        flags |= SWP_NOSIZE;
+    else if (!(state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) != !(style & WS_MAXIMIZE)
         && !(state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
         NtUserSetWindowLong(hwnd, GWL_STYLE, style ^ WS_MAXIMIZE, FALSE);
 
@@ -1250,6 +1305,9 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT 
         NtUserGetProp(hwnd, WEX_WAYLAND_HOST_PROP) &&
         (ULONG_PTR)NtUserGetProp(hwnd, WEX_WAYLAND_GROUP_PROP) == WEX_WAYLAND_GROUP_ACTIVE)
         return -1;
+
+    /* win32u refuses to move or size a maximized window; the compositor would restore it, at its maximized size */
+    if ((command == SC_MOVE || command == SC_SIZE) && (NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE)) return -1;
 
     pthread_mutex_lock(&process_wayland.pointer.mutex);
     if (process_wayland.pointer.focused_hwnd == hwnd)
