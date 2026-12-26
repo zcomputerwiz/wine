@@ -41,10 +41,17 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(mmdevapi);
 
+struct aev_callback_entry {
+    struct list entry;
+    IAudioEndpointVolumeCallback *cb;
+};
+
 typedef struct AEVImpl {
     IAudioEndpointVolumeEx IAudioEndpointVolumeEx_iface;
     LONG ref;
     GUID devguid;
+    CRITICAL_SECTION cs;
+    struct list callbacks;
 } AEVImpl;
 
 static inline AEVImpl *impl_from_IAudioEndpointVolumeEx(IAudioEndpointVolumeEx *iface)
@@ -54,6 +61,15 @@ static inline AEVImpl *impl_from_IAudioEndpointVolumeEx(IAudioEndpointVolumeEx *
 
 static void AudioEndpointVolume_Destroy(AEVImpl *This)
 {
+    struct aev_callback_entry *e, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE(e, next, &This->callbacks, struct aev_callback_entry, entry)
+    {
+        list_remove(&e->entry);
+        IAudioEndpointVolumeCallback_Release(e->cb);
+        free(e);
+    }
+    DeleteCriticalSection(&This->cs);
     free(This);
 }
 
@@ -95,19 +111,57 @@ static ULONG WINAPI AEV_Release(IAudioEndpointVolumeEx *iface)
 
 static HRESULT WINAPI AEV_RegisterControlChangeNotify(IAudioEndpointVolumeEx *iface, IAudioEndpointVolumeCallback *notify)
 {
+    AEVImpl *This = impl_from_IAudioEndpointVolumeEx(iface);
+    struct aev_callback_entry *e;
+
     TRACE("(%p)->(%p)\n", iface, notify);
     if (!notify)
         return E_POINTER;
-    FIXME("stub\n");
+
+    EnterCriticalSection(&This->cs);
+    LIST_FOR_EACH_ENTRY(e, &This->callbacks, struct aev_callback_entry, entry)
+    {
+        if (e->cb == notify)
+        {
+            LeaveCriticalSection(&This->cs);
+            return S_OK;
+        }
+    }
+    e = malloc(sizeof(*e));
+    if (!e)
+    {
+        LeaveCriticalSection(&This->cs);
+        return E_OUTOFMEMORY;
+    }
+    IAudioEndpointVolumeCallback_AddRef(notify);
+    e->cb = notify;
+    list_add_tail(&This->callbacks, &e->entry);
+    LeaveCriticalSection(&This->cs);
     return S_OK;
 }
 
 static HRESULT WINAPI AEV_UnregisterControlChangeNotify(IAudioEndpointVolumeEx *iface, IAudioEndpointVolumeCallback *notify)
 {
+    AEVImpl *This = impl_from_IAudioEndpointVolumeEx(iface);
+    struct aev_callback_entry *e;
+
     TRACE("(%p)->(%p)\n", iface, notify);
     if (!notify)
         return E_POINTER;
-    FIXME("stub\n");
+
+    EnterCriticalSection(&This->cs);
+    LIST_FOR_EACH_ENTRY(e, &This->callbacks, struct aev_callback_entry, entry)
+    {
+        if (e->cb == notify)
+        {
+            list_remove(&e->entry);
+            LeaveCriticalSection(&This->cs);
+            IAudioEndpointVolumeCallback_Release(e->cb);
+            free(e);
+            return S_OK;
+        }
+    }
+    LeaveCriticalSection(&This->cs);
     return S_OK;
 }
 
@@ -153,10 +207,56 @@ static HRESULT WINAPI AEV_GetChannelCount(IAudioEndpointVolumeEx *iface, UINT *c
     return S_OK;
 }
 
+static void aev_fire_notify(AEVImpl *This, float volume, BOOL mute, const GUID *ctx)
+{
+    struct
+    {
+        AUDIO_VOLUME_NOTIFICATION_DATA data;
+        float extra_channel;
+    } payload;
+    IAudioEndpointVolumeCallback **snap = NULL;
+    struct aev_callback_entry *e;
+    unsigned int count = 0, i = 0;
+
+    EnterCriticalSection(&This->cs);
+    count = list_count(&This->callbacks);
+    if (count)
+    {
+        snap = malloc(count * sizeof(*snap));
+        if (snap)
+        {
+            LIST_FOR_EACH_ENTRY(e, &This->callbacks, struct aev_callback_entry, entry)
+            {
+                IAudioEndpointVolumeCallback_AddRef(e->cb);
+                snap[i++] = e->cb;
+            }
+        }
+    }
+    LeaveCriticalSection(&This->cs);
+    if (!snap) return;
+
+    memset(&payload, 0, sizeof(payload));
+    if (ctx) payload.data.guidEventContext = *ctx;
+    payload.data.bMuted = mute;
+    payload.data.fMasterVolume = volume;
+    payload.data.nChannels = 2;
+    payload.data.afChannelVolumes[0] = volume;
+    payload.extra_channel = volume;
+
+    for (unsigned int j = 0; j < i; j++)
+    {
+        IAudioEndpointVolumeCallback_OnNotify(snap[j], &payload.data);
+        IAudioEndpointVolumeCallback_Release(snap[j]);
+    }
+    free(snap);
+}
+
 static HRESULT WINAPI AEV_SetMasterVolumeLevel(IAudioEndpointVolumeEx *iface, float leveldb, const GUID *ctx)
 {
     AEVImpl *This = impl_from_IAudioEndpointVolumeEx(iface);
     float scalar;
+    BOOL mute = FALSE;
+    HRESULT hr;
 
     TRACE("(%p)->(%f,%s)\n", iface, leveldb, debugstr_guid(ctx));
 
@@ -164,18 +264,32 @@ static HRESULT WINAPI AEV_SetMasterVolumeLevel(IAudioEndpointVolumeEx *iface, fl
         return E_INVALIDARG;
 
     scalar = db_to_scalar( leveldb );
-    return aev_driver_call( This, set_endpoint_volume, &scalar, NULL );
+    hr = aev_driver_call( This, set_endpoint_volume, &scalar, NULL );
+    if (hr == S_OK && !list_empty(&This->callbacks))
+    {
+        aev_driver_call( This, get_endpoint_volume, &scalar, &mute );
+        aev_fire_notify( This, scalar, mute, ctx );
+    }
+    return hr;
 }
 
 static HRESULT WINAPI AEV_SetMasterVolumeLevelScalar(IAudioEndpointVolumeEx *iface, float level, const GUID *ctx)
 {
     AEVImpl *This = impl_from_IAudioEndpointVolumeEx(iface);
+    BOOL mute = FALSE;
+    HRESULT hr;
 
     TRACE("(%p)->(%f,%s)\n", iface, level, debugstr_guid(ctx));
 
     if (level < 0.0f || level > 1.0f)
         return E_INVALIDARG;
-    return aev_driver_call( This, set_endpoint_volume, &level, NULL );
+    hr = aev_driver_call( This, set_endpoint_volume, &level, NULL );
+    if (hr == S_OK && !list_empty(&This->callbacks))
+    {
+        aev_driver_call( This, get_endpoint_volume, &level, &mute );
+        aev_fire_notify( This, level, mute, ctx );
+    }
+    return hr;
 }
 
 static HRESULT WINAPI AEV_GetMasterVolumeLevel(IAudioEndpointVolumeEx *iface, float *leveldb)
@@ -239,13 +353,17 @@ static HRESULT WINAPI AEV_SetMute(IAudioEndpointVolumeEx *iface, BOOL mute, cons
 {
     AEVImpl *This = impl_from_IAudioEndpointVolumeEx(iface);
     BOOL current;
+    float scalar = 0.0f;
     HRESULT hr;
 
     TRACE("(%p)->(%u,%s)\n", iface, mute, debugstr_guid(ctx));
 
-    if (FAILED(hr = aev_driver_call( This, get_endpoint_volume, NULL, &current ))) return hr;
+    if (FAILED(hr = aev_driver_call( This, get_endpoint_volume, &scalar, &current ))) return hr;
     if (!current == !mute) return S_FALSE;
-    return aev_driver_call( This, set_endpoint_volume, NULL, &mute );
+    hr = aev_driver_call( This, set_endpoint_volume, NULL, &mute );
+    if (hr == S_OK && !list_empty(&This->callbacks))
+        aev_fire_notify( This, scalar, !!mute, ctx );
+    return hr;
 }
 
 static HRESULT WINAPI AEV_GetMute(IAudioEndpointVolumeEx *iface, BOOL *mute)
@@ -275,26 +393,30 @@ static HRESULT WINAPI AEV_GetVolumeStepInfo(IAudioEndpointVolumeEx *iface, UINT 
     return S_OK;
 }
 
-static HRESULT aev_step( AEVImpl *This, float delta )
+static HRESULT aev_step( AEVImpl *This, float delta, const GUID *ctx )
 {
     float scalar;
+    BOOL mute = FALSE;
     HRESULT hr;
 
-    if (FAILED(hr = aev_driver_call( This, get_endpoint_volume, &scalar, NULL ))) return hr;
+    if (FAILED(hr = aev_driver_call( This, get_endpoint_volume, &scalar, &mute ))) return hr;
     scalar = min( 1.0f, max( 0.0f, floorf( scalar * 100.0f + 0.5f ) / 100.0f + delta ) );
-    return aev_driver_call( This, set_endpoint_volume, &scalar, NULL );
+    hr = aev_driver_call( This, set_endpoint_volume, &scalar, NULL );
+    if (hr == S_OK && !list_empty(&This->callbacks))
+        aev_fire_notify( This, scalar, mute, ctx );
+    return hr;
 }
 
 static HRESULT WINAPI AEV_VolumeStepUp(IAudioEndpointVolumeEx *iface, const GUID *ctx)
 {
     TRACE("(%p)->(%s)\n", iface, debugstr_guid(ctx));
-    return aev_step( impl_from_IAudioEndpointVolumeEx(iface), 0.01f );
+    return aev_step( impl_from_IAudioEndpointVolumeEx(iface), 0.01f, ctx );
 }
 
 static HRESULT WINAPI AEV_VolumeStepDown(IAudioEndpointVolumeEx *iface, const GUID *ctx)
 {
     TRACE("(%p)->(%s)\n", iface, debugstr_guid(ctx));
-    return aev_step( impl_from_IAudioEndpointVolumeEx(iface), -0.01f );
+    return aev_step( impl_from_IAudioEndpointVolumeEx(iface), -0.01f, ctx );
 }
 
 static HRESULT WINAPI AEV_QueryHardwareSupport(IAudioEndpointVolumeEx *iface, DWORD *mask)
@@ -365,6 +487,8 @@ HRESULT AudioEndpointVolume_Create(MMDevice *parent, IAudioEndpointVolumeEx **pp
     This->IAudioEndpointVolumeEx_iface.lpVtbl = &AEVImpl_Vtbl;
     This->ref = 1;
     This->devguid = parent->devguid;
+    InitializeCriticalSection(&This->cs);
+    list_init(&This->callbacks);
 
     *ppv = &This->IAudioEndpointVolumeEx_iface;
     return S_OK;
