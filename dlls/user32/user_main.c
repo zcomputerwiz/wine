@@ -309,9 +309,38 @@ BOOL WINAPI ExitWindowsEx( UINT flags, DWORD reason )
  */
 BOOL WINAPI LockWorkStation(void)
 {
-    TRACE(": stub\n");
-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
-    return FALSE;
+    DWORD session_id = 0;
+    HWINSTA winsta;
+    USEROBJECTFLAGS flags;
+    HWND shell;
+    UINT msg;
+
+    if (!ProcessIdToSessionId( GetCurrentProcessId(), &session_id ) || session_id == 0)
+    {
+        SetLastError( ERROR_ACCESS_DENIED );
+        return FALSE;
+    }
+
+    winsta = NtUserGetProcessWindowStation();
+    if (!winsta || !NtUserGetObjectInformation( winsta, UOI_FLAGS, &flags, sizeof(flags), NULL ) ||
+        !(flags.dwFlags & WSF_VISIBLE))
+    {
+        SetLastError( ERROR_ACCESS_DENIED );
+        return FALSE;
+    }
+
+    shell = GetShellWindow();
+    if (!shell || !GetPropW( shell, L"WineExplorer.CanLock" ))
+    {
+        SetLastError( ERROR_NOT_SUPPORTED );
+        return FALSE;
+    }
+
+    msg = RegisterWindowMessageW( L"WineExplorer.LockWorkStation" );
+    if (!msg || !PostMessageW( shell, msg, 0, 0 ))
+        return FALSE;
+
+    return TRUE;
 }
 
 /***********************************************************************
