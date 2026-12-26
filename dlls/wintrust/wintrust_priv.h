@@ -32,4 +32,7 @@ BOOL WINAPI WVTAsn1CatMemberInfoDecode(DWORD dwCertEncodingType, LPCSTR lpszStru
 BOOL WINAPI WVTAsn1CatNameValueDecode(DWORD dwCertEncodingType, LPCSTR lpszStructType,
  const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags, void *pvStructInfo, DWORD *pcbStructInfo);
 
+DWORD WINTRUST_LoadCatalogMember(const CTL_INFO *ctl, DWORD encoding, const WCHAR *tag, GUID *subject,
+ SIP_INDIRECT_DATA **data);
+
 #endif /* ndef __WINTRUST_PRIV_H__ */

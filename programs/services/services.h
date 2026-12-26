@@ -71,7 +71,9 @@ struct service_entry
     SC_ACTION *failure_actions;        /* the actions of the "FailureActions" value, or NULL */
     DWORD failure_count;               /* failures counted since the last reset */
     ULONGLONG last_failure;            /* GetTickCount64() of the last failure */
-    TP_TIMER *restart_timer;           /* a restart waiting for its delay (holds a reference), under the database lock */
+    TP_TIMER *restart_timer;           /* a failure action waiting for its delay (holds a reference), under the database lock */
+    SC_ACTION_TYPE pending_action;     /* the action restart_timer waits for, and the failure it is for */
+    DWORD pending_failure;
     DWORD sid_type;                    /* WineExplorer (B114): SERVICE_SID_TYPE_*, the ServiceSidType value */
     DWORD launch_protected;            /* WineExplorer (BWO-10): SERVICE_LAUNCH_PROTECTED_*, the LaunchProtected value */
     int session_service;               /* WineExplorer: the WexSessionService value, SESSION_SERVICE_* */
