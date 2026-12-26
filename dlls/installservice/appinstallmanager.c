@@ -24,333 +24,22 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(installservice);
 
-/* ---- event handler list ---- */
+#include "wine/winrt_events.h"
+#define WINRT_VECTOR_INSPECTABLE
+#include "wine/winrt_vector.h"
 
-struct handler_entry
+static const struct winrt_vector_iids item_view_iids =
 {
-    struct list entry;
-    INT64 token;
-    IUnknown *handler;
+    .iterable = &IID_IIterable_AppInstallItem,
+    .iterator = &IID_IIterator_AppInstallItem,
+    .view = &IID_IVectorView_AppInstallItem,
+    .type = L"Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallItem",
 };
 
-static LONG64 next_token;
-
-static HRESULT handler_list_add( struct list *list, CRITICAL_SECTION *cs, IUnknown *handler,
-                                 EventRegistrationToken *token )
+/* nothing is ever being installed */
+static HRESULT empty_view_create( IVectorView_AppInstallItem **out )
 {
-    struct handler_entry *entry;
-
-    if (!token) return E_POINTER;
-    token->value = 0;
-    if (!handler) return E_INVALIDARG;
-    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
-    entry->handler = handler;
-    IUnknown_AddRef( handler );
-    entry->token = InterlockedIncrement64( &next_token );
-    EnterCriticalSection( cs );
-    list_add_tail( list, &entry->entry );
-    LeaveCriticalSection( cs );
-    token->value = entry->token;
-    return S_OK;
-}
-
-static HRESULT handler_list_remove( struct list *list, CRITICAL_SECTION *cs, EventRegistrationToken token )
-{
-    struct handler_entry *entry;
-    IUnknown *handler = NULL;
-
-    EnterCriticalSection( cs );
-    LIST_FOR_EACH_ENTRY( entry, list, struct handler_entry, entry )
-    {
-        if (entry->token != token.value) continue;
-        list_remove( &entry->entry );
-        handler = entry->handler;
-        free( entry );
-        break;
-    }
-    LeaveCriticalSection( cs );
-    if (handler) IUnknown_Release( handler );
-    return S_OK;
-}
-
-static void handler_list_clear( struct list *list )
-{
-    struct handler_entry *entry, *next;
-
-    LIST_FOR_EACH_ENTRY_SAFE( entry, next, list, struct handler_entry, entry )
-    {
-        list_remove( &entry->entry );
-        IUnknown_Release( entry->handler );
-        free( entry );
-    }
-}
-
-/* ---- empty IVectorView<AppInstallItem *> and its iterator ---- */
-
-struct empty_iter
-{
-    IIterator_AppInstallItem IIterator_AppInstallItem_iface;
-    LONG ref;
-};
-
-static inline struct empty_iter *impl_from_IIterator_AppInstallItem( IIterator_AppInstallItem *iface )
-{
-    return CONTAINING_RECORD( iface, struct empty_iter, IIterator_AppInstallItem_iface );
-}
-
-static HRESULT WINAPI iter_QueryInterface( IIterator_AppInstallItem *iface, REFIID iid, void **out )
-{
-    if (IsEqualGUID( iid, &IID_IUnknown ) ||
-        IsEqualGUID( iid, &IID_IInspectable ) ||
-        IsEqualGUID( iid, &IID_IAgileObject ) ||
-        IsEqualGUID( iid, &IID_IIterator_AppInstallItem ))
-    {
-        IInspectable_AddRef( (*out = iface) );
-        return S_OK;
-    }
-    *out = NULL;
-    return E_NOINTERFACE;
-}
-
-static ULONG WINAPI iter_AddRef( IIterator_AppInstallItem *iface )
-{
-    return InterlockedIncrement( &impl_from_IIterator_AppInstallItem( iface )->ref );
-}
-
-static ULONG WINAPI iter_Release( IIterator_AppInstallItem *iface )
-{
-    struct empty_iter *impl = impl_from_IIterator_AppInstallItem( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
-
-    if (!ref) free( impl );
-    return ref;
-}
-
-static HRESULT WINAPI iter_GetIids( IIterator_AppInstallItem *iface, ULONG *count, IID **iids )
-{
-    IID *list;
-
-    if (!(list = CoTaskMemAlloc( sizeof(*list) ))) return E_OUTOFMEMORY;
-    *list = IID_IIterator_AppInstallItem;
-    *count = 1;
-    *iids = list;
-    return S_OK;
-}
-
-static HRESULT WINAPI iter_GetRuntimeClassName( IIterator_AppInstallItem *iface, HSTRING *name )
-{
-    const WCHAR *str = L"Windows.Foundation.Collections.IIterator`1<Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallItem>";
-    return WindowsCreateString( str, wcslen( str ), name );
-}
-
-static HRESULT WINAPI iter_GetTrustLevel( IIterator_AppInstallItem *iface, TrustLevel *level )
-{
-    *level = BaseTrust;
-    return S_OK;
-}
-
-static HRESULT WINAPI iter_get_Current( IIterator_AppInstallItem *iface, IAppInstallItem **value )
-{
-    TRACE( "iface %p, value %p.\n", iface, value );
-    *value = NULL;
-    return E_BOUNDS;
-}
-
-static HRESULT WINAPI iter_get_HasCurrent( IIterator_AppInstallItem *iface, boolean *value )
-{
-    TRACE( "iface %p, value %p.\n", iface, value );
-    *value = FALSE;
-    return S_OK;
-}
-
-static HRESULT WINAPI iter_MoveNext( IIterator_AppInstallItem *iface, boolean *value )
-{
-    TRACE( "iface %p, value %p.\n", iface, value );
-    *value = FALSE;
-    return S_OK;
-}
-
-static HRESULT WINAPI iter_GetMany( IIterator_AppInstallItem *iface, UINT32 size,
-                                    IAppInstallItem **items, UINT32 *copied )
-{
-    TRACE( "iface %p, size %u, items %p, copied %p.\n", iface, size, items, copied );
-    *copied = 0;
-    return S_OK;
-}
-
-static const IIterator_AppInstallItemVtbl iter_vtbl =
-{
-    iter_QueryInterface,
-    iter_AddRef,
-    iter_Release,
-    /* IInspectable methods */
-    iter_GetIids,
-    iter_GetRuntimeClassName,
-    iter_GetTrustLevel,
-    /* IIterator<AppInstallItem> methods */
-    iter_get_Current,
-    iter_get_HasCurrent,
-    iter_MoveNext,
-    iter_GetMany,
-};
-
-struct empty_view
-{
-    IVectorView_AppInstallItem IVectorView_AppInstallItem_iface;
-    IIterable_AppInstallItem IIterable_AppInstallItem_iface;
-    LONG ref;
-};
-
-static inline struct empty_view *impl_from_IVectorView_AppInstallItem( IVectorView_AppInstallItem *iface )
-{
-    return CONTAINING_RECORD( iface, struct empty_view, IVectorView_AppInstallItem_iface );
-}
-
-static HRESULT WINAPI view_QueryInterface( IVectorView_AppInstallItem *iface, REFIID iid, void **out )
-{
-    struct empty_view *impl = impl_from_IVectorView_AppInstallItem( iface );
-
-    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
-
-    *out = NULL;
-    if (IsEqualGUID( iid, &IID_IUnknown ) ||
-        IsEqualGUID( iid, &IID_IInspectable ) ||
-        IsEqualGUID( iid, &IID_IAgileObject ) ||
-        IsEqualGUID( iid, &IID_IVectorView_AppInstallItem ))
-        *out = &impl->IVectorView_AppInstallItem_iface;
-    else if (IsEqualGUID( iid, &IID_IIterable_AppInstallItem ))
-        *out = &impl->IIterable_AppInstallItem_iface;
-    else
-        return E_NOINTERFACE;
-
-    IInspectable_AddRef( (IInspectable *)*out );
-    return S_OK;
-}
-
-static ULONG WINAPI view_AddRef( IVectorView_AppInstallItem *iface )
-{
-    return InterlockedIncrement( &impl_from_IVectorView_AppInstallItem( iface )->ref );
-}
-
-static ULONG WINAPI view_Release( IVectorView_AppInstallItem *iface )
-{
-    struct empty_view *impl = impl_from_IVectorView_AppInstallItem( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
-
-    if (!ref) free( impl );
-    return ref;
-}
-
-static HRESULT WINAPI view_GetIids( IVectorView_AppInstallItem *iface, ULONG *count, IID **iids )
-{
-    IID *list;
-
-    if (!(list = CoTaskMemAlloc( 2 * sizeof(*list) ))) return E_OUTOFMEMORY;
-    list[0] = IID_IVectorView_AppInstallItem;
-    list[1] = IID_IIterable_AppInstallItem;
-    *count = 2;
-    *iids = list;
-    return S_OK;
-}
-
-static HRESULT WINAPI view_GetRuntimeClassName( IVectorView_AppInstallItem *iface, HSTRING *name )
-{
-    const WCHAR *str = L"Windows.Foundation.Collections.IVectorView`1<Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallItem>";
-    return WindowsCreateString( str, wcslen( str ), name );
-}
-
-static HRESULT WINAPI view_GetTrustLevel( IVectorView_AppInstallItem *iface, TrustLevel *level )
-{
-    *level = BaseTrust;
-    return S_OK;
-}
-
-static HRESULT WINAPI view_GetAt( IVectorView_AppInstallItem *iface, UINT32 index, IAppInstallItem **value )
-{
-    TRACE( "iface %p, index %u, value %p.\n", iface, index, value );
-    *value = NULL;
-    return E_BOUNDS;
-}
-
-static HRESULT WINAPI view_get_Size( IVectorView_AppInstallItem *iface, UINT32 *value )
-{
-    TRACE( "iface %p, value %p.\n", iface, value );
-    *value = 0;
-    return S_OK;
-}
-
-static HRESULT WINAPI view_IndexOf( IVectorView_AppInstallItem *iface, IAppInstallItem *element,
-                                    UINT32 *index, boolean *found )
-{
-    TRACE( "iface %p, element %p, index %p, found %p.\n", iface, element, index, found );
-    *index = 0;
-    *found = FALSE;
-    return S_OK;
-}
-
-static HRESULT WINAPI view_GetMany( IVectorView_AppInstallItem *iface, UINT32 start, UINT32 size,
-                                    IAppInstallItem **items, UINT32 *copied )
-{
-    TRACE( "iface %p, start %u, size %u, items %p, copied %p.\n", iface, start, size, items, copied );
-    if (start > 0) return E_BOUNDS;
-    *copied = 0;
-    return S_OK;
-}
-
-static const IVectorView_AppInstallItemVtbl view_vtbl =
-{
-    view_QueryInterface,
-    view_AddRef,
-    view_Release,
-    /* IInspectable methods */
-    view_GetIids,
-    view_GetRuntimeClassName,
-    view_GetTrustLevel,
-    /* IVectorView<AppInstallItem> methods */
-    view_GetAt,
-    view_get_Size,
-    view_IndexOf,
-    view_GetMany,
-};
-
-DEFINE_IINSPECTABLE( iterable, IIterable_AppInstallItem, struct empty_view, IVectorView_AppInstallItem_iface )
-
-static HRESULT WINAPI iterable_First( IIterable_AppInstallItem *iface, IIterator_AppInstallItem **value )
-{
-    struct empty_iter *iter;
-
-    TRACE( "iface %p, value %p.\n", iface, value );
-
-    if (!(iter = calloc( 1, sizeof(*iter) ))) return E_OUTOFMEMORY;
-    iter->IIterator_AppInstallItem_iface.lpVtbl = &iter_vtbl;
-    iter->ref = 1;
-    *value = &iter->IIterator_AppInstallItem_iface;
-    return S_OK;
-}
-
-static const IIterable_AppInstallItemVtbl iterable_vtbl =
-{
-    iterable_QueryInterface,
-    iterable_AddRef,
-    iterable_Release,
-    /* IInspectable methods */
-    iterable_GetIids,
-    iterable_GetRuntimeClassName,
-    iterable_GetTrustLevel,
-    /* IIterable<AppInstallItem> methods */
-    iterable_First,
-};
-
-HRESULT app_install_item_empty_view_create( IVectorView_AppInstallItem **out )
-{
-    struct empty_view *impl;
-
-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
-    impl->IVectorView_AppInstallItem_iface.lpVtbl = &view_vtbl;
-    impl->IIterable_AppInstallItem_iface.lpVtbl = &iterable_vtbl;
-    impl->ref = 1;
-    *out = &impl->IVectorView_AppInstallItem_iface;
-    return S_OK;
+    return winrt_vector_view_inspectable_create( &item_view_iids, NULL, 0, (void **)out );
 }
 
 static HRESULT async_empty_view_completed( IAsyncOperation_IVectorView_AppInstallItem **operation )
@@ -358,7 +47,7 @@ static HRESULT async_empty_view_completed( IAsyncOperation_IVectorView_AppInstal
     IVectorView_AppInstallItem *view;
     HRESULT hr;
 
-    if (FAILED( hr = app_install_item_empty_view_create( &view ) )) return hr;
+    if (FAILED( hr = empty_view_create( &view ) )) return hr;
     hr = async_app_install_item_view_completed( view, S_OK, operation );
     IVectorView_AppInstallItem_Release( view );
     return hr;
@@ -439,8 +128,8 @@ static ULONG WINAPI manager_Release( IAppInstallManager *iface )
     TRACE( "iface %p, ref %lu.\n", iface, ref );
     if (!ref)
     {
-        handler_list_clear( &impl->completed_handlers );
-        handler_list_clear( &impl->status_changed_handlers );
+        winrt_event_clear( &impl->completed_handlers );
+        winrt_event_clear( &impl->status_changed_handlers );
         WindowsDeleteString( impl->acquisition_identity );
         DeleteCriticalSection( &impl->cs );
         free( impl );
@@ -488,7 +177,7 @@ static HRESULT WINAPI manager_get_AppInstallItems( IAppInstallManager *iface,
                                                    IVectorView_AppInstallItem **value )
 {
     TRACE( "iface %p, value %p.\n", iface, value );
-    return app_install_item_empty_view_create( value );
+    return empty_view_create( value );
 }
 
 static HRESULT WINAPI manager_Cancel( IAppInstallManager *iface, HSTRING product_id )
@@ -517,7 +206,7 @@ static HRESULT WINAPI manager_add_ItemCompleted(
     struct app_install_manager *impl = impl_from_IAppInstallManager( iface );
 
     TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
-    return handler_list_add( &impl->completed_handlers, &impl->cs, (IUnknown *)handler, token );
+    return winrt_event_add_cs( &impl->completed_handlers, &impl->cs, 0, (IUnknown *)handler, token );
 }
 
 static HRESULT WINAPI manager_remove_ItemCompleted( IAppInstallManager *iface, EventRegistrationToken token )
@@ -525,7 +214,7 @@ static HRESULT WINAPI manager_remove_ItemCompleted( IAppInstallManager *iface, E
     struct app_install_manager *impl = impl_from_IAppInstallManager( iface );
 
     TRACE( "iface %p, token %I64d.\n", iface, token.value );
-    return handler_list_remove( &impl->completed_handlers, &impl->cs, token );
+    return winrt_event_remove_cs( &impl->completed_handlers, &impl->cs, 0, token );
 }
 
 static HRESULT WINAPI manager_add_ItemStatusChanged(
@@ -536,7 +225,7 @@ static HRESULT WINAPI manager_add_ItemStatusChanged(
     struct app_install_manager *impl = impl_from_IAppInstallManager( iface );
 
     TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
-    return handler_list_add( &impl->status_changed_handlers, &impl->cs, (IUnknown *)handler, token );
+    return winrt_event_add_cs( &impl->status_changed_handlers, &impl->cs, 0, (IUnknown *)handler, token );
 }
 
 static HRESULT WINAPI manager_remove_ItemStatusChanged( IAppInstallManager *iface, EventRegistrationToken token )
@@ -544,7 +233,7 @@ static HRESULT WINAPI manager_remove_ItemStatusChanged( IAppInstallManager *ifac
     struct app_install_manager *impl = impl_from_IAppInstallManager( iface );
 
     TRACE( "iface %p, token %I64d.\n", iface, token.value );
-    return handler_list_remove( &impl->status_changed_handlers, &impl->cs, token );
+    return winrt_event_remove_cs( &impl->status_changed_handlers, &impl->cs, 0, token );
 }
 
 static HRESULT WINAPI manager_get_AutoUpdateSetting( IAppInstallManager *iface, INT32 *value )
@@ -952,7 +641,7 @@ static HRESULT WINAPI manager5_get_AppInstallItemsWithGroupSupport( IAppInstallM
                                                                     IVectorView_AppInstallItem **value )
 {
     TRACE( "iface %p, value %p.\n", iface, value );
-    return app_install_item_empty_view_create( value );
+    return empty_view_create( value );
 }
 
 static const struct IAppInstallManager5Vtbl manager5_vtbl =

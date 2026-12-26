@@ -25,12 +25,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(integrity);
 
-struct handler_entry
-{
-    struct list entry;
-    INT64 token;
-    IUnknown *handler;
-};
+#include "wine/winrt_events.h"
 
 struct integrity_policy_statics
 {
@@ -39,7 +34,6 @@ struct integrity_policy_statics
     LONG ref;
     SRWLOCK lock;
     struct list policy_changed_handlers;
-    LONG64 next_token;
 };
 
 static inline struct integrity_policy_statics *impl_from_IActivationFactory( IActivationFactory *iface )
@@ -170,45 +164,18 @@ static HRESULT WINAPI statics_add_PolicyChanged( IWindowsIntegrityPolicyStatics 
                                                  EventRegistrationToken *token )
 {
     struct integrity_policy_statics *impl = impl_from_IWindowsIntegrityPolicyStatics( iface );
-    struct handler_entry *entry;
 
     TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
-
-    if (!token) return E_POINTER;
-    token->value = 0;
-    if (!handler) return E_INVALIDARG;
-    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
-    entry->handler = (IUnknown *)handler;
-    IUnknown_AddRef( entry->handler );
-    entry->token = InterlockedIncrement64( &impl->next_token );
-    AcquireSRWLockExclusive( &impl->lock );
-    list_add_tail( &impl->policy_changed_handlers, &entry->entry );
-    ReleaseSRWLockExclusive( &impl->lock );
-    token->value = entry->token;
-    return S_OK;
+    return winrt_event_add_srw( &impl->policy_changed_handlers, &impl->lock, 0, (IUnknown *)handler, token );
 }
 
 static HRESULT WINAPI statics_remove_PolicyChanged( IWindowsIntegrityPolicyStatics *iface,
                                                     EventRegistrationToken token )
 {
     struct integrity_policy_statics *impl = impl_from_IWindowsIntegrityPolicyStatics( iface );
-    struct handler_entry *entry;
-    IUnknown *handler = NULL;
 
     TRACE( "iface %p, token %I64d.\n", iface, token.value );
-
-    AcquireSRWLockExclusive( &impl->lock );
-    LIST_FOR_EACH_ENTRY( entry, &impl->policy_changed_handlers, struct handler_entry, entry )
-    {
-        if (entry->token != token.value) continue;
-        list_remove( &entry->entry );
-        handler = entry->handler;
-        free( entry );
-        break;
-    }
-    ReleaseSRWLockExclusive( &impl->lock );
-    if (handler) IUnknown_Release( handler );
-    return S_OK;
+    return winrt_event_remove_srw( &impl->policy_changed_handlers, &impl->lock, 0, token );
 }
 
 static const struct IWindowsIntegrityPolicyStaticsVtbl statics_vtbl =

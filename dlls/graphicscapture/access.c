@@ -26,7 +26,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(capture);
 
 /* IAsyncOperation<AppCapabilityAccessStatus> that is done when made (backed by wine/winrt_async.h) */
-#define WINRT_ASYNC_U32
+#define WINRT_ASYNC_VALUE
 #include "wine/winrt_async.h"
 
 HRESULT async_access_status_completed( AppCapabilityAccessStatus value, IAsyncOperation_AppCapabilityAccessStatus **out )

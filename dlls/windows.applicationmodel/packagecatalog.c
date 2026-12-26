@@ -20,7 +20,6 @@
 
 #include "private.h"
 #include "appmodel.h"
-#include "wine/list.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(model);
@@ -33,17 +32,9 @@ enum catalog_event
     CATALOG_EVENT_UNINSTALLING,
     CATALOG_EVENT_STATUS_CHANGED,
     CATALOG_EVENT_CONTENT_GROUP_STAGING,
-    CATALOG_EVENT_COUNT,
 };
 
-struct handler_entry
-{
-    struct list entry;
-    INT64 token;
-    IUnknown *handler;
-};
-
-static LONG64 next_token;
+#include "wine/winrt_events.h"
 
 struct package_catalog
 {
@@ -53,7 +44,7 @@ struct package_catalog
     IPackageCatalog4 IPackageCatalog4_iface;
     LONG ref;
     CRITICAL_SECTION cs;
-    struct list handlers[CATALOG_EVENT_COUNT];
+    struct list handlers;       /* of all events, which are the tags */
 };
 
 static inline struct package_catalog *impl_from_IPackageCatalog( IPackageCatalog *iface )
@@ -65,52 +56,13 @@ static HRESULT catalog_add_handler( struct package_catalog *impl, enum catalog_e
                                     ITypedEventHandler_PackageCatalog_IInspectable *handler,
                                     EventRegistrationToken *token )
 {
-    struct handler_entry *entry;
-
-    if (!token) return E_POINTER;
-    token->value = 0;
-    if (!handler) return E_INVALIDARG;
-    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
-    entry->handler = (IUnknown *)handler;
-    IUnknown_AddRef( entry->handler );
-    entry->token = InterlockedIncrement64( &next_token );
-    EnterCriticalSection( &impl->cs );
-    list_add_tail( &impl->handlers[event], &entry->entry );
-    LeaveCriticalSection( &impl->cs );
-    token->value = entry->token;
-    return S_OK;
+    return winrt_event_add_cs( &impl->handlers, &impl->cs, event, (IUnknown *)handler, token );
 }
 
 static HRESULT catalog_remove_handler( struct package_catalog *impl, enum catalog_event event,
                                        EventRegistrationToken token )
 {
-    struct handler_entry *entry;
-    IUnknown *handler = NULL;
-
-    EnterCriticalSection( &impl->cs );
-    LIST_FOR_EACH_ENTRY( entry, &impl->handlers[event], struct handler_entry, entry )
-    {
-        if (entry->token != token.value) continue;
-        list_remove( &entry->entry );
-        handler = entry->handler;
-        free( entry );
-        break;
-    }
-    LeaveCriticalSection( &impl->cs );
-    if (handler) IUnknown_Release( handler );
-    return S_OK;
-}
-
-static void handler_list_clear( struct list *list )
-{
-    struct handler_entry *entry, *next;
-
-    LIST_FOR_EACH_ENTRY_SAFE( entry, next, list, struct handler_entry, entry )
-    {
-        list_remove( &entry->entry );
-        IUnknown_Release( entry->handler );
-        free( entry );
-    }
+    return winrt_event_remove_cs( &impl->handlers, &impl->cs, event, token );
 }
 
 static HRESULT WINAPI catalog_QueryInterface( IPackageCatalog *iface, REFIID iid, void **out )
@@ -154,13 +106,11 @@ static ULONG WINAPI catalog_Release( IPackageCatalog *iface )
 {
     struct package_catalog *impl = impl_from_IPackageCatalog( iface );
     ULONG ref = InterlockedDecrement( &impl->ref );
-    unsigned int i;
 
     TRACE( "iface %p, ref %lu.\n", iface, ref );
     if (!ref)
     {
-        for (i = 0; i < CATALOG_EVENT_COUNT; i++)
-            handler_list_clear( &impl->handlers[i] );
+        winrt_event_clear( &impl->handlers );
         DeleteCriticalSection( &impl->cs );
         free( impl );
     }
@@ -404,7 +354,6 @@ static const struct IPackageCatalog4Vtbl catalog4_vtbl =
 static HRESULT package_catalog_create( IPackageCatalog **out )
 {
     struct package_catalog *impl;
-    unsigned int i;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IPackageCatalog_iface.lpVtbl = &catalog_vtbl;
@@ -412,8 +361,7 @@ static HRESULT package_catalog_create( IPackageCatalog **out )
     impl->IPackageCatalog3_iface.lpVtbl = &catalog3_vtbl;
     impl->IPackageCatalog4_iface.lpVtbl = &catalog4_vtbl;
     impl->ref = 1;
-    for (i = 0; i < CATALOG_EVENT_COUNT; i++)
-        list_init( &impl->handlers[i] );
+    list_init( &impl->handlers );
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": package_catalog.cs");
 

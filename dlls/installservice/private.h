@@ -50,7 +50,6 @@ HRESULT async_app_install_item_completed( IAppInstallItem *value, HRESULT hr,
                                           IAsyncOperation_AppInstallItem **out );
 HRESULT async_app_install_item_view_completed( IVectorView_AppInstallItem *value, HRESULT hr,
                                                IAsyncOperation_IVectorView_AppInstallItem **out );
-HRESULT app_install_item_empty_view_create( IVectorView_AppInstallItem **out );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
