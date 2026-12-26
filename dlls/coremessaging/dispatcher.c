@@ -126,76 +126,28 @@ static struct dispatcher_queue *queue_get_current(void)
     return TlsGetValue( queue_tls );
 }
 
-static void event_handlers_add( struct dispatcher_queue *queue, struct list *list, IUnknown *handler, EventRegistrationToken *token )
+#include "wine/winrt_events.h"
+
+static HRESULT event_handlers_add( struct dispatcher_queue *queue, struct list *list, IUnknown *handler,
+                                   EventRegistrationToken *token )
 {
-    struct event_handler *entry;
-
-    if (!(entry = calloc( 1, sizeof(*entry) ))) return;
-    entry->handler = handler;
-    IUnknown_AddRef( handler );
-    entry->token.value = InterlockedIncrement64( &next_token );
-    *token = entry->token;
-
-    EnterCriticalSection( &queue->cs );
-    list_add_tail( list, &entry->entry );
-    LeaveCriticalSection( &queue->cs );
+    return winrt_event_add_cs( list, &queue->cs, 0, handler, token );
 }
 
 static HRESULT event_handlers_remove( struct dispatcher_queue *queue, struct list *list, EventRegistrationToken token )
 {
-    struct event_handler *entry, *found = NULL;
-
-    EnterCriticalSection( &queue->cs );
-    LIST_FOR_EACH_ENTRY( entry, list, struct event_handler, entry )
-    {
-        if (entry->token.value != token.value) continue;
-        list_remove( &entry->entry );
-        found = entry;
-        break;
-    }
-    LeaveCriticalSection( &queue->cs );
-
-    if (found)
-    {
-        IUnknown_Release( found->handler );
-        free( found );
-    }
-    return S_OK;
+    return winrt_event_remove_cs( list, &queue->cs, 0, token );
 }
 
 static void event_handlers_clear( struct list *list )
 {
-    struct event_handler *entry, *next;
-
-    LIST_FOR_EACH_ENTRY_SAFE( entry, next, list, struct event_handler, entry )
-    {
-        list_remove( &entry->entry );
-        IUnknown_Release( entry->handler );
-        free( entry );
-    }
+    winrt_event_clear( list );
 }
 
 /* takes the handlers of a list, with a reference each, so that they can be called without the lock */
 static IUnknown **event_handlers_snapshot( struct dispatcher_queue *queue, struct list *list, UINT *count )
 {
-    struct event_handler *entry;
-    IUnknown **handlers;
-    UINT i = 0;
-
-    EnterCriticalSection( &queue->cs );
-    *count = list_count( list );
-    if ((handlers = calloc( *count + 1, sizeof(*handlers) )))
-    {
-        LIST_FOR_EACH_ENTRY( entry, list, struct event_handler, entry )
-        {
-            handlers[i++] = entry->handler;
-            IUnknown_AddRef( entry->handler );
-        }
-    }
-    else *count = 0;
-    LeaveCriticalSection( &queue->cs );
-
-    return handlers;
+    return winrt_event_snapshot_cs( list, &queue->cs, 0, FALSE, count );
 }
 
 static inline struct shutdown_waiter *impl_from_IUnknown( IUnknown *iface )
@@ -443,13 +395,13 @@ static void queue_run_shutdown( struct dispatcher_queue *queue )
     queue->raising_thread = GetCurrentThreadId();
     while ((head = list_head( &completed )))
     {
-        handler = LIST_ENTRY( head, struct event_handler, entry );
-        list_remove( &handler->entry );
-        queue->invoking = handler->token;
+        struct winrt_event_entry *handler_entry = LIST_ENTRY( head, struct winrt_event_entry, entry );
+        list_remove( &handler_entry->entry );
+        queue->invoking = handler_entry->token;
         LeaveCriticalSection( &queue->cs );
-        ITypedEventHandler_DispatcherQueue_IInspectable_Invoke( (ITypedEventHandler_DispatcherQueue_IInspectable *)handler->handler, iface, NULL );
-        IUnknown_Release( handler->handler );
-        free( handler );
+        ITypedEventHandler_DispatcherQueue_IInspectable_Invoke(
+                (ITypedEventHandler_DispatcherQueue_IInspectable *)handler_entry->handler, iface, NULL );
+        winrt_event_entry_free( handler_entry );
         EnterCriticalSection( &queue->cs );
         queue->invoking.value = 0;
         WakeAllConditionVariable( &queue->raised );
@@ -727,8 +679,7 @@ static HRESULT WINAPI dispatcher_queue_add_ShutdownStarting( IDispatcherQueue *i
     TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
 
     if (!handler || !token) return E_POINTER;
-    event_handlers_add( impl, &impl->starting_handlers, (IUnknown *)handler, token );
-    return S_OK;
+    return event_handlers_add( impl, &impl->starting_handlers, (IUnknown *)handler, token );
 }
 
 static HRESULT WINAPI dispatcher_queue_remove_ShutdownStarting( IDispatcherQueue *iface, EventRegistrationToken token )
@@ -748,8 +699,7 @@ static HRESULT WINAPI dispatcher_queue_add_ShutdownCompleted( IDispatcherQueue *
     TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
 
     if (!handler || !token) return E_POINTER;
-    event_handlers_add( impl, &impl->completed_handlers, (IUnknown *)handler, token );
-    return S_OK;
+    return event_handlers_add( impl, &impl->completed_handlers, (IUnknown *)handler, token );
 }
 
 static HRESULT WINAPI dispatcher_queue_remove_ShutdownCompleted( IDispatcherQueue *iface, EventRegistrationToken token )
@@ -765,9 +715,9 @@ static HRESULT WINAPI dispatcher_queue_remove_ShutdownCompleted( IDispatcherQueu
     EnterCriticalSection( &impl->cs );
     if (impl->raising)
     {
-        struct event_handler *entry, *found = NULL;
+        struct winrt_event_entry *entry, *found = NULL;
 
-        LIST_FOR_EACH_ENTRY( entry, impl->raising, struct event_handler, entry )
+        LIST_FOR_EACH_ENTRY( entry, impl->raising, struct winrt_event_entry, entry )
         {
             if (entry->token.value != token.value) continue;
             list_remove( &entry->entry );
@@ -777,8 +727,7 @@ static HRESULT WINAPI dispatcher_queue_remove_ShutdownCompleted( IDispatcherQueu
         if (found)
         {
             LeaveCriticalSection( &impl->cs );
-            IUnknown_Release( found->handler );
-            free( found );
+            winrt_event_entry_free( found );
             return S_OK;
         }
         while (impl->invoking.value == token.value && token.value && impl->raising_thread != GetCurrentThreadId())
@@ -1268,8 +1217,7 @@ static HRESULT WINAPI timer_add_Tick( IDispatcherQueueTimer *iface, ITypedEventH
     TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
 
     if (!handler || !token) return E_POINTER;
-    event_handlers_add( impl->queue, &impl->tick_handlers, (IUnknown *)handler, token );
-    return S_OK;
+    return event_handlers_add( impl->queue, &impl->tick_handlers, (IUnknown *)handler, token );
 }
 
 static HRESULT WINAPI timer_remove_Tick( IDispatcherQueueTimer *iface, EventRegistrationToken token )

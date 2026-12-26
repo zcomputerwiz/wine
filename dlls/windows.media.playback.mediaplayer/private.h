@@ -90,17 +90,11 @@ enum media_event
 };
 
 /* all handlers are called alike, with the object and one more or none, so one type stands for all of them */
-struct event_handler
-{
-    enum media_event event;
-    INT64 token;
-    ITypedEventHandler_MediaPlayer_IInspectable *handler;
-};
+#include "wine/list.h"
 
 struct handler_list
 {
-    struct event_handler *handlers;
-    UINT32 count;
+    struct list list;
 };
 
 extern HRESULT handler_list_add( struct handler_list *list, enum media_event event, void *handler, EventRegistrationToken *token );

@@ -1931,17 +1931,12 @@ static HRESULT run_query( const struct spec *spec, const WCHAR *folder, struct e
 
 /* ---- the query results -------------------------------------------------------------------------------------- */
 
-struct handler
-{
-    EventRegistrationToken token;
-    ITypedEventHandler_IStorageQueryResultBase_IInspectable *handler;
-};
+#include "wine/winrt_events.h"
 
 struct handlers
 {
-    struct handler *items;
+    struct list list;
     UINT32 count;
-    UINT32 capacity;
 };
 
 struct query_result
@@ -2030,11 +2025,8 @@ static ULONG WINAPI result_base_AddRef( IStorageQueryResultBase *iface )
 
 static void handlers_clear( struct handlers *list )
 {
-    UINT32 i;
-
-    for (i = 0; i < list->count; i++) ITypedEventHandler_IStorageQueryResultBase_IInspectable_Release( list->items[i].handler );
-    free( list->items );
-    memset( list, 0, sizeof(*list) );
+    winrt_event_clear( &list->list );
+    list->count = 0;
 }
 
 static void watcher_stop( struct query_result *impl );
@@ -2143,56 +2135,29 @@ static HRESULT WINAPI result_base_get_Folder( IStorageQueryResultBase *iface, IS
 static HRESULT handlers_add( struct query_result *impl, struct handlers *list,
                              ITypedEventHandler_IStorageQueryResultBase_IInspectable *handler, EventRegistrationToken *token )
 {
-    struct handler *tmp;
-
-    if (list->count == list->capacity)
-    {
-        UINT32 capacity = list->capacity ? list->capacity * 2 : 4;
-        if (!(tmp = realloc( list->items, capacity * sizeof(*tmp) ))) return E_OUTOFMEMORY;
-        list->items = tmp;
-        list->capacity = capacity;
-    }
-    token->value = ++impl->next_token;
-    list->items[list->count].token = *token;
-    ITypedEventHandler_IStorageQueryResultBase_IInspectable_AddRef( (list->items[list->count].handler = handler) );
-    list->count++;
-    return S_OK;
+    HRESULT hr = winrt_event_add_unlocked( &list->list, 0, (IUnknown *)handler, token );
+    if (SUCCEEDED(hr)) list->count++;
+    return hr;
 }
 
 static ITypedEventHandler_IStorageQueryResultBase_IInspectable *handlers_remove( struct handlers *list, EventRegistrationToken token )
 {
+    struct winrt_event_entry *entry = winrt_event_take_unlocked( &list->list, 0, token );
     ITypedEventHandler_IStorageQueryResultBase_IInspectable *handler;
-    UINT32 i;
 
-    for (i = 0; i < list->count; i++)
-    {
-        if (list->items[i].token.value != token.value) continue;
-        handler = list->items[i].handler;
-        memmove( list->items + i, list->items + i + 1, (--list->count - i) * sizeof(*list->items) );
-        return handler;
-    }
-    return NULL;
+    if (!entry) return NULL;
+    list->count--;
+    handler = (ITypedEventHandler_IStorageQueryResultBase_IInspectable *)entry->handler;
+    free( entry );
+    return handler;
 }
 
 /* calls the handlers of an event, outside the lock, from a copy of the list */
 static void handlers_raise( struct query_result *impl, struct handlers *list )
 {
-    ITypedEventHandler_IStorageQueryResultBase_IInspectable **copy = NULL;
-    UINT32 count, i;
-
-    AcquireSRWLockShared( &impl->lock );
-    if ((count = list->count) && (copy = malloc( count * sizeof(*copy) )))
-        for (i = 0; i < count; i++)
-            ITypedEventHandler_IStorageQueryResultBase_IInspectable_AddRef( (copy[i] = list->items[i].handler) );
-    ReleaseSRWLockShared( &impl->lock );
-    if (!copy) return;
-
-    for (i = 0; i < count; i++)
-    {
-        ITypedEventHandler_IStorageQueryResultBase_IInspectable_Invoke( copy[i], &impl->IStorageQueryResultBase_iface, NULL );
-        ITypedEventHandler_IStorageQueryResultBase_IInspectable_Release( copy[i] );
-    }
-    free( copy );
+    unsigned int count = 0;
+    IUnknown **copy = winrt_event_snapshot_srw( &list->list, &impl->lock, 0, FALSE, &count );
+    winrt_event_invoke_snapshot( copy, count, (IInspectable *)&impl->IStorageQueryResultBase_iface, NULL );
 }
 
 static void watcher_release( struct watcher *watcher )

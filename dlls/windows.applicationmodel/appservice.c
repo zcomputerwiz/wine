@@ -312,14 +312,9 @@ static HRESULT decode_message( const BYTE *data, SIZE_T size, IPropertySet **out
     return hr;
 }
 
-/* ---- event handlers ---- */
+/* ---- event handlers (backed by wine/winrt_events.h) ---- */
 
-struct handler_entry
-{
-    struct list entry;
-    INT64       token;
-    IUnknown   *handler;
-};
+#include "wine/winrt_events.h"
 
 struct handlers
 {
@@ -328,64 +323,22 @@ struct handlers
 
 static HRESULT handlers_add( struct handlers *handlers, IUnknown *handler, EventRegistrationToken *token )
 {
-    static LONG64 next_token;
-    struct handler_entry *entry;
-
-    if (!handler) return E_INVALIDARG;
-    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
-    entry->token = token->value = InterlockedIncrement64( &next_token );
-    entry->handler = handler;
-    IUnknown_AddRef( handler );
-    EnterCriticalSection( &as_cs );
-    list_add_tail( &handlers->list, &entry->entry );
-    LeaveCriticalSection( &as_cs );
-    return S_OK;
+    return winrt_event_add_cs( &handlers->list, &as_cs, 0, handler, token );
 }
 
 static HRESULT handlers_remove( struct handlers *handlers, EventRegistrationToken token )
 {
-    struct handler_entry *entry, *found = NULL;
-
-    EnterCriticalSection( &as_cs );
-    LIST_FOR_EACH_ENTRY( entry, &handlers->list, struct handler_entry, entry )
-        if (entry->token == token.value) { found = entry; list_remove( &entry->entry ); break; }
-    LeaveCriticalSection( &as_cs );
-    if (!found) return S_OK;
-    IUnknown_Release( found->handler );
-    free( found );
-    return S_OK;
+    return winrt_event_remove_cs( &handlers->list, &as_cs, 0, token );
 }
 
-/* the handlers to call, each with a reference (free() the array) */
 static IUnknown **handlers_snapshot( struct handlers *handlers, UINT32 *count )
 {
-    struct handler_entry *entry;
-    IUnknown **list;
-    UINT32 n = 0;
-
-    EnterCriticalSection( &as_cs );
-    *count = list_count( &handlers->list );
-    if ((list = calloc( *count ? *count : 1, sizeof(*list) )))
-        LIST_FOR_EACH_ENTRY( entry, &handlers->list, struct handler_entry, entry )
-        {
-            list[n++] = entry->handler;
-            IUnknown_AddRef( entry->handler );
-        }
-    LeaveCriticalSection( &as_cs );
-    *count = list ? n : 0;
-    return list;
+    return winrt_event_snapshot_cs( &handlers->list, &as_cs, 0, FALSE, count );
 }
 
 static void handlers_clear( struct handlers *handlers )
 {
-    struct handler_entry *entry, *next;
-
-    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &handlers->list, struct handler_entry, entry )
-    {
-        IUnknown_Release( entry->handler );
-        free( entry );
-    }
-    list_init( &handlers->list );
+    winrt_event_clear( &handlers->list );
 }
 
 /* ---- AppServiceResponse ---- */

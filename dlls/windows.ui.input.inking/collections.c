@@ -56,16 +56,9 @@ HRESULT vector_get_elements( void *vector, IInspectable ***elements, UINT32 *cou
     return winrt_vector_inspectable_get_elements( vector, elements, count );
 }
 
-/* event handlers */
+/* event handlers (backed by wine/winrt_events.h) */
 
-struct event_entry
-{
-    struct list entry;
-    EventRegistrationToken token;
-    IUnknown *handler;
-};
-
-static LONG64 next_token;
+#include "wine/winrt_events.h"
 
 void event_handlers_init( struct event_handlers *handlers )
 {
@@ -74,87 +67,25 @@ void event_handlers_init( struct event_handlers *handlers )
 
 HRESULT event_handlers_add( struct event_handlers *handlers, IUnknown *handler, EventRegistrationToken *token )
 {
-    struct event_entry *entry;
-
-    if (!handler) return E_INVALIDARG;
-    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
-    entry->token.value = InterlockedIncrement64( &next_token );
-    entry->handler = handler;
-    IUnknown_AddRef( handler );
-    list_add_tail( &handlers->entries, &entry->entry );
-    *token = entry->token;
-    return S_OK;
+    return winrt_event_add_unlocked( &handlers->entries, 0, handler, token );
 }
 
 /* a token that is not registered (removed twice) is accepted, as on Windows */
 HRESULT event_handlers_remove( struct event_handlers *handlers, EventRegistrationToken token )
 {
-    struct event_entry *entry;
-
-    LIST_FOR_EACH_ENTRY( entry, &handlers->entries, struct event_entry, entry )
-    {
-        if (entry->token.value != token.value) continue;
-        list_remove( &entry->entry );
-        IUnknown_Release( entry->handler );
-        free( entry );
-        break;
-    }
+    struct winrt_event_entry *entry = winrt_event_take_unlocked( &handlers->entries, 0, token );
+    if (entry) winrt_event_entry_free( entry );
     return S_OK;
 }
 
-/* every ITypedEventHandler<TSender, TResult> has this layout */
-typedef struct typed_handler typed_handler;
-struct typed_handler_vtbl
-{
-    HRESULT (WINAPI *QueryInterface)( typed_handler *iface, REFIID iid, void **out );
-    ULONG (WINAPI *AddRef)( typed_handler *iface );
-    ULONG (WINAPI *Release)( typed_handler *iface );
-    HRESULT (WINAPI *Invoke)( typed_handler *iface, IInspectable *sender, IInspectable *args );
-};
-struct typed_handler
-{
-    const struct typed_handler_vtbl *lpVtbl;
-};
-
 void event_handlers_invoke( struct event_handlers *handlers, CRITICAL_SECTION *cs, IInspectable *sender, IInspectable *args )
 {
-    struct event_entry *entry;
-    IUnknown **snapshot = NULL;
-    UINT32 i, count = 0;
-    HRESULT hr;
-
-    EnterCriticalSection( cs );
-    count = list_count( &handlers->entries );
-    if (count && (snapshot = calloc( count, sizeof(*snapshot) )))
-    {
-        i = 0;
-        LIST_FOR_EACH_ENTRY( entry, &handlers->entries, struct event_entry, entry )
-        {
-            snapshot[i] = entry->handler;
-            IUnknown_AddRef( snapshot[i] );
-            i++;
-        }
-    }
-    LeaveCriticalSection( cs );
-    if (!snapshot) return;
-
-    for (i = 0; i < count; i++)
-    {
-        typed_handler *handler = (typed_handler *)snapshot[i];
-        if (FAILED(hr = handler->lpVtbl->Invoke( handler, sender, args ))) WARN( "handler %p failed, hr %#lx.\n", handler, hr );
-        IUnknown_Release( snapshot[i] );
-    }
-    free( snapshot );
+    unsigned int count = 0;
+    IUnknown **snapshot = winrt_event_snapshot_cs( &handlers->entries, cs, 0, FALSE, &count );
+    winrt_event_invoke_snapshot( snapshot, count, sender, args );
 }
 
 void event_handlers_clear( struct event_handlers *handlers )
 {
-    struct event_entry *entry, *next;
-
-    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &handlers->entries, struct event_entry, entry )
-    {
-        list_remove( &entry->entry );
-        IUnknown_Release( entry->handler );
-        free( entry );
-    }
+    winrt_event_clear( &handlers->entries );
 }

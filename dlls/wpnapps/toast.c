@@ -33,17 +33,11 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
 
+#define WINRT_EVENTS_AGILE
+#include "wine/winrt_events.h"
+
 /* The handlers of the three events have the same Invoke but for the type of the arguments. */
 typedef ITypedEventHandler_ToastNotification_IInspectable toast_handler;
-
-struct handler
-{
-    struct list entry;
-    INT64 token;
-    IUnknown *handler;              /* an agile one, or NULL */
-    IAgileReference *reference;     /* to one that is not */
-    const GUID *iid;
-};
 
 struct toast
 {
@@ -110,24 +104,16 @@ static ULONG WINAPI toast_AddRef( IToastNotification *iface )
     return InterlockedIncrement( &impl_from_IToastNotification( iface )->ref );
 }
 
-static void free_handler( struct handler *handler )
-{
-    if (handler->handler) IUnknown_Release( handler->handler );
-    if (handler->reference) IAgileReference_Release( handler->reference );
-    free( handler );
-}
-
 static ULONG WINAPI toast_Release( IToastNotification *iface )
 {
     struct toast *impl = impl_from_IToastNotification( iface );
     ULONG ref = InterlockedDecrement( &impl->ref );
-    struct handler *handler, *next;
     unsigned int i;
 
     if (!ref)
     {
         for (i = 0; i < TOAST_EVENTS; i++)
-            LIST_FOR_EACH_ENTRY_SAFE( handler, next, &impl->handlers[i], struct handler, entry ) free_handler( handler );
+            winrt_event_clear( &impl->handlers[i] );
         IXmlDocument_Release( impl->content );
         if (impl->expiration) IReference_DateTime_Release( impl->expiration );
         if (impl->data) INotificationData_Release( impl->data );
@@ -199,49 +185,14 @@ static HRESULT WINAPI toast_get_ExpirationTime( IToastNotification *iface, IRefe
 static HRESULT add_handler( struct toast *impl, enum toast_event event, IUnknown *handler, const GUID *iid,
                             EventRegistrationToken *token )
 {
-    static LONG64 last_token;
-    struct handler *entry;
-    IAgileObject *agile;
-    HRESULT hr;
-
     TRACE( "(%p, %u, %p, %p)\n", impl, event, handler, token );
-
-    if (!handler) return E_INVALIDARG;
-    if (!token) return E_POINTER;
-    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
-    entry->iid = iid;
-    /* the events come on a thread of the pool */
-    if (SUCCEEDED(IUnknown_QueryInterface( handler, &IID_IAgileObject, (void **)&agile )))
-    {
-        IAgileObject_Release( agile );
-        entry->handler = handler;
-        IUnknown_AddRef( handler );
-    }
-    else if (FAILED(hr = RoGetAgileReference( AGILEREFERENCE_DEFAULT, iid, handler, &entry->reference )))
-    {
-        free( entry );
-        return hr;
-    }
-    token->value = entry->token = InterlockedIncrement64( &last_token );
-    EnterCriticalSection( &impl->cs );
-    list_add_tail( &impl->handlers[event], &entry->entry );
-    LeaveCriticalSection( &impl->cs );
-    return S_OK;
+    return winrt_event_add_agile_cs( &impl->handlers[event], &impl->cs, 0, handler, iid, token );
 }
 
 static HRESULT remove_handler( struct toast *impl, enum toast_event event, EventRegistrationToken token )
 {
-    struct handler *entry, *found = NULL;
-
     TRACE( "(%p, %u, %#I64x)\n", impl, event, token.value );
-
-    EnterCriticalSection( &impl->cs );
-    LIST_FOR_EACH_ENTRY( entry, &impl->handlers[event], struct handler, entry )
-        if (entry->token == token.value) { found = entry; break; }
-    if (found) list_remove( &found->entry );
-    LeaveCriticalSection( &impl->cs );
-    if (found) free_handler( found );
-    return S_OK;
+    return winrt_event_remove_cs( &impl->handlers[event], &impl->cs, 0, token );
 }
 
 static HRESULT WINAPI toast_add_Dismissed( IToastNotification *iface,
@@ -714,11 +665,10 @@ static void CALLBACK raise_callback( TP_CALLBACK_INSTANCE *instance, void *conte
 {
     struct raise *raise = context;
     struct toast *toast = raise->toast;
-    struct handler *entry;
     struct event_args *args;
-    toast_handler **handlers = NULL;
+    IUnknown **handlers = NULL;
     IInspectable *arguments;
-    UINT32 count = 0, i;
+    unsigned int count = 0;
     HRESULT init;
 
     FreeLibraryWhenCallbackReturns( instance, raise->module );
@@ -734,26 +684,8 @@ static void CALLBACK raise_callback( TP_CALLBACK_INSTANCE *instance, void *conte
                                                    (IInspectable *)&args->IToastDismissedEventArgs_iface;
 
         /* they are called without the lock: a handler may remove itself */
-        EnterCriticalSection( &toast->cs );
-        i = list_count( &toast->handlers[raise->event] );
-        if (i && (handlers = calloc( i, sizeof(*handlers) )))
-            LIST_FOR_EACH_ENTRY( entry, &toast->handlers[raise->event], struct handler, entry )
-            {
-                if (entry->handler)
-                {
-                    handlers[count] = (toast_handler *)entry->handler;
-                    IUnknown_AddRef( entry->handler );
-                }
-                else if (FAILED(IAgileReference_Resolve( entry->reference, entry->iid, (void **)&handlers[count] ))) continue;
-                count++;
-            }
-        LeaveCriticalSection( &toast->cs );
-        for (i = 0; i < count; i++)
-        {
-            ITypedEventHandler_ToastNotification_IInspectable_Invoke( handlers[i], &toast->IToastNotification_iface, arguments );
-            ITypedEventHandler_ToastNotification_IInspectable_Release( handlers[i] );
-        }
-        free( handlers );
+        handlers = winrt_event_snapshot_cs( &toast->handlers[raise->event], &toast->cs, 0, FALSE, &count );
+        winrt_event_invoke_snapshot( handlers, count, (IInspectable *)&toast->IToastNotification_iface, arguments );
         IToastDismissedEventArgs_Release( &args->IToastDismissedEventArgs_iface );
     }
     IToastNotification_Release( &toast->IToastNotification_iface );

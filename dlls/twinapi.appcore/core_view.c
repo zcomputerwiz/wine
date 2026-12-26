@@ -22,80 +22,28 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
-/* ---- event handler list --------------------------------------------------------------------------- */
+/* ---- event handler list (backed by wine/winrt_events.h) ------------------------------------------- */
 
-struct handler
-{
-    struct list entry;
-    INT64 token;
-    IUnknown *handler;
-};
-
-static LONG64 next_token;
+#include "wine/winrt_events.h"
 
 HRESULT handler_list_add( struct list *list, CRITICAL_SECTION *cs, IUnknown *handler, EventRegistrationToken *token )
 {
-    struct handler *entry;
-
-    if (!token) return E_POINTER;
-    token->value = 0;
-    if (!handler) return E_INVALIDARG;
-    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
-    entry->handler = handler;
-    IUnknown_AddRef( handler );
-    entry->token = InterlockedIncrement64( &next_token );
-    EnterCriticalSection( cs );
-    list_add_tail( list, &entry->entry );
-    LeaveCriticalSection( cs );
-    token->value = entry->token;
-    return S_OK;
+    return winrt_event_add_cs( list, cs, 0, handler, token );
 }
 
 HRESULT handler_list_remove( struct list *list, CRITICAL_SECTION *cs, EventRegistrationToken token )
 {
-    struct handler *entry;
-    IUnknown *handler = NULL;
-
-    EnterCriticalSection( cs );
-    LIST_FOR_EACH_ENTRY( entry, list, struct handler, entry )
-    {
-        if (entry->token != token.value) continue;
-        list_remove( &entry->entry );
-        handler = entry->handler;
-        free( entry );
-        break;
-    }
-    LeaveCriticalSection( cs );
-    if (handler) IUnknown_Release( handler );
-    return S_OK;
+    return winrt_event_remove_cs( list, cs, 0, token );
 }
 
 IUnknown **handler_list_snapshot( struct list *list, CRITICAL_SECTION *cs, unsigned int *count )
 {
-    struct handler *entry;
-    IUnknown **handlers = NULL;
-    unsigned int n;
-
-    *count = 0;
-    EnterCriticalSection( cs );
-    if ((n = list_count( list )) && (handlers = calloc( n, sizeof(*handlers) )))
-    {
-        LIST_FOR_EACH_ENTRY( entry, list, struct handler, entry )
-        {
-            IUnknown_AddRef( entry->handler );
-            handlers[(*count)++] = entry->handler;
-        }
-    }
-    LeaveCriticalSection( cs );
-    return handlers;
+    return winrt_event_snapshot_cs( list, cs, 0, FALSE, count );
 }
 
 void handler_list_snapshot_free( IUnknown **handlers, unsigned int count )
 {
-    unsigned int i;
-
-    for (i = 0; i < count; i++) IUnknown_Release( handlers[i] );
-    free( handlers );
+    winrt_event_snapshot_free( handlers, count );
 }
 
 /* One lock for every agile object's string properties: the accesses are short, and the old string is deleted after
@@ -128,14 +76,7 @@ HRESULT agile_string_set( HSTRING *field, HSTRING value )
 
 void handler_list_clear( struct list *list )
 {
-    struct handler *entry, *next;
-
-    LIST_FOR_EACH_ENTRY_SAFE( entry, next, list, struct handler, entry )
-    {
-        list_remove( &entry->entry );
-        IUnknown_Release( entry->handler );
-        free( entry );
-    }
+    winrt_event_clear( list );
 }
 
 /* ---- a dispatcher callback made of a function ----------------------------------------------------- */
