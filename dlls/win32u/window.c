@@ -3637,6 +3637,7 @@ static BOOL set_window_placement( HWND hwnd, const WINDOWPLACEMENT *wndpl, UINT 
 {
     WND *win = get_win_ptr( hwnd );
     WINDOWPLACEMENT wp = *wndpl;
+    BOOL move_max = FALSE;
     DWORD style;
 
     if (flags & PLACE_MIN) make_point_onscreen( &wp.ptMinPosition );
@@ -3658,6 +3659,8 @@ static BOOL set_window_placement( HWND hwnd, const WINDOWPLACEMENT *wndpl, UINT 
     {
         win->max_pos = point_thread_to_win_dpi( hwnd, wp.ptMaxPosition );
         update_maximized_pos( win );
+        /* one that covers its work area stays there, as on Windows */
+        move_max = !empty_point( win->max_pos );
     }
     if (flags & PLACE_RECT) win->normal_rect = rect_thread_to_win_dpi( hwnd, wp.rcNormalPosition );
 
@@ -3675,7 +3678,7 @@ static BOOL set_window_placement( HWND hwnd, const WINDOWPLACEMENT *wndpl, UINT 
     }
     else if (style & WS_MAXIMIZE)
     {
-        if (flags & PLACE_MAX)
+        if (move_max)
             NtUserSetWindowPos( hwnd, 0, wp.ptMaxPosition.x, wp.ptMaxPosition.y, 0, 0,
                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE );
     }

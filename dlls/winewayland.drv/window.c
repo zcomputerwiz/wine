@@ -460,6 +460,11 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
         surface->processing.processed = TRUE;
     }
 
+    /* maximized already, and moved to another output */
+    if ((surface->window.state & state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+        !((surface->window.state | state) & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) && surface->content_width)
+        wayland_zone_choose_output(surface);
+
     /* full screen already, and moved to another output */
     if ((surface->window.state & state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
         !surface->window.minimized)
