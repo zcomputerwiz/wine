@@ -755,8 +755,10 @@ DECL_HANDLER(create_desktop)
                                                           req->access, params.attr );
         }
         /* a desktop that was closed for want of users has lost its name, but handles can keep it for long: it is nobody's
-         * input desktop any more, otherwise the new one would never get any input */
-        if (!winstation->input_desktop || (!winstation->input_desktop->obj.name && !desktop->secure))
+         * input desktop any more, otherwise the new one would never get any input. The secure desktop gives the input back
+         * by a switch only, and gets it by one. */
+        if (!winstation->input_desktop ||
+            (!winstation->input_desktop->obj.name && !winstation->input_desktop->secure && !desktop->secure))
             set_input_desktop( winstation, desktop );
         release_object( desktop );
     }
