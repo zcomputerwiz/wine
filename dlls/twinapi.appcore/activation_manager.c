@@ -523,6 +523,36 @@ static HRESULT WINAPI manager_ActivateForFile( IApplicationActivationManager *if
     return E_NOTIMPL;
 }
 
+struct front_search
+{
+    DWORD pid;
+    HWND hwnd;
+};
+
+static BOOL CALLBACK front_proc( HWND hwnd, LPARAM param )
+{
+    struct front_search *search = (struct front_search *)param;
+    WCHAR class[32];
+    DWORD pid;
+
+    if (!IsWindowVisible( hwnd ) || !GetWindowThreadProcessId( hwnd, &pid ) || pid != search->pid) return TRUE;
+    if (!GetClassNameW( hwnd, class, ARRAY_SIZE(class) ) || wcscmp( class, L"Windows.UI.Core.CoreWindow" )) return TRUE;
+    search->hwnd = hwnd;
+    return FALSE;
+}
+
+/* The program in front opens a link with an application that runs: its window comes to the front. The application may not take
+ * the front from another program, and AllowSetForegroundWindow, which would let it, does nothing here; the program that has the
+ * front may give it away. One that does not have it is refused by the server, as on Windows. An application that was started for
+ * the link shows its first window itself. */
+static void bring_to_front( DWORD pid )
+{
+    struct front_search search = { pid };
+
+    EnumWindows( front_proc, (LPARAM)&search );
+    if (search.hwnd) SetForegroundWindow( search.hwnd );
+}
+
 /* wine/wex_activation.h. The text of the link is never traced. */
 HRESULT WINAPI WexActivateLink( const WCHAR *aumid, const WCHAR *link, UINT32 len, DWORD *pid )
 {
@@ -530,6 +560,7 @@ HRESULT WINAPI WexActivateLink( const WCHAR *aumid, const WCHAR *link, UINT32 le
     HMODULE module;
     HANDLE token;
     BOOL elevated;
+    HRESULT hr;
 
     TRACE( "aumid %s, a link of %u characters, pid %p.\n", debugstr_w( aumid ), len, pid );
 
@@ -548,9 +579,8 @@ HRESULT WINAPI WexActivateLink( const WCHAR *aumid, const WCHAR *link, UINT32 le
     if (!(module = LoadLibraryW( L"windows.applicationmodel.dll" )) ||
         !(request = (PFN_WexActivationRequest)GetProcAddress( module, "WexActivationRequest" )))
         return E_NOTIMPL;
-    /* the application comes to the front, whichever process it is */
-    AllowSetForegroundWindow( ASFW_ANY );
-    return request( aumid, APPSERVICE_ACTIVATION_PROTOCOL, link, len, pid );
+    if (SUCCEEDED(hr = request( aumid, APPSERVICE_ACTIVATION_PROTOCOL, link, len, pid ))) bring_to_front( *pid );
+    return hr;
 }
 
 static HRESULT WINAPI manager_ActivateForProtocol( IApplicationActivationManager *iface, const WCHAR *aumid,
