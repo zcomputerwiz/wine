@@ -24,50 +24,22 @@
  * unless the pipe is the reserved accounts pipe (made by LocalSystem in session 0), the connection came over the bridge
  * with a link-bound token, and then builds the helper's request header (verdict from token_caller_class, the link's
  * uid), sends one datagram to the helper's socket (checked: its uid is accountsd.conf's helper_user) and waits at most
- * 15 s, without blocking the server. The helper's frame is GPO's (src/include/wexaccounts_proto.h); the constants the
- * server needs are repeated here, and must stay equal to that file's. */
+ * 15 s, without blocking the server. The helper's frame is in wine/wex_accounts_wire.h. */
 
 #ifndef __WINE_WINE_WEX_ACCOUNTS_H
 #define __WINE_WINE_WEX_ACCOUNTS_H
 
+#include "wine/wex_accounts_wire.h"
+
 #define WEX_ACCOUNTS_PIPE       "accounts"                         /* the reserved name, in session 0 */
-#define WEX_ACCOUNTS_SOCKET     "/run/wineexplorer/accounts.sock"
-#define WEX_ACCOUNTS_CONFIG     "/etc/wineexplorer/accountsd.conf" /* helper_user= */
-#define WEX_ACCOUNTS_MAGIC      0x41584557u                        /* "WEXA" */
-#define WEX_ACCOUNTS_VERSION    1
-#define WEX_ACCOUNTS_MAX_FRAME  65536
-#define WEX_ACCOUNTS_MAX_REPLY  (WEX_ACCOUNTS_MAX_FRAME - 16)       /* a reply body at most (the frame less its header) */
+#define WEX_ACCOUNTS_MAX_REPLY  (WEXA_MAX_FRAME - 16)               /* a reply body at most (the frame less its header) */
 #define WEX_ACCOUNTS_TIMEOUT    15                                  /* seconds */
-#define WEX_ACCOUNTS_VERDICT_NONE     0
-#define WEX_ACCOUNTS_VERDICT_USER     1
-#define WEX_ACCOUNTS_VERDICT_ELEVATED 2
 
 /* the service whose token may create the reserved pipe (B114), and its SID, NT SERVICE\wexaccounts:
  * S-1-5-80-2861554723-205673086-2129874643-4023588997-3715158216, the SHA-1 of "WEXACCOUNTS" in UTF-16LE as five
  * little-endian sub-authorities (RtlCreateServiceSid); the service needs SERVICE_SID_TYPE_UNRESTRICTED */
 #define WEX_ACCOUNTS_SERVICE    "wexaccounts"
 #define WEX_ACCOUNTS_SERVICE_RIDS 0xaa8fdc23, 0x0c42527e, 0x7ef34ed3, 0xefd31885, 0xdd70d0c8
-
-struct wex_accounts_request   /* struct wexa_request */
-{
-    unsigned int   magic;
-    unsigned short version;
-    unsigned short op;
-    unsigned int   request_id;
-    unsigned int   flags;
-    unsigned int   verdict;
-    unsigned int   caller_uid;
-    unsigned int   body_len;
-};
-
-struct wex_accounts_reply     /* struct wexa_reply */
-{
-    unsigned int   magic;
-    unsigned short version;
-    unsigned short status;
-    unsigned int   request_id;
-    unsigned int   body_len;
-};
 
 #ifndef WEX_ACCOUNTS_CONSTANTS_ONLY
 

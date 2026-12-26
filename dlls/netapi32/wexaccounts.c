@@ -39,51 +39,10 @@
 #include "lm.h"
 #include "lmerr.h"
 #include "wine/debug.h"
+#include "wine/wex_accounts_wire.h"
 #include "wexaccounts.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(netapi32);
-
-/* the wire: a copy of what the client needs of src/include/wexaccounts_proto.h */
-#define WEXA_MAGIC       0x41584557u
-#define WEXA_VERSION     1
-#define WEXA_MAX_FRAME   65536
-#define WEXA_MAX_STR     255
-
-enum
-{
-    WEXA_LIST_USERS = 1, WEXA_GET_USER, WEXA_ADMIN_MEMBERS, WEXA_CREATE_USER, WEXA_DELETE_USER, WEXA_RENAME_USER,
-    WEXA_SET_FULLNAME, WEXA_SET_LOCKED, WEXA_SET_TYPE, WEXA_SET_PASSWORD, WEXA_START_SYNC
-};
-
-enum
-{
-    WEXA_OK = 0, WEXA_DENIED, WEXA_NOT_FOUND, WEXA_EXISTS, WEXA_BAD_ARGUMENT, WEXA_LOGGED_IN, WEXA_BUSY,
-    WEXA_UNAVAILABLE, WEXA_LAST_ADMIN, WEXA_BAD_REQUEST, WEXA_SYNC_PENDING,
-    WEXA_BLANK_REFUSED, WEXA_DELETE_PENDING
-};
-
-#pragma pack(push,1)
-struct wexa_request
-{
-    UINT32 magic;
-    UINT16 version;
-    UINT16 op;
-    UINT32 request_id;
-    UINT32 flags;
-    UINT32 verdict;
-    UINT32 caller_uid;
-    UINT32 body_len;
-};
-
-struct wexa_reply
-{
-    UINT32 magic;
-    UINT16 version;
-    UINT16 status;
-    UINT32 request_id;
-    UINT32 body_len;
-};
-#pragma pack(pop)
 
 #ifndef FILTER_NORMAL_ACCOUNT
 #define FILTER_NORMAL_ACCOUNT  0x0002
