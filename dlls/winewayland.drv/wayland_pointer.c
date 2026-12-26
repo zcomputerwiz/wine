@@ -131,6 +131,8 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
     POINT screen = { wl_fixed_to_double(sx), wl_fixed_to_double(sy) };
     struct wayland_surface *surface;
     struct wayland_win_data *data;
+    UINT flags = SEND_HWMSG_RAWINPUT;
+    BOOL held;
 
     if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
     if (!(data = wayland_win_data_get(hwnd))) return;
@@ -142,13 +144,19 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
 
     window_rect = &surface->window.rect;
 
+    pthread_mutex_lock(&process_wayland.pointer.mutex);
+    held = process_wayland.pointer.buttons_held != 0;
+    pthread_mutex_unlock(&process_wayland.pointer.mutex);
+
     screen = map_point_from_surface(surface, screen);
     screen.x += window_rect->left;
     screen.y += window_rect->top;
     /* A hosted frame's explicit compositor capture deliberately reports points
      * outside its old buffer during sizing. Clamping those points prevents a
-     * real foot window from growing past its original right/bottom edge. */
-    if (!surface->wex_window || !NtUserGetProp(hwnd, WEX_WAYLAND_CAPTURE_PROP))
+     * real foot window from growing past its original right/bottom edge.
+     * The same goes for a held button: the compositor keeps sending to the window
+     * where it was pressed, and the server finds the window that the mouse is over. */
+    if (!surface->wex_window || (!held && !NtUserGetProp(hwnd, WEX_WAYLAND_CAPTURE_PROP)))
     {
         /* Rounding can put ordinary, uncaptured events just outside the window. */
         if (screen.x >= window_rect->right) screen.x = window_rect->right - 1;
@@ -156,6 +164,9 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
         if (screen.y >= window_rect->bottom) screen.y = window_rect->bottom - 1;
         else if (screen.y < window_rect->top) screen.y = window_rect->top;
     }
+
+    /* The server takes the window under a mouse that only moves to be above the others. Here Wine does the stacking. */
+    if (surface->wex_window) flags |= SEND_HWMSG_KEEP_ZORDER;
 
     wayland_win_data_release(data);
 
@@ -168,7 +179,7 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
           hwnd, wl_fixed_to_double(sx), wl_fixed_to_double(sy),
           screen.x, screen.y);
 
-    NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
+    NtUserSendHardwareInput(hwnd, flags, &input, 0);
 }
 
 static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
@@ -229,6 +240,7 @@ static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
     pthread_mutex_lock(&pointer->mutex);
     pointer->focused_hwnd = NULL;
     pointer->enter_serial = 0;
+    pointer->buttons_held = 0;
     pthread_mutex_unlock(&pointer->mutex);
 }
 
@@ -270,6 +282,8 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
     pthread_mutex_lock(&pointer->mutex);
     pointer->button_serial = state == WL_POINTER_BUTTON_STATE_PRESSED ?
                              serial : 0;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) pointer->buttons_held++;
+    else if (pointer->buttons_held) pointer->buttons_held--;
     pthread_mutex_unlock(&pointer->mutex);
 
     TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
@@ -437,6 +451,7 @@ void wayland_pointer_init(struct wl_pointer *wl_pointer)
     pointer->wl_pointer = wl_pointer;
     pointer->focused_hwnd = NULL;
     pointer->enter_serial = 0;
+    pointer->buttons_held = 0;
     pthread_mutex_unlock(&pointer->mutex);
     wl_pointer_add_listener(pointer->wl_pointer, &pointer_listener, NULL);
 
@@ -482,6 +497,7 @@ void wayland_pointer_deinit(void)
     pointer->wl_pointer = NULL;
     pointer->focused_hwnd = NULL;
     pointer->enter_serial = 0;
+    pointer->buttons_held = 0;
     pthread_mutex_unlock(&pointer->mutex);
 }
 

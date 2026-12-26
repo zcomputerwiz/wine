@@ -128,6 +128,7 @@ struct wayland_pointer
     BOOL pending_warp;
     uint32_t enter_serial;
     uint32_t button_serial;
+    unsigned int buttons_held;
     struct wayland_cursor cursor;
     double accum_x;
     double accum_y;
