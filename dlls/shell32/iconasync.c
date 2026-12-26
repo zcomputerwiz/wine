@@ -556,10 +556,10 @@ static DWORD WINAPI icon_async_worker(void *arg)
                     IShellLinkW_GetIconLocation(psl, icon_file, ARRAY_SIZE(icon_file), &icon_idx);
                     if (!icon_file[0])
                     {
-                        if (IShellLinkW_GetIDList(psl, &target_pidl) == S_OK && target_pidl)
-                            SHGetPathFromIDListW(target_pidl, target_path);
-                        if (!target_path[0])
-                            IShellLinkW_GetPath(psl, target_path, ARRAY_SIZE(target_path), NULL, SLGP_RAWPATH);
+                        /* the path as the link has it: SHGetPathFromIDListW() would read the desktop.ini of the
+                         * target's folder, while this thread still holds the place of the link */
+                        IShellLinkW_GetIDList(psl, &target_pidl);
+                        IShellLinkW_GetPath(psl, target_path, ARRAY_SIZE(target_path), NULL, SLGP_RAWPATH);
                     }
                     IShellLinkW_Release(psl);
                 }
@@ -575,6 +575,7 @@ static DWORD WINAPI icon_async_worker(void *arg)
                     PathAddBackslashW(expanded);
                 get_place(expanded, target_place, ARRAY_SIZE(target_place));
             }
+            else if (target_pidl) lstrcpyW(target_place, L"no path");
 
             if (loaded && target_place[0] && wcscmp(target_place, job->place) != 0)
             {
