@@ -25,6 +25,7 @@
 #include "winternl.h"
 #include "kernel_private.h"
 #include "wine/debug.h"
+#include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(powermgnt);
 
@@ -131,10 +132,9 @@ BOOL WINAPI SetSystemPowerState(BOOL suspend_or_hibernate,
  */
 EXECUTION_STATE WINAPI SetThreadExecutionState(EXECUTION_STATE flags)
 {
-    EXECUTION_STATE old;
+    EXECUTION_STATE old = 0;
 
-    NtSetThreadExecutionState(flags, &old);
-
+    if (NtSetThreadExecutionState(flags, &old)) return 0;
     return old;
 }
 
@@ -143,9 +143,26 @@ EXECUTION_STATE WINAPI SetThreadExecutionState(EXECUTION_STATE flags)
  */
 HANDLE WINAPI PowerCreateRequest(REASON_CONTEXT *context)
 {
-    FIXME("(%p): stub\n", context);
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    NTSTATUS status;
 
-    return CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (context && context->Version != POWER_REQUEST_CONTEXT_VERSION)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    SERVER_START_REQ(create_power_request)
+    {
+        if (!(status = wine_server_call(req)))
+            handle = wine_server_ptr_handle(reply->handle);
+    }
+    SERVER_END_REQ;
+    if (status)
+    {
+        SetLastError(RtlNtStatusToDosError(status));
+        return INVALID_HANDLE_VALUE;
+    }
+    return handle;
 }
 
 /***********************************************************************
@@ -153,8 +170,21 @@ HANDLE WINAPI PowerCreateRequest(REASON_CONTEXT *context)
  */
 BOOL WINAPI PowerSetRequest(HANDLE request, POWER_REQUEST_TYPE type)
 {
-    FIXME("(%p, %u): stub\n", request, type);
+    NTSTATUS status;
 
+    SERVER_START_REQ(set_power_request)
+    {
+        req->handle = wine_server_obj_handle(request);
+        req->type = type;
+        req->set = 1;
+        status = wine_server_call(req);
+    }
+    SERVER_END_REQ;
+    if (status)
+    {
+        SetLastError(RtlNtStatusToDosError(status));
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -163,7 +193,20 @@ BOOL WINAPI PowerSetRequest(HANDLE request, POWER_REQUEST_TYPE type)
  */
 BOOL WINAPI PowerClearRequest(HANDLE request, POWER_REQUEST_TYPE type)
 {
-    FIXME("(%p, %u): stub\n", request, type);
+    NTSTATUS status;
 
+    SERVER_START_REQ(set_power_request)
+    {
+        req->handle = wine_server_obj_handle(request);
+        req->type = type;
+        req->set = 0;
+        status = wine_server_call(req);
+    }
+    SERVER_END_REQ;
+    if (status)
+    {
+        SetLastError(RtlNtStatusToDosError(status));
+        return FALSE;
+    }
     return TRUE;
 }

@@ -34,15 +34,65 @@ struct display_request
     LONG active;
 };
 
-/* the requests of the process; the first one keeps the display on, the last release lets it sleep */
+/* the requests of the process; a PowerRequest handle keeps the display on even if the requesting thread exits */
 static LONG process_requests;
+static HANDLE display_power_req;
+static HANDLE (WINAPI *pPowerCreateRequest)( REASON_CONTEXT * );
+static BOOL (WINAPI *pPowerSetRequest)( HANDLE, POWER_REQUEST_TYPE );
+static BOOL (WINAPI *pPowerClearRequest)( HANDLE, POWER_REQUEST_TYPE );
+static INIT_ONCE power_req_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_power_req_funcs( INIT_ONCE *once, void *param, void **ctx )
+{
+    HMODULE kernel32 = GetModuleHandleW( L"kernel32.dll" );
+    if (kernel32)
+    {
+        pPowerCreateRequest = (void *)GetProcAddress( kernel32, "PowerCreateRequest" );
+        pPowerSetRequest = (void *)GetProcAddress( kernel32, "PowerSetRequest" );
+        pPowerClearRequest = (void *)GetProcAddress( kernel32, "PowerClearRequest" );
+    }
+    return TRUE;
+}
+
+static HANDLE get_display_power_request(void)
+{
+    HANDLE req = InterlockedCompareExchangePointer( &display_power_req, NULL, NULL );
+    HANDLE created;
+    REASON_CONTEXT ctx;
+
+    if (req) return req;
+    InitOnceExecuteOnce( &power_req_once, init_power_req_funcs, NULL, NULL );
+    if (!pPowerCreateRequest || !pPowerSetRequest || !pPowerClearRequest) return NULL;
+    memset( &ctx, 0, sizeof(ctx) );
+    ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
+    ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+    ctx.Reason.SimpleReasonString = (WCHAR *)L"Windows.System.Display.DisplayRequest";
+    created = pPowerCreateRequest( &ctx );
+    if (!created || created == INVALID_HANDLE_VALUE) return NULL;
+    req = InterlockedCompareExchangePointer( &display_power_req, created, NULL );
+    if (req)
+    {
+        CloseHandle( created );
+        return req;
+    }
+    return created;
+}
 
 static void requests_add( LONG delta )
 {
     LONG count = InterlockedExchangeAdd( &process_requests, delta ) + delta;
+    HANDLE req = get_display_power_request();
 
-    if (delta > 0 && count == delta) SetThreadExecutionState( ES_CONTINUOUS | ES_DISPLAY_REQUIRED );
-    else if (delta < 0 && count <= 0) SetThreadExecutionState( ES_CONTINUOUS );
+    if (delta > 0 && count == delta)
+    {
+        if (req) pPowerSetRequest( req, PowerRequestDisplayRequired );
+        else SetThreadExecutionState( ES_CONTINUOUS | ES_DISPLAY_REQUIRED );
+    }
+    else if (delta < 0 && count <= 0)
+    {
+        if (req) pPowerClearRequest( req, PowerRequestDisplayRequired );
+        else SetThreadExecutionState( ES_CONTINUOUS );
+    }
 }
 
 DEFINE_SIMPLE_IINSPECTABLE( request, IDisplayRequest )
