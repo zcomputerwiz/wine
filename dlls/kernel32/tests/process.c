@@ -4250,6 +4250,36 @@ static void test_session_info(void)
 
     active_session = pWTSGetActiveConsoleSessionId();
     trace("active_session = %lx\n", active_session);
+    {
+        typedef struct { DWORD SessionId; LPWSTR pWinStationName; DWORD State; } wts_info_w;
+        typedef BOOL (WINAPI *enum_w_t)( HANDLE, DWORD, DWORD, wts_info_w **, DWORD * );
+        typedef void (WINAPI *free_t)( void * );
+        HMODULE wtsapi = LoadLibraryA("wtsapi32.dll");
+        if (wtsapi)
+        {
+            enum_w_t pEnum = (enum_w_t)GetProcAddress(wtsapi, "WTSEnumerateSessionsW");
+            free_t pFree = (free_t)GetProcAddress(wtsapi, "WTSFreeMemory");
+            wts_info_w *info = NULL;
+            DWORD count = 0, i, expected = 0xffffffff;
+            if (pEnum && pFree && pEnum(NULL, 0, 1, &info, &count))
+            {
+                for (i = 0; i < count; i++)
+                {
+                    if (info[i].State == 0 && info[i].pWinStationName &&
+                        !lstrcmpW(info[i].pWinStationName, L"Console"))
+                    {
+                        expected = info[i].SessionId;
+                        break;
+                    }
+                }
+                ok(active_session == expected,
+                   "WTSGetActiveConsoleSessionId returned %#lx, expected %#lx from WTSEnumerateSessionsW\n",
+                   active_session, expected);
+                pFree(info);
+            }
+            FreeLibrary(wtsapi);
+        }
+    }
 }
 
 static void test_process_info(HANDLE hproc)
