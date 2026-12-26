@@ -673,7 +673,7 @@ struct place
 
 #define PLACE_DIR (O_PATH | O_DIRECTORY | O_CLOEXEC)
 
-static int is_trusted_owner( uid_t uid )
+int sysrun_is_trusted_owner( uid_t uid )
 {
     return uid != (uid_t)-1 && (!uid || uid == sysrun_admins_uid() || uid == session0_hive_owner() || (session0_server && uid == getuid()));
 }
@@ -707,6 +707,14 @@ static int is_owner_known( int fd, int dir )
 #else
     return 0;
 #endif
+}
+
+/* step 3 of stored descriptors (docs/STORED_FILE_DESCRIPTORS.md): does the owner of the open file fd say that the system
+ * wrote it? Root, admins_user or session 0's account, on a volume of this system (is_owner_known): the same rule as for
+ * the system group's paths, for a user's server that believes a machine file's descriptor without the key */
+int sysrun_owner_says_system( int fd, const struct stat *st )
+{
+    return sysrun_is_trusted_owner( st->st_uid ) && is_owner_known( fd, fd );
 }
 
 /* does the folder lie in the machine root, or is it that? Asked upwards, so no name counts */
@@ -873,9 +881,9 @@ static enum walk_result walk_path( const char *path, int follow, struct place *p
                 }
                 if ((fd = openat( cur, place->leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC )) == -1) goto done;
                 if (fstat( fd, &st ) || fstat( cur, &st_dir ) || !S_ISLNK( st.st_mode )) size = -1;
-                else if (!is_trusted_owner( st.st_uid ) || !is_trusted_owner( st_dir.st_uid ) || !is_owner_known( fd, cur ))
+                else if (!sysrun_is_trusted_owner( st.st_uid ) || !sysrun_is_trusted_owner( st_dir.st_uid ) || !is_owner_known( fd, cur ))
                 {
-                    *uid = is_trusted_owner( st.st_uid ) ? st_dir.st_uid : st.st_uid;
+                    *uid = sysrun_is_trusted_owner( st.st_uid ) ? st_dir.st_uid : st.st_uid;
                     ret = WALK_USERS_LINK;
                     size = -1;
                 }

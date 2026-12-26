@@ -423,7 +423,6 @@ static struct security_descriptor *last_read;  /* the descriptor returned by the
 static const struct security_descriptor *read_stored_sd( int unix_fd, struct stat *st, int check_mac );
 static struct acl *label_acl( unsigned int rid, unsigned char flags, unsigned int policy );
 static struct security_descriptor *with_mode_dacl( const struct security_descriptor *sd, const struct stat *st );
-static int sd_label( const struct security_descriptor *sd, unsigned int *rid, unsigned int *policy, unsigned char *flags );
 
 /* step 3: the POSIX ACL of a file lets nobody write but its owner and the system group: no named user, others without
  * write, the owning group and named groups with write only when that group is the system group. 1 with no ACL */
@@ -463,11 +462,14 @@ static int acl_writers_trusted( int unix_fd, const struct stat *st, gid_t system
 static int trusted_by_ownership( int unix_fd, const struct stat *st )
 {
     static int account_state;  /* 0 unknown, 1 not a member, -1 a member or unknown */
-    uid_t machine = session0_hive_owner();
     gid_t system = sysrun_group();
 
-    if (session0_server || !sysrun_active || machine == (uid_t)-1 || st->st_uid != machine || !getuid()) return 0;
+    /* the owner: root, admins_user (elevated programs' files, setup's) or session 0's account, on a volume of this system
+     * (measured on an installed 1274: the machine root's folders and files are admins_user's, its builtin modules links
+     * to root's files); the user's own account must be none of them */
+    if (session0_server || !sysrun_active || sysrun_is_trusted_owner( getuid() )) return 0;
     if (!S_ISREG( st->st_mode ) && !S_ISDIR( st->st_mode )) return 0;
+    if (!sysrun_owner_says_system( unix_fd, st )) return 0;
     if (!account_state)
     {
         struct passwd *pw = getpwuid( getuid() );
@@ -579,13 +581,19 @@ static const struct security_descriptor *read_stored_sd( int unix_fd, struct sta
     if (!sd_is_valid( sd, hdr.sd_len )) goto invalid;
     if (hdr.perm != (st->st_mode & 07777))
     {
-        if (!check_mac || !interrupted_mode( &hdr, st ))
+        if (check_mac && interrupted_mode( &hdr, st ))
+        {
+            stored_sd_warn( "an interrupted change is finished", st );
+            st->st_mode = (st->st_mode & ~07777) | hdr.perm;  /* set by the caller */
+        }
+        /* the write bits are the read-only attribute (ntdll takes them away and gives the owner's back, with fchmod in
+         * the client, which the server does not see): on Windows the attribute leaves the DACL as it is, so the
+         * descriptor stays valid. Any other change of the mode is the Linux owner's word and ends it */
+        else if ((hdr.perm ^ st->st_mode) & 07777 & ~(S_IWUSR | S_IWGRP | S_IWOTH))
         {
             stored_sd_warn( "the file changed since it was written", st );
             goto ignored;
         }
-        stored_sd_warn( "an interrupted change is finished", st );
-        st->st_mode = (st->st_mode & ~07777) | hdr.perm;  /* set by the caller */
     }
     if (!(last_read = malloc( hdr.sd_len ))) goto ignored;
     memcpy( last_read, sd, hdr.sd_len );
@@ -713,7 +721,7 @@ int stored_sd_after_set( int unix_fd, const struct security_descriptor *before,
         unsigned int rid, policy;
         unsigned char flags;
 
-        labels = sd_label( tmp.sd, &rid, &policy, &flags ) ? label_acl( rid, flags, policy ) : NULL;
+        labels = sd_get_label( tmp.sd, &rid, &policy, &flags ) ? label_acl( rid, flags, policy ) : NULL;
     }
     if (!(packed = mem_alloc( sizeof(*packed) + tmp.sd->owner_len + tmp.sd->group_len +
                               (labels ? labels->size : 0) + tmp.sd->dacl_len )))
@@ -829,29 +837,6 @@ static struct acl *label_acl( unsigned int rid, unsigned char flags, unsigned in
     return acl;
 }
 
-/* the label of sd that applies to the object itself (not inherit-only): 1 with *rid, *policy and *flags */
-static int sd_label( const struct security_descriptor *sd, unsigned int *rid, unsigned int *policy, unsigned char *flags )
-{
-    const struct acl *sacl;
-    const struct ace *ace;
-    unsigned int i;
-    int present;
-
-    if (!sd || !(sacl = sd_get_sacl( sd, &present )) || !present) return 0;
-    for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
-    {
-        const struct sid *sid = (const struct sid *)(ace + 1);
-
-        if (ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE || (ace->flags & INHERIT_ONLY_ACE) || sid->sub_count != 1)
-            continue;
-        *rid = sid->sub_auth[0];
-        *policy = ace->mask;
-        if (flags) *flags = ace->flags;
-        return 1;
-    }
-    return 0;
-}
-
 /* the label ACE a new entry inherits from parent's SACL (object-inherit for a file, container-inherit for a folder, which
  * keeps the inherit flags unless no-propagate); NULL when none */
 static struct acl *inherit_label( const struct security_descriptor *parent, int is_dir )
@@ -882,17 +867,15 @@ static struct acl *inherit_label( const struct security_descriptor *parent, int 
  * descriptor, or add to a folder). 0 at Medium and above */
 unsigned int stored_sd_label_denied( const struct security_descriptor *sd, unsigned int integrity )
 {
-    unsigned int rid = SECURITY_MANDATORY_MEDIUM_RID, policy = SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, denied = 0;
+    unsigned int rid = SECURITY_MANDATORY_MEDIUM_RID, policy = SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, denied;
 
     if (integrity >= SECURITY_MANDATORY_MEDIUM_RID) return 0;
-    sd_label( sd, &rid, &policy, NULL );
+    sd_get_label( sd, &rid, &policy, NULL );
     if (integrity >= rid) return 0;
-    /* measured on Windows 11: no write up refuses FILE_DELETE_CHILD too, also on a file */
-    if (!policy || (policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP))
-        denied |= FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE |
-                  WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
-    if (policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP) denied |= FILE_GENERIC_READ & ~SYNCHRONIZE;
-    if (policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP) denied |= FILE_GENERIC_EXECUTE & ~(READ_CONTROL | SYNCHRONIZE);
+    /* the rule of every object (label_policy_denied); measured on Windows 11: no write up refuses FILE_DELETE_CHILD too,
+     * also on a file, and the generic rights that contain writing (this check may see them unmapped) */
+    denied = label_policy_denied( policy, &file_type.mapping );
+    if (denied & WRITE_DAC) denied |= FILE_DELETE_CHILD | GENERIC_WRITE | GENERIC_ALL;
     return denied;
 }
 
@@ -903,7 +886,7 @@ unsigned int stored_sd_check_label_set( const struct security_descriptor *sd, un
     struct token *token = current->token ? current->token : current->process->token;
     unsigned int rid, policy;
 
-    if (!(set_info & LABEL_SECURITY_INFORMATION) || !sd_label( sd, &rid, &policy, NULL )) return STATUS_SUCCESS;
+    if (!(set_info & LABEL_SECURITY_INFORMATION) || !sd_get_label( sd, &rid, &policy, NULL )) return STATUS_SUCCESS;
     if (!token_may_label( token, rid )) return STATUS_INVALID_LABEL;
     return STATUS_SUCCESS;
 }
@@ -1056,7 +1039,7 @@ static void label_low( int fd )
     if (fd == -1 || fstat( fd, &st ) || !stored_sd_applies( &st )) return;
     if ((stored = stored_sd_get( fd, &st )))
     {
-        if (sd_label( stored, &rid, &policy, &flags ) && !(flags & INHERITED_ACE)) return;
+        if (sd_get_label( stored, &rid, &policy, &flags ) && !(flags & INHERITED_ACE)) return;
         base = memdup( stored, sd_size( stored ) );
     }
     else base = NULL;  /* none, or not valid: the mode's, as everywhere else */
@@ -1246,7 +1229,7 @@ static struct security_descriptor *creator_label( struct security_descriptor *sd
     struct acl *label;
     int present = 0;
 
-    if (integrity >= SECURITY_MANDATORY_MEDIUM_RID || (sd && sd_label( sd, &rid, &policy, NULL ))) return sd;
+    if (integrity >= SECURITY_MANDATORY_MEDIUM_RID || (sd && sd_get_label( sd, &rid, &policy, NULL ))) return sd;
     if (!(label = label_acl( integrity, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP ))) return sd;
     if (sd)
     {
@@ -1288,7 +1271,7 @@ struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, 
     {
         unsigned int rid, policy;
         unsigned char flags;
-        struct acl *labels = sd_label( sd, &rid, &policy, &flags ) ? label_acl( rid, flags, policy ) : NULL;
+        struct acl *labels = sd_get_label( sd, &rid, &policy, &flags ) ? label_acl( rid, flags, policy ) : NULL;
 
         if (!(acl = map_dacl( dacl, &file_type ))) return NULL;
         ret = build_sd( SE_DACL_PRESENT | SE_DACL_PROTECTED, owner, group, acl, labels );

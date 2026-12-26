@@ -12164,6 +12164,38 @@ static void test_stored_sd_confined(void)
     if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
     RevertToSelf();
 
+    /* the read-only attribute leaves the DACL as it is, as on Windows: set and cleared, the file reads back its two ACEs,
+     * and the sandbox still may not write it (it is not judged by what the folder would give) */
+    ret = SetFileAttributesW( closed, FILE_ATTRIBUTE_READONLY );
+    ok( ret, "SetFileAttributes error %lu\n", GetLastError() );
+    err = GetNamedSecurityInfoW( closed, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &read_acl, NULL,
+                                 (PSECURITY_DESCRIPTOR *)&read_sd );
+    ok( !err, "GetNamedSecurityInfo error %lu\n", err );
+    if (!err)
+    {
+        GetAclInformation( read_acl, &info, sizeof(info), AclSizeInformation );
+        ok( info.AceCount == 2, "read-only: the file reads back %lu ACEs\n", info.AceCount );
+        LocalFree( read_sd );
+    }
+    ret = SetFileAttributesW( closed, FILE_ATTRIBUTE_NORMAL );
+    ok( ret, "SetFileAttributes error %lu\n", GetLastError() );
+    err = GetNamedSecurityInfoW( closed, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &read_acl, NULL,
+                                 (PSECURITY_DESCRIPTOR *)&read_sd );
+    ok( !err, "GetNamedSecurityInfo error %lu\n", err );
+    if (!err)
+    {
+        GetAclInformation( read_acl, &info, sizeof(info), AclSizeInformation );
+        ok( info.AceCount == 2, "read-only cleared: the file reads back %lu ACEs\n", info.AceCount );
+        LocalFree( read_sd );
+    }
+    ret = SetThreadToken( NULL, everyone_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    file = CreateFileW( closed, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
+        "after read-only the sandbox wrote the closed file: %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    RevertToSelf();
+
     DeleteFileW( inner );
     DeleteFileW( later );
     ret = DeleteFileW( closed );

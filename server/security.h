@@ -184,6 +184,9 @@ extern unsigned int token_implicit_owner_rights( struct token *token );
 extern int token_is_confined( const struct token *token );
 extern unsigned int token_get_integrity( const struct token *token );
 extern int token_may_label( struct token *token, unsigned int rid );
+extern int sd_get_label( const struct security_descriptor *sd, unsigned int *rid, unsigned int *policy,
+                         unsigned char *flags );
+extern unsigned int label_policy_denied( unsigned int policy, const struct generic_map *label_mapping );
 extern int current_is_confined(void);
 extern struct security_descriptor *make_proxy_sd( unsigned int granted );
 extern struct security_descriptor *make_pipe_default_sd( struct token *token );
