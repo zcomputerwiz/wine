@@ -32,11 +32,464 @@
 #include "evntprov.h"
 
 #include "wine/debug.h"
+#include "wine/wex_eventlog.h"
+#include "wine/wex_pipe.h"
 
 #include "advapi32_misc.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(advapi);
 WINE_DECLARE_DEBUG_CHANNEL(eventlog);
+
+#define EVTLOG_HANDLE_MAGIC       0x4556544c   /* "EVTL" */
+#define EVTLOG_CONNECT_TIMEOUT_MS 2000
+#define EVTLOG_IO_TIMEOUT_MS      5000
+#define EVTLOG_SMALL_REPLY        4096
+#define EVTLOG_CLEAR_MAX_RETRIES  8
+
+struct evtlog_file_header
+{
+    char      magic[8];
+    DWORD     version;
+    DWORD     next;
+    ULONGLONG created;
+    ULONGLONG written;
+    ULONGLONG read;
+    ULONGLONG reserved;
+};
+
+struct evtlog_client_handle
+{
+    DWORD            magic;
+    CRITICAL_SECTION cs;
+    HANDLE           pipe;
+    HANDLE           event;       /* manual-reset event for overlapped wex_pipe_io */
+    unsigned int     svc_handle;
+    unsigned int     flags;       /* WEX_EVTLOG_OPEN_LOG or WEX_EVTLOG_OPEN_SOURCE */
+    BOOL             stub;        /* TRUE: no EventLog service pipe reachable */
+    BOOL             backup;      /* TRUE: OpenBackupEventLog fallback handle */
+    BYTE            *pending_w;   /* cached unread UTF-16 records for ReadEventLogA retries */
+    DWORD            pending_w_size;
+    DWORD            pending_w_pos;
+    DWORD            pending_w_dir;
+    WCHAR            name[256];
+};
+
+static void evtlog_disconnect_locked( struct evtlog_client_handle *h )
+{
+    if (h->pipe != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle( h->pipe );
+        h->pipe = INVALID_HANDLE_VALUE;
+    }
+    h->svc_handle = 0;
+}
+
+static struct evtlog_client_handle *evtlog_lock_handle( HANDLE handle )
+{
+    struct evtlog_client_handle *h = handle;
+
+    if (!h || IsBadReadPtr( h, sizeof(*h) ) || h->magic != EVTLOG_HANDLE_MAGIC)
+        return NULL;
+    EnterCriticalSection( &h->cs );
+    if (h->magic != EVTLOG_HANDLE_MAGIC)
+    {
+        LeaveCriticalSection( &h->cs );
+        return NULL;
+    }
+    return h;
+}
+
+static struct evtlog_client_handle *evtlog_alloc_handle( unsigned int flags, const WCHAR *name )
+{
+    struct evtlog_client_handle *h;
+
+    if (!(h = calloc( 1, sizeof(*h) )))
+    {
+        SetLastError( ERROR_OUTOFMEMORY );
+        return NULL;
+    }
+    h->magic = EVTLOG_HANDLE_MAGIC;
+    h->pipe = INVALID_HANDLE_VALUE;
+    if (!(h->event = CreateEventW( NULL, TRUE, FALSE, NULL )))
+    {
+        DWORD err = GetLastError();
+        free( h );
+        SetLastError( err );
+        return NULL;
+    }
+    InitializeCriticalSection( &h->cs );
+    h->flags = flags;
+    if (name) lstrcpynW( h->name, name, ARRAY_SIZE(h->name) );
+    return h;
+}
+
+static void evtlog_free_handle( struct evtlog_client_handle *h )
+{
+    h->magic = 0;
+    evtlog_disconnect_locked( h );
+    free( h->pending_w );
+    h->pending_w = NULL;
+    LeaveCriticalSection( &h->cs );
+    DeleteCriticalSection( &h->cs );
+    CloseHandle( h->event );
+    free( h );
+}
+
+/* Send one protocol request and read the full reply message (growing past EVTLOG_SMALL_REPLY via PeekNamedPipe
+ * when needed). Uses wex_pipe.h helpers exclusively. Returns a Win32 transport error, or ERROR_SUCCESS with
+ * *out_hdr and optional malloc'd *out_body / *out_body_size filled. */
+static DWORD evtlog_call_locked( struct evtlog_client_handle *h, unsigned int op, unsigned int arg0,
+                                 unsigned int arg1, const void *body, DWORD body_size,
+                                 struct wex_evtlog_header *out_hdr, BYTE **out_body, DWORD *out_body_size )
+{
+    struct wex_evtlog_header hdr;
+    BYTE *req, *reply;
+    DWORD req_size = sizeof(hdr) + body_size;
+    DWORD done = 0, cap = EVTLOG_SMALL_REPLY, err, left = 0, more = 0;
+
+    if (out_body) *out_body = NULL;
+    if (out_body_size) *out_body_size = 0;
+    if (h->pipe == INVALID_HANDLE_VALUE) return RPC_S_SERVER_UNAVAILABLE;
+    if (req_size > WEX_EVTLOG_MAX_MSG) return ERROR_INVALID_PARAMETER;
+
+    hdr.magic   = WEX_EVTLOG_MAGIC;
+    hdr.version = WEX_EVTLOG_VERSION;
+    hdr.op      = op;
+    hdr.size    = req_size;
+    hdr.status  = 0;
+    hdr.handle  = op == WEX_EVTLOG_OPEN ? 0 : h->svc_handle;
+    hdr.arg[0]  = arg0;
+    hdr.arg[1]  = arg1;
+
+    if (!(req = malloc( req_size ))) return ERROR_OUTOFMEMORY;
+    memcpy( req, &hdr, sizeof(hdr) );
+    if (body_size) memcpy( req + sizeof(hdr), body, body_size );
+
+    err = wex_pipe_io( h->pipe, TRUE, req, req_size, &done, h->event, EVTLOG_IO_TIMEOUT_MS );
+    free( req );
+    if (err)
+    {
+        evtlog_disconnect_locked( h );
+        return err;
+    }
+    if (done != req_size)
+    {
+        evtlog_disconnect_locked( h );
+        return ERROR_WRITE_FAULT;
+    }
+
+    if (!(reply = malloc( cap ))) return ERROR_OUTOFMEMORY;
+    err = wex_pipe_io( h->pipe, FALSE, reply, cap, &done, h->event, EVTLOG_IO_TIMEOUT_MS );
+    if (err == ERROR_MORE_DATA)
+    {
+        BYTE *grown;
+
+        if (!PeekNamedPipe( h->pipe, NULL, 0, NULL, NULL, &left ) ||
+            !left || done + left > WEX_EVTLOG_MAX_MSG)
+        {
+            free( reply );
+            evtlog_disconnect_locked( h );
+            return ERROR_BAD_LENGTH;
+        }
+        if (!(grown = realloc( reply, done + left )))
+        {
+            free( reply );
+            return ERROR_OUTOFMEMORY;
+        }
+        reply = grown;
+        err = wex_pipe_io( h->pipe, FALSE, reply + done, left, &more, h->event, EVTLOG_IO_TIMEOUT_MS );
+        done += more;
+    }
+    if (err || done < sizeof(*out_hdr))
+    {
+        free( reply );
+        evtlog_disconnect_locked( h );
+        return err ? err : ERROR_READ_FAULT;
+    }
+
+    memcpy( out_hdr, reply, sizeof(*out_hdr) );
+    if (out_hdr->magic != WEX_EVTLOG_MAGIC || out_hdr->version != WEX_EVTLOG_VERSION ||
+        out_hdr->size != done)
+    {
+        free( reply );
+        evtlog_disconnect_locked( h );
+        return ERROR_INVALID_DATA;
+    }
+    if (out_body && out_body_size && done > sizeof(*out_hdr))
+    {
+        DWORD bsize = done - sizeof(*out_hdr);
+        BYTE *b = malloc( bsize );
+        if (!b)
+        {
+            free( reply );
+            return ERROR_OUTOFMEMORY;
+        }
+        memcpy( b, reply + sizeof(*out_hdr), bsize );
+        *out_body = b;
+        *out_body_size = bsize;
+    }
+    free( reply );
+    return ERROR_SUCCESS;
+}
+
+static DWORD evtlog_connect_locked( struct evtlog_client_handle *h )
+{
+    struct wex_evtlog_open open_req;
+    struct wex_evtlog_header reply;
+    DWORD name_size = (lstrlenW( h->name ) + 1) * sizeof(WCHAR), err;
+    BYTE *body;
+
+    if (h->pipe != INVALID_HANDLE_VALUE && h->svc_handle) return ERROR_SUCCESS;
+    evtlog_disconnect_locked( h );
+
+    h->pipe = wex_pipe_connect( WEX_EVTLOG_PIPE, EVTLOG_CONNECT_TIMEOUT_MS );
+    if (h->pipe == INVALID_HANDLE_VALUE)
+        return GetLastError();
+
+    open_req.flags = h->flags;
+    open_req.name_size = name_size;
+    if (!(body = malloc( sizeof(open_req) + name_size )))
+    {
+        evtlog_disconnect_locked( h );
+        return ERROR_OUTOFMEMORY;
+    }
+    memcpy( body, &open_req, sizeof(open_req) );
+    memcpy( body + sizeof(open_req), h->name, name_size );
+
+    err = evtlog_call_locked( h, WEX_EVTLOG_OPEN, 0, 0, body, sizeof(open_req) + name_size, &reply, NULL, NULL );
+    free( body );
+    if (err)
+    {
+        evtlog_disconnect_locked( h );
+        return err;
+    }
+    if (reply.status)
+    {
+        evtlog_disconnect_locked( h );
+        return reply.status;
+    }
+    h->svc_handle = reply.handle;
+    return ERROR_SUCCESS;
+}
+
+static DWORD evtlog_stream_into_file( struct evtlog_client_handle *h, HANDLE file, DWORD *next,
+                                      DWORD *records, DWORD *last )
+{
+    struct wex_evtlog_header reply;
+    DWORD err, written;
+
+    for (;;)
+    {
+        BYTE *buf = NULL;
+        DWORD size = 0, pos = 0;
+
+        err = evtlog_call_locked( h, WEX_EVTLOG_STREAM, *next, 0, NULL, 0, &reply, &buf, &size );
+        if (err) { free( buf ); return err; }
+        if (reply.status)
+        {
+            free( buf );
+            return reply.status == ERROR_HANDLE_EOF ? ERROR_SUCCESS : reply.status;
+        }
+        while (pos + sizeof(EVENTLOGRECORD) <= size)
+        {
+            const EVENTLOGRECORD *rec = (const EVENTLOGRECORD *)(buf + pos);
+            DWORD trailer[2];
+
+            if (rec->Length < sizeof(*rec) || rec->Length > size - pos) break;
+            trailer[0] = RtlComputeCrc32( 0, buf + pos, rec->Length );
+            trailer[1] = rec->RecordNumber;
+            if (!WriteFile( file, buf + pos, rec->Length, &written, NULL ) ||
+                !WriteFile( file, trailer, sizeof(trailer), &written, NULL ))
+            {
+                err = GetLastError();
+                free( buf );
+                return err;
+            }
+            *last = rec->RecordNumber;
+            pos += rec->Length;
+            (*records)++;
+        }
+        free( buf );
+        *next = reply.arg[0];
+    }
+}
+
+static DWORD evtlog_backup_and_clear_locked( struct evtlog_client_handle *h, LPCWSTR backup_file, BOOL clear )
+{
+    struct evtlog_file_header fh;
+    struct wex_evtlog_header reply;
+    DWORD next = 0, records = 0, last = 0, retries = 0, written, err;
+    HANDLE file;
+
+    if (backup_file)
+    {
+        if (GetFileAttributesW( backup_file ) != INVALID_FILE_ATTRIBUTES)
+            return ERROR_ALREADY_EXISTS;
+
+        file = CreateFileW( backup_file, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL );
+        if (file == INVALID_HANDLE_VALUE) return GetLastError();
+
+        memset( &fh, 0, sizeof(fh) );
+        memcpy( fh.magic, "WXEVLOG1", 8 );
+        fh.version = 1;
+        if (!WriteFile( file, &fh, sizeof(fh), &written, NULL ))
+        {
+            err = GetLastError();
+            CloseHandle( file );
+            DeleteFileW( backup_file );
+            return err;
+        }
+
+        err = evtlog_stream_into_file( h, file, &next, &records, &last );
+        if (!err && clear)
+        {
+            for (;;)
+            {
+                err = evtlog_call_locked( h, WEX_EVTLOG_CLEAR, retries >= EVTLOG_CLEAR_MAX_RETRIES ? 2 : 1,
+                                          last, NULL, 0, &reply, NULL, NULL );
+                if (err) break;
+                if (reply.status != ERROR_RETRY)
+                {
+                    err = reply.status;
+                    break;
+                }
+                retries++;
+                err = evtlog_stream_into_file( h, file, &next, &records, &last );
+                if (err) break;
+            }
+        }
+        CloseHandle( file );
+        if (err) DeleteFileW( backup_file );
+        return err;
+    }
+
+    err = evtlog_call_locked( h, WEX_EVTLOG_CLEAR, 0, 0, NULL, 0, &reply, NULL, NULL );
+    return err ? err : reply.status;
+}
+
+static void evtlog_trace_strings( WORD wType, WORD wNumStrings, LPCWSTR *lpStrings )
+{
+    UINT i;
+
+    if (wNumStrings == 0 || !lpStrings) return;
+    for (i = 0; i < wNumStrings; i++)
+    {
+        const WCHAR *line = lpStrings[i];
+
+        if (!line) continue;
+        while (*line)
+        {
+            const WCHAR *next = wcschr( line, '\n' );
+
+            if (next) ++next;
+            else next = line + wcslen( line );
+
+            switch (wType)
+            {
+            case EVENTLOG_ERROR_TYPE:
+                ERR_(eventlog)("%s\n", debugstr_wn(line, next - line));
+                break;
+            case EVENTLOG_WARNING_TYPE:
+                WARN_(eventlog)("%s\n", debugstr_wn(line, next - line));
+                break;
+            default:
+                TRACE_(eventlog)("%s\n", debugstr_wn(line, next - line));
+                break;
+            }
+
+            line = next;
+        }
+    }
+}
+
+static DWORD convert_records_w_to_a( const BYTE *in_buf, DWORD in_size, BYTE *out_buf, DWORD out_cap,
+                                     DWORD *out_read, DWORD *out_needed, DWORD *in_consumed )
+{
+    DWORD in_pos = 0, out_pos = 0;
+
+    *out_read = 0;
+    *out_needed = 0;
+    *in_consumed = 0;
+    while (in_pos + sizeof(EVENTLOGRECORD) <= in_size)
+    {
+        const EVENTLOGRECORD *recW = (const EVENTLOGRECORD *)(in_buf + in_pos);
+        const WCHAR *srcW, *compW, *strW;
+        DWORD src_len, comp_len, str_bytes = 0, sid_len = recW->UserSidLength, data_len = recW->DataLength;
+        DWORD total, align_pad, i, off;
+        char *srcA, *compA, *strA = NULL;
+        EVENTLOGRECORD *recA;
+
+        if (recW->Length < sizeof(*recW) || recW->Length > in_size - in_pos) break;
+        srcW = (const WCHAR *)(recW + 1);
+        compW = srcW + wcslen( srcW ) + 1;
+        src_len = WideCharToMultiByte( CP_ACP, 0, srcW, -1, NULL, 0, NULL, NULL );
+        comp_len = WideCharToMultiByte( CP_ACP, 0, compW, -1, NULL, 0, NULL, NULL );
+        if (recW->NumStrings && recW->StringOffset < recW->Length)
+        {
+            const WCHAR *p = (const WCHAR *)(in_buf + in_pos + recW->StringOffset);
+            for (i = 0; i < recW->NumStrings; i++)
+            {
+                int l = WideCharToMultiByte( CP_ACP, 0, p, -1, NULL, 0, NULL, NULL );
+                str_bytes += l;
+                p += wcslen( p ) + 1;
+            }
+        }
+        off = sizeof(EVENTLOGRECORD) + src_len + comp_len;
+        off = (off + 3) & ~3;
+        total = off + sid_len + str_bytes + data_len + sizeof(DWORD);
+        align_pad = (4 - (total & 3)) & 3;
+        total += align_pad;
+
+        if (out_pos + total > out_cap)
+        {
+            if (!out_pos)
+            {
+                *out_needed = total;
+                return ERROR_INSUFFICIENT_BUFFER;
+            }
+            break;
+        }
+
+        recA = (EVENTLOGRECORD *)(out_buf + out_pos);
+        memcpy( recA, recW, sizeof(*recA) );
+        recA->Length = total;
+        srcA = (char *)(recA + 1);
+        WideCharToMultiByte( CP_ACP, 0, srcW, -1, srcA, src_len, NULL, NULL );
+        compA = srcA + src_len;
+        WideCharToMultiByte( CP_ACP, 0, compW, -1, compA, comp_len, NULL, NULL );
+        memset( compA + comp_len, 0, off - (sizeof(EVENTLOGRECORD) + src_len + comp_len) );
+        recA->UserSidOffset = off;
+        if (sid_len && recW->UserSidOffset + sid_len <= recW->Length)
+            memcpy( out_buf + out_pos + off, in_buf + in_pos + recW->UserSidOffset, sid_len );
+        off += sid_len;
+        recA->StringOffset = off;
+        if (recW->NumStrings && recW->StringOffset < recW->Length)
+        {
+            strW = (const WCHAR *)(in_buf + in_pos + recW->StringOffset);
+            strA = (char *)(out_buf + out_pos + off);
+            for (i = 0; i < recW->NumStrings; i++)
+            {
+                int l = WideCharToMultiByte( CP_ACP, 0, strW, -1, strA, str_bytes, NULL, NULL );
+                strA += l;
+                str_bytes -= l;
+                off += l;
+                strW += wcslen( strW ) + 1;
+            }
+        }
+        recA->DataOffset = off;
+        if (data_len && recW->DataOffset + data_len <= recW->Length)
+            memcpy( out_buf + out_pos + off, in_buf + in_pos + recW->DataOffset, data_len );
+        off += data_len;
+        if (align_pad) memset( out_buf + out_pos + off, 0, align_pad );
+        *(DWORD *)(out_buf + out_pos + total - sizeof(DWORD)) = total;
+
+        out_pos += total;
+        in_pos += recW->Length;
+    }
+    *out_read = out_pos;
+    *in_consumed = in_pos;
+    return out_pos ? ERROR_SUCCESS : ERROR_HANDLE_EOF;
+}
 
 /******************************************************************************
  * BackupEventLogA [ADVAPI32.@]
@@ -71,7 +524,10 @@ BOOL WINAPI BackupEventLogA( HANDLE hEventLog, LPCSTR lpBackupFileName )
  */
 BOOL WINAPI BackupEventLogW( HANDLE hEventLog, LPCWSTR lpBackupFileName )
 {
-    FIXME("(%p,%s) stub\n", hEventLog, debugstr_w(lpBackupFileName));
+    struct evtlog_client_handle *h;
+    DWORD err;
+
+    TRACE("(%p,%s)\n", hEventLog, debugstr_w(lpBackupFileName));
 
     if (!lpBackupFileName)
     {
@@ -79,18 +535,37 @@ BOOL WINAPI BackupEventLogW( HANDLE hEventLog, LPCWSTR lpBackupFileName )
         return FALSE;
     }
 
-    if (!hEventLog)
+    if (!(h = evtlog_lock_handle( hEventLog )) || h->backup)
     {
+        if (h) LeaveCriticalSection( &h->cs );
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
 
-    if (GetFileAttributesW(lpBackupFileName) != INVALID_FILE_ATTRIBUTES)
+    if (h->stub)
     {
-        SetLastError(ERROR_ALREADY_EXISTS);
-        return FALSE;
+        LeaveCriticalSection( &h->cs );
+        if (GetFileAttributesW(lpBackupFileName) != INVALID_FILE_ATTRIBUTES)
+        {
+            SetLastError(ERROR_ALREADY_EXISTS);
+            return FALSE;
+        }
+        return TRUE;
     }
 
+    if ((err = evtlog_connect_locked( h )))
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( err == ERROR_FILE_NOT_FOUND ? RPC_S_SERVER_UNAVAILABLE : err );
+        return FALSE;
+    }
+    err = evtlog_backup_and_clear_locked( h, lpBackupFileName, FALSE );
+    LeaveCriticalSection( &h->cs );
+    if (err)
+    {
+        SetLastError( err );
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -128,14 +603,37 @@ BOOL WINAPI ClearEventLogA( HANDLE hEventLog, LPCSTR lpBackupFileName )
  */
 BOOL WINAPI ClearEventLogW( HANDLE hEventLog, LPCWSTR lpBackupFileName )
 {
-    FIXME("(%p,%s) stub\n", hEventLog, debugstr_w(lpBackupFileName));
+    struct evtlog_client_handle *h;
+    DWORD err;
 
-    if (!hEventLog)
+    TRACE("(%p,%s)\n", hEventLog, debugstr_w(lpBackupFileName));
+
+    if (!(h = evtlog_lock_handle( hEventLog )) || h->backup)
     {
+        if (h) LeaveCriticalSection( &h->cs );
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
 
+    if (h->stub)
+    {
+        LeaveCriticalSection( &h->cs );
+        return TRUE;
+    }
+
+    if ((err = evtlog_connect_locked( h )))
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( err == ERROR_FILE_NOT_FOUND ? RPC_S_SERVER_UNAVAILABLE : err );
+        return FALSE;
+    }
+    err = evtlog_backup_and_clear_locked( h, lpBackupFileName, TRUE );
+    LeaveCriticalSection( &h->cs );
+    if (err)
+    {
+        SetLastError( err );
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -153,14 +651,21 @@ BOOL WINAPI ClearEventLogW( HANDLE hEventLog, LPCWSTR lpBackupFileName )
  */
 BOOL WINAPI CloseEventLog( HANDLE hEventLog )
 {
-    FIXME("(%p) stub\n", hEventLog);
+    struct evtlog_client_handle *h;
+    struct wex_evtlog_header reply;
 
-    if (!hEventLog)
+    TRACE("(%p)\n", hEventLog);
+
+    if (!(h = evtlog_lock_handle( hEventLog )))
     {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
 
+    if (!h->stub && h->pipe != INVALID_HANDLE_VALUE && h->svc_handle)
+        evtlog_call_locked( h, WEX_EVTLOG_CLOSE, 0, 0, NULL, 0, &reply, NULL, NULL );
+
+    evtlog_free_handle( h );
     return TRUE;
 }
 
@@ -195,8 +700,8 @@ ULONG WINAPI FlushTraceW ( TRACEHANDLE hSession, LPCWSTR SessionName, PEVENT_TRA
  */
 BOOL WINAPI DeregisterEventSource( HANDLE hEventLog )
 {
-    FIXME("(%p) stub\n", hEventLog);
-    return TRUE;
+    TRACE("(%p)\n", hEventLog);
+    return CloseEventLog( hEventLog );
 }
 
 /******************************************************************************
@@ -244,17 +749,20 @@ ULONG WINAPI EnableTrace( ULONG enable, ULONG flag, ULONG level, LPCGUID guid, T
  */
 BOOL WINAPI GetEventLogInformation( HANDLE hEventLog, DWORD dwInfoLevel, LPVOID lpBuffer, DWORD cbBufSize, LPDWORD pcbBytesNeeded)
 {
-    EVENTLOG_FULL_INFORMATION *efi;
+    struct evtlog_client_handle *h;
+    struct wex_evtlog_header reply;
+    BYTE *body = NULL;
+    DWORD body_size = 0, needed, err;
 
-    FIXME("(%p, %ld, %p, %ld, %p) stub\n", hEventLog, dwInfoLevel, lpBuffer, cbBufSize, pcbBytesNeeded);
+    TRACE("(%p, %ld, %p, %ld, %p)\n", hEventLog, dwInfoLevel, lpBuffer, cbBufSize, pcbBytesNeeded);
 
-    if (dwInfoLevel != EVENTLOG_FULL_INFO)
+    if (dwInfoLevel != EVENTLOG_FULL_INFO && dwInfoLevel != WEX_EVTLOG_INFORMATION_LEVEL)
     {
         SetLastError(ERROR_INVALID_LEVEL);
         return FALSE;
     }
 
-    if (!hEventLog)
+    if (!(h = evtlog_lock_handle( hEventLog )))
     {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
@@ -262,24 +770,57 @@ BOOL WINAPI GetEventLogInformation( HANDLE hEventLog, DWORD dwInfoLevel, LPVOID 
 
     if (!lpBuffer || !pcbBytesNeeded)
     {
-        /* FIXME: This will be handled properly when eventlog is moved
-         * to a higher level
-         */
+        LeaveCriticalSection( &h->cs );
         SetLastError(RPC_X_NULL_REF_POINTER);
         return FALSE;
     }
 
-    *pcbBytesNeeded = sizeof(EVENTLOG_FULL_INFORMATION);
-    if (cbBufSize < sizeof(EVENTLOG_FULL_INFORMATION))
+    needed = dwInfoLevel == EVENTLOG_FULL_INFO ? sizeof(EVENTLOG_FULL_INFORMATION)
+                                               : sizeof(struct wex_evtlog_information);
+    *pcbBytesNeeded = needed;
+    if (cbBufSize < needed)
     {
+        LeaveCriticalSection( &h->cs );
         SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
 
-    /* Pretend the log is not full */
-    efi = (EVENTLOG_FULL_INFORMATION *)lpBuffer;
-    efi->dwFull = 0;
+    if (h->stub)
+    {
+        LeaveCriticalSection( &h->cs );
+        if (dwInfoLevel == EVENTLOG_FULL_INFO)
+            ((EVENTLOG_FULL_INFORMATION *)lpBuffer)->dwFull = 0;
+        else
+            memset( lpBuffer, 0, sizeof(struct wex_evtlog_information) );
+        return TRUE;
+    }
 
+    if ((err = evtlog_connect_locked( h )) ||
+        (err = evtlog_call_locked( h, WEX_EVTLOG_INFO, 0, 0, NULL, 0, &reply, &body, &body_size )))
+    {
+        free( body );
+        LeaveCriticalSection( &h->cs );
+        SetLastError( err == ERROR_FILE_NOT_FOUND ? RPC_S_SERVER_UNAVAILABLE : err );
+        return FALSE;
+    }
+    LeaveCriticalSection( &h->cs );
+    if (reply.status)
+    {
+        free( body );
+        SetLastError( reply.status );
+        return FALSE;
+    }
+    if (dwInfoLevel == EVENTLOG_FULL_INFO)
+        ((EVENTLOG_FULL_INFORMATION *)lpBuffer)->dwFull = reply.arg[0];
+    else if (body && body_size >= sizeof(struct wex_evtlog_information))
+        memcpy( lpBuffer, body, sizeof(struct wex_evtlog_information) );
+    else
+    {
+        free( body );
+        SetLastError( ERROR_INVALID_DATA );
+        return FALSE;
+    }
+    free( body );
     return TRUE;
 }
 
@@ -299,7 +840,11 @@ BOOL WINAPI GetEventLogInformation( HANDLE hEventLog, DWORD dwInfoLevel, LPVOID 
  */
 BOOL WINAPI GetNumberOfEventLogRecords( HANDLE hEventLog, PDWORD NumberOfRecords )
 {
-    FIXME("(%p,%p) stub\n", hEventLog, NumberOfRecords);
+    struct evtlog_client_handle *h;
+    struct wex_evtlog_header reply;
+    DWORD err;
+
+    TRACE("(%p,%p)\n", hEventLog, NumberOfRecords);
 
     if (!NumberOfRecords)
     {
@@ -307,14 +852,33 @@ BOOL WINAPI GetNumberOfEventLogRecords( HANDLE hEventLog, PDWORD NumberOfRecords
         return FALSE;
     }
 
-    if (!hEventLog)
+    if (!(h = evtlog_lock_handle( hEventLog )))
     {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
 
-    *NumberOfRecords = 0;
+    if (h->stub)
+    {
+        LeaveCriticalSection( &h->cs );
+        *NumberOfRecords = 0;
+        return TRUE;
+    }
 
+    if ((err = evtlog_connect_locked( h )) ||
+        (err = evtlog_call_locked( h, WEX_EVTLOG_COUNT, 0, 0, NULL, 0, &reply, NULL, NULL )))
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( err == ERROR_FILE_NOT_FOUND ? RPC_S_SERVER_UNAVAILABLE : err );
+        return FALSE;
+    }
+    LeaveCriticalSection( &h->cs );
+    if (reply.status)
+    {
+        SetLastError( reply.status );
+        return FALSE;
+    }
+    *NumberOfRecords = reply.arg[0];
     return TRUE;
 }
 
@@ -334,7 +898,11 @@ BOOL WINAPI GetNumberOfEventLogRecords( HANDLE hEventLog, PDWORD NumberOfRecords
  */
 BOOL WINAPI GetOldestEventLogRecord( HANDLE hEventLog, PDWORD OldestRecord )
 {
-    FIXME("(%p,%p) stub\n", hEventLog, OldestRecord);
+    struct evtlog_client_handle *h;
+    struct wex_evtlog_header reply;
+    DWORD err;
+
+    TRACE("(%p,%p)\n", hEventLog, OldestRecord);
 
     if (!OldestRecord)
     {
@@ -342,14 +910,33 @@ BOOL WINAPI GetOldestEventLogRecord( HANDLE hEventLog, PDWORD OldestRecord )
         return FALSE;
     }
 
-    if (!hEventLog)
+    if (!(h = evtlog_lock_handle( hEventLog )))
     {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
 
-    *OldestRecord = 0;
+    if (h->stub)
+    {
+        LeaveCriticalSection( &h->cs );
+        *OldestRecord = 0;
+        return TRUE;
+    }
 
+    if ((err = evtlog_connect_locked( h )) ||
+        (err = evtlog_call_locked( h, WEX_EVTLOG_OLDEST, 0, 0, NULL, 0, &reply, NULL, NULL )))
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( err == ERROR_FILE_NOT_FOUND ? RPC_S_SERVER_UNAVAILABLE : err );
+        return FALSE;
+    }
+    LeaveCriticalSection( &h->cs );
+    if (reply.status)
+    {
+        SetLastError( reply.status );
+        return FALSE;
+    }
+    *OldestRecord = reply.arg[0];
     return TRUE;
 }
 
@@ -429,7 +1016,29 @@ HANDLE WINAPI OpenBackupEventLogW( LPCWSTR lpUNCServerName, LPCWSTR lpFileName )
         return NULL;
     }
 
-    return (HANDLE)0xcafe4242;
+    {
+        HANDLE f = CreateFileW( lpFileName, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_EXISTING, 0, NULL );
+        struct evtlog_file_header fh;
+        DWORD got = 0;
+
+        if (f == INVALID_HANDLE_VALUE) return NULL;
+        memset( &fh, 0, sizeof(fh) );
+        if (!ReadFile( f, &fh, sizeof(fh), &got, NULL ) || got < sizeof(fh) ||
+            memcmp( fh.magic, "WXEVLOG1", 8 ) || fh.version != 1)
+        {
+            CloseHandle( f );
+            SetLastError( ERROR_EVENTLOG_FILE_CORRUPT );
+            return NULL;
+        }
+        CloseHandle( f );
+    }
+
+    {
+        struct evtlog_client_handle *h = evtlog_alloc_handle( WEX_EVTLOG_OPEN_LOG, lpFileName );
+        if (h) { h->stub = TRUE; h->backup = TRUE; }
+        return h;
+    }
 }
 
 /******************************************************************************
@@ -467,7 +1076,10 @@ HANDLE WINAPI OpenEventLogA( LPCSTR uncname, LPCSTR source )
  */
 HANDLE WINAPI OpenEventLogW( LPCWSTR uncname, LPCWSTR source )
 {
-    FIXME("(%s,%s) stub\n", debugstr_w(uncname), debugstr_w(source));
+    struct evtlog_client_handle *h;
+    DWORD err;
+
+    TRACE("(%s,%s)\n", debugstr_w(uncname), debugstr_w(source));
 
     if (!source)
     {
@@ -482,7 +1094,25 @@ HANDLE WINAPI OpenEventLogW( LPCWSTR uncname, LPCWSTR source )
         return NULL;
     }
 
-    return (HANDLE)0xcafe4242;
+    if (!(h = evtlog_alloc_handle( WEX_EVTLOG_OPEN_LOG, source ))) return NULL;
+
+    EnterCriticalSection( &h->cs );
+    err = evtlog_connect_locked( h );
+    LeaveCriticalSection( &h->cs );
+
+    if (!err) return h;
+
+    /* No session 0 / EventLog service pipe listening: keep the old stub behaviour. */
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+    {
+        h->stub = TRUE;
+        return h;
+    }
+
+    EnterCriticalSection( &h->cs );
+    evtlog_free_handle( h );
+    SetLastError( err );
+    return NULL;
 }
 
 /******************************************************************************
@@ -507,11 +1137,105 @@ HANDLE WINAPI OpenEventLogW( LPCWSTR uncname, LPCWSTR source )
 BOOL WINAPI ReadEventLogA( HANDLE hEventLog, DWORD dwReadFlags, DWORD dwRecordOffset,
     LPVOID lpBuffer, DWORD nNumberOfBytesToRead, DWORD *pnBytesRead, DWORD *pnMinNumberOfBytesNeeded )
 {
-    FIXME("(%p,0x%08lx,0x%08lx,%p,0x%08lx,%p,%p) stub\n", hEventLog, dwReadFlags,
+    struct evtlog_client_handle *h;
+    struct wex_evtlog_header reply;
+    DWORD dir = dwReadFlags & (EVENTLOG_FORWARDS_READ | EVENTLOG_BACKWARDS_READ);
+    DWORD consumed = 0, req_size, err;
+
+    TRACE("(%p,0x%08lx,0x%08lx,%p,0x%08lx,%p,%p)\n", hEventLog, dwReadFlags,
           dwRecordOffset, lpBuffer, nNumberOfBytesToRead, pnBytesRead, pnMinNumberOfBytesNeeded);
 
-    SetLastError(ERROR_HANDLE_EOF);
-    return FALSE;
+    if (!(h = evtlog_lock_handle( hEventLog )))
+    {
+        SetLastError( ERROR_INVALID_HANDLE );
+        return FALSE;
+    }
+    if (h->stub)
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( ERROR_HANDLE_EOF );
+        return FALSE;
+    }
+    if (!lpBuffer || !pnBytesRead || !pnMinNumberOfBytesNeeded)
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    *pnBytesRead = 0;
+    *pnMinNumberOfBytesNeeded = 0;
+
+    if (dwReadFlags & EVENTLOG_SEEK_READ || (h->pending_w && h->pending_w_dir != dir))
+    {
+        free( h->pending_w );
+        h->pending_w = NULL;
+        h->pending_w_size = h->pending_w_pos = 0;
+    }
+
+    if (!h->pending_w)
+    {
+        BYTE *body = NULL;
+        DWORD body_size = 0;
+
+        req_size = min( max( nNumberOfBytesToRead * 2, 4096 ), WEX_EVTLOG_MAX_READ );
+        if ((err = evtlog_connect_locked( h )) ||
+            (err = evtlog_call_locked( h, WEX_EVTLOG_READ, dwReadFlags, dwRecordOffset,
+                                       &req_size, sizeof(req_size), &reply, &body, &body_size )))
+        {
+            free( body );
+            LeaveCriticalSection( &h->cs );
+            SetLastError( err == ERROR_FILE_NOT_FOUND ? RPC_S_SERVER_UNAVAILABLE : err );
+            return FALSE;
+        }
+        if (reply.status == ERROR_INSUFFICIENT_BUFFER && reply.arg[0] > req_size && reply.arg[0] <= WEX_EVTLOG_MAX_READ)
+        {
+            req_size = reply.arg[0];
+            free( body );
+            body = NULL;
+            body_size = 0;
+            if ((err = evtlog_call_locked( h, WEX_EVTLOG_READ, dwReadFlags, dwRecordOffset,
+                                           &req_size, sizeof(req_size), &reply, &body, &body_size )))
+            {
+                free( body );
+                LeaveCriticalSection( &h->cs );
+                SetLastError( err );
+                return FALSE;
+            }
+        }
+        if (reply.status)
+        {
+            if (reply.status == ERROR_INSUFFICIENT_BUFFER)
+                *pnMinNumberOfBytesNeeded = reply.arg[0];
+            free( body );
+            LeaveCriticalSection( &h->cs );
+            SetLastError( reply.status );
+            return FALSE;
+        }
+        h->pending_w = body;
+        h->pending_w_size = body_size;
+        h->pending_w_pos = 0;
+        h->pending_w_dir = dir;
+    }
+
+    err = convert_records_w_to_a( h->pending_w + h->pending_w_pos, h->pending_w_size - h->pending_w_pos,
+                                  lpBuffer, nNumberOfBytesToRead, pnBytesRead, pnMinNumberOfBytesNeeded, &consumed );
+    if (!err)
+    {
+        h->pending_w_pos += consumed;
+        if (h->pending_w_pos >= h->pending_w_size)
+        {
+            free( h->pending_w );
+            h->pending_w = NULL;
+            h->pending_w_size = h->pending_w_pos = 0;
+        }
+    }
+    LeaveCriticalSection( &h->cs );
+    if (err)
+    {
+        SetLastError( err );
+        return FALSE;
+    }
+    return TRUE;
 }
 
 /******************************************************************************
@@ -522,11 +1246,68 @@ BOOL WINAPI ReadEventLogA( HANDLE hEventLog, DWORD dwReadFlags, DWORD dwRecordOf
 BOOL WINAPI ReadEventLogW( HANDLE hEventLog, DWORD dwReadFlags, DWORD dwRecordOffset,
     LPVOID lpBuffer, DWORD nNumberOfBytesToRead, DWORD *pnBytesRead, DWORD *pnMinNumberOfBytesNeeded )
 {
-    FIXME("(%p,0x%08lx,0x%08lx,%p,0x%08lx,%p,%p) stub\n", hEventLog, dwReadFlags,
+    struct evtlog_client_handle *h;
+    struct wex_evtlog_header reply;
+    BYTE *body = NULL;
+    DWORD body_size = 0, req_size, err;
+
+    TRACE("(%p,0x%08lx,0x%08lx,%p,0x%08lx,%p,%p)\n", hEventLog, dwReadFlags,
           dwRecordOffset, lpBuffer, nNumberOfBytesToRead, pnBytesRead, pnMinNumberOfBytesNeeded);
 
-    SetLastError(ERROR_HANDLE_EOF);
-    return FALSE;
+    if (!(h = evtlog_lock_handle( hEventLog )))
+    {
+        SetLastError( ERROR_INVALID_HANDLE );
+        return FALSE;
+    }
+    if (h->stub)
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( ERROR_HANDLE_EOF );
+        return FALSE;
+    }
+    if (!lpBuffer || !pnBytesRead || !pnMinNumberOfBytesNeeded)
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    *pnBytesRead = 0;
+    *pnMinNumberOfBytesNeeded = 0;
+    req_size = min( nNumberOfBytesToRead, WEX_EVTLOG_MAX_READ );
+
+    free( h->pending_w );
+    h->pending_w = NULL;
+    h->pending_w_size = h->pending_w_pos = 0;
+
+    if ((err = evtlog_connect_locked( h )) ||
+        (err = evtlog_call_locked( h, WEX_EVTLOG_READ, dwReadFlags, dwRecordOffset,
+                                   &req_size, sizeof(req_size), &reply, &body, &body_size )))
+    {
+        free( body );
+        LeaveCriticalSection( &h->cs );
+        SetLastError( err == ERROR_FILE_NOT_FOUND ? RPC_S_SERVER_UNAVAILABLE : err );
+        return FALSE;
+    }
+    LeaveCriticalSection( &h->cs );
+    if (reply.status)
+    {
+        if (reply.status == ERROR_INSUFFICIENT_BUFFER)
+            *pnMinNumberOfBytesNeeded = reply.arg[0];
+        free( body );
+        SetLastError( reply.status );
+        return FALSE;
+    }
+    if (body_size > nNumberOfBytesToRead)
+    {
+        *pnMinNumberOfBytesNeeded = body_size;
+        free( body );
+        SetLastError( ERROR_INSUFFICIENT_BUFFER );
+        return FALSE;
+    }
+    if (body && body_size) memcpy( lpBuffer, body, body_size );
+    *pnBytesRead = body_size;
+    free( body );
+    return TRUE;
 }
 
 /******************************************************************************
@@ -566,8 +1347,25 @@ HANDLE WINAPI RegisterEventSourceA( LPCSTR lpUNCServerName, LPCSTR lpSourceName 
  */
 HANDLE WINAPI RegisterEventSourceW( LPCWSTR lpUNCServerName, LPCWSTR lpSourceName )
 {
-    FIXME("(%s,%s): stub\n", debugstr_w(lpUNCServerName), debugstr_w(lpSourceName));
-    return (HANDLE)0xcafe4242;
+    struct evtlog_client_handle *h;
+
+    TRACE("(%s,%s)\n", debugstr_w(lpUNCServerName), debugstr_w(lpSourceName));
+
+    if (lpUNCServerName && lpUNCServerName[0])
+    {
+        FIXME("Remote server not supported\n");
+        SetLastError( RPC_S_SERVER_UNAVAILABLE );
+        return NULL;
+    }
+    if (!lpSourceName || !lpSourceName[0])
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return NULL;
+    }
+
+    /* Connected lazily on ReportEventW so callers started before the service still log once it is up. */
+    if (!(h = evtlog_alloc_handle( WEX_EVTLOG_OPEN_SOURCE, lpSourceName ))) return NULL;
+    return h;
 }
 
 /******************************************************************************
@@ -598,31 +1396,50 @@ HANDLE WINAPI RegisterEventSourceW( LPCWSTR lpUNCServerName, LPCWSTR lpSourceNam
 BOOL WINAPI ReportEventA ( HANDLE hEventLog, WORD wType, WORD wCategory, DWORD dwEventID,
     PSID lpUserSid, WORD wNumStrings, DWORD dwDataSize, LPCSTR *lpStrings, LPVOID lpRawData)
 {
-    LPWSTR *wideStrArray;
+    LPWSTR *wideStrArray = NULL;
     UNICODE_STRING str;
     UINT i;
     BOOL ret;
 
-    FIXME("(%p,0x%04x,0x%04x,0x%08lx,%p,0x%04x,0x%08lx,%p,%p): stub\n", hEventLog,
+    TRACE("(%p,0x%04x,0x%04x,0x%08lx,%p,0x%04x,0x%08lx,%p,%p)\n", hEventLog,
           wType, wCategory, dwEventID, lpUserSid, wNumStrings, dwDataSize, lpStrings, lpRawData);
 
-    if (wNumStrings == 0) return TRUE;
-    if (!lpStrings) return TRUE;
-
-    wideStrArray = malloc(sizeof(WCHAR *) * wNumStrings);
-    for (i = 0; i < wNumStrings; i++)
+    if (wNumStrings && lpStrings)
     {
-        RtlCreateUnicodeStringFromAsciiz(&str, lpStrings[i]);
-        wideStrArray[i] = str.Buffer;
+        if (wNumStrings > WEX_EVTLOG_MAX_STRINGS)
+        {
+            SetLastError( ERROR_INVALID_PARAMETER );
+            return FALSE;
+        }
+        wideStrArray = calloc( wNumStrings, sizeof(WCHAR *) );
+        if (!wideStrArray)
+        {
+            SetLastError( ERROR_OUTOFMEMORY );
+            return FALSE;
+        }
+        for (i = 0; i < wNumStrings; i++)
+        {
+            if (lpStrings[i])
+            {
+                RtlCreateUnicodeStringFromAsciiz( &str, lpStrings[i] );
+                wideStrArray[i] = str.Buffer;
+            }
+        }
     }
-    ret = ReportEventW(hEventLog, wType, wCategory, dwEventID, lpUserSid,
-                       wNumStrings, dwDataSize, (LPCWSTR *)wideStrArray, lpRawData);
-    for (i = 0; i < wNumStrings; i++)
+    ret = ReportEventW( hEventLog, wType, wCategory, dwEventID, lpUserSid,
+                        wNumStrings, dwDataSize, (LPCWSTR *)wideStrArray, lpRawData );
+    if (wideStrArray)
     {
-        str.Buffer = wideStrArray[i];
-        RtlFreeUnicodeString(&str);
+        for (i = 0; i < wNumStrings; i++)
+        {
+            if (wideStrArray[i])
+            {
+                str.Buffer = wideStrArray[i];
+                RtlFreeUnicodeString( &str );
+            }
+        }
+        free( wideStrArray );
     }
-    free(wideStrArray);
     return ret;
 }
 
@@ -634,47 +1451,130 @@ BOOL WINAPI ReportEventA ( HANDLE hEventLog, WORD wType, WORD wCategory, DWORD d
 BOOL WINAPI ReportEventW( HANDLE hEventLog, WORD wType, WORD wCategory, DWORD dwEventID,
     PSID lpUserSid, WORD wNumStrings, DWORD dwDataSize, LPCWSTR *lpStrings, LPVOID lpRawData )
 {
+    struct evtlog_client_handle *h;
+    struct wex_evtlog_report rep;
+    struct wex_evtlog_header reply;
+    DWORD sid_size = 0, strings_size = 0, body_size, pos, err;
+    BYTE *body;
     UINT i;
 
-    FIXME("(%p,0x%04x,0x%04x,0x%08lx,%p,0x%04x,0x%08lx,%p,%p): stub\n", hEventLog,
+    TRACE("(%p,0x%04x,0x%04x,0x%08lx,%p,0x%04x,0x%08lx,%p,%p)\n", hEventLog,
           wType, wCategory, dwEventID, lpUserSid, wNumStrings, dwDataSize, lpStrings, lpRawData);
 
-    /* partial stub */
+    evtlog_trace_strings( wType, wNumStrings, lpStrings );
 
-    if (wNumStrings == 0) return TRUE;
-    if (!lpStrings) return TRUE;
+    if (!(h = evtlog_lock_handle( hEventLog )) || h->backup)
+    {
+        if (h) LeaveCriticalSection( &h->cs );
+        SetLastError( ERROR_INVALID_HANDLE );
+        return FALSE;
+    }
 
+    if (h->stub)
+    {
+        LeaveCriticalSection( &h->cs );
+        return TRUE;
+    }
+
+    if (wNumStrings > WEX_EVTLOG_MAX_STRINGS || dwDataSize > WEX_EVTLOG_MAX_RECORD)
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    if (lpUserSid)
+    {
+        if (!IsValidSid( lpUserSid ) || (sid_size = GetLengthSid( lpUserSid )) > WEX_EVTLOG_MAX_SID)
+        {
+            LeaveCriticalSection( &h->cs );
+            SetLastError( ERROR_INVALID_PARAMETER );
+            return FALSE;
+        }
+    }
+    if (wNumStrings && lpStrings)
+    {
+        for (i = 0; i < wNumStrings; i++)
+        {
+            size_t len = lpStrings[i] ? wcslen( lpStrings[i] ) : 0;
+            if (len > WEX_EVTLOG_MAX_STRING)
+            {
+                LeaveCriticalSection( &h->cs );
+                SetLastError( ERROR_INVALID_PARAMETER );
+                return FALSE;
+            }
+            strings_size += (len + 1) * sizeof(WCHAR);
+        }
+    }
+    else wNumStrings = 0;
+
+    if (dwDataSize && !lpRawData)
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+
+    body_size = sizeof(rep) + sid_size + strings_size + dwDataSize;
+    if (sizeof(struct wex_evtlog_header) + body_size > WEX_EVTLOG_MAX_MSG ||
+        body_size > WEX_EVTLOG_MAX_RECORD)
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+
+    if ((err = evtlog_connect_locked( h )))
+    {
+        LeaveCriticalSection( &h->cs );
+        /* Design: ReportEvent succeeds silently while the service cannot be reached; next call reconnects. */
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_PIPE_BUSY ||
+            err == RPC_S_SERVER_UNAVAILABLE)
+            return TRUE;
+        SetLastError( err );
+        return FALSE;
+    }
+
+    rep.type         = wType;
+    rep.category     = wCategory;
+    rep.event_id     = dwEventID;
+    rep.num_strings  = wNumStrings;
+    rep.strings_size = strings_size;
+    rep.data_size    = dwDataSize;
+    rep.sid_size     = sid_size;
+
+    if (!(body = malloc( body_size )))
+    {
+        LeaveCriticalSection( &h->cs );
+        SetLastError( ERROR_OUTOFMEMORY );
+        return FALSE;
+    }
+    memcpy( body, &rep, sizeof(rep) );
+    pos = sizeof(rep);
+    if (sid_size) { memcpy( body + pos, lpUserSid, sid_size ); pos += sid_size; }
     for (i = 0; i < wNumStrings; i++)
     {
-        const WCHAR *line = lpStrings[i];
+        const WCHAR *s = lpStrings[i] ? lpStrings[i] : L"";
+        DWORD len = (wcslen( s ) + 1) * sizeof(WCHAR);
+        memcpy( body + pos, s, len );
+        pos += len;
+    }
+    if (dwDataSize) memcpy( body + pos, lpRawData, dwDataSize );
 
-        while (*line)
-        {
-            const WCHAR *next = wcschr( line, '\n' );
-
-            if (next)
-                ++next;
-            else
-                next = line + wcslen( line );
-
-            switch (wType)
-            {
-            case EVENTLOG_SUCCESS:
-                TRACE_(eventlog)("%s\n", debugstr_wn(line, next - line));
-                break;
-            case EVENTLOG_ERROR_TYPE:
-                ERR_(eventlog)("%s\n", debugstr_wn(line, next - line));
-                break;
-            case EVENTLOG_WARNING_TYPE:
-                WARN_(eventlog)("%s\n", debugstr_wn(line, next - line));
-                break;
-            default:
-                TRACE_(eventlog)("%s\n", debugstr_wn(line, next - line));
-                break;
-            }
-
-            line = next;
-        }
+    err = evtlog_call_locked( h, WEX_EVTLOG_REPORT, 0, 0, body, body_size, &reply, NULL, NULL );
+    free( body );
+    LeaveCriticalSection( &h->cs );
+    if (err)
+    {
+        /* Dropped connection: allow the next call to reconnect. */
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == RPC_S_SERVER_UNAVAILABLE)
+            return TRUE;
+        SetLastError( err );
+        return FALSE;
+    }
+    if (reply.status)
+    {
+        SetLastError( reply.status );
+        return FALSE;
     }
     return TRUE;
 }

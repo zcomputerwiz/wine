@@ -31,6 +31,7 @@
 #include "evntprov.h"
 #include "evntrace.h"
 #include "netevent.h"
+#include "wine/wex_eventlog.h"
 
 #include "wine/test.h"
 
@@ -1652,6 +1653,121 @@ static void test_eventlog_start(void)
     free(record);
 }
 
+static void test_wex_eventlog_client(void)
+{
+    HANDLE hlog, hsrc, f;
+    DWORD count = 0, oldest = 0, read = 0, needed = 0, fsize = 0, got = 0, before = 0;
+    BYTE buf[4096], data[4] = { 1, 2, 3, 4 };
+    EVENTLOGRECORD *rec = (EVENTLOGRECORD *)buf;
+    struct wex_evtlog_information info;
+    const WCHAR *strW = L"Hello L2";
+    const char *strA = "Hello A";
+    WCHAR backup_path[MAX_PATH], tmp[MAX_PATH];
+    char magic[8];
+    BOOL ret;
+
+    if (!WaitNamedPipeW( WEX_EVTLOG_PIPE, 200 ))
+    {
+        skip( "Real EventLog pipe not active\n" );
+        return;
+    }
+
+    hlog = OpenEventLogW( NULL, L"WexL2TestLog" );
+    ok( hlog != NULL, "OpenEventLogW failed: %lu\n", GetLastError() );
+    if (!hlog) return;
+
+    ok( ClearEventLogW( hlog, NULL ), "initial ClearEventLogW failed: %lu\n", GetLastError() );
+    ok( GetNumberOfEventLogRecords( hlog, &before ) && before == 0,
+        "expected 0 records after clear, got %lu\n", before );
+
+    /* RegisterEventSource + ReportEventW/A */
+    hsrc = RegisterEventSourceW( NULL, L"Application" );
+    ok( hsrc != NULL, "RegisterEventSourceW failed: %lu\n", GetLastError() );
+    ret = ReportEventW( hsrc, EVENTLOG_WARNING_TYPE, 0, 0x1234, NULL, 1, sizeof(data), &strW, data );
+    ok( ret, "ReportEventW failed: %lu\n", GetLastError() );
+
+    /* ReportEventW limit check (> 256 strings) */
+    SetLastError( 0xdeadbeef );
+    ret = ReportEventW( hsrc, EVENTLOG_INFORMATION_TYPE, 0, 1, NULL, WEX_EVTLOG_MAX_STRINGS + 1, 0, &strW, NULL );
+    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER,
+        "expected ERROR_INVALID_PARAMETER, got %lu\n", GetLastError() );
+
+    ret = ReportEventA( hsrc, EVENTLOG_ERROR_TYPE, 0, 0x5678, NULL, 1, 0, &strA, NULL );
+    ok( ret, "ReportEventA failed: %lu\n", GetLastError() );
+    ok( DeregisterEventSource( hsrc ), "DeregisterEventSource failed: %lu\n", GetLastError() );
+    CloseEventLog( hlog );
+
+    /* Open Application and verify count, oldest, WEX info, ReadW, ReadA, Backup, Clear */
+    hlog = OpenEventLogW( NULL, L"Application" );
+    ok( hlog != NULL, "OpenEventLogW(Application) failed: %lu\n", GetLastError() );
+    ok( GetNumberOfEventLogRecords( hlog, &count ) && count >= 2,
+        "expected >= 2 records in Application, got %lu\n", count );
+    ok( GetOldestEventLogRecord( hlog, &oldest ) && oldest >= 1,
+        "expected oldest >= 1, got %lu\n", oldest );
+
+    memset( &info, 0, sizeof(info) );
+    ret = pGetEventLogInformation( hlog, WEX_EVTLOG_INFORMATION_LEVEL, &info, sizeof(info), &needed );
+    ok( ret && info.count == count && info.max_size >= 0x10000,
+        "unexpected WEX info: ret %d count %u max_size %u\n", ret, info.count, info.max_size );
+
+    /* ReadEventLogW: too small -> ERROR_INSUFFICIENT_BUFFER + needed */
+    SetLastError( 0xdeadbeef );
+    ret = ReadEventLogW( hlog, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_BACKWARDS_READ, 0, buf, 8, &read, &needed );
+    ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER && needed > 8,
+        "expected ERROR_INSUFFICIENT_BUFFER, got %d err %lu needed %lu\n", ret, GetLastError(), needed );
+
+    /* ReadEventLogW: read newest record */
+    ret = ReadEventLogW( hlog, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_BACKWARDS_READ, 0, buf, sizeof(buf), &read, &needed );
+    ok( ret && read >= rec->Length, "ReadEventLogW failed: ret %d read %lu err %lu\n", ret, read, GetLastError() );
+
+    /* ReadEventLogA: read newest record */
+    {
+        HANDLE hlogA = OpenEventLogA( NULL, "Application" );
+        ok( hlogA != NULL, "OpenEventLogA(Application) failed: %lu\n", GetLastError() );
+        SetLastError( 0xdeadbeef );
+        ret = ReadEventLogA( hlogA, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_BACKWARDS_READ, 0, buf, 8, &read, &needed );
+        ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER && needed > 8,
+            "ReadEventLogA short buffer failed: ret %d err %lu needed %lu\n", ret, GetLastError(), needed );
+        ret = ReadEventLogA( hlogA, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_BACKWARDS_READ, 0, buf, needed, &read, &needed );
+        ok( ret && read == rec->Length,
+            "ReadEventLogA retry failed: ret %d read %lu len %lu err %lu\n", ret, read, rec->Length, GetLastError() );
+        CloseEventLog( hlogA );
+    }
+
+    /* BackupEventLogW writes WXEVLOG1 file */
+    GetTempPathW( ARRAY_SIZE(tmp), tmp );
+    swprintf( backup_path, ARRAY_SIZE(backup_path), L"%swex_l2_test.evt", tmp );
+    DeleteFileW( backup_path );
+    ret = BackupEventLogW( hlog, backup_path );
+    ok( ret, "BackupEventLogW failed: %lu\n", GetLastError() );
+    f = CreateFileW( backup_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( f != INVALID_HANDLE_VALUE, "backup file not created\n" );
+    if (f != INVALID_HANDLE_VALUE)
+    {
+        fsize = GetFileSize( f, NULL );
+        ReadFile( f, magic, sizeof(magic), &got, NULL );
+        CloseHandle( f );
+        ok( got == 8 && !memcmp( magic, "WXEVLOG1", 8 ), "bad backup magic\n" );
+        ok( fsize > 48, "backup file too small: %lu\n", fsize );
+    }
+    DeleteFileW( backup_path );
+
+    /* OpenBackupEventLogW rejects garbage file */
+    f = CreateFileW( backup_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    if (f != INVALID_HANDLE_VALUE) { WriteFile( f, "BAD", 3, &got, NULL ); CloseHandle( f ); }
+    SetLastError( 0xdeadbeef );
+    ok( !OpenBackupEventLogW( NULL, backup_path ) && GetLastError() == ERROR_EVENTLOG_FILE_CORRUPT,
+        "expected ERROR_EVENTLOG_FILE_CORRUPT, got %lu\n", GetLastError() );
+    DeleteFileW( backup_path );
+
+    /* CloseEventLog + double close rejected */
+    ok( CloseEventLog( hlog ), "CloseEventLog failed\n" );
+    SetLastError( 0xdeadbeef );
+    ret = CloseEventLog( hlog );
+    ok( !ret && GetLastError() == ERROR_INVALID_HANDLE,
+        "expected ERROR_INVALID_HANDLE on double close, got %lu\n", GetLastError() );
+}
+
 START_TEST(eventlog)
 {
     SetLastError(0xdeadbeef);
@@ -1687,4 +1803,6 @@ START_TEST(eventlog)
     test_start_trace();
 
     test_eventlog_start();
+
+    test_wex_eventlog_client();
 }
