@@ -485,8 +485,9 @@ static struct security_descriptor *file_get_sd( struct object *obj )
     if (unix_fd == -1 || fstat( unix_fd, &st ) == -1)
         return obj->sd;
 
-    /* WineExplorer stored descriptors: returned to the query (get_security_object) only; obj->sd stays the one made
-     * from the mode, which is what check_object_access uses */
+    /* WineExplorer stored descriptors: returned to the query (get_security_object); obj->sd stays the one made from the
+     * mode, which is what check_object_access uses for everybody but a confined token (B369), which is judged against
+     * what this returns */
     stored = stored_sd_get( unix_fd, &st );
 
     /* mode and uid the same? if so, no need to re-generate security descriptor */

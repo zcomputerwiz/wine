@@ -1933,7 +1933,7 @@ int token_check_privileges( struct token *token, int all_required, const struct 
 }
 
 /* SeSecurityPrivilege enabled: what ACCESS_SYSTEM_SECURITY needs on any object */
-static int token_system_security_enabled( struct token *token )
+int token_system_security_enabled( struct token *token )
 {
     const struct luid_attr security_priv = { SeSecurityPrivilege, 0 };
 

@@ -2172,11 +2172,21 @@ static int confined_dir_grants( int dir_fd, unsigned int want )
     return confined_granted( dir_fd, &st, &want );
 }
 
-/* the rights of want on the object pinned as pin (named name). As on Windows, DELETE is also granted when the folder that
- * holds the name grants FILE_DELETE_CHILD, and FILE_READ_ATTRIBUTES when it grants FILE_LIST_DIRECTORY. *granted is what
- * was granted (for MAXIMUM_ALLOWED: all of it) */
-static int confined_file_access( int pin, const struct stat *st, const char *name, unsigned int want,
-                                 unsigned int *granted )
+/* a leaf below a pinned directory is still the inode it was (st), or still absent (st NULL) */
+static int confined_leaf_is( int dir, const char *leaf, const struct stat *st )
+{
+    struct stat now;
+
+    if (fstatat( dir, leaf, &now, AT_SYMLINK_NOFOLLOW )) return !st && errno == ENOENT;
+    return st && now.st_dev == st->st_dev && now.st_ino == st->st_ino;
+}
+
+/* the rights of want on the object pinned as pin, an entry leaf of the folder pinned as parent (-1: none known). As on
+ * Windows, DELETE is also granted when that folder grants FILE_DELETE_CHILD, and FILE_READ_ATTRIBUTES when it grants
+ * FILE_LIST_DIRECTORY; only if the folder holds this very entry by that last component, never for a name like "W/..",
+ * "F/.", "/" or a link in W. *granted is what was granted (for MAXIMUM_ALLOWED: all of it) */
+static int confined_entry_access( int pin, const struct stat *st, int parent, const char *leaf, unsigned int want,
+                                  unsigned int *granted )
 {
     static const unsigned int implied[][2] =
     {
@@ -2185,9 +2195,6 @@ static int confined_file_access( int pin, const struct stat *st, const char *nam
     };
     const unsigned int by_parent = DELETE | FILE_READ_ATTRIBUTES, maximum = want & MAXIMUM_ALLOWED;
     unsigned int missing, rest, i;
-    const char *leaf;
-    char *copy = NULL;
-    int parent;
 
     *granted = want;
     if (confined_granted( pin, st, granted ))
@@ -2208,8 +2215,8 @@ static int confined_file_access( int pin, const struct stat *st, const char *nam
         missing = maximum ? by_parent & ~*granted : want & by_parent;
     }
 
-    /* what the folder may add */
-    if ((parent = confined_open_parent( name, &copy, &leaf )) != -1)
+    if (parent != -1 && leaf && *leaf && strcmp( leaf, "." ) && strcmp( leaf, ".." ) &&
+        confined_leaf_is( parent, leaf, st ))
     {
         for (i = 0; i < ARRAY_SIZE(implied); i++)
         {
@@ -2217,12 +2224,24 @@ static int confined_file_access( int pin, const struct stat *st, const char *nam
             if (confined_dir_grants( parent, implied[i][1] )) *granted |= implied[i][0];
             clear_error();
         }
-        close( parent );
     }
-    free( copy );
     if (maximum ? *granted : !(want & ~*granted)) return 1;
     set_error( STATUS_ACCESS_DENIED );
     return 0;
+}
+
+/* the same for the object pinned as pin that name led to */
+static int confined_file_access( int pin, const struct stat *st, const char *name, unsigned int want,
+                                 unsigned int *granted )
+{
+    const char *leaf = NULL;
+    char *copy = NULL;
+    int parent = confined_open_parent( name, &copy, &leaf ), ret;
+
+    ret = confined_entry_access( pin, st, parent, leaf, want, granted );
+    if (parent != -1) close( parent );
+    free( copy );
+    return ret;
 }
 
 /* the pins of one confined open */
@@ -2280,7 +2299,14 @@ static int confined_open_prepare( struct confined_open *c, const char *name, uns
     if (disposition != FILE_OPEN && disposition != FILE_OVERWRITE) *open_disp = FILE_OPEN;
     if (errno != ENOENT || disposition == FILE_OPEN || disposition == FILE_OVERWRITE) return 1;
 
-    /* a new entry: its folder must let this token add one */
+    /* a new entry: its folder must let this token add one; it gets all that was asked for, but the SACL only with the
+     * privilege, as check_object_access asks it also without a descriptor */
+    if ((*access & ACCESS_SYSTEM_SECURITY) &&
+        !token_system_security_enabled( current->token ? current->token : current->process->token ))
+    {
+        set_error( STATUS_PRIVILEGE_NOT_HELD );
+        return 0;
+    }
     if ((c->parent = confined_open_parent( name, &c->copy, &c->leaf )) == -1) return 1;
     if (!confined_dir_grants( c->parent, (options & FILE_DIRECTORY_FILE) ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE ))
         return 0;
@@ -2313,11 +2339,14 @@ static int confined_query_only( unsigned int access )
 /* a new file below the checked parent, as open_file_or_dir would open it */
 static int confined_create_file( const struct confined_open *c, unsigned int access, mode_t mode )
 {
-    int rw_mode = O_RDONLY;
+    int rw_mode = O_RDONLY, fd;
 
     if (access & (FILE_WRITE_DATA | FILE_APPEND_DATA))
         rw_mode = (access & FILE_READ_DATA) ? O_RDWR : O_WRONLY;
-    return openat( c->parent, c->leaf, rw_mode | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, mode );
+    fd = openat( c->parent, c->leaf, rw_mode | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, mode );
+
+    if (fd != -1) sysrun_note_fd( fd, 0 );  /* the notes are kept by number: never an earlier descriptor's */
+    return fd;
 }
 
 /* a new directory below the checked parent, opened as open_fd opens one */
@@ -2327,6 +2356,7 @@ static int confined_create_dir( const struct confined_open *c, mode_t mode )
 
     if (mkdirat( c->parent, c->leaf, mode | S_IRUSR ) == -1) return -1;
     fd = openat( c->parent, c->leaf, O_RDONLY | O_NONBLOCK | O_DIRECTORY | O_NOFOLLOW );
+    if (fd != -1) sysrun_note_fd( fd, 0 );  /* the notes are kept by number: never an earlier descriptor's */
     if (fd != -1 && !(mode & S_IRUSR)) fchmod( fd, mode & 07777 );
     return fd;
 }
@@ -3067,6 +3097,29 @@ int xattr_fremove( int filedes, const char *name )
 #endif
 }
 
+/* the rename of a reparse point's file to or from "name?": for a confined token (B369) it never replaces an entry that is
+ * there, which would delete another file by its name */
+static int reparse_rename( struct fd *fd, const char *new_name )
+{
+    const int machine = fd->closed->sysrun == SYSRUN_FD_MACHINE;
+
+    if (!current_is_confined()) return sysrun_rename( fd->unix_name, machine, new_name, machine );
+#if defined(__linux__) && defined(SYS_renameat2)
+    if (!session0_server)
+    {
+        if (!syscall( SYS_renameat2, AT_FDCWD, fd->unix_name, AT_FDCWD, new_name, 1 /* RENAME_NOREPLACE */ )) return 0;
+        file_set_error();
+        return -1;
+    }
+#endif
+    if (!sysrun_lstat( new_name, &(struct stat){ 0 } ) || errno != ENOENT)
+    {
+        set_error( STATUS_OBJECT_NAME_COLLISION );
+        return -1;
+    }
+    return sysrun_rename( fd->unix_name, machine, new_name, machine );
+}
+
 static void set_reparse_point( struct fd *fd, struct async *async )
 {
     char *reparse_name;
@@ -3110,7 +3163,7 @@ static void set_reparse_point( struct fd *fd, struct async *async )
         memcpy( reparse_name, fd->unix_name, len );
         strcpy( reparse_name + len, "?" );
 
-        if (sysrun_rename( fd->unix_name, fd->closed->sysrun == SYSRUN_FD_MACHINE, reparse_name, fd->closed->sysrun == SYSRUN_FD_MACHINE ))
+        if (reparse_rename( fd, reparse_name ))
         {
             free( reparse_name );
             return;
@@ -3208,7 +3261,7 @@ static void delete_reparse_point( struct fd *fd, struct async *async )
     memcpy( base_name, fd->unix_name, len - 1 );
     base_name[len - 1] = 0;
 
-    if (sysrun_rename( fd->unix_name, fd->closed->sysrun == SYSRUN_FD_MACHINE, base_name, fd->closed->sysrun == SYSRUN_FD_MACHINE ) < 0)
+    if (reparse_rename( fd, base_name ) < 0)
     {
         file_set_error();
         free( base_name );
@@ -3507,15 +3560,6 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
         ((fd->options & FILE_DELETE_ON_CLOSE) ? FILE_DISPOSITION_DELETE : 0);
 }
 
-/* a leaf below a pinned directory is still the inode it was (st), or still absent (st NULL) */
-static int confined_leaf_is( int dir, const char *leaf, const struct stat *st )
-{
-    struct stat now;
-
-    if (fstatat( dir, leaf, &now, AT_SYMLINK_NOFOLLOW )) return !st && errno == ENOENT;
-    return st && now.st_dev == st->st_dev && now.st_ino == st->st_ino;
-}
-
 /* WineExplorer B369: a rename or hard link for a confined token (set_fd_name's rules, judged for this token). The source
  * handle's rights were checked by the request; here the new name's folder must let it add an entry and a replaced entry
  * must let it delete that one. The source and destination folders are pinned, both leaves are compared once more
@@ -3590,7 +3634,7 @@ static int confined_set_fd_name( struct fd *fd, const char *name, int create_lin
             set_error( STATUS_ACCESS_DENIED );
             goto done;
         }
-        if (!confined_file_access( old, &st_target, name, DELETE, &granted )) goto done;
+        if (!confined_entry_access( old, &st_target, dst_dir, dst_leaf, DELETE, &granted )) goto done;  /* the pinned folder */
     }
     else if (errno != ENOENT)
     {
@@ -4041,10 +4085,17 @@ DECL_HANDLER(write)
 DECL_HANDLER(ioctl)
 {
     unsigned int access = (req->code >> 14) & (FILE_READ_DATA|FILE_WRITE_DATA);
-    struct fd *fd = get_unlimited_fd_obj( current->process, req->async.handle, access );
+    struct fd *fd;
     struct async *async;
 
-    if (!fd) return;
+    /* B369: these codes carry no access bits, but change the file's name; a confined token needs a right to change it */
+    if ((req->code == FSCTL_SET_REPARSE_POINT || req->code == FSCTL_DELETE_REPARSE_POINT) && current_is_confined() &&
+        !(get_handle_access( current->process, req->async.handle ) & (FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES)))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!(fd = get_unlimited_fd_obj( current->process, req->async.handle, access ))) return;
 
     if ((async = create_request_async( fd, &req->async, 0 )))
     {

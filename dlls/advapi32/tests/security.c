@@ -36,6 +36,7 @@
 #include "lmcons.h"
 
 #include "wine/test.h"
+#include "wine/server.h"  /* B369: requests as a client that talks to the server directly would make them (Wine only) */
 
 #ifndef PROCESS_QUERY_LIMITED_INFORMATION
 #define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
@@ -11706,6 +11707,216 @@ static void test_restricted_token_files(void)
     CloseHandle( process_token );
 }
 
+/* B369: a create_file request with a Unix name of the client's choice, as native code can send it to the server; the
+ * status, *handle the new handle. Wine only */
+static NTSTATUS direct_create_file( const char *unix_name, ACCESS_MASK access, HANDLE *handle )
+{
+    static const WCHAR nt_name[] = L"\\??\\C:\\wexreq";  /* any: the server opens the Unix name */
+    static unsigned int (CDECL *pwine_server_call)( void * );
+    struct { struct object_attributes attr; WCHAR name[ARRAY_SIZE(nt_name) - 1]; } objattr;
+    struct __server_request_info info;
+    NTSTATUS status;
+
+    memset( &objattr, 0, sizeof(objattr) );
+    objattr.attr.name_len = sizeof(objattr.name);
+    memcpy( objattr.name, nt_name, sizeof(objattr.name) );
+
+    if (!pwine_server_call)
+        pwine_server_call = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "wine_server_call" );
+    memset( &info, 0, sizeof(info) );
+    info.u.req.request_header.req = REQ_create_file;
+    info.u.req.create_file_request.access = access;
+    info.u.req.create_file_request.sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    info.u.req.create_file_request.create = FILE_OPEN;
+    info.u.req.create_file_request.options = FILE_OPEN_FOR_BACKUP_INTENT;
+    info.data[0].ptr = &objattr;
+    info.data[0].size = sizeof(objattr);
+    info.data[1].ptr = unix_name;
+    info.data[1].size = strlen( unix_name );
+    info.data_count = 2;
+    info.u.req.request_header.request_size = info.data[0].size + info.data[1].size;  /* as wine_server_add_data counts */
+    status = pwine_server_call( &info );
+    *handle = status ? NULL : wine_server_ptr_handle( info.u.reply.create_file_reply.handle );
+    return status;
+}
+
+/* the Unix name of a DOS path, NULL outside Wine; HeapFree it */
+static char *unix_name_of( const WCHAR *path )
+{
+    static char * (CDECL *pwine_get_unix_file_name)( const WCHAR * );
+
+    if (!pwine_get_unix_file_name)
+        pwine_get_unix_file_name = (void *)GetProcAddress( GetModuleHandleA( "kernel32.dll" ), "wine_get_unix_file_name" );
+    return pwine_get_unix_file_name ? pwine_get_unix_file_name( path ) : NULL;
+}
+
+/* give Everyone all rights on a folder (its mode becomes 0777 in Wine) */
+static void everyone_all( const WCHAR *path )
+{
+    SID_IDENTIFIER_AUTHORITY world = { SECURITY_WORLD_SID_AUTHORITY };
+    EXPLICIT_ACCESSW ea = { 0 };
+    PACL acl = NULL;
+    PSID everyone;
+    DWORD err;
+
+    AllocateAndInitializeSid( &world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &everyone );
+    ea.grfAccessPermissions = GENERIC_ALL;
+    ea.grfAccessMode = SET_ACCESS;
+    ea.grfInheritance = NO_INHERITANCE;
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea.Trustee.ptstrName = everyone;
+    SetEntriesInAclW( 1, &ea, NULL, &acl );
+    err = SetNamedSecurityInfoW( (WCHAR *)path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL );
+    ok( !err, "SetNamedSecurityInfo error %lu\n", err );
+    LocalFree( acl );
+    FreeSid( everyone );
+}
+
+/* B369 (review C1 to C3): what a folder adds comes only from the folder that holds the entry by its last component; a
+ * reparse point is set or removed only with a right to change the file; ACCESS_SYSTEM_SECURITY on a new file needs the
+ * privilege; WRITE_DAC alone changes the descriptor. Under a token restricted to Everyone (as Chromium's GPU process) */
+static void test_restricted_token_requests(void)
+{
+    static const char data[] = "data";
+    WCHAR dir[MAX_PATH], parent[MAX_PATH], writable[MAX_PATH], file_path[MAX_PATH], fresh[MAX_PATH];
+    SID_IDENTIFIER_AUTHORITY world = { SECURITY_WORLD_SID_AUTHORITY };
+    struct { DWORD tag; WORD length, reserved; BYTE data[8]; } *reparse;  /* a reparse buffer's header */
+    BYTE user_buf[256], buf[256];
+    TOKEN_USER *user = (TOKEN_USER *)user_buf;
+    HANDLE process_token, restricted, everyone_imp, user_imp, file, handle;
+    SID_AND_ATTRIBUTES restricting;
+    char *unix_parent, name[MAX_PATH * 3];
+    PSID everyone;
+    NTSTATUS status;
+    DWORD len;
+    PACL acl;
+    BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token );
+    ok( ret, "OpenProcessToken error %lu\n", GetLastError() );
+    GetTokenInformation( process_token, TokenUser, user_buf, sizeof(user_buf), &len );
+    AllocateAndInitializeSid( &world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &everyone );
+    restricting.Sid = everyone;
+    restricting.Attributes = 0;
+    ret = CreateRestrictedToken( process_token, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 1, &restricting, &restricted );
+    ok( ret, "CreateRestrictedToken error %lu\n", GetLastError() );
+    DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &everyone_imp );
+    CloseHandle( restricted );
+    restricting.Sid = user->User.Sid;
+    ret = CreateRestrictedToken( process_token, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 1, &restricting, &restricted );
+    ok( ret, "CreateRestrictedToken error %lu\n", GetLastError() );
+    DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &user_imp );
+    CloseHandle( restricted );
+
+    /* P, a folder Everyone may only read; W in it, which Everyone may change; P\f.txt, which Everyone may read */
+    GetTempPathW( MAX_PATH, dir );
+    swprintf( dir + wcslen( dir ), MAX_PATH - wcslen( dir ), L"wexreq%lu", GetCurrentProcessId() );
+    CreateDirectoryW( dir, NULL );
+    swprintf( parent, MAX_PATH, L"%ls\\P", dir );
+    swprintf( writable, MAX_PATH, L"%ls\\W", parent );
+    swprintf( file_path, MAX_PATH, L"%ls\\f.txt", parent );
+    swprintf( fresh, MAX_PATH, L"%ls\\fresh.txt", writable );
+    CreateDirectoryW( parent, NULL );
+    CreateDirectoryW( writable, NULL );
+    put_file( file_path, data );
+    everyone_all( writable );
+
+    /* C1: names a client may send that lead elsewhere than their last folder */
+    if ((unix_parent = unix_name_of( parent )))
+    {
+        ret = SetThreadToken( NULL, everyone_imp );
+        ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+        snprintf( name, sizeof(name), "%s/W/..", unix_parent );
+        status = direct_create_file( name, DELETE, &handle );
+        ok( status == STATUS_ACCESS_DENIED, "W/..: status %#lx\n", status );
+        if (!status) CloseHandle( handle );
+        snprintf( name, sizeof(name), "%s/.", unix_parent );
+        status = direct_create_file( name, DELETE, &handle );
+        ok( status == STATUS_ACCESS_DENIED, "P/.: status %#lx\n", status );
+        if (!status) CloseHandle( handle );
+        status = direct_create_file( "/", DELETE, &handle );
+        ok( status == STATUS_ACCESS_DENIED, "/: status %#lx\n", status );
+        if (!status) CloseHandle( handle );
+        /* the entry itself, by its own folder: W may be deleted, as P grants nothing to Everyone but W does itself */
+        snprintf( name, sizeof(name), "%s/W", unix_parent );
+        status = direct_create_file( name, DELETE, &handle );
+        ok( !status, "W: status %#lx\n", status );
+        if (!status) CloseHandle( handle );
+        ret = SetThreadToken( NULL, NULL );
+        ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+        HeapFree( GetProcessHeap(), 0, unix_parent );
+    }
+    else win_skip( "no direct server requests\n" );
+
+    /* C2: a handle that may only read sets and removes no reparse point */
+    memset( buf, 0, sizeof(buf) );
+    reparse = (void *)buf;
+    reparse->tag = IO_REPARSE_TAG_APPEXECLINK;  /* any tag that needs no target checks */
+    reparse->length = 8;
+    ret = SetThreadToken( NULL, user_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    file = CreateFileW( file_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "read: error %lu\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = DeviceIoControl( file, FSCTL_SET_REPARSE_POINT, buf, 16, NULL, 0, &len, NULL );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "set reparse point: got %d error %lu\n", ret, GetLastError() );
+    reparse->length = 0;
+    SetLastError( 0xdeadbeef );
+    ret = DeviceIoControl( file, FSCTL_DELETE_REPARSE_POINT, buf, 8, NULL, 0, &len, NULL );
+    ok( !ret && (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_NOT_A_REPARSE_POINT),
+        "delete reparse point: got %d error %lu\n", ret, GetLastError() );
+    CloseHandle( file );
+    ret = SetThreadToken( NULL, NULL );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    ok( file_size_of( file_path ) == strlen( data ), "f.txt has %lu bytes\n", file_size_of( file_path ) );
+
+    /* C3: the SACL of a new file needs SeSecurityPrivilege, which the token lacks */
+    ret = SetThreadToken( NULL, user_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( fresh, GENERIC_WRITE | ACCESS_SYSTEM_SECURITY, 0, NULL, CREATE_NEW, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PRIVILEGE_NOT_HELD,
+        "SACL on a new file: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    ok( GetFileAttributesW( fresh ) == INVALID_FILE_ATTRIBUTES, "fresh.txt was made\n" );
+
+    /* WRITE_DAC alone: the descriptor changes */
+    file = CreateFileW( file_path, WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "WRITE_DAC: error %lu\n", GetLastError() );
+    acl = (PACL)buf;
+    InitializeAcl( acl, sizeof(buf), ACL_REVISION );
+    AddAccessAllowedAce( acl, ACL_REVISION, FILE_GENERIC_READ | DELETE | WRITE_DAC | WRITE_OWNER | READ_CONTROL, user->User.Sid );
+    {
+        SECURITY_DESCRIPTOR sd;
+
+        InitializeSecurityDescriptor( &sd, SECURITY_DESCRIPTOR_REVISION );
+        SetSecurityDescriptorDacl( &sd, TRUE, acl, FALSE );
+        ret = SetKernelObjectSecurity( file, DACL_SECURITY_INFORMATION, &sd );
+        ok( ret, "SetKernelObjectSecurity error %lu\n", GetLastError() );
+    }
+    CloseHandle( file );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( file_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "write after the change: got %p error %lu\n",
+        file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    ret = SetThreadToken( NULL, NULL );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+
+    SetFileAttributesW( file_path, FILE_ATTRIBUTE_NORMAL );
+    ret = DeleteFileW( file_path );
+    ok( ret, "DeleteFile error %lu\n", GetLastError() );
+    RemoveDirectoryW( writable );
+    RemoveDirectoryW( parent );
+    ret = RemoveDirectoryW( dir );
+    ok( ret, "RemoveDirectory error %lu\n", GetLastError() );
+    FreeSid( everyone );
+    CloseHandle( user_imp );
+    CloseHandle( everyone_imp );
+    CloseHandle( process_token );
+}
+
 /* B369: the child of test_restricted_token_dup. Its primary token is restricted to the null SID; its first thread runs
  * with a token restricted to the user and the groups (as Chromium starts a renderer), opens its own handle, then drops
  * that token. Neither its own handle nor an inherited one may be duplicated with more rights than it has: there is no
@@ -12448,6 +12659,7 @@ START_TEST(security)
     test_CreateRestrictedToken();
     test_restricted_token_user();
     test_restricted_token_files();
+    test_restricted_token_requests();
     test_restricted_token_dup();
     test_anonymous_token();
     test_TokenIntegrityLevel();
