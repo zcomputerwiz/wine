@@ -2484,6 +2484,92 @@ static void test_SPI_SETMENUSHOWDELAY( void )      /*     107 */
     flush_change_messages();
 }
 
+static void test_SPI_SETKEYBOARDAIDS( void )
+{
+    STICKYKEYS sk = { sizeof(sk) }, sk_old = { sizeof(sk) };
+    FILTERKEYS fk = { sizeof(fk) }, fk_old = { sizeof(fk) };
+    TOGGLEKEYS tk = { sizeof(tk) }, tk_old = { sizeof(tk) };
+    MOUSEKEYS mk = { sizeof(mk) }, mk_old = { sizeof(mk) };
+    BOOL rc;
+
+    trace("testing SPI_{GET,SET}{STICKY,FILTER,TOGGLE,MOUSE}KEYS\n");
+    rc = SystemParametersInfoA( SPI_GETSTICKYKEYS, sizeof(sk_old), &sk_old, 0 );
+    ok( rc, "SPI_GETSTICKYKEYS failed %lu\n", GetLastError() );
+    rc = SystemParametersInfoA( SPI_GETFILTERKEYS, sizeof(fk_old), &fk_old, 0 );
+    ok( rc, "SPI_GETFILTERKEYS failed %lu\n", GetLastError() );
+    rc = SystemParametersInfoA( SPI_GETTOGGLEKEYS, sizeof(tk_old), &tk_old, 0 );
+    ok( rc, "SPI_GETTOGGLEKEYS failed %lu\n", GetLastError() );
+    rc = SystemParametersInfoA( SPI_GETMOUSEKEYS, sizeof(mk_old), &mk_old, 0 );
+    ok( rc, "SPI_GETMOUSEKEYS failed %lu\n", GetLastError() );
+    ok( sk_old.dwFlags & SKF_AVAILABLE, "StickyKeys not available: %#lx\n", sk_old.dwFlags );
+    ok( fk_old.dwFlags & FKF_AVAILABLE, "FilterKeys not available: %#lx\n", fk_old.dwFlags );
+    ok( tk_old.dwFlags & TKF_AVAILABLE, "ToggleKeys not available: %#lx\n", tk_old.dwFlags );
+    ok( mk_old.dwFlags & MKF_AVAILABLE, "MouseKeys not available: %#lx\n", mk_old.dwFlags );
+
+    sk.cbSize = 0;
+    SetLastError( 0xdeadbeef );
+    rc = SystemParametersInfoA( SPI_GETSTICKYKEYS, sizeof(sk), &sk, 0 );
+    ok( !rc, "SPI_GETSTICKYKEYS with cbSize 0 succeeded\n" );
+    sk.cbSize = sizeof(sk);
+
+    sk.dwFlags = SKF_AVAILABLE | SKF_HOTKEYACTIVE | SKF_STICKYKEYSON;
+    rc = SystemParametersInfoA( SPI_SETSTICKYKEYS, sizeof(sk), &sk, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
+    if (!test_error_msg( rc, "SPI_SETSTICKYKEYS" )) return;
+    test_change_message( SPI_SETSTICKYKEYS, 0 );
+    test_reg_key( "Control Panel\\Accessibility\\StickyKeys", "Flags", "7" );
+    memset( &sk, 0, sizeof(sk) );
+    sk.cbSize = sizeof(sk);
+    SystemParametersInfoA( SPI_GETSTICKYKEYS, sizeof(sk), &sk, 0 );
+    eq( sk.dwFlags, (DWORD)7, "SPI_{GET,SET}STICKYKEYS", "%lu" );
+
+    fk.dwFlags = FKF_AVAILABLE | FKF_FILTERKEYSON;
+    fk.iWaitMSec = 0;
+    fk.iDelayMSec = 0;
+    fk.iRepeatMSec = 0;
+    fk.iBounceMSec = 500;
+    rc = SystemParametersInfoA( SPI_SETFILTERKEYS, sizeof(fk), &fk, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
+    ok( rc, "SPI_SETFILTERKEYS failed %lu\n", GetLastError() );
+    test_change_message( SPI_SETFILTERKEYS, 0 );
+    test_reg_key( "Control Panel\\Accessibility\\Keyboard Response", "Flags", "3" );
+    test_reg_key( "Control Panel\\Accessibility\\Keyboard Response", "BounceTime", "500" );
+    test_reg_key( "Control Panel\\Accessibility\\Keyboard Response", "DelayBeforeAcceptance", "0" );
+    memset( &fk, 0, sizeof(fk) );
+    fk.cbSize = sizeof(fk);
+    SystemParametersInfoA( SPI_GETFILTERKEYS, sizeof(fk), &fk, 0 );
+    eq( fk.dwFlags, (DWORD)3, "SPI_{GET,SET}FILTERKEYS", "%lu" );
+    eq( fk.iBounceMSec, (DWORD)500, "SPI_{GET,SET}FILTERKEYS bounce", "%lu" );
+
+    tk.dwFlags = TKF_AVAILABLE | TKF_TOGGLEKEYSON;
+    rc = SystemParametersInfoA( SPI_SETTOGGLEKEYS, sizeof(tk), &tk, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
+    ok( rc, "SPI_SETTOGGLEKEYS failed %lu\n", GetLastError() );
+    test_change_message( SPI_SETTOGGLEKEYS, 0 );
+    test_reg_key( "Control Panel\\Accessibility\\ToggleKeys", "Flags", "3" );
+    tk.dwFlags = 0;
+    SystemParametersInfoA( SPI_GETTOGGLEKEYS, sizeof(tk), &tk, 0 );
+    eq( tk.dwFlags, (DWORD)3, "SPI_{GET,SET}TOGGLEKEYS", "%lu" );
+
+    mk.dwFlags = MKF_AVAILABLE | MKF_MOUSEKEYSON;
+    mk.iMaxSpeed = 40;
+    mk.iTimeToMaxSpeed = 2000;
+    rc = SystemParametersInfoA( SPI_SETMOUSEKEYS, sizeof(mk), &mk, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
+    ok( rc, "SPI_SETMOUSEKEYS failed %lu\n", GetLastError() );
+    test_change_message( SPI_SETMOUSEKEYS, 0 );
+    test_reg_key( "Control Panel\\Accessibility\\MouseKeys", "Flags", "3" );
+    test_reg_key( "Control Panel\\Accessibility\\MouseKeys", "MaximumSpeed", "40" );
+    test_reg_key( "Control Panel\\Accessibility\\MouseKeys", "TimeToMaximumSpeed", "2000" );
+    memset( &mk, 0, sizeof(mk) );
+    mk.cbSize = sizeof(mk);
+    SystemParametersInfoA( SPI_GETMOUSEKEYS, sizeof(mk), &mk, 0 );
+    eq( mk.dwFlags, (DWORD)3, "SPI_{GET,SET}MOUSEKEYS", "%lu" );
+    eq( mk.iMaxSpeed, (DWORD)40, "SPI_{GET,SET}MOUSEKEYS speed", "%lu" );
+    eq( mk.iTimeToMaxSpeed, (DWORD)2000, "SPI_{GET,SET}MOUSEKEYS time", "%lu" );
+
+    SystemParametersInfoA( SPI_SETSTICKYKEYS, sizeof(sk_old), &sk_old, SPIF_UPDATEINIFILE );
+    SystemParametersInfoA( SPI_SETFILTERKEYS, sizeof(fk_old), &fk_old, SPIF_UPDATEINIFILE );
+    SystemParametersInfoA( SPI_SETTOGGLEKEYS, sizeof(tk_old), &tk_old, SPIF_UPDATEINIFILE );
+    SystemParametersInfoA( SPI_SETMOUSEKEYS, sizeof(mk_old), &mk_old, SPIF_UPDATEINIFILE );
+}
+
 static void test_SPI_SETWHEELSCROLLCHARS( void )      /*     108 */
 {
     BOOL rc;
@@ -2720,6 +2806,7 @@ static DWORD WINAPI SysParamsThreadFunc( LPVOID lpParam )
     test_SPI_SETWHEELSCROLLLINES();             /*    105 */
     test_SPI_SETMENUSHOWDELAY();                /*    107 */
     test_SPI_SETWHEELSCROLLCHARS();             /*    108 */
+    test_SPI_SETKEYBOARDAIDS();
     test_SPI_SETWALLPAPER();                    /*    115 */
     test_SPI_SETKEYBOARDCUES();                 /* 0x100B */
 
