@@ -52,7 +52,7 @@ static HANDLE port;               /* the completion port of every pipe */
 static volatile LONG stopping;
 
 static BOOL in_session0;          /* session 0 of the system tier (else a plain prefix's own service) */
-static WCHAR computer_name[MAX_COMPUTERNAME_LENGTH + 1];
+static WCHAR computer_name[256];
 
 /* log handle rights (the Event Log's access bits) */
 #define RIGHT_READ  1
@@ -189,7 +189,7 @@ BYTE *evt_build_record( const WCHAR *source, WORD type, WORD category, DWORD id,
     BYTE *buf;
 
     pos = sizeof(EVENTLOGRECORD) + source_size + computer_size;
-    pos = (pos + 3) & ~3;
+    pos = (pos + 7) & ~7;
     sid_offset = pos;
     pos += sid_size;
     strings_offset = pos;
@@ -218,7 +218,7 @@ BYTE *evt_build_record( const WCHAR *source, WORD type, WORD category, DWORD id,
     rec->EventCategory = category;
     rec->StringOffset = strings_offset;
     rec->UserSidLength = sid_size;
-    rec->UserSidOffset = sid_size ? sid_offset : 0;
+    rec->UserSidOffset = sid_offset;
     rec->DataLength = data_size;
     rec->DataOffset = data_offset;
     memcpy( buf + sizeof(EVENTLOGRECORD), source, source_size );
@@ -268,6 +268,26 @@ void report_system_event( WORD type, DWORD id, const WCHAR *string )
     {
         notify_log( log );
         journal_record( log->name, L"EventLog", type, id, NULL, 0, string, string ? 1 : 0, log->next - 1 );
+    }
+    free( rec );
+}
+
+/* EventLog 6005 (EVENT_EventlogStarted = 0x80001775): emitted once per service start */
+static void report_started_event(void)
+{
+    struct evt_log *log = store_get_log( L"System", TRUE );
+    static const BYTE data[24] = { 0 };
+    DWORD size, status;
+    BYTE *rec;
+
+    if (!log) return;
+    if (!(rec = evt_build_record( L"EventLog", EVENTLOG_INFORMATION_TYPE, 0, 0x80001775, NULL, 0,
+                                  NULL, 0, 0, data, sizeof(data), &size, &status )))
+        return;
+    if (!store_append( log, rec, size ))
+    {
+        notify_log( log );
+        journal_record( log->name, L"EventLog", EVENTLOG_INFORMATION_TYPE, 0x80001775, NULL, 0, NULL, 0, log->next - 1 );
     }
     free( rec );
 }
@@ -485,14 +505,30 @@ static BOOL valid_string( const BYTE *p, DWORD size, DWORD max )
            wcslen( s ) == len - 1;
 }
 
-/* the log an event source belongs to: the EventLog key's log that has it as a subkey; Application otherwise */
+/* TRUE if name names an event log itself (not merely a source under another log) */
+static BOOL is_log_name( const WCHAR *name )
+{
+    WCHAR path[600];
+    HKEY key;
+
+    if (!wcsicmp( name, L"Application" ) || !wcsicmp( name, L"System" ) || !wcsicmp( name, L"Security" ))
+        return TRUE;
+    if (wcslen( name ) > 200) return FALSE;
+    swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Services\\EventLog\\%s", name );
+    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key )) return FALSE;
+    RegCloseKey( key );
+    return TRUE;
+}
+
+/* the log an event source belongs to: the EventLog key's log that has it as a subkey;
+ * if no source subkey matches, the log itself when source names a log; Application otherwise */
 static void source_log( const WCHAR *source, WCHAR *log, DWORD count )
 {
     WCHAR name[256], path[600];
     DWORD i, len;
     HKEY key, sub;
 
-    lstrcpynW( log, L"Application", count );
+    lstrcpynW( log, is_log_name( source ) ? source : L"Application", count );
     if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Services\\EventLog", 0, KEY_READ, &key ))
         return;
     for (i = 0; len = ARRAY_SIZE(name), !RegEnumKeyExW( key, i, name, &len, NULL, NULL, NULL, NULL ); i++)
@@ -527,8 +563,10 @@ static DWORD do_open( struct connection *conn, const BYTE *body, DWORD size, str
         !valid_string( body + sizeof(open), open.name_size, WEX_EVTLOG_MAX_STRING ))
         return ERROR_INVALID_PARAMETER;
     name = (const WCHAR *)(body + sizeof(open));
-    if (open.flags == WEX_EVTLOG_OPEN_SOURCE) source_log( name, log_name, ARRAY_SIZE(log_name) );
-    else lstrcpynW( log_name, name, ARRAY_SIZE(log_name) );
+    if (open.flags == WEX_EVTLOG_OPEN_SOURCE || !is_log_name( name ))
+        source_log( name, log_name, ARRAY_SIZE(log_name) );
+    else
+        lstrcpynW( log_name, name, ARRAY_SIZE(log_name) );
     /* an unknown log opens Application, as Windows does */
     if (!(log = store_get_log( log_name, TRUE )) && !(log = store_get_log( L"Application", TRUE )))
         return ERROR_FILE_NOT_FOUND;
@@ -569,7 +607,19 @@ static DWORD do_report( struct connection *conn, struct log_handle *h, const BYT
     DWORD i, pos, rec_size, status;
     BYTE *rec;
 
-    if (!h->source || !(h->rights & RIGHT_WRITE)) return h->source ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE;
+    if (!(h->rights & RIGHT_WRITE)) return ERROR_ACCESS_DENIED;
+    if (!h->source)
+    {
+        WCHAR src_log_name[256];
+        struct evt_log *src_log;
+
+        /* A handle from OpenEventLog may write only what RegisterEventSource for the same source would allow */
+        source_log( h->source_name, src_log_name, ARRAY_SIZE(src_log_name) );
+        if (!(src_log = store_get_log( src_log_name, TRUE )) && !(src_log = store_get_log( L"Application", TRUE )))
+            return ERROR_ACCESS_DENIED;
+        if (!(log_rights( conn, src_log ) & RIGHT_WRITE))
+            return ERROR_ACCESS_DENIED;
+    }
     if (size < sizeof(rep)) return ERROR_INVALID_PARAMETER;
     memcpy( &rep, body, sizeof(rep) );
     if (rep.sid_size > WEX_EVTLOG_MAX_SID || rep.num_strings > WEX_EVTLOG_MAX_STRINGS ||
@@ -582,7 +632,9 @@ static DWORD do_report( struct connection *conn, struct log_handle *h, const BYT
     case EVENTLOG_AUDIT_SUCCESS: case EVENTLOG_AUDIT_FAILURE:
         break;
     default:
-        return ERROR_INVALID_PARAMETER;
+        /* Vista/W2K8/Win10+ accept unknown event types and record EVENTLOG_SUCCESS */
+        rep.type = EVENTLOG_SUCCESS;
+        break;
     }
     sid = body + sizeof(rep);
     strings = sid + rep.sid_size;
@@ -1139,7 +1191,11 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR *argv)
     }
 
     port = CreateIoCompletionPort( INVALID_HANDLE_VALUE, NULL, 0, 1 );
-    GetComputerNameW( computer_name, &len );
+    if (!GetComputerNameExW( ComputerNameDnsFullyQualified, computer_name, &len ))
+    {
+        len = ARRAY_SIZE(computer_name);
+        GetComputerNameW( computer_name, &len );
+    }
     ProcessIdToSessionId( GetCurrentProcessId(), &session );
     in_session0 = !session;
     GetSystemDirectoryW( dir, ARRAY_SIZE(dir) - 8 );
@@ -1149,6 +1205,7 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR *argv)
     store_get_log( L"Application", TRUE );
     store_get_log( L"System", TRUE );
     store_get_log( L"Security", TRUE );  /* created now, empty: written once auditing exists */
+    report_started_event();
 
     listen_next( &local );
     if (in_session0) listen_next( &bridged );

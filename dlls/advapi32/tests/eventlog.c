@@ -1687,10 +1687,15 @@ static void test_wex_eventlog_client(void)
     ok( ret, "ReportEventW failed: %lu\n", GetLastError() );
 
     /* ReportEventW limit check (> 256 strings) */
-    SetLastError( 0xdeadbeef );
-    ret = ReportEventW( hsrc, EVENTLOG_INFORMATION_TYPE, 0, 1, NULL, WEX_EVTLOG_MAX_STRINGS + 1, 0, &strW, NULL );
-    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER,
-        "expected ERROR_INVALID_PARAMETER, got %lu\n", GetLastError() );
+    {
+        static const WCHAR *too_many[WEX_EVTLOG_MAX_STRINGS + 1];
+        too_many[0] = strW;
+        SetLastError( 0xdeadbeef );
+        ret = ReportEventW( hsrc, EVENTLOG_INFORMATION_TYPE, 0, 1, NULL,
+                            WEX_EVTLOG_MAX_STRINGS + 1, 0, too_many, NULL );
+        ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER,
+            "expected ERROR_INVALID_PARAMETER, got %lu\n", GetLastError() );
+    }
 
     ret = ReportEventA( hsrc, EVENTLOG_ERROR_TYPE, 0, 0x5678, NULL, 1, 0, &strA, NULL );
     ok( ret, "ReportEventA failed: %lu\n", GetLastError() );
@@ -1766,6 +1771,104 @@ static void test_wex_eventlog_client(void)
     ret = CloseEventLog( hlog );
     ok( !ret && GetLastError() == ERROR_INVALID_HANDLE,
         "expected ERROR_INVALID_HANDLE on double close, got %lu\n", GetLastError() );
+
+    /* Security test 1: OpenEventLog with a source registered under Security must check access AFTER resolution */
+    {
+        HKEY sec_src_key = NULL;
+        DWORD disp = 0;
+        if (!RegCreateKeyExW( HKEY_LOCAL_MACHINE,
+                              L"System\\CurrentControlSet\\Services\\EventLog\\Security\\WexSecSrcTest",
+                              0, NULL, 0, KEY_WRITE, NULL, &sec_src_key, &disp ))
+        {
+            HANDLE hsec, tok;
+            TOKEN_PRIVILEGES tp;
+            LUID luid;
+
+            RegCloseKey( sec_src_key );
+            SetLastError( 0xdeadbeef );
+            hsec = OpenEventLogW( NULL, L"WexSecSrcTest" );
+            ok( !hsec && GetLastError() == ERROR_ACCESS_DENIED,
+                "expected ERROR_ACCESS_DENIED opening Security source without SeSecurityPrivilege, got h=%p err=%lu\n",
+                hsec, GetLastError() );
+            if (hsec) CloseEventLog( hsec );
+
+            /* Security test 2: even with SeSecurityPrivilege (read+clear on Security), ReportEvent on an
+             * OpenEventLog handle for Security or a Security source must be denied (no write right). */
+            if (OpenProcessToken( GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok ) &&
+                LookupPrivilegeValueW( NULL, L"SeSecurityPrivilege", &luid ))
+            {
+                tp.PrivilegeCount = 1;
+                tp.Privileges[0].Luid = luid;
+                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                if (AdjustTokenPrivileges( tok, FALSE, &tp, sizeof(tp), NULL, NULL ) &&
+                    GetLastError() == ERROR_SUCCESS)
+                {
+                    hsec = OpenEventLogW( NULL, L"WexSecSrcTest" );
+                    ok( hsec != NULL, "expected Security source open with SeSecurityPrivilege: err=%lu\n",
+                        GetLastError() );
+                    if (hsec)
+                    {
+                        SetLastError( 0xdeadbeef );
+                        ret = ReportEventW( hsec, EVENTLOG_INFORMATION_TYPE, 0, 1, NULL, 1, 0, &strW, NULL );
+                        ok( !ret && GetLastError() == ERROR_ACCESS_DENIED,
+                            "expected ERROR_ACCESS_DENIED reporting on Security source handle, got ret=%d err=%lu\n",
+                            ret, GetLastError() );
+                        CloseEventLog( hsec );
+                    }
+                    hsec = OpenEventLogW( NULL, L"Security" );
+                    ok( hsec != NULL, "expected Security log open with SeSecurityPrivilege: err=%lu\n",
+                        GetLastError() );
+                    if (hsec)
+                    {
+                        SetLastError( 0xdeadbeef );
+                        ret = ReportEventW( hsec, EVENTLOG_INFORMATION_TYPE, 0, 1, NULL, 1, 0, &strW, NULL );
+                        ok( !ret && GetLastError() == ERROR_ACCESS_DENIED,
+                            "expected ERROR_ACCESS_DENIED reporting on Security log handle, got ret=%d err=%lu\n",
+                            ret, GetLastError() );
+                        CloseEventLog( hsec );
+                    }
+                    tp.Privileges[0].Attributes = 0;
+                    AdjustTokenPrivileges( tok, FALSE, &tp, sizeof(tp), NULL, NULL );
+                }
+                CloseHandle( tok );
+            }
+            RegDeleteKeyW( HKEY_LOCAL_MACHINE,
+                           L"System\\CurrentControlSet\\Services\\EventLog\\Security\\WexSecSrcTest" );
+        }
+        else
+        {
+            skip( "cannot create Security source key (err %lu)\n", GetLastError() );
+        }
+    }
+
+    /* Security test 2b: a read-only custom log (CustomSD grants only RIGHT_READ) denies ReportEvent on OpenEventLog */
+    {
+        HKEY ro_key = NULL;
+        DWORD disp = 0;
+        const WCHAR *ro_sddl = L"O:BAG:SYD:(A;;0x1;;;WD)";
+        if (!RegCreateKeyExW( HKEY_LOCAL_MACHINE,
+                              L"System\\CurrentControlSet\\Services\\EventLog\\WexReadOnlyLog",
+                              0, NULL, 0, KEY_WRITE, NULL, &ro_key, &disp ))
+        {
+            HANDLE hro;
+            RegSetValueExW( ro_key, L"CustomSD", 0, REG_SZ, (const BYTE *)ro_sddl,
+                            (lstrlenW( ro_sddl ) + 1) * sizeof(WCHAR) );
+            RegCloseKey( ro_key );
+            hro = OpenEventLogW( NULL, L"WexReadOnlyLog" );
+            ok( hro != NULL, "expected WexReadOnlyLog open for read: err=%lu\n", GetLastError() );
+            if (hro)
+            {
+                SetLastError( 0xdeadbeef );
+                ret = ReportEventW( hro, EVENTLOG_INFORMATION_TYPE, 0, 1, NULL, 1, 0, &strW, NULL );
+                ok( !ret && GetLastError() == ERROR_ACCESS_DENIED,
+                    "expected ERROR_ACCESS_DENIED reporting on read-only log handle, got ret=%d err=%lu\n",
+                    ret, GetLastError() );
+                CloseEventLog( hro );
+            }
+            RegDeleteKeyW( HKEY_LOCAL_MACHINE,
+                           L"System\\CurrentControlSet\\Services\\EventLog\\WexReadOnlyLog" );
+        }
+    }
 }
 
 START_TEST(eventlog)

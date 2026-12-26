@@ -435,7 +435,7 @@ static DWORD convert_records_w_to_a( const BYTE *in_buf, DWORD in_size, BYTE *ou
             }
         }
         off = sizeof(EVENTLOGRECORD) + src_len + comp_len;
-        off = (off + 3) & ~3;
+        off = (off + 7) & ~7;
         total = off + sid_len + str_bytes + data_len + sizeof(DWORD);
         align_pad = (4 - (total & 3)) & 3;
         total += align_pad;
@@ -1461,8 +1461,6 @@ BOOL WINAPI ReportEventW( HANDLE hEventLog, WORD wType, WORD wCategory, DWORD dw
     TRACE("(%p,0x%04x,0x%04x,0x%08lx,%p,0x%04x,0x%08lx,%p,%p)\n", hEventLog,
           wType, wCategory, dwEventID, lpUserSid, wNumStrings, dwDataSize, lpStrings, lpRawData);
 
-    evtlog_trace_strings( wType, wNumStrings, lpStrings );
-
     if (!(h = evtlog_lock_handle( hEventLog )) || h->backup)
     {
         if (h) LeaveCriticalSection( &h->cs );
@@ -1482,6 +1480,7 @@ BOOL WINAPI ReportEventW( HANDLE hEventLog, WORD wType, WORD wCategory, DWORD dw
         SetLastError( ERROR_INVALID_PARAMETER );
         return FALSE;
     }
+    evtlog_trace_strings( wType, wNumStrings, lpStrings );
     if (lpUserSid)
     {
         if (!IsValidSid( lpUserSid ) || (sid_size = GetLengthSid( lpUserSid )) > WEX_EVTLOG_MAX_SID)
