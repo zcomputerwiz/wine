@@ -3363,6 +3363,120 @@ static void test_failure_restart(void)
     CloseServiceHandle(scm);
 }
 
+/* the failure command of test_failure_command: writes its arguments and its account to a file, then says so */
+static void run_failure_command(const char *path, const char *count, const char *text)
+{
+    char buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE], line[256];
+    HANDLE token, file, sem;
+    DWORD size, written;
+    BOOL system = FALSE;
+
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+    {
+        if (GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size))
+            system = IsWellKnownSid(((TOKEN_USER *)buffer)->User.Sid, WinLocalSystemSid);
+        CloseHandle(token);
+    }
+    file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return;
+    size = sprintf(line, "%s,%s,%s;", count, text, system ? "SYSTEM" : "other");
+    WriteFile(file, line, size, &written, NULL);
+    CloseHandle(file);
+    if ((sem = OpenSemaphoreA(SEMAPHORE_MODIFY_STATE, FALSE, "Global\\winetest_failure_commands")))
+    {
+        ReleaseSemaphore(sem, 1, NULL);
+        CloseHandle(sem);
+    }
+}
+
+/* the action "run a command": as the service's account, with the number of the failure for each %1% */
+static void test_failure_command(void)
+{
+    static const char name[] = "winetest_failure_command";
+    char dir[MAX_PATH], path[MAX_PATH], cmd[3 * MAX_PATH], text[256], *p;
+    SC_ACTION actions[] = {{ SC_ACTION_RUN_COMMAND, 0 }, { SC_ACTION_RUN_COMMAND, 1000 }, { SC_ACTION_REBOOT, 0 }};
+    SERVICE_FAILURE_ACTIONSA fa = { 3600, NULL, cmd, 2, actions };
+    HANDLE starts, commands, file;
+    SC_HANDLE scm, svc;
+    DWORD size, ret, i;
+
+    if (!(scm = OpenSCManagerA(NULL, NULL, GENERIC_ALL)))
+    {
+        skip("Not enough rights to get a handle to the manager\n");
+        return;
+    }
+    starts = CreateSemaphoreA(NULL, 0, 16, "Global\\winetest_failure_starts");
+    commands = CreateSemaphoreA(NULL, 0, 16, "Global\\winetest_failure_commands");
+    if (!starts || !commands || !(svc = create_crash_service(scm, name, 0)))
+    {
+        skip("no semaphores or no service: %lu\n", GetLastError());
+        if (starts) CloseHandle(starts);
+        if (commands) CloseHandle(commands);
+        CloseServiceHandle(scm);
+        return;
+    }
+    /* a folder that the service's account can write whoever it is */
+    GetWindowsDirectoryA(dir, sizeof(dir));
+    sprintf(path, "%s\\Temp\\winetest_failure_%lu.txt", dir, GetCurrentProcessId());
+    DeleteFileA(path);
+    sprintf(cmd, "\"%s\" service failed \"%s\" %%1%% a%%1%%b%%1%%%%2%%", selfname, path);
+    ok(ChangeServiceConfig2A(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa), "ChangeServiceConfig2A failed: %lu\n", GetLastError());
+
+    for (i = 0; i < 3; i++)
+    {
+        ok(StartServiceA(svc, 0, NULL), "%lu: StartServiceA failed: %lu\n", i, GetLastError());
+        ok(!WaitForSingleObject(starts, 10000), "%lu: the service did not start\n", i);
+        ok(!WaitForSingleObject(commands, 15000), "%lu: the command did not run\n", i);
+        ok(wait_stopped(svc), "%lu: the service did not stop\n", i);
+    }
+    ret = WaitForSingleObject(starts, 1000);
+    ok(ret == WAIT_TIMEOUT, "the service was restarted\n");
+
+    file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "the command wrote nothing: %lu\n", GetLastError());
+    size = 0;
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        ReadFile(file, text, sizeof(text) - 1, &size, NULL);
+        CloseHandle(file);
+    }
+    text[size] = 0;
+    /* a prefix without the system role runs its services, and so the command too, as the user */
+    if ((p = strstr(text, ",other;")) && !strcmp(winetest_platform, "wine"))
+        ok(!strcmp(text, "1,a1b1%2%,other;2,a2b2%2%,other;3,a3b3%2%,other;"), "got %s\n", text);
+    else
+        ok(!strcmp(text, "1,a1b1%2%,SYSTEM;2,a2b2%2%,SYSTEM;3,a3b3%2%,SYSTEM;"), "got %s\n", text);
+    DeleteFileA(path);
+
+    /* a command taken away is not run */
+    cmd[0] = 0;
+    ok(ChangeServiceConfig2A(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa), "ChangeServiceConfig2A failed: %lu\n", GetLastError());
+    ok(StartServiceA(svc, 0, NULL), "StartServiceA failed: %lu\n", GetLastError());
+    ok(!WaitForSingleObject(starts, 10000), "the service did not start\n");
+    ret = WaitForSingleObject(commands, 3000);
+    ok(ret == WAIT_TIMEOUT, "a command ran\n");
+
+    /* the restart of the computer: not on Windows, where it would happen */
+    if (!strcmp(winetest_platform, "wine"))
+    {
+        fa.lpRebootMsg = (char *)"winetest: no restart, please";
+        fa.lpsaActions = actions + 2;
+        fa.cActions = 1;
+        ok(ChangeServiceConfig2A(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa), "ChangeServiceConfig2A failed: %lu\n", GetLastError());
+        ok(wait_stopped(svc), "the service did not stop\n");
+        ok(StartServiceA(svc, 0, NULL), "StartServiceA failed: %lu\n", GetLastError());
+        ok(!WaitForSingleObject(starts, 10000), "the service did not start\n");
+        ok(wait_stopped(svc), "the service did not stop\n");
+        Sleep(500);
+    }
+
+    DeleteService(svc);
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    CloseHandle(starts);
+    CloseHandle(commands);
+}
+
 static void test_failure_actions(void)
 {
     static const WCHAR servicename[] = L"winetest_failure_actions";
@@ -3498,6 +3612,8 @@ START_TEST(service)
             run_service();
         else if (strcmp(myARGV[2], "crash") == 0)
             run_crash_service();
+        else if (strcmp(myARGV[2], "failed") == 0 && myARGC >= 6)
+            run_failure_command(myARGV[3], myARGV[4], myARGV[5]);
         return;
     }
 
@@ -3524,6 +3640,7 @@ START_TEST(service)
     test_LockServiceDatabase();
     test_failure_actions();
     test_failure_restart();
+    test_failure_command();
 
     /* Services may start or stop between enumeration calls, leading to
      * inconsistencies and failures. So we may need a couple attempts.

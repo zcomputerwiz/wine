@@ -1704,7 +1704,7 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
 
     /* No marked-for-delete check here: a winedevice host's entry is marked for delete when it is made
      * (add_winedevice_service) and then started. StartService refuses a deleted service (rpc.c), and so does a
-     * restart after a failure (failure_restart_callback). */
+     * restart after a failure (failure_action_callback). */
     if ((process = service_entry->process))
     {
         if (WaitForSingleObject(process->process, 0) == WAIT_TIMEOUT)
@@ -2066,7 +2066,7 @@ static void load_registry_parameters(void)
     RegCloseKey( key );
 }
 
-/* SERVICE_CONFIG_FAILURE_ACTIONS: a restart, once its delay has passed. A service has at most one pending restart,
+/* SERVICE_CONFIG_FAILURE_ACTIONS: an action, once its delay has passed. A service has at most one pending action,
  * its restart_timer, which holds a reference to it and is taken out of it under the database lock by whoever ends
  * it: this callback, or service_cancel_restart (DeleteService, the end of services.exe), which then closes it. */
 /* Under the database lock: services.exe is ending (no restart starts any more), and the number of callbacks that took
@@ -2074,21 +2074,114 @@ static void load_registry_parameters(void)
 static BOOL restarts_stopping;
 static LONG restarts_running;
 
-static void CALLBACK failure_restart_callback(TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer)
+/* The failure command as it is run: every %1% is the number of the failure, as in the "/fail=%1%" that Windows' Services
+ * console appends. */
+static WCHAR *expand_failure_command(const WCHAR *command, DWORD failure)
+{
+    static const WCHAR var[] = L"%1%";
+    WCHAR number[11], *ret, *p;
+    const WCHAR *next;
+    DWORD len = lstrlenW(command) + 1, count = 0;
+
+    swprintf(number, ARRAY_SIZE(number), L"%lu", failure);
+    for (next = command; (next = wcsstr(next, var)); next += ARRAY_SIZE(var) - 1) count++;
+    if (!(ret = malloc((len + count * lstrlenW(number)) * sizeof(WCHAR)))) return NULL;
+    for (p = ret; (next = wcsstr(command, var)); command = next + ARRAY_SIZE(var) - 1)
+    {
+        memcpy(p, command, (next - command) * sizeof(WCHAR));
+        p += next - command;
+        p += swprintf(p, ARRAY_SIZE(number), L"%s", number);
+    }
+    lstrcpyW(p, command);
+    return ret;
+}
+
+/* SC_ACTION_RUN_COMMAND: the command runs under the same account as the service (SERVICE_FAILURE_ACTIONS), so with the
+ * token, the environment and the desktop that the service itself is started with. Nobody waits for it. */
+static void run_failure_command(struct service_entry *service, DWORD failure)
+{
+    void *account_environment = NULL;
+    HANDLE token = NULL;
+    PROCESS_INFORMATION pi;
+    STARTUPINFOW si = { sizeof(si) };
+    const WCHAR *sddl;
+    WCHAR *command = NULL;
+    DWORD err;
+    BOOL ret;
+
+    service_lock(service);
+    if (is_marked_for_delete(service) || !service->failure_command)
+    {
+        if (!service->failure_command) WINE_WARN("%s failed: it has no command to run\n", wine_dbgstr_w(service->name));
+        service_unlock(service);
+        return;
+    }
+    if (!(command = expand_failure_command(service->failure_command, failure))) err = ERROR_OUTOFMEMORY;
+    else err = get_service_token(service->config.lpServiceStartName, service->name, service->sid_type,
+                                 service_is_session_service(service), &token, &sddl);
+    if (!(service->config.dwServiceType & SERVICE_INTERACTIVE_PROCESS))
+        si.lpDesktop = (WCHAR *)L"__wineservice_winstation\\Default";
+    service_unlock(service);
+
+    if (!err)
+    {
+        if (token && !create_service_environment(token, &account_environment)) account_environment = NULL;
+        if (token)
+            ret = CreateProcessAsUserW(token, NULL, command, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+                                       account_environment, NULL, &si, &pi);
+        else
+            ret = CreateProcessW(NULL, command, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+                                 NULL, NULL, &si, &pi);
+        if (ret)
+        {
+            WINE_TRACE("%s failed: running %s, pid %04lx\n", wine_dbgstr_w(service->name), wine_dbgstr_w(command), pi.dwProcessId);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        else err = GetLastError();
+        if (account_environment) DestroyEnvironmentBlock(account_environment);
+        if (token) CloseHandle(token);
+    }
+    if (err) WINE_ERR("%s failed: cannot run %s, error %lu\n", wine_dbgstr_w(service->name), wine_dbgstr_w(command), err);
+    free(command);
+}
+
+/* SC_ACTION_REBOOT: the message is for everybody at the computer. It goes to the log, which session 0's unit writes to the
+ * journal; the computer is not restarted (a service that fails at each start would do that without end, and nothing here
+ * could stop it). */
+static void report_failure_reboot(struct service_entry *service)
+{
+    service_lock(service);
+    WINE_ERR("%s failed: a restart of the computer is set for this, which is not done. The message: %s\n",
+             wine_dbgstr_w(service->name), service->reboot_msg ? wine_dbgstr_w(service->reboot_msg) : "none");
+    service_unlock(service);
+}
+
+static void CALLBACK failure_action_callback(TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer)
 {
     struct service_entry *service = context;
     struct scmdatabase *db = service->db;
+    SC_ACTION_TYPE action = SC_ACTION_NONE;
     BOOL mine, start;
-    DWORD err;
+    DWORD err, failure = 0;
 
     scmdatabase_lock(db);
     if ((mine = service->restart_timer == timer))
     {
         service->restart_timer = NULL;
+        action = service->pending_action;
+        failure = service->pending_failure;
         restarts_running++;
     }
     scmdatabase_unlock(db);
     if (!mine) return;  /* cancelled: the canceller waits for this, then closes the timer and releases the service */
+
+    if (action != SC_ACTION_RESTART)
+    {
+        if (action == SC_ACTION_RUN_COMMAND) run_failure_command(service, failure);
+        else report_failure_reboot(service);
+        goto done;
+    }
 
     scmdatabase_lock_startup(db, INFINITE);
     scmdatabase_lock(db);
@@ -2106,6 +2199,7 @@ static void CALLBACK failure_restart_callback(TP_CALLBACK_INSTANCE *instance, vo
             WINE_WARN("%s did not restart after its failure: %lu\n", wine_dbgstr_w(service->name), err);
     }
     scmdatabase_unlock_startup(db);
+done:
     CloseThreadpoolTimer(timer);
     release_service(service);
     scmdatabase_lock(db);
@@ -2187,26 +2281,23 @@ static void service_failed(struct service_entry *service)
     switch (action.Type)
     {
     case SC_ACTION_RESTART:
-        /* one pending restart per service, never set again: its timer may have expired with the callback waiting
+    case SC_ACTION_RUN_COMMAND:
+    case SC_ACTION_REBOOT:
+        /* one pending action per service, never set again: its timer may have expired with the callback waiting
          * for the lock we hold, and a second expiry would run the callback once more after the first released it */
         if (service->restart_timer) break;
-        if (!(timer = CreateThreadpoolTimer(failure_restart_callback, grab_service(service), NULL)))
+        if (!(timer = CreateThreadpoolTimer(failure_action_callback, grab_service(service), NULL)))
         {
             release_service(service);
             break;
         }
         service->restart_timer = timer;
+        service->pending_action = action.Type;
+        service->pending_failure = service->failure_count;
         due.QuadPart = -(LONGLONG)action.Delay * 10000;
         ft.dwLowDateTime = due.u.LowPart;
         ft.dwHighDateTime = due.u.HighPart;
         SetThreadpoolTimer(timer, &ft, 0, 0);
-        break;
-    case SC_ACTION_RUN_COMMAND:
-        WINE_FIXME("%s failed: running %s is not implemented\n", wine_dbgstr_w(service->name),
-                   wine_dbgstr_w(service->failure_command));
-        break;
-    case SC_ACTION_REBOOT:
-        WINE_FIXME("%s failed: a reboot is not implemented\n", wine_dbgstr_w(service->name));
         break;
     default:
         break;
