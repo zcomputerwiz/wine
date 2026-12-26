@@ -3137,6 +3137,50 @@ static NTSTATUS pulse_wow64_get_prop_value(void *args)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS pulse_wow64_get_endpoint_volume(void *args)
+{
+    struct
+    {
+        PTR32 device;
+        EDataFlow flow;
+        PTR32 volume;
+        PTR32 mute;
+        HRESULT result;
+    } *params32 = args;
+    struct endpoint_volume_params params =
+    {
+        .device = ULongToPtr(params32->device),
+        .flow = params32->flow,
+        .volume = ULongToPtr(params32->volume),
+        .mute = ULongToPtr(params32->mute)
+    };
+    pulse_get_endpoint_volume(&params);
+    params32->result = params.result;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS pulse_wow64_set_endpoint_volume(void *args)
+{
+    struct
+    {
+        PTR32 device;
+        EDataFlow flow;
+        PTR32 volume;
+        PTR32 mute;
+        HRESULT result;
+    } *params32 = args;
+    struct endpoint_volume_params params =
+    {
+        .device = ULongToPtr(params32->device),
+        .flow = params32->flow,
+        .volume = ULongToPtr(params32->volume),
+        .mute = ULongToPtr(params32->mute)
+    };
+    pulse_set_endpoint_volume(&params);
+    params32->result = params.result;
+    return STATUS_SUCCESS;
+}
+
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
 {
     pulse_wow64_process_attach,
@@ -3176,8 +3220,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     pulse_not_implemented,
     pulse_not_implemented,
     pulse_not_implemented,
-    pulse_not_implemented,
-    pulse_not_implemented,
+    pulse_wow64_get_endpoint_volume,
+    pulse_wow64_set_endpoint_volume,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);
