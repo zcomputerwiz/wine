@@ -11917,6 +11917,151 @@ static void test_restricted_token_requests(void)
     CloseHandle( process_token );
 }
 
+/* B369: start a copy of this program that only its user may read, under a token whose restricting SIDs do not include the
+ * user. Windows maps the image for the creator, so the child starts; Wine's loader opens it as the creator's while it
+ * starts. A creator that opens the starting child again (a launcher, a broker) or debugs it (a debugger) must not end
+ * that. Returns the child's exit code, or -1 */
+static DWORD run_startup_child( HANDLE token, const WCHAR *image, DWORD flags, BOOL reopen )
+{
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    WCHAR cmdline[MAX_PATH + 64], windir[MAX_PATH];
+    HANDLE again, dup;
+    DWORD code = (DWORD)-1;
+    BOOL ret;
+
+    GetWindowsDirectoryW( windir, ARRAY_SIZE(windir) );
+    swprintf( cmdline, ARRAY_SIZE(cmdline), L"\"%s\" security startup_child", image );
+    ret = CreateProcessAsUserW( token, image, cmdline, NULL, NULL, FALSE, flags, NULL, windir, &si, &pi );
+    ok( ret, "CreateProcessAsUser error %lu\n", GetLastError() );
+    if (!ret) return code;
+
+    if (flags & DEBUG_PROCESS)
+    {
+        DEBUG_EVENT ev;
+
+        for (;;)
+        {
+            if (!WaitForDebugEvent( &ev, 10000 ))
+            {
+                ok( 0, "no debug event, error %lu\n", GetLastError() );
+                TerminateProcess( pi.hProcess, 1 );
+                break;
+            }
+            if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT)
+            {
+                if (ev.u.CreateProcessInfo.hFile) CloseHandle( ev.u.CreateProcessInfo.hFile );
+                /* as a debugger does: open the process by its id, with all rights */
+                again = OpenProcess( PROCESS_ALL_ACCESS, FALSE, ev.dwProcessId );
+                ok( again != NULL, "OpenProcess error %lu\n", GetLastError() );
+                CloseHandle( again );
+            }
+            else if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.u.LoadDll.hFile)
+                CloseHandle( ev.u.LoadDll.hFile );
+            ContinueDebugEvent( ev.dwProcessId, ev.dwThreadId,
+                                ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT ? DBG_EXCEPTION_NOT_HANDLED : DBG_CONTINUE );
+            if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) break;
+        }
+    }
+    else if (reopen)
+    {
+        /* as a launcher or broker does before the child runs: more handles of its own, with all rights */
+        again = OpenProcess( PROCESS_ALL_ACCESS, FALSE, pi.dwProcessId );
+        ok( again != NULL, "OpenProcess error %lu\n", GetLastError() );
+        ret = DuplicateHandle( GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &dup, PROCESS_ALL_ACCESS, FALSE, 0 );
+        ok( ret, "DuplicateHandle error %lu\n", GetLastError() );
+        CloseHandle( again );
+        CloseHandle( dup );
+    }
+    if (flags & CREATE_SUSPENDED) ResumeThread( pi.hThread );
+
+    ok( !WaitForSingleObject( pi.hProcess, 30000 ), "the child did not end\n" );
+    GetExitCodeProcess( pi.hProcess, &code );
+    CloseHandle( pi.hThread );
+    CloseHandle( pi.hProcess );
+    return code;
+}
+
+static void test_restricted_token_startup(void)
+{
+    SID_IDENTIFIER_AUTHORITY world = { SECURITY_WORLD_SID_AUTHORITY }, nt = { SECURITY_NT_AUTHORITY };
+    WCHAR dir[MAX_PATH], image[MAX_PATH], self[MAX_PATH];
+    BYTE user_buf[256], groups_buf[1024];
+    TOKEN_USER *user = (TOKEN_USER *)user_buf;
+    TOKEN_GROUPS *groups = (TOKEN_GROUPS *)groups_buf;
+    SID_AND_ATTRIBUTES restricting[4];
+    PSID everyone, users, restricted_sid;
+    HANDLE process_token, restricted;
+    DWORD len, count = 0, i, code;
+    PACL acl;
+    BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token );
+    ok( ret, "OpenProcessToken error %lu\n", GetLastError() );
+    GetTokenInformation( process_token, TokenUser, user_buf, sizeof(user_buf), &len );
+    AllocateAndInitializeSid( &world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &everyone );
+    AllocateAndInitializeSid( &nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, &users );
+    AllocateAndInitializeSid( &nt, 1, SECURITY_RESTRICTED_CODE_RID, 0, 0, 0, 0, 0, 0, 0, &restricted_sid );
+    /* Chromium's limited token: Everyone, Users, RESTRICTED and the logon SID, but not the user */
+    restricting[count++].Sid = everyone;
+    restricting[count++].Sid = users;
+    restricting[count++].Sid = restricted_sid;
+    if (GetTokenInformation( process_token, TokenGroups, groups_buf, sizeof(groups_buf), &len ))
+        for (i = 0; i < groups->GroupCount; i++)
+            if (groups->Groups[i].Attributes & SE_GROUP_LOGON_ID) { restricting[count++].Sid = groups->Groups[i].Sid; break; }
+    for (i = 0; i < count; i++) restricting[i].Attributes = 0;
+    ret = CreateRestrictedToken( process_token, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, count, restricting, &restricted );
+    ok( ret, "CreateRestrictedToken error %lu\n", GetLastError() );
+
+    /* a copy of this program that only the user may read and run */
+    GetTempPathW( ARRAY_SIZE(dir), dir );
+    wcscat( dir, L"wexstart" );
+    ret = CreateDirectoryW( dir, NULL );
+    ok( ret, "CreateDirectory error %lu\n", GetLastError() );
+    swprintf( image, ARRAY_SIZE(image), L"%s\\child.exe", dir );
+    GetModuleFileNameW( NULL, self, ARRAY_SIZE(self) );
+    ret = CopyFileW( self, image, FALSE );
+    ok( ret, "CopyFile error %lu\n", GetLastError() );
+    acl = malloc( 256 );
+    InitializeAcl( acl, 256, ACL_REVISION );
+    AddAccessAllowedAce( acl, ACL_REVISION, FILE_ALL_ACCESS, user->User.Sid );
+    len = SetNamedSecurityInfoW( image, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                 NULL, NULL, acl, NULL );
+    ok( !len, "SetNamedSecurityInfo error %lu\n", len );
+
+    /* the child's own token may not read it: only the rule for a starting process lets it start */
+    {
+        HANDLE imp, file;
+
+        DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp );
+        ret = SetThreadToken( NULL, imp );
+        ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+        file = CreateFileW( image, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+        ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
+            "the restricted token read the image: %p error %lu\n", file, GetLastError() );
+        if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+        RevertToSelf();
+        CloseHandle( imp );
+    }
+
+    code = run_startup_child( restricted, image, 0, FALSE );
+    ok( !code, "plain start: exit code %#lx\n", code );
+    code = run_startup_child( restricted, image, CREATE_SUSPENDED, TRUE );
+    ok( !code, "start with the creator's own handles: exit code %#lx\n", code );
+    code = run_startup_child( restricted, image, DEBUG_PROCESS, FALSE );
+    ok( !code, "start under the creator as debugger: exit code %#lx\n", code );
+
+    ret = DeleteFileW( image );
+    ok( ret, "DeleteFile error %lu\n", GetLastError() );
+    RemoveDirectoryW( dir );
+    free( acl );
+    FreeSid( everyone );
+    FreeSid( users );
+    FreeSid( restricted_sid );
+    CloseHandle( restricted );
+    CloseHandle( process_token );
+}
+
 /* B369: the child of test_restricted_token_dup. Its primary token is restricted to the null SID; its first thread runs
  * with a token restricted to the user and the groups (as Chromium starts a renderer), opens its own handle, then drops
  * that token. Neither its own handle nor an inherited one may be duplicated with more rights than it has: there is no
@@ -12606,6 +12751,8 @@ START_TEST(security)
             test_impersonation_cap_pipe_child( myARGV[3], myARGC >= 5 ? myARGV[4] : NULL );
         else if (!strcmp(myARGV[2], "lowbox_privileges") && myARGC >= 4)
             test_lowbox_privileges_child( myARGV[3] );
+        else if (!strcmp(myARGV[2], "startup_child"))
+            ;  /* test_restricted_token_startup: it started */
         return;
     }
     test_kernel_objects_security();
@@ -12660,6 +12807,7 @@ START_TEST(security)
     test_restricted_token_user();
     test_restricted_token_files();
     test_restricted_token_requests();
+    test_restricted_token_startup();
     test_restricted_token_dup();
     test_anonymous_token();
     test_TokenIntegrityLevel();
