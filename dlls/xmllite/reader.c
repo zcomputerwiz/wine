@@ -2431,6 +2431,7 @@ static HRESULT reader_parse_cdata(xmlreader *reader)
 static HRESULT reader_parse_chardata(xmlreader *reader)
 {
     struct reader_position position;
+    XmlNodeType type;
     WCHAR *ptr;
     UINT start;
 
@@ -2473,10 +2474,33 @@ static HRESULT reader_parse_chardata(xmlreader *reader)
         }
 
         /* this covers a case when text has leading whitespace chars */
+        type = reader->nodetype;
         if (!is_wchar_space(*ptr)) reader->nodetype = XmlNodeType_Text;
 
         if (!reader_cmp(reader, L"&"))
-            reader_parse_reference(reader);
+        {
+            struct reader_position before = reader->position;
+            UINT cur = reader_get_cur(reader);
+            HRESULT hr;
+
+            /* at the end of what has been read so far nothing can be said */
+            if (FAILED(hr = reader_parse_reference(reader)) && *reader_get_ptr(reader))
+            {
+                strval value;
+
+                /* The text in front of an entity that is not known is a node of its own, and the next one is the error;
+                 * only white space is not. */
+                if (type != XmlNodeType_Text || cur == start || *reader_get_ptr2(reader, cur + 1) == '#') return hr;
+                reader->input->buffer->utf16.cur = cur;
+                reader->position = before;
+                reader->empty_element.position = position;
+                reader_init_strvalue(start, cur - start, &value);
+                reader_set_strvalue(reader, StringValue_Value, &value);
+                reader->resume[XmlReadResume_Body] = 0;
+                reader->resumestate = XmlReadResumeState_Initial;
+                return S_OK;
+            }
+        }
         else
             reader_skipn(reader, 1);
 

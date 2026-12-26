@@ -1754,6 +1754,12 @@ static struct test_entry text_tests[] =
     { "<a>text ]]> text</a>", L"", L"", WC_E_CDSECTEND },
     { "<a>\n \r\n \n\n text</a>", L"", L"\n \n \n\n text", S_OK, S_OK },
     { "<a>\r \r\r\n \n\n text</a>", L"", L"\n \n\n \n\n text", S_OK, S_OK },
+    { "<a>p&#x110000;q</a>", L"", L"", WC_E_XMLCHARACTER },
+    { "<a>p&#xd800;q</a>", L"", L"", WC_E_XMLCHARACTER },
+    { "<a>p&#65q</a>", L"", L"", WC_E_SEMICOLON },
+    { "<a>p&#xg;q</a>", L"", L"", WC_E_HEXDIGIT, WC_E_SEMICOLON },
+    { "<a>&foo;</a>", L"", L"", WC_E_UNDECLAREDENTITY },
+    { "<a>  &foo;</a>", L"", L"", WC_E_UNDECLAREDENTITY },
     { NULL }
 };
 
@@ -1781,7 +1787,7 @@ static void test_read_text(void)
             type = XmlNodeType_None;
             hr = IXmlReader_Read(reader, &type);
         }
-        ok(hr == test->hr, "Unexpected hr %#lx, for %s.\n", hr, test->xml);
+        ok(hr == test->hr || broken(test->hr_broken && hr == test->hr_broken), "Unexpected hr %#lx, for %s.\n", hr, test->xml);
         if (hr == S_OK)
         {
             const WCHAR *str;
@@ -2207,6 +2213,24 @@ static void test_read_charref(void)
     hr = IXmlReader_Read(reader, &type);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ok(type == XmlNodeType_EndElement, "Unexpected node type %d\n", type);
+
+    /* the text in front of an entity that is not known comes first, then the error */
+    set_input_string(reader, "<a>p&amp;q&foo;r</a>");
+
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(type == XmlNodeType_Element, "Unexpected node type %d\n", type);
+
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(type == XmlNodeType_Text, "Unexpected node type %d\n", type);
+
+    hr = IXmlReader_GetValue(reader, &value, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!lstrcmpW(value, L"p&q"), "Text value : %s\n", wine_dbgstr_w(value));
+
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == WC_E_UNDECLAREDENTITY, "Unexpected hr %#lx.\n", hr);
 
     IXmlReader_Release(reader);
 }
