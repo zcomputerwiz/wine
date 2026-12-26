@@ -948,6 +948,57 @@ static BOOL get_user_domain( WCHAR *domain, DWORD len )
     return LookupAccountSidW( NULL, sid, name, &name_len, domain, &len, &use ) && domain[0];
 }
 
+/* WineExplorer B369 step 3: the folders that Windows labels Low (measured on Windows 11), at every logon, for profiles
+ * made before too: AppData\LocalLow, Local\Temp\Low, Local\Microsoft\Windows\INetCache\Low, each package's AC and AC\Temp.
+ * They are made here if missing; the labels come from the server, which walks them itself from the profile folder
+ * (docs/STORED_FILE_DESCRIPTORS.md, known folders) */
+static void set_low_folders(void)
+{
+    WCHAR profile[MAX_PATH], local[MAX_PATH], path[MAX_PATH];
+    WIN32_FIND_DATAW data;
+    HANDLE find, dir;
+
+    if (FAILED( SHGetFolderPathW( NULL, CSIDL_PROFILE, NULL, SHGFP_TYPE_CURRENT, profile ) ) ||
+        FAILED( SHGetFolderPathW( NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, local ) ) ||
+        wcslen( profile ) > MAX_PATH - 64 || wcslen( local ) > MAX_PATH - 64)
+        return;
+    swprintf( path, ARRAY_SIZE(path), L"%s\\AppData\\LocalLow", profile );
+    CreateDirectoryW( path, NULL );
+    swprintf( path, ARRAY_SIZE(path), L"%s\\Temp\\Low", local );
+    CreateDirectoryW( path, NULL );
+    swprintf( path, ARRAY_SIZE(path), L"%s\\Microsoft\\Windows\\INetCache", local );
+    SHCreateDirectoryExW( NULL, path, NULL );
+    wcscat( path, L"\\Low" );
+    CreateDirectoryW( path, NULL );
+
+    swprintf( path, ARRAY_SIZE(path), L"%s\\Packages\\*", local );
+    if ((find = FindFirstFileW( path, &data )) != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || data.cFileName[0] == '.') continue;
+            if (wcslen( local ) + wcslen( data.cFileName ) > MAX_PATH - 32) continue;
+            swprintf( path, ARRAY_SIZE(path), L"%s\\Packages\\%s\\AC", local, data.cFileName );
+            if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) continue;
+            wcscat( path, L"\\Temp" );
+            CreateDirectoryW( path, NULL );
+        } while (FindNextFileW( find, &data ));
+        FindClose( find );
+    }
+
+    dir = CreateFileW( profile, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
+    if (dir == INVALID_HANDLE_VALUE) return;
+    SERVER_START_REQ( set_low_folders )
+    {
+        req->handle = wine_server_obj_handle( dir );
+        req->package = 0;
+        wine_server_call( req );  /* an older server does not know it: no labels */
+    }
+    SERVER_END_REQ;
+    CloseHandle( dir );
+}
+
 static void create_volatile_environment_registry_key(void)
 {
     WCHAR path[MAX_PATH];
@@ -989,6 +1040,7 @@ static void create_volatile_environment_registry_key(void)
      * exists before the first program of a new account asks for it. shell32 creates it only when it writes TEMP itself,
      * which it skips when the template prefix already holds the expand strings (B221). */
     SHGetFolderPathAndSubDirW( NULL, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, L"Temp", path );
+    set_low_folders();
 
     size = ARRAY_SIZE(computername) - 2;
     if (GetComputerNameW(&computername[2], &size))

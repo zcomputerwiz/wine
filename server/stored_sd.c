@@ -42,6 +42,7 @@
 
 #include "config.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <grp.h>
 #include <pwd.h>
@@ -1019,6 +1020,132 @@ static int parent_may_have_sd( int dir_fd, const char *name )
 }
 
 static struct security_descriptor *parent_stored_sd( int dir_fd, const char *name );
+
+/* step 3, known folders: one folder below dir by its own name, as a directory of this server's user that is no link, no
+ * reparse point (Wine's attribute, or the '?' name it uses) and on no other path than the open folder; -1 otherwise */
+static int open_low_component( int dir, const char *name )
+{
+    struct stat st;
+    int fd;
+
+    if (dir == -1 || !*name || strchr( name, '/' ) || strchr( name, '?' ) || !strcmp( name, "." ) || !strcmp( name, ".." ))
+        return -1;
+    if ((fd = openat( dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return -1;
+    if (fstat( fd, &st ) || !S_ISDIR( st.st_mode ) || st.st_uid != getuid() ||
+        xattr_fget( fd, "user.WINEREPARSE", NULL, 0 ) >= 0 || (errno != ENODATA && errno != ENOTSUP))
+    {
+        close( fd );
+        return -1;
+    }
+    return fd;
+}
+
+/* give the folder open as fd the Low label that what is in it inherits (object and container inherit, no write up), as
+ * Windows has it, unless it has a label of its own; its DACL stays (its valid stored one, else the mode's) */
+static void label_low( int fd )
+{
+    struct security_descriptor *base, *sd;
+    const struct security_descriptor *stored;
+    unsigned int rid, policy;
+    unsigned char flags;
+    const struct acl *dacl;
+    struct acl *label;
+    struct stat st;
+    int present = 0;
+
+    if (fd == -1 || fstat( fd, &st ) || !stored_sd_applies( &st )) return;
+    if ((stored = stored_sd_get( fd, &st )))
+    {
+        if (sd_label( stored, &rid, &policy, &flags ) && !(flags & INHERITED_ACE)) return;
+        base = memdup( stored, sd_size( stored ) );
+    }
+    else base = NULL;  /* none, or not valid: the mode's, as everywhere else */
+    if (!base && !(base = mode_to_sd( st.st_mode, security_unix_uid_to_sid( st.st_uid ),
+                                      token_get_primary_group( current->process->token ) )))
+        return;
+    dacl = sd_get_dacl( base, &present );
+    if ((label = label_acl( SECURITY_MANDATORY_LOW_RID, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP )))
+    {
+        if ((sd = build_sd( base->control, sd_get_owner( base ), sd_get_group( base ), present ? dacl : NULL, label )))
+        {
+            stored_sd_store( fd, sd, NULL );  /* on the open folder (fsetxattr), never again by name */
+            free( sd );
+        }
+        free( label );
+    }
+    free( base );
+}
+
+/* a package's AC and AC\Temp, below its folder open as package */
+static void label_low_package( int package )
+{
+    int ac = open_low_component( package, "AC" ), temp = open_low_component( ac, "Temp" );
+
+    label_low( ac );
+    label_low( temp );
+    if (temp != -1) close( temp );
+    if (ac != -1) close( ac );
+}
+
+/* step 3: the folders that Windows labels Low, below the profile folder open as dir (AppData\LocalLow, Local\Temp\Low,
+ * Local\Microsoft\Windows\INetCache\Low, each package's AC and AC\Temp) or below one package's folder. The server does
+ * the whole walk, from the open folder, one component at a time (open_low_component): wineboot is not confined, but a
+ * package may write its AC and could put a link or a junction to Documents in place of Temp */
+void stored_sd_low_folders( int dir, int package )
+{
+    static const char * const paths[][6] =
+    {
+        { "AppData", "LocalLow" },
+        { "AppData", "Local", "Temp", "Low" },
+        { "AppData", "Local", "Microsoft", "Windows", "INetCache", "Low" },
+    };
+    unsigned int i, j;
+    struct dirent *entry;
+    int fd, next, packages;
+    DIR *list;
+
+    if (!load_key()) return;
+    if (package)
+    {
+        label_low_package( dir );
+        return;
+    }
+    for (i = 0; i < ARRAY_SIZE(paths); i++)
+    {
+        for (j = 0, fd = dup( dir ); fd != -1 && j < ARRAY_SIZE(paths[i]) && paths[i][j]; j++)
+        {
+            next = open_low_component( fd, paths[i][j] );
+            close( fd );
+            fd = next;
+        }
+        if (fd != -1)
+        {
+            label_low( fd );
+            close( fd );
+        }
+    }
+
+    fd = open_low_component( dir, "AppData" );
+    next = open_low_component( fd, "Local" );
+    packages = open_low_component( next, "Packages" );
+    if (fd != -1) close( fd );
+    if (next != -1) close( next );
+    if (packages == -1 || (fd = dup( packages )) == -1 || !(list = fdopendir( fd )))
+    {
+        if (fd != -1 && packages != -1) close( fd );
+        if (packages != -1) close( packages );
+        return;
+    }
+    while ((entry = readdir( list )))
+    {
+        if ((fd = open_low_component( packages, entry->d_name )) == -1) continue;
+        label_low_package( fd );
+        close( fd );
+    }
+    closedir( list );
+    close( packages );
+}
 
 /* step 3 (moves and links): before the server renames name's entry, open as unix_fd, into a folder with a valid stored
  * descriptor, or makes a hard link of it there, an entry without an attribute gets the mode's descriptor (no label:

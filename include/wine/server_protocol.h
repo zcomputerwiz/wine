@@ -7236,6 +7236,22 @@ struct set_owned_file_info_reply
 };
 
 
+/* WineExplorer B369 step 3 (docs/STORED_FILE_DESCRIPTORS.md): give the folders that Windows labels Low below a profile
+ * folder (AppData\LocalLow, Local\Temp\Low, Local\Microsoft\Windows\INetCache\Low, each package's AC and AC\Temp)
+ * or below one package's folder (AC, AC\Temp) the Low label that what is in them inherits, unless they have their own */
+struct set_low_folders_request
+{
+    struct request_header __header;
+    obj_handle_t handle;
+    int          package;
+    char __pad_20[4];
+};
+struct set_low_folders_reply
+{
+    struct reply_header __header;
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7599,6 +7615,7 @@ enum request
     REQ_set_user_shared_data_version,
     REQ_lookup_account_sid,
     REQ_set_owned_file_info,
+    REQ_set_low_folders,
     REQ_NB_REQUESTS
 };
 
@@ -7967,6 +7984,7 @@ union generic_request
     struct set_user_shared_data_version_request set_user_shared_data_version_request;
     struct lookup_account_sid_request lookup_account_sid_request;
     struct set_owned_file_info_request set_owned_file_info_request;
+    struct set_low_folders_request set_low_folders_request;
 };
 union generic_reply
 {
@@ -8333,6 +8351,7 @@ union generic_reply
     struct set_user_shared_data_version_reply set_user_shared_data_version_reply;
     struct lookup_account_sid_reply lookup_account_sid_reply;
     struct set_owned_file_info_reply set_owned_file_info_reply;
+    struct set_low_folders_reply set_low_folders_reply;
 };
 
 #define SERVER_PROTOCOL_VERSION 1024

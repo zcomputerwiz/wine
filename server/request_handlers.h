@@ -368,6 +368,7 @@ DECL_HANDLER(set_user_shared_data);
 DECL_HANDLER(set_user_shared_data_version);
 DECL_HANDLER(lookup_account_sid);
 DECL_HANDLER(set_owned_file_info);
+DECL_HANDLER(set_low_folders);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -733,6 +734,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_set_user_shared_data_version,
     (req_handler)req_lookup_account_sid,
     (req_handler)req_set_owned_file_info,
+    (req_handler)req_set_low_folders,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2818,3 +2820,6 @@ C_ASSERT( offsetof(struct set_owned_file_info_request, atime) == 24 );
 C_ASSERT( offsetof(struct set_owned_file_info_request, mtime) == 32 );
 C_ASSERT( offsetof(struct set_owned_file_info_request, force_xattr) == 40 );
 C_ASSERT( sizeof(struct set_owned_file_info_request) == 48 );
+C_ASSERT( offsetof(struct set_low_folders_request, handle) == 12 );
+C_ASSERT( offsetof(struct set_low_folders_request, package) == 16 );
+C_ASSERT( sizeof(struct set_low_folders_request) == 24 );

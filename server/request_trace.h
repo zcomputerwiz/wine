@@ -4172,6 +4172,12 @@ static void dump_set_owned_file_info_request( const struct set_owned_file_info_r
     fprintf( stderr, ", force_xattr=%d", req->force_xattr );
 }
 
+static void dump_set_low_folders_request( const struct set_low_folders_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", package=%d", req->package );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4537,6 +4543,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_set_user_shared_data_version_request,
     (dump_func)dump_lookup_account_sid_request,
     (dump_func)dump_set_owned_file_info_request,
+    (dump_func)dump_set_low_folders_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4901,6 +4908,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     NULL,
     (dump_func)dump_lookup_account_sid_reply,
+    NULL,
     NULL,
 };
 
@@ -5267,6 +5275,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "set_user_shared_data_version",
     "lookup_account_sid",
     "set_owned_file_info",
+    "set_low_folders",
 };
 
 static const struct

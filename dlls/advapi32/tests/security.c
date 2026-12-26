@@ -12267,6 +12267,39 @@ static DWORD label_of( const WCHAR *path, BYTE *flags )
     return *GetSidSubAuthority( &ace->SidStart, *GetSidSubAuthorityCount( &ace->SidStart ) - 1 );
 }
 
+/* the folders that Windows labels Low (measured on Windows 11): LocalLow, and Local\Temp\Low where it exists, carry a Low
+ * label that what is in them inherits; Documents has none. In Wine the server sets them at each logon (wineboot) */
+static void test_low_known_folders(void)
+{
+    WCHAR profile[MAX_PATH], local[MAX_PATH], path[MAX_PATH];
+    DWORD rid;
+    BYTE flags;
+
+    if (!GetEnvironmentVariableW( L"USERPROFILE", profile, MAX_PATH ) ||
+        !GetEnvironmentVariableW( L"LOCALAPPDATA", local, MAX_PATH ))
+    {
+        skip( "no profile\n" );
+        return;
+    }
+    swprintf( path, MAX_PATH, L"%ls\\AppData\\LocalLow", profile );
+    rid = label_of( path, &flags );
+    ok( rid == SECURITY_MANDATORY_LOW_RID && (flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) ==
+        (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) && !(flags & INHERITED_ACE),
+        "LocalLow: label %#lx flags %#x\n", rid, flags );
+    swprintf( path, MAX_PATH, L"%ls\\Temp\\Low", local );
+    if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES)
+    {
+        rid = label_of( path, &flags );
+        ok( rid == SECURITY_MANDATORY_LOW_RID, "Temp\\Low: label %#lx flags %#x\n", rid, flags );
+    }
+    swprintf( path, MAX_PATH, L"%ls\\Documents", profile );
+    if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES)
+    {
+        rid = label_of( path, &flags );
+        ok( !rid, "Documents: label %#lx flags %#x\n", rid, flags );
+    }
+}
+
 /* give a file or folder a mandatory label; the Win32 error, 0 when done */
 static DWORD set_label( const WCHAR *path, DWORD rid, BYTE flags )
 {
@@ -13266,6 +13299,7 @@ START_TEST(security)
     test_restricted_token_files();
     test_low_integrity_files();
     test_stored_sd_key();
+    test_low_known_folders();
     test_restricted_token_requests();
     test_restricted_token_startup();
     test_stored_sd_confined();

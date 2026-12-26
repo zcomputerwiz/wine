@@ -209,6 +209,7 @@ extern unsigned int stored_sd_check_label_set( const struct security_descriptor 
 extern int stored_sd_is_key( const struct stat *st );
 extern int stored_sd_is_key_name( int dir_fd, const char *leaf );
 extern void stored_sd_before_move( int unix_fd, const char *name );
+extern void stored_sd_low_folders( int dir, int package );
 extern int is_file_executable( const char *name );
 
 /* file mapping functions */

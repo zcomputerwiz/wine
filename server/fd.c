@@ -4295,3 +4295,27 @@ DECL_HANDLER(unmount_device)
 {
     unmount_device( req->dev );
 }
+
+/* WineExplorer B369 step 3 (docs/STORED_FILE_DESCRIPTORS.md, known folders): wineboot at each logon for the profile,
+ * CreateAppContainerProfile for a new package. Labels only folders of this server's user that it reaches without links
+ * (stored_sd_low_folders), what any unconfined program of the user may do with SetSecurity; never for a confined token */
+DECL_HANDLER(set_low_folders)
+{
+    struct fd *fd;
+    int dir;
+
+    if (current_is_confined())
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!(fd = get_handle_fd_obj( current->process, req->handle, 0 ))) return;
+    if (fd->unix_fd == -1 || (dir = openat( fd->unix_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+        set_error( STATUS_OBJECT_TYPE_MISMATCH );
+    else
+    {
+        stored_sd_low_folders( dir, req->package );
+        close( dir );
+    }
+    release_object( fd );
+}
