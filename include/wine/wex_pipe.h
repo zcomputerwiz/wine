@@ -42,7 +42,8 @@
 /* What a server's descriptor grants its clients, for SDDL: reading, writing, the attributes, READ_CONTROL and SYNCHRONIZE. Not
  * GW: on a pipe GENERIC_WRITE holds FILE_CREATE_PIPE_INSTANCE, the right to add an instance and to serve the next client in the
  * server's place. A client asks for GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, as wex_pipe_connect does; one that
- * asks for GENERIC_WRITE wants FILE_WRITE_EA as well and gets in only with the second. */
+ * asks for GENERIC_WRITE wants FILE_WRITE_EA as well and gets in only with the second. Not every server grants the same: the
+ * first is what EventLog, the accounts service and wexelevate give, the second what wexmsiserver and rpcrt4's endpoints give. */
 #define WEX_PIPE_CLIENT_ACCESS         L"0x12018b"
 #define WEX_PIPE_CLIENT_ACCESS_GENERIC L"0x12019b"   /* GRGW without that right */
 
