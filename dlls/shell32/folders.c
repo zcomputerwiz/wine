@@ -233,6 +233,21 @@ static HRESULT WINAPI IExtractIconW_fnGetIconLocation(IExtractIconW * iface, UIN
 
 	else if (_ILIsDrive (pSimplePidl))
 	{
+	  if (uFlags & GIL_ASYNC)
+	      return E_PENDING;
+	  if (uFlags & GIL_DEFAULTICON)
+	  {
+	      if (HCR_GetDefaultIconW(L"Drive", szIconFile, cchMax, &icon_idx))
+	          *piIndex = icon_idx;
+	      else
+	      {
+	          lstrcpynW(szIconFile, swShell32Name, cchMax);
+	          *piIndex = -IDI_SHELL_DRIVE;
+	      }
+	      TRACE("-- default drive %s %x\n", debugstr_w(szIconFile), *piIndex);
+	      return S_OK;
+	  }
+
 	  icon_idx = -1;
 
 	  if (_ILGetDrive(pSimplePidl, sTemp, MAX_PATH))
@@ -266,7 +281,15 @@ static HRESULT WINAPI IExtractIconW_fnGetIconLocation(IExtractIconW * iface, UIN
 	}
 	else if (_ILIsFolder (pSimplePidl))
 	{
-            getIconLocationForFolder(This, uFlags, szIconFile, cchMax, piIndex, pwFlags);
+	    if (uFlags & GIL_ASYNC)
+	        return E_PENDING;
+	    if (uFlags & GIL_DEFAULTICON)
+	    {
+	        lstrcpynW(szIconFile, swShell32Name, cchMax);
+	        *piIndex = (uFlags & GIL_OPENICON) ? -IDI_SHELL_FOLDER_OPEN : -IDI_SHELL_FOLDER;
+	    }
+	    else
+	        getIconLocationForFolder(This, uFlags, szIconFile, cchMax, piIndex, pwFlags);
 	}
 	else
 	{
@@ -274,18 +297,54 @@ static HRESULT WINAPI IExtractIconW_fnGetIconLocation(IExtractIconW * iface, UIN
 
 	  if (_ILIsCPanelStruct(pSimplePidl))
 	  {
-	    if (SUCCEEDED(CPanel_GetIconLocationW(pSimplePidl, szIconFile, cchMax, piIndex)))
+	    if (uFlags & GIL_ASYNC)
+	        return E_PENDING;
+	    if (uFlags & GIL_DEFAULTICON)
+	    {
+	        lstrcpynW(szIconFile, swShell32Name, cchMax);
+	        *piIndex = -IDI_SHELL_CONTROL_PANEL;
+	        found = TRUE;
+	    }
+	    else if (SUCCEEDED(CPanel_GetIconLocationW(pSimplePidl, szIconFile, cchMax, piIndex)))
 		found = TRUE;
 	  }
 	  else if (_ILGetExtension(pSimplePidl, sTemp, MAX_PATH))
 	  {
-	    if (HCR_MapTypeToValueA(sTemp, sTemp, MAX_PATH, TRUE)
+	    if ((uFlags & GIL_ASYNC) && !lstrcmpiA(sTemp, "lnk"))
+	        return E_PENDING;
+	    if ((uFlags & GIL_DEFAULTICON) && !lstrcmpiA(sTemp, "lnk"))
+	    {
+	        lstrcpynW(szIconFile, swShell32Name, cchMax);
+	        *piIndex = -IDI_SHELL_FILE;
+	        found = TRUE;
+	    }
+	    else if (HCR_MapTypeToValueA(sTemp, sTemp, MAX_PATH, TRUE)
 		&& HCR_GetDefaultIconA(sTemp, sTemp, MAX_PATH, &icon_idx))
 	    {
 	      if (!lstrcmpA("%1", sTemp))		/* icon is in the file */
 	      {
-		SHGetPathFromIDListW(This->pidl, szIconFile);
-		*piIndex = 0;
+		if (uFlags & GIL_ASYNC)
+		{
+		    /* in the cache already: no general picture first */
+		    SHGetPathFromIDListW(This->pidl, szIconFile);
+		    if (SIC_LookupIconIndex(szIconFile, 0, uFlags & GIL_FORSHORTCUT) == INVALID_INDEX)
+		        return E_PENDING;
+		    *piIndex = 0;
+		}
+		else if (uFlags & GIL_DEFAULTICON)
+		{
+		    char ext[MAX_PATH];
+		    lstrcpynW(szIconFile, swShell32Name, cchMax);
+		    *piIndex = (_ILGetExtension(pSimplePidl, ext, MAX_PATH) &&
+		                (!lstrcmpiA(ext, "exe") || !lstrcmpiA(ext, "com") ||
+		                 !lstrcmpiA(ext, "scr") || !lstrcmpiA(ext, "bat")))
+		               ? -IDI_SHELL_WINDOW : -IDI_SHELL_FILE;
+		}
+		else
+		{
+		    SHGetPathFromIDListW(This->pidl, szIconFile);
+		    *piIndex = 0;
+		}
 	      }
 	      else
 	      {
