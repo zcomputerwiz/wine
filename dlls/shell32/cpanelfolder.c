@@ -702,6 +702,12 @@ static HRESULT WINAPI ISF_ControlPanel_fnGetDisplayNameOf(IShellFolder2 *iface, 
 
 	if (bSimplePidl) {
 	    _ILSimpleGetTextW(pidl, wszPath, MAX_PATH);	/* append my own path */
+	    if (!(dwFlags & SHGDN_FORPARSING))
+	    {
+		/* the name of Network Connections and other folders in here (WineExplorer B406: it was empty) */
+		strRet->uType = STRRET_WSTR;
+		return SHStrDupW(wszPath, &strRet->pOleStr);
+	    }
 	} else {
 	    FIXME("special pidl\n");
 	}
