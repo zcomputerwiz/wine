@@ -23,6 +23,7 @@
 #include "controls.h"
 #include "imm.h"
 #include "immdev.h"
+#include "winreg.h"
 #include "wine/debug.h"
 
 
@@ -307,11 +308,121 @@ BOOL WINAPI ExitWindowsEx( UINT flags, DWORD reason )
 /***********************************************************************
  *		LockWorkStation (USER32.@)
  */
+#define WEX_POWER_NO   0
+#define WEX_POWER_LOCK 6
+#define WEX_IDHK_LOCK  0x1ff   /* src/dlls/wexshell/systray.c IDHK_LOCK */
+
+typedef DWORD (WINAPI *wex_power_can_t)( DWORD action, DWORD *result );
+typedef DWORD (WINAPI *wex_power_do_t)( HWND owner, DWORD action );
+
+struct lock_workstation_ctx
+{
+    HMODULE wexhost;
+    wex_power_do_t power_do;
+};
+
+static BOOL lock_workstation_disabled(void)
+{
+    static const HKEY roots[] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(roots); i++)
+    {
+        DWORD val = 0, type = 0, size = sizeof(val);
+        HKEY key;
+
+        if (!RegOpenKeyExW( roots[i], L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+                            0, KEY_QUERY_VALUE, &key ))
+        {
+            if (!RegQueryValueExW( key, L"DisableLockWorkstation", NULL, &type, (BYTE *)&val, &size ) &&
+                type == REG_DWORD && val)
+            {
+                RegCloseKey( key );
+                return TRUE;
+            }
+            RegCloseKey( key );
+        }
+    }
+    return FALSE;
+}
+
+static DWORD WINAPI lock_workstation_thread( void *arg )
+{
+    struct lock_workstation_ctx *ctx = arg;
+    HMODULE wexhost = ctx->wexhost;
+    DWORD err = ctx->power_do( NULL, WEX_POWER_LOCK );
+
+    if (err) WARN( "WexPowerDo(WEX_POWER_LOCK) failed: %lu\n", err );
+    free( ctx );
+    FreeLibraryAndExitThread( wexhost, 0 );
+}
+
 BOOL WINAPI LockWorkStation(void)
 {
-    TRACE(": stub\n");
-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
-    return FALSE;
+    wex_power_can_t power_can;
+    wex_power_do_t power_do;
+    struct lock_workstation_ctx *ctx;
+    DWORD can = WEX_POWER_NO, err;
+    HMODULE wexhost;
+    HANDLE thread;
+    HWND tray;
+
+    TRACE("()\n");
+
+    if (lock_workstation_disabled())
+    {
+        SetLastError( ERROR_ACCESS_DENIED );
+        return FALSE;
+    }
+
+    if (!(wexhost = LoadLibraryExW( L"wexhost.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 )))
+    {
+        SetLastError( ERROR_NOT_SUPPORTED );
+        return FALSE;
+    }
+    power_can = (wex_power_can_t)GetProcAddress( wexhost, "WexPowerCan" );
+    power_do = (wex_power_do_t)GetProcAddress( wexhost, "WexPowerDo" );
+    if (!power_can || !power_do)
+    {
+        FreeLibrary( wexhost );
+        SetLastError( ERROR_NOT_SUPPORTED );
+        return FALSE;
+    }
+    if ((err = power_can( WEX_POWER_LOCK, &can )) || can == WEX_POWER_NO)
+    {
+        FreeLibrary( wexhost );
+        SetLastError( err ? err : ERROR_NOT_SUPPORTED );
+        return FALSE;
+    }
+
+    /* Prefer handing the lock to the running shell so it finishes even if the caller exits immediately. */
+    if ((tray = FindWindowW( L"Shell_TrayWnd", NULL )))
+    {
+        BOOL posted = PostMessageW( tray, WM_HOTKEY, WEX_IDHK_LOCK, 0 );
+        err = posted ? ERROR_SUCCESS : GetLastError();
+        FreeLibrary( wexhost );
+        if (!posted) SetLastError( err );
+        return posted;
+    }
+
+    if (!(ctx = malloc( sizeof(*ctx) )))
+    {
+        FreeLibrary( wexhost );
+        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+        return FALSE;
+    }
+    ctx->wexhost = wexhost;
+    ctx->power_do = power_do;
+    if (!(thread = CreateThread( NULL, 0, lock_workstation_thread, ctx, 0, NULL )))
+    {
+        err = GetLastError();
+        free( ctx );
+        FreeLibrary( wexhost );
+        SetLastError( err );
+        return FALSE;
+    }
+    CloseHandle( thread );
+    return TRUE;
 }
 
 /***********************************************************************
