@@ -368,26 +368,53 @@ void wayland_zone_create_item(struct wayland_surface *surface)
     xx_zone_v1_add_item(process_wayland.zone, surface->zone_item);
 }
 
+/* Asks for a position, and keeps it to know its echo (item_position). */
+static void request_position(struct wayland_surface *surface, POINT point)
+{
+    if (!surface->zone_request_count || surface->zone_requests[surface->zone_request_count - 1].x != point.x ||
+        surface->zone_requests[surface->zone_request_count - 1].y != point.y)
+    {
+        if (surface->zone_request_count == ARRAY_SIZE(surface->zone_requests))
+        {
+            memmove(surface->zone_requests, surface->zone_requests + 1,
+                    (ARRAY_SIZE(surface->zone_requests) - 1) * sizeof(*surface->zone_requests));
+            surface->zone_request_count--;
+        }
+        surface->zone_requests[surface->zone_request_count++] = point;
+    }
+    xx_zone_item_v1_set_position(surface->zone_item, point.x, point.y);
+}
+
 /* xdg_toplevel.set_maximized has no output: the compositor maximizes a window on the output it is on, and takes one of its own
  * choice (the one with the pointer) for a window that it has not shown yet. Win32 has chosen the monitor already: put the
- * window on it first. Where on it does not matter, Win32 asks for the window's place when it is restored. */
+ * window on it first. Where on it does not matter, Win32 asks for the window's place when it is restored. The compositor
+ * takes the output that the window's middle is on: a window wider or higher than the output is centred on it. */
 void wayland_zone_choose_output(struct wayland_surface *surface)
 {
     struct wayland_output *output;
     uint32_t id = surface->zone_output_id;
+    int width = 0, height = 0;
     BOOL found = FALSE;
     POINT point;
     UINT scale;
 
     if (!surface->zone_item || surface->window.minimized) return;
     if (surface->wex_window && NtUserGetProp(surface->hwnd, WEX_WAYLAND_HOST_PROP)) return;
-    if (!wayland_output_scale_for_rect(&surface->window.rect, TRUE, &id, &scale) || id == surface->zone_output_id) return;
+    if (!wayland_output_scale_for_rect(&surface->window.rect, TRUE, &id, &scale)) return;
+    /* a window without a picture may be placed, but its size is not known to the compositor, and so not its middle */
+    if (id == surface->zone_output_id && surface->content_width) return;
+    /* a maximized window's present size is not the one it is placed with */
+    if (!(surface->current.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
+    {
+        width = surface->content_width / surface->window.scale;
+        height = surface->content_height / surface->window.scale;
+    }
     pthread_mutex_lock(&process_wayland.output_mutex);
     wl_list_for_each(output, &process_wayland.output_list, link)
         if (output->global_id == id)
         {
-            point.x = output->current.logical_x;
-            point.y = output->current.logical_y;
+            point.x = output->current.logical_x + min(0, (output->current.logical_w - width) / 2);
+            point.y = output->current.logical_y + min(0, (output->current.logical_h - height) / 2);
             found = TRUE;
             break;
         }
@@ -396,7 +423,7 @@ void wayland_zone_choose_output(struct wayland_surface *surface)
     TRACE("hwnd %p to output %u at %d,%d before it is maximized\n", surface->hwnd, id, point.x, point.y);
     surface->zone_output_id = id;
     surface->zone_has_reported = FALSE;
-    xx_zone_item_v1_set_position(surface->zone_item, point.x, point.y);
+    request_position(surface, point);
 }
 
 void wayland_zone_place(struct wayland_surface *surface)
@@ -433,16 +460,5 @@ void wayland_zone_place(struct wayland_surface *surface)
         TRACE("hwnd %p already at zone position %d,%d\n", surface->hwnd, point.x, point.y);
         return;
     }
-    if (!surface->zone_request_count || surface->zone_requests[surface->zone_request_count - 1].x != point.x ||
-        surface->zone_requests[surface->zone_request_count - 1].y != point.y)
-    {
-        if (surface->zone_request_count == ARRAY_SIZE(surface->zone_requests))
-        {
-            memmove(surface->zone_requests, surface->zone_requests + 1,
-                    (ARRAY_SIZE(surface->zone_requests) - 1) * sizeof(*surface->zone_requests));
-            surface->zone_request_count--;
-        }
-        surface->zone_requests[surface->zone_request_count++] = point;
-    }
-    xx_zone_item_v1_set_position(surface->zone_item, point.x, point.y);
+    request_position(surface, point);
 }
