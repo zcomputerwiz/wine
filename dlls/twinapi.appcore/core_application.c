@@ -339,6 +339,7 @@ static DWORD WINAPI view_thread( void *param )
     IFrameworkView *framework = NULL;
     ICoreDispatcher *dispatcher = NULL;
     ICoreWindow *window = NULL;
+    IActivatedEventArgs *args;
     WCHAR id[65];
     HSTRING entry;
     HMODULE ui;
@@ -388,7 +389,11 @@ static DWORD WINAPI view_thread( void *param )
         {
             /* raised here, after Load and before Run */
             if (!get_application_id( id, ARRAY_SIZE(id) )) id[0] = 0;
-            core_view_raise_launch( view, launch_arguments(), id );
+            if (SUCCEEDED(launch_args_create( launch_arguments(), id, &args )))
+            {
+                core_view_raise_activated( view, args );
+                IActivatedEventArgs_Release( args );
+            }
             hr = IFrameworkView_Run( framework );
         }
     }

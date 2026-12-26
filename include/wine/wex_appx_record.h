@@ -7,7 +7,7 @@
  * so that no third, more lenient reader decides what a record declares. It allocates nothing and works on a
  * record's UTF-16 text in memory. Static inline: the users are the server (Unix) and PE programs.
  *
- * wex_record_check (through wex_record_valid_declarations) needs about 36 KB of stack: call it on a thread with an
+ * wex_record_check (through wex_record_valid_declarations) needs about 44 KB of stack: call it on a thread with an
  * ordinary stack (the default 1 MB of a PE thread, the server's main thread), never on a small worker stack.
  *
  * Copyright 2026 WineExplorer contributors
