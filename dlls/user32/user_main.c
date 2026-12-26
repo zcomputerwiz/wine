@@ -375,6 +375,15 @@ BOOL WINAPI LockWorkStation(void)
         return FALSE;
     }
 
+    /* Prefer handing the lock to the running shell so it finishes even if the caller exits immediately,
+     * and avoid loading wexhost.dll when the shell is present. */
+    if ((tray = FindWindowW( L"Shell_TrayWnd", NULL )))
+    {
+        BOOL posted = PostMessageW( tray, WM_HOTKEY, WEX_IDHK_LOCK, 0 );
+        if (!posted) SetLastError( GetLastError() );
+        return posted;
+    }
+
     if (!(wexhost = LoadLibraryExW( L"wexhost.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 )))
     {
         SetLastError( ERROR_NOT_SUPPORTED );
@@ -393,16 +402,6 @@ BOOL WINAPI LockWorkStation(void)
         FreeLibrary( wexhost );
         SetLastError( err ? err : ERROR_NOT_SUPPORTED );
         return FALSE;
-    }
-
-    /* Prefer handing the lock to the running shell so it finishes even if the caller exits immediately. */
-    if ((tray = FindWindowW( L"Shell_TrayWnd", NULL )))
-    {
-        BOOL posted = PostMessageW( tray, WM_HOTKEY, WEX_IDHK_LOCK, 0 );
-        err = posted ? ERROR_SUCCESS : GetLastError();
-        FreeLibrary( wexhost );
-        if (!posted) SetLastError( err );
-        return posted;
     }
 
     if (!(ctx = malloc( sizeof(*ctx) )))
