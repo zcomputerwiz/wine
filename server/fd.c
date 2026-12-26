@@ -2959,9 +2959,15 @@ static int is_dir_empty( int fd )
 
     if (!(dir = fdopendir( fd )))
     {
+        int err = errno;  /* before close() */
+
         close( fd );
         /* B369: a confined token's handle without reading rights holds an O_PATH descriptor, which cannot be listed */
-        if (errno != EBADF || (fd = openat( orig, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return -1;
+        if (err != EBADF || (fd = openat( orig, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+        {
+            if (err != EBADF) errno = err;
+            return -1;
+        }
         if (!(dir = fdopendir( fd )))
         {
             close( fd );
@@ -3097,27 +3103,34 @@ int xattr_fremove( int filedes, const char *name )
 #endif
 }
 
-/* the rename of a reparse point's file to or from "name?": for a confined token (B369) it never replaces an entry that is
- * there, which would delete another file by its name */
+/* the rename of a reparse point's file to or from "name?". For a confined token (B369) the name must still lead to this
+ * very file (another program may have put a new one there), and the rename never replaces an entry that is there, which
+ * would delete another file by its name. Fails with errno set; the callers set the status */
 static int reparse_rename( struct fd *fd, const char *new_name )
 {
     const int machine = fd->closed->sysrun == SYSRUN_FD_MACHINE;
+    const char *leaf;
+    struct stat st;
+    char *copy = NULL;
+    int dir, ret = -1;
 
     if (!current_is_confined()) return sysrun_rename( fd->unix_name, machine, new_name, machine );
+    if (fstat( fd->unix_fd, &st )) return -1;
+    if ((dir = confined_open_parent( fd->unix_name, &copy, &leaf )) == -1)
+    {
+        free( copy );
+        return -1;
+    }
+    if (!confined_leaf_is( dir, leaf, &st )) errno = EACCES;
 #if defined(__linux__) && defined(SYS_renameat2)
-    if (!session0_server)
-    {
-        if (!syscall( SYS_renameat2, AT_FDCWD, fd->unix_name, AT_FDCWD, new_name, 1 /* RENAME_NOREPLACE */ )) return 0;
-        file_set_error();
-        return -1;
-    }
+    else if (!session0_server)
+        ret = syscall( SYS_renameat2, AT_FDCWD, fd->unix_name, AT_FDCWD, new_name, 1 /* RENAME_NOREPLACE */ ) ? -1 : 0;
 #endif
-    if (!sysrun_lstat( new_name, &(struct stat){ 0 } ) || errno != ENOENT)
-    {
-        set_error( STATUS_OBJECT_NAME_COLLISION );
-        return -1;
-    }
-    return sysrun_rename( fd->unix_name, machine, new_name, machine );
+    else if (!sysrun_lstat( new_name, &(struct stat){ 0 } ) || errno != ENOENT) errno = EEXIST;
+    else ret = sysrun_rename( fd->unix_name, machine, new_name, machine );
+    close( dir );
+    free( copy );
+    return ret;
 }
 
 static void set_reparse_point( struct fd *fd, struct async *async )
@@ -3165,6 +3178,7 @@ static void set_reparse_point( struct fd *fd, struct async *async )
 
         if (reparse_rename( fd, reparse_name ))
         {
+            file_set_error();
             free( reparse_name );
             return;
         }

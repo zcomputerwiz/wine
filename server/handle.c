@@ -434,6 +434,8 @@ void narrow_inherited_handles( struct process *process )
     if (!table) return;
     for (i = 0, entry = table->entries; i <= table->last; i++, entry++)
     {
+        /* B369: an inherited handle to a starting process is given to this process, as a duplicate is */
+        if (entry->ptr) process_startup_handle_given( entry->ptr, process, entry->access & ~RESERVED_ALL );
         if (!entry->ptr || !object_is_protected( entry->ptr )) continue;
         access = entry->access & ~RESERVED_ALL;
         protection_duplicate_access( entry->ptr, &access, process, 1 );
