@@ -2142,7 +2142,12 @@ static void run_failure_command(struct service_entry *service, DWORD failure)
         if (account_environment) DestroyEnvironmentBlock(account_environment);
         if (token) CloseHandle(token);
     }
-    if (err) WINE_ERR("%s failed: cannot run %s, error %lu\n", wine_dbgstr_w(service->name), wine_dbgstr_w(command), err);
+    if (err)
+    {
+        /* the command's arguments can hold what is not for the log: they are in the trace only */
+        WINE_ERR("%s failed: its failure command cannot be run, error %lu\n", wine_dbgstr_w(service->name), err);
+        WINE_TRACE("the command: %s\n", wine_dbgstr_w(command));
+    }
     free(command);
 }
 
