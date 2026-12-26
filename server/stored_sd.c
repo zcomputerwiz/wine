@@ -29,11 +29,15 @@
  * stays the descriptor made from the mode. One exception, and no other: an open that the mode has already refused and
  * that asks for nothing but READ_CONTROL and WRITE_DAC (B300, file_owner_rights, docs/OWNER_RIGHTS_FILES.md).
  *
- * Only session 0's server uses it, and only for files and directories owned by its own Unix user (the machine
- * account). The blob is bound to the inode (dev, ino, uid, gid and permission bits) and carries an HMAC-SHA256 with a
- * machine key that only session 0 reads (wexsd.key in its prefix, 0600). Any mismatch, an unknown version, a bad MAC,
- * a missing key or a file system without user xattrs means "no stored descriptor", never an error: the caller falls
- * back to the descriptor made from the mode.
+ * Each server uses it for the files and directories owned by its own Unix user: session 0's for the machine account's,
+ * a user's server for the user's (step 3). The blob is bound to the inode (the file system, ino, uid, gid and permission
+ * bits) and carries an HMAC-SHA256 with the key of the server's prefix (wexsd.key next to system.reg, 0600): session 0's
+ * is the machine key, a user's the user key. Any mismatch, an unknown version, a bad MAC, a missing key or a file system
+ * without user xattrs means "no stored descriptor", never an error: the caller falls back to the descriptor made from
+ * the mode. In a user's server the mode of a new entry is made as before; the inherited descriptor is only kept.
+ *
+ * Version 2 names the file system by f_fsid (fstatfs), which survives a remount and another device number (measured on
+ * ext4 and btrfs); version 1 used st_dev. Version 1 is still read.
  */
 
 #include "config.h"
@@ -48,6 +52,12 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef HAVE_SYS_VFS_H
+# include <sys/vfs.h>
+#endif
+#ifdef HAVE_SYS_STATFS_H
+# include <sys/statfs.h>
+#endif
 #ifdef HAVE_SYS_XATTR_H
 # include <sys/xattr.h>
 #endif
@@ -66,7 +76,7 @@
 
 #define STORED_SD_XATTR     "user.WINESD"
 #define STORED_SD_KEY_FILE  "wexsd.key"
-#define STORED_SD_VERSION   1
+#define STORED_SD_VERSION   2  /* written; 1 (st_dev in the binding) is still read */
 #define STORED_SD_HASH_HMAC_SHA256 1
 #define STORED_SD_MAX       65536  /* the largest descriptor kept (Samba reads up to 64 KiB too) */
 #define STORED_SD_WARN_PER_MINUTE 10
@@ -77,7 +87,7 @@ struct stored_sd_header
     uint8_t  version;       /* STORED_SD_VERSION */
     uint8_t  hash_type;     /* STORED_SD_HASH_HMAC_SHA256 */
     uint16_t flags;         /* 0 */
-    uint64_t dev;           /* the binding: the inode the descriptor was written for */
+    uint64_t dev;           /* the binding: the inode the descriptor was written for (version 2: f_fsid) */
     uint64_t ino;
     uint32_t uid;
     uint32_t gid;
@@ -251,7 +261,9 @@ static int read_random( void *buffer, size_t size )
     return ret == (ssize_t)size;
 }
 
-/* the machine key: session 0 only, in its prefix, created on first use; anything unexpected disables the feature */
+/* the key of this server's prefix (session 0: the machine key; a user's server: the user key), created on first use;
+ * anything unexpected disables the feature and is said once. A lost or new key makes every stored descriptor count as
+ * missing: nothing fails, sandboxed programs lose what was granted to them */
 static int load_key(void)
 {
     struct stat st;
@@ -259,7 +271,7 @@ static int load_key(void)
 
     if (key_state) return key_state > 0;
     key_state = -1;
-    if (!session0_server || config_dir_fd == -1) return 0;
+    if (config_dir_fd == -1) return 0;
 
     fd = openat( config_dir_fd, STORED_SD_KEY_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
     if (fd == -1 && errno == ENOENT)
@@ -291,7 +303,7 @@ static int load_key(void)
     return 1;
 }
 
-/* only session 0's own files and directories */
+/* only the server's own files and directories (session 0: the machine account's; a user's server: the user's) */
 static int stored_sd_applies( const struct stat *st )
 {
     return (S_ISREG( st->st_mode ) || S_ISDIR( st->st_mode )) && st->st_uid == getuid() && load_key();
@@ -302,13 +314,30 @@ static data_size_t sd_size( const struct security_descriptor *sd )
     return sizeof(*sd) + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len;
 }
 
-static void fill_header( struct stored_sd_header *hdr, const struct stat *st, data_size_t len )
+/* the file system in the binding: version 1 st_dev; version 2 f_fsid, which ext4 and btrfs make from the file system's
+ * UUID (others from the device number), or st_dev where it is 0 or unknown */
+static uint64_t binding_fs( int unix_fd, const struct stat *st, int version )
+{
+#if defined(HAVE_SYS_VFS_H) || defined(HAVE_SYS_STATFS_H)
+    struct statfs sfs;
+    uint64_t id = 0;
+
+    if (version >= 2 && !fstatfs( unix_fd, &sfs ))
+    {
+        memcpy( &id, &sfs.f_fsid, sizeof(id) < sizeof(sfs.f_fsid) ? sizeof(id) : sizeof(sfs.f_fsid) );
+        if (id) return id;
+    }
+#endif
+    return st->st_dev;
+}
+
+static void fill_header( struct stored_sd_header *hdr, const struct stat *st, data_size_t len, int version, uint64_t fs )
 {
     memset( hdr, 0, sizeof(*hdr) );
     memcpy( hdr->magic, "WXSD", 4 );
-    hdr->version = STORED_SD_VERSION;
+    hdr->version = version;
     hdr->hash_type = STORED_SD_HASH_HMAC_SHA256;
-    hdr->dev = st->st_dev;
+    hdr->dev = fs;
     hdr->ino = st->st_ino;
     hdr->uid = st->st_uid;
     hdr->gid = st->st_gid;
@@ -424,12 +453,12 @@ static const struct security_descriptor *read_stored_sd( int unix_fd, struct sta
     if (get_attr( unix_fd, blob, len ) != len) goto invalid;
     if ((size_t)len < sizeof(hdr)) goto invalid;
     memcpy( &hdr, blob, sizeof(hdr) );
-    if (memcmp( hdr.magic, "WXSD", 4 ) || hdr.version != STORED_SD_VERSION ||
+    if (memcmp( hdr.magic, "WXSD", 4 ) || hdr.version < 1 || hdr.version > STORED_SD_VERSION ||
         hdr.hash_type != STORED_SD_HASH_HMAC_SHA256 || hdr.flags) goto invalid;  /* unknown version: ignored */
     if (hdr.sd_len != len - sizeof(hdr) || hdr.sd_len < sizeof(struct security_descriptor)) goto invalid;
 
     /* the binding: a copy (another inode), chown, chgrp or chmod since the descriptor was written */
-    fill_header( &expect, st, hdr.sd_len );
+    fill_header( &expect, st, hdr.sd_len, hdr.version, binding_fs( unix_fd, st, hdr.version ) );
     memcpy( expect.mac, hdr.mac, sizeof(expect.mac) );
     expect.perm = hdr.perm;  /* compared below, once the descriptor is known to be the server's own */
     if (memcmp( &hdr, &expect, sizeof(hdr) )) { stored_sd_warn( "the file changed since it was written", st ); goto ignored; }
@@ -480,7 +509,7 @@ static int write_stored_sd( int unix_fd, const struct security_descriptor *sd, c
         return 0;
     }
     hdr = (struct stored_sd_header *)blob;
-    fill_header( hdr, st, len );
+    fill_header( hdr, st, len, STORED_SD_VERSION, binding_fs( unix_fd, st, STORED_SD_VERSION ) );
     memcpy( blob + sizeof(*hdr), sd, len );
     hmac_sha256( hdr, sizeof(*hdr), blob + sizeof(*hdr), len, hdr->mac );
     ret = !set_attr( unix_fd, blob, sizeof(*hdr) + len );
@@ -581,7 +610,7 @@ failed:
     return stored_sd_store( unix_fd, NULL, &final );
 }
 
-/* does a create of name need a stored descriptor: session 0, a disposition that can create, and no entry yet */
+/* does a create of name need a stored descriptor: a disposition that can create, a key, and no entry yet */
 static int parent_may_have_sd( int dir_fd, const char *name );
 
 int stored_sd_create_wanted( int dir_fd, const char *name, unsigned int disposition, int have_sd )
@@ -589,7 +618,7 @@ int stored_sd_create_wanted( int dir_fd, const char *name, unsigned int disposit
     struct stat st;
 
     if (disposition == FILE_OPEN || disposition == FILE_OVERWRITE) return 0;
-    if (!session0_server || !load_key()) return 0;
+    if (!load_key()) return 0;
     if (!have_sd && !parent_may_have_sd( dir_fd, name )) return 0;  /* the usual case: one getxattr */
     if (!fstatat( dir_fd, name, &st, AT_SYMLINK_NOFOLLOW )) return 0;
     return errno == ENOENT;

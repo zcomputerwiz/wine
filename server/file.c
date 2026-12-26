@@ -52,6 +52,7 @@
 #include "process.h"
 #include "security.h"
 #include "sysrun.h"
+#include "session0.h"
 #include "e1s_profile.h"
 
 static const WCHAR file_name[] = {'F','i','l','e'};
@@ -235,13 +236,18 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     memcpy( name, nameptr, len );
     name[len] = 0;
 
-    /* WineExplorer stored descriptors (session 0 only): the supplied descriptor, or what a new entry inherits from a
-     * parent with a stored one, is kept for read-back; the new entry's mode is made from it as from a supplied one */
+    /* WineExplorer stored descriptors: the supplied descriptor, or what a new entry inherits from a parent with a stored
+     * one, is kept for read-back. In session 0 the new entry's mode is made from it as from a supplied one; in a user's
+     * server the mode is made as before (step 3: an inherited DACL that does not name the user must not lock the user
+     * out), and only the descriptor is kept */
     stored_root = root ? get_unix_fd( root ) : AT_FDCWD;
     if (stored_root == -1) clear_error();  /* open_fd reports a bad root itself */
     else if (stored_sd_create_wanted( stored_root, name, disposition, sd != NULL ))
     {
-        if ((stored = stored_sd_for_create( stored_root, name, !!(options & FILE_DIRECTORY_FILE), sd ))) sd = stored;
+        if ((stored = stored_sd_for_create( stored_root, name, !!(options & FILE_DIRECTORY_FILE), sd )))
+        {
+            if (session0_server) sd = stored;
+        }
         else if (get_error() == STATUS_BAD_INHERITANCE_ACL)
         {
             free( name );
