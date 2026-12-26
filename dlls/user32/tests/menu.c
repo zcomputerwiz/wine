@@ -1204,7 +1204,7 @@ static void test_themed_popup_menu( DPI_AWARENESS_CONTEXT context )
     NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
     BITMAP arrow = { 0 };
     HFONT font;
-    RECT rc;
+    RECT rc, long_rc;
     HWND hwnd;
     HDC hdc;
     UINT dpi = GetDpiForSystem();
@@ -1222,6 +1222,8 @@ static void test_themed_popup_menu( DPI_AWARENESS_CONTEXT context )
     font = SelectObject( hdc, font );
     SetRectEmpty( &rc );
     DrawTextW( hdc, text, -1, &rc, DT_SINGLELINE | DT_CALCRECT );
+    SetRectEmpty( &long_rc );
+    DrawTextW( hdc, L"A long text that has no bitmap", -1, &long_rc, DT_SINGLELINE | DT_CALCRECT );
     DeleteObject( SelectObject( hdc, font ));
     ReleaseDC( 0, hdc );
 
@@ -1277,6 +1279,38 @@ static void test_themed_popup_menu( DPI_AWARENESS_CONTEXT context )
         }
         DestroyMenu( menu );
         if (bitmap) DeleteObject( bitmap );
+        winetest_pop_context();
+    }
+
+    /* The longest text belongs to an item without a bitmap. The text of each item starts behind the bitmaps; the visual style has room for
+     * that, while without it Windows does not count it, and such a text is cut off or reaches into the short cuts. */
+    for (i = 0; i < 6; i++)
+    {
+        static const DWORD styles[] = { 0, MNS_NOCHECK, MNS_CHECKORBMP };
+        MENUINFO info = { .cbSize = sizeof(info), .fMask = MIM_STYLE, .dwStyle = styles[i % 3] };
+        MENUITEMINFOW item = { .cbSize = sizeof(item), .fMask = MIIM_STRING | MIIM_BITMAP };
+        HMENU menu = CreatePopupMenu();
+        HBITMAP bitmap = CreateBitmap( 32, 32, 1, 1, NULL );
+        RECT rect;
+        int expect;
+
+        winetest_push_context( "long text, test %d", i );
+        MODsizes[0].cx = MODsizes[0].cy = 32;
+        SetMenuInfo( menu, &info );
+        item.dwTypeData = (WCHAR *)L"A";
+        item.hbmpItem = i < 3 ? bitmap : HBMMENU_CALLBACK;
+        InsertMenuItemW( menu, 0, TRUE, &item );
+        item.fMask = MIIM_STRING;
+        item.dwTypeData = (WCHAR *)L"A long text that has no bitmap";
+        InsertMenuItemW( menu, 1, TRUE, &item );
+        TrackPopupMenu( menu, TPM_RETURNCMD, 100, 100, 0, hwnd, NULL );
+        GetMenuItemRect( hwnd, menu, 1, &rect );
+        if (i < 3) expect = MulDiv( (styles[i] & MNS_NOCHECK ? 7 : 6 + 13) + 34 + 23, dpi, 96 ) + (styles[i] & MNS_NOCHECK ? 0 : 32);
+        else expect = 4 + (styles[i % 3] & MNS_NOCHECK ? 0 : GetSystemMetrics( SM_CXMENUCHECK )) + arrow.bmWidth + MOD_avec + 2;
+        expect += long_rc.right;
+        ok( abs( rect.right - rect.left - expect ) <= (dpi == 96 ? 0 : 4), "width %ld instead of %d\n", rect.right - rect.left, expect );
+        DestroyMenu( menu );
+        DeleteObject( bitmap );
         winetest_pop_context();
     }
     DestroyWindow( hwnd );
