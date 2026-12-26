@@ -7,7 +7,7 @@
 @ stub SLpGetMachineUGUID
 @ stub SLpVLActivateProduct
 @ stdcall SLClose(ptr) sppc.SLClose
-@ stub SLConsumeRight
+@ stdcall SLConsumeRight(ptr ptr ptr wstr ptr) sppc.SLConsumeRight
 @ stub SLConsumeWindowsRight
 @ stub SLDepositOfflineConfirmationId
 @ stub SLFireEvent
@@ -23,18 +23,18 @@
 @ stub SLGetPolicyInformationDWORD
 @ stub SLGetProductSkuInformation
 @ stub SLGetSAMLicense
-@ stub SLGetSLIDList
+@ stdcall SLGetSLIDList(ptr long ptr long ptr ptr) sppc.SLGetSLIDList
 @ stub SLGetServiceInformation
 @ stdcall SLGetWindowsInformation(wstr ptr ptr ptr)
 @ stdcall SLGetWindowsInformationDWORD(wstr ptr)
-@ stub SLInstallLicense
+@ stdcall SLInstallLicense(ptr long ptr ptr) sppc.SLInstallLicense
 @ stub SLInstallProofOfPurchase
 @ stub SLInstallSAMLicense
 @ stdcall SLOpen(ptr) sppc.SLOpen
 @ stub SLReArmWindows
 @ stdcall SLRegisterEvent(ptr wstr ptr ptr) sppc.SLRegisterEvent
 @ stub SLRegisterWindowsEvent
-@ stub SLUninstallLicense
+@ stdcall SLUninstallLicense(ptr ptr) sppc.SLUninstallLicense
 @ stub SLUninstallProofOfPurchase
 @ stub SLUninstallSAMLicense
 @ stdcall SLUnregisterEvent(ptr wstr ptr ptr) sppc.SLUnregisterEvent
