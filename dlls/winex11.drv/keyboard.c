@@ -1983,7 +1983,7 @@ static BOOL group_has_latin_letters( Display *display, int group )
 static void init_keycode_mappings( Display *display, int group, unsigned int kbd_layout )
 {
     WORD *keyc2vkey = group_keyc2vkey[group];
-    BOOL by_place = nb_groups > 1 && !group_has_latin_letters( display, group );
+    BOOL by_place = !group_has_latin_letters( display, group );
     KeySym keysym;
     XKeyEvent e2;
     WORD vkey;
@@ -3344,6 +3344,13 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
         TRACE_(key)("%s : keysym=%lx (%s), # of chars=%d / %s\n",
                     (e.type == KeyPress) ? "KeyPress" : "KeyRelease",
                     keysym, ksname, ret, debugstr_an(lpChar, ret));
+    }
+
+    /* Ctrl and a letter key of a layout without Latin letters: X takes the character from another layout, if there is one */
+    if ((e.state & (ControlMask | Mod1Mask | AltGrMask)) == ControlMask && virtKey >= 'A' && virtKey <= 'Z' && keysym > 0x7f)
+    {
+        lpChar[0] = virtKey - '@';
+        ret = 1;
     }
 
     if (ret == 0)
