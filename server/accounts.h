@@ -48,6 +48,9 @@ struct wex_account
 enum wex_account_status lookup_account( const char *name, uid_t uid, uint64_t negotiated_caps,
                                         struct wex_account *result );
 
+/* whether the account name (primary group gid) is in group target by the group database: 1 yes, 0 no, -1 no answer */
+int account_in_group( const char *name, gid_t gid, gid_t target );
+
 /* System tier T4-0: the mapped SID (subauthorities after S-1-5) of the local account with this uid */
 int accounts_own_sid( uid_t uid, unsigned int subauth[5] );
 /* docs/SID_TO_NAME.md: the account name of an active account of the map by SID subauthorities (after S-1-5);

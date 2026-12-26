@@ -12366,7 +12366,7 @@ static void test_low_integrity_files(void)
     static const DWORD write_rights = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
                                       FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER;
     SID_IDENTIFIER_AUTHORITY label_auth = { SECURITY_MANDATORY_LABEL_AUTHORITY };
-    WCHAR dir[MAX_PATH], med[MAX_PATH], low[MAX_PATH], lowni[MAX_PATH], path[MAX_PATH], sub[MAX_PATH];
+    WCHAR dir[MAX_PATH], med[MAX_PATH], low[MAX_PATH], lowni[MAX_PATH], path[MAX_PATH], sub[MAX_PATH], plain[MAX_PATH];
     TOKEN_MANDATORY_LABEL label;
     HANDLE process_token, low_token, file;
     DWORD rid, len, err;
@@ -12394,6 +12394,11 @@ static void test_low_integrity_files(void)
     CreateDirectoryW( med, NULL );
     CreateDirectoryW( low, NULL );
     CreateDirectoryW( lowni, NULL );
+    /* a folder made before low got its label: no descriptor of its own (as the folders made in LocalLow before step 3, or
+     * by a Linux program), so what it holds is judged by low's */
+    swprintf( plain, MAX_PATH, L"%ls\\plain", low );
+    ret = CreateDirectoryW( plain, NULL );
+    ok( ret, "CreateDirectory plain error %lu\n", GetLastError() );
     err = set_label( low, SECURITY_MANDATORY_LOW_RID, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE );
     ok( !err, "label low: error %lu\n", err );
     err = set_label( lowni, SECURITY_MANDATORY_LOW_RID, 0 );
@@ -12437,6 +12442,19 @@ static void test_low_integrity_files(void)
     swprintf( sub, MAX_PATH, L"%ls\\hl.txt", low );
     ret = CreateHardLinkW( sub, path, NULL );
     ok( ret, "CreateHardLink error %lu\n", GetLastError() );
+    ret = DeleteFileW( path );
+    ok( ret, "DeleteFile error %lu\n", GetLastError() );
+    /* the same into a folder below the Low one that has no descriptor of its own */
+    swprintf( path, MAX_PATH, L"%ls\\pm.txt", med );
+    put_file( path, data );
+    swprintf( sub, MAX_PATH, L"%ls\\pm.txt", plain );
+    ret = MoveFileW( path, sub );
+    ok( ret, "MoveFile plain error %lu\n", GetLastError() );
+    swprintf( path, MAX_PATH, L"%ls\\ph.txt", med );
+    put_file( path, data );
+    swprintf( sub, MAX_PATH, L"%ls\\ph.txt", plain );
+    ret = CreateHardLinkW( sub, path, NULL );
+    ok( ret, "CreateHardLink plain error %lu\n", GetLastError() );
     ret = DeleteFileW( path );
     ok( ret, "DeleteFile error %lu\n", GetLastError() );
 
@@ -12560,6 +12578,16 @@ static void test_low_integrity_files(void)
     file = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
     ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "linked write: got %p error %lu\n", file, GetLastError() );
     if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    swprintf( path, MAX_PATH, L"%ls\\pm.txt", plain );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "moved below write: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
+    swprintf( path, MAX_PATH, L"%ls\\ph.txt", plain );
+    SetLastError( 0xdeadbeef );
+    file = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "linked below write: got %p error %lu\n", file, GetLastError() );
+    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
 
     ret = SetThreadToken( NULL, NULL );
     ok( ret, "SetThreadToken error %lu\n", GetLastError() );
@@ -12575,6 +12603,13 @@ static void test_low_integrity_files(void)
     swprintf( path, MAX_PATH, L"%ls\\hl.txt", low );
     ret = DeleteFileW( path );
     ok( ret, "linked delete: error %lu\n", GetLastError() );
+    swprintf( path, MAX_PATH, L"%ls\\pm.txt", plain );
+    ret = DeleteFileW( path );
+    ok( ret, "moved below delete: error %lu\n", GetLastError() );
+    swprintf( path, MAX_PATH, L"%ls\\ph.txt", plain );
+    ret = DeleteFileW( path );
+    ok( ret, "linked below delete: error %lu\n", GetLastError() );
+    RemoveDirectoryW( plain );
     RemoveDirectoryW( med );
     RemoveDirectoryW( low );
     RemoveDirectoryW( lowni );

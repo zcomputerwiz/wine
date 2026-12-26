@@ -78,6 +78,7 @@
 #include "security.h"
 #include "session0.h"
 #include "sysrun.h"
+#include "accounts.h"
 
 #define STORED_SD_XATTR     "user.WINESD"
 #define STORED_SD_KEY_FILE  "wexsd.key"
@@ -473,15 +474,8 @@ static int trusted_by_ownership( int unix_fd, const struct stat *st )
     if (!account_state)
     {
         struct passwd *pw = getpwuid( getuid() );
-        gid_t groups[256];
-        int count = ARRAY_SIZE(groups), i;
 
-        account_state = -1;
-        if (pw && pw->pw_gid != system && getgrouplist( pw->pw_name, pw->pw_gid, groups, &count ) != -1)
-        {
-            account_state = 1;
-            for (i = 0; i < count; i++) if (groups[i] == system) account_state = -1;
-        }
+        account_state = pw && !account_in_group( pw->pw_name, pw->pw_gid, system ) ? 1 : -1;
         if (account_state < 0)
             stored_sd_warn( "the user is in the system group: machine files are not trusted by ownership", NULL );
     }
@@ -1130,17 +1124,61 @@ void stored_sd_low_folders( int dir, int package )
     close( packages );
 }
 
-/* step 3 (moves and links): before the server renames name's entry, open as unix_fd, into a folder with a valid stored
- * descriptor, or makes a hard link of it there, an entry without an attribute gets the mode's descriptor (no label:
- * Medium), what it has now; else it would be judged by the new folder, and a document moved into LocalLow would become
- * writable for Low programs. A failure is logged; the rename or link goes on, as Windows keeps the descriptor */
+/* step 3, THE walk of stored_sd_inherited: from the folder open as dir (O_PATH; closed here) up through "..", never by
+ * a path, to the nearest folder with a valid stored descriptor. Each folder is on dev, the user's own and written by no
+ * one else (or trusted by ownership); an invalid attribute, a folder that fails, the root or more than 16 folders without
+ * one end the walk without a result. *levels counts the folders without one, dir among them */
+static struct security_descriptor *stored_sd_above( int dir, dev_t dev, unsigned int *levels )
+{
+    struct security_descriptor *base = NULL;
+    const struct security_descriptor *stored;
+    struct stat st_dir;
+    ino_t below = 0;
+    int up;
+
+    *levels = 0;
+    while (dir != -1)
+    {
+        if (fstat( dir, &st_dir ) || st_dir.st_dev != dev || (*levels && st_dir.st_ino == below) ||
+            ((st_dir.st_uid != getuid() || (st_dir.st_mode & (S_IWGRP | S_IWOTH)) ||
+              xattr_fget( dir, "system.posix_acl_access", NULL, 0 ) >= 0) && !trusted_by_ownership( dir, &st_dir )))
+            break;
+        if ((stored = stored_sd_get( dir, &st_dir )))
+        {
+            base = memdup( stored, sd_size( stored ) );
+            break;
+        }
+        if (has_stored_sd( dir ) || ++*levels >= 16) break;  /* an invalid one decides nothing, nor anything above it */
+        below = st_dir.st_ino;  /* ".." of the root is the root */
+        up = openat( dir, "..", O_PATH | O_DIRECTORY | O_CLOEXEC );
+        close( dir );
+        dir = up;
+    }
+    if (dir != -1) close( dir );
+    return base;
+}
+
+/* step 3 (moves and links): before the server renames name's entry, open as unix_fd, into a folder, or makes a hard link
+ * of it there, an entry without an attribute gets the mode's descriptor (no label: Medium), what it has now, when the
+ * folder has a valid stored descriptor or would hand one down by stored_sd_inherited (the same walk, stored_sd_above);
+ * else it would be judged by the new folder, and a document moved into LocalLow\SomeProgram would become writable for
+ * Low programs. A failure is logged; the rename or link goes on, as Windows keeps the descriptor */
 void stored_sd_before_move( int unix_fd, const char *name )
 {
     struct security_descriptor *parent, *made;
+    unsigned int levels;
     struct stat st;
+    char *folder;
+    int dir, failed;
 
-    if (unix_fd == -1 || fstat( unix_fd, &st ) || !stored_sd_applies( &st ) || has_stored_sd( unix_fd )) return;
-    if (!parent_may_have_sd( AT_FDCWD, name ) || !(parent = parent_stored_sd( AT_FDCWD, name ))) return;
+    if (unix_fd == -1 || fstat( unix_fd, &st ) || !stored_sd_applies( &st ) || !load_key() ||
+        has_stored_sd( unix_fd ))
+        return;
+    folder = parent_name( name, &failed );
+    if (failed) return;
+    dir = open( folder ? folder : ".", O_PATH | O_DIRECTORY | O_CLOEXEC );
+    free( folder );
+    if (dir == -1 || !(parent = stored_sd_above( dir, st.st_dev, &levels ))) return;
     free( parent );
     if (!(made = mode_to_sd( st.st_mode, security_unix_uid_to_sid( st.st_uid ),
                              token_get_primary_group( current->process->token ) )))
@@ -1304,12 +1342,11 @@ static struct security_descriptor *last_inherited;
 
 const struct security_descriptor *stored_sd_inherited( int unix_fd, const struct stat *st )
 {
-    struct security_descriptor *base = NULL, *cur, *next;
-    const struct security_descriptor *stored;
+    struct security_descriptor *base, *cur, *next;
     const struct sid *user;
     char link[32], path[PATH_MAX], *slash;
-    unsigned int levels = 0, i;
-    struct stat st_dir;
+    unsigned int levels, i;
+    struct stat st_leaf;
     ssize_t len;
     int dir, present = 0;
 
@@ -1323,30 +1360,18 @@ const struct security_descriptor *stored_sd_inherited( int unix_fd, const struct
     snprintf( link, sizeof(link), "/proc/self/fd/%d", unix_fd );
     if ((len = readlink( link, path, sizeof(path) - 1 )) <= 0) return NULL;
     path[len] = 0;
-    if (path[0] != '/') return NULL;
-    while (!base && levels < 16)
+    if (path[0] != '/' || !(slash = strrchr( path, '/' )) || !slash[1]) return NULL;
+    /* the first folder by the text of the link, believed only when its entry of that name is this inode (a rename may
+     * have moved either); from there up by "..", which no rename under the walk can swap */
+    *slash = 0;
+    if ((dir = open( slash == path ? "/" : path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC )) == -1) return NULL;
+    if (fstatat( dir, slash + 1, &st_leaf, AT_SYMLINK_NOFOLLOW ) ||
+        st_leaf.st_dev != st->st_dev || st_leaf.st_ino != st->st_ino)
     {
-        if (!(slash = strrchr( path, '/' )) || !path[1]) return NULL;
-        if (slash == path) slash[1] = 0;
-        else *slash = 0;
-        if ((dir = open( path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC )) == -1) return NULL;
-        if (fstat( dir, &st_dir ) || st_dir.st_dev != st->st_dev ||
-            ((st_dir.st_uid != getuid() || (st_dir.st_mode & (S_IWGRP | S_IWOTH)) ||
-              xattr_fget( dir, "system.posix_acl_access", NULL, 0 ) >= 0) && !trusted_by_ownership( dir, &st_dir )))
-        {
-            close( dir );
-            return NULL;
-        }
-        if ((stored = stored_sd_get( dir, &st_dir ))) base = memdup( stored, sd_size( stored ) );
-        else if (has_stored_sd( dir ))
-        {
-            close( dir );
-            return NULL;  /* an invalid one decides nothing, and nothing above it either */
-        }
-        else levels++;
         close( dir );
+        return NULL;
     }
-    if (!base) return NULL;
+    if (!(base = stored_sd_above( dir, st->st_dev, &levels ))) return NULL;
 
     /* through the folders without a descriptor of their own, then the entry itself */
     user = security_unix_uid_to_sid( getuid() );
