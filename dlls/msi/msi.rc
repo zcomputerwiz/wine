@@ -69,6 +69,7 @@ STRINGTABLE
 	IDS_ENDDIALOG_REMOVE_OK "%s removal completed successfully."
 	IDS_ENDDIALOG_FAILED "%s installation operation failed."
 	IDS_ENDDIALOG_CANCELLED "%s installation was interrupted."
+	IDS_BROKER_REFUSED "Windows Installer cannot ask for the administrator rights that this installation needs, because the service for it is not ready.\n\nWait a moment, then try again. If this message comes back, log off and log on again."
 }
 
 /* Error messages */

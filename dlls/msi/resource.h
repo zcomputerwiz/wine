@@ -30,6 +30,7 @@
 #define IDS_ENDDIALOG_REMOVE_OK     104
 #define IDS_ENDDIALOG_FAILED        105
 #define IDS_ENDDIALOG_CANCELLED     106
+#define IDS_BROKER_REFUSED          107
 
 #define MSIERR_INSERTDISK           1302
 #define MSIERR_CABNOTFOUND          1311
