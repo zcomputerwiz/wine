@@ -44,6 +44,9 @@
 
 #include "wevtsvc_private.h"
 #include "wine/wex_caller.h"
+#include "wine/wex_pipe.h"
+
+#undef small   /* rpcndr.h's, a variable here */
 
 WINE_DEFAULT_DEBUG_CHANNEL(eventlog);
 
@@ -364,10 +367,10 @@ static BOOL identify( struct connection *conn )
     if (!ImpersonateNamedPipeClient( conn->pipe )) return FALSE;
     if (!OpenThreadToken( GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &conn->token ))
     {
-        RevertToSelf();
+        wex_revert_to_self();
         return FALSE;
     }
-    RevertToSelf();  /* identification only: the service never acts as its caller */
+    wex_revert_to_self();  /* identification only: the service never acts as its caller */
     if (!GetTokenInformation( conn->token, TokenUser, user, sizeof(user_buf), &size ) ||
         IsWellKnownSid( user->User.Sid, WinAnonymousSid ))
         return FALSE;  /* anonymous callers are refused (E2) */
@@ -444,10 +447,10 @@ static DWORD do_tokenview( struct connection *conn, struct reply *reply )
     if (!ImpersonateNamedPipeClient( conn->pipe )) return ERROR_ACCESS_DENIED;
     if (!OpenThreadToken( GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &token ))
     {
-        RevertToSelf();
+        wex_revert_to_self();
         return ERROR_ACCESS_DENIED;
     }
-    RevertToSelf();
+    wex_revert_to_self();
     if (GetTokenInformation( token, TokenUser, user_buf, sizeof(user_buf), &size ))
         ConvertSidToStringSidA( ((TOKEN_USER *)user_buf)->User.Sid, &user );
     if (GetTokenInformation( token, TokenOwner, owner_buf, sizeof(owner_buf), &size ))

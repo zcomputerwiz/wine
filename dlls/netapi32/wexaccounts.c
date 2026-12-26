@@ -40,6 +40,7 @@
 #include "lmerr.h"
 #include "wine/debug.h"
 #include "wine/wex_accounts_wire.h"
+#include "wine/wex_session0_use.h"
 #include "wexaccounts.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(netapi32);
@@ -55,7 +56,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(netapi32);
 #define TYPE_STANDARD  0
 #define TYPE_ADMIN     1
 
-static const WCHAR session0_svcctl[] = L"\\\\.\\pipe\\WexSession0\\svcctl";
 static const WCHAR default_pipe[] = L"\\\\.\\pipe\\WexSession0\\accounts";
 
 static const WCHAR group_admins[] = L"Administrators";
@@ -94,8 +94,6 @@ static void test_hooks( BOOL *stock )
 
 static BOOL WINAPI detect_active( INIT_ONCE *once, void *param, void **context )
 {
-    HANDLE pipe;
-    DWORD err;
     BOOL stock;
 
     active = FALSE;
@@ -103,19 +101,9 @@ static BOOL WINAPI detect_active( INIT_ONCE *once, void *param, void **context )
     if (stock) return TRUE;                                   /* tests of the stock code */
     if (test_pipe[0]) { active = TRUE; return TRUE; }
 
-    /* like the service manager (services' forward_available): a machine has session 0 when its pipe name is found there,
-     * and then the accounts are session 0's, reachable or not (U5): an unreachable service is an error, never the
-     * list of this process */
-    pipe = CreateFileW( session0_svcctl, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL );
-    if (pipe != INVALID_HANDLE_VALUE)
-    {
-        CloseHandle( pipe );
-        active = TRUE;
-        return TRUE;
-    }
-    err = GetLastError();
-    active = err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+    /* on a machine with session 0 the accounts are session 0's, reachable or not (U5): an unreachable service is an
+     * error, never the list of this process */
+    active = wex_uses_session0();
     return TRUE;
 }
 
