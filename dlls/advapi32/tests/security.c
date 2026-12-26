@@ -10127,6 +10127,181 @@ static void test_restricted_token_sids(void)
     FreeSid(sid_res);
 }
 
+/* the rights of a request one by one, as AccessCheck sees them: bit by bit, those that TOKEN gets by the descriptor */
+static DWORD granted_rights(HANDLE token, const WCHAR *sddl, const GENERIC_MAPPING *mapping, DWORD rights)
+{
+    DWORD i, granted, ret = 0, size;
+    SECURITY_DESCRIPTOR *sd;
+    PRIVILEGE_SET privs[4];
+    HANDLE imp;
+    BOOL res;
+
+    res = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, (void **)&sd, NULL);
+    ok(res, "got error %lu\n", GetLastError());
+    res = DuplicateTokenEx(token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp);
+    ok(res, "got error %lu\n", GetLastError());
+    for (i = 0; i < 21; i++)
+    {
+        GENERIC_MAPPING map = *mapping;
+        BOOL access = FALSE;
+
+        if (!(rights & (1u << i))) continue;
+        size = sizeof(privs);
+        res = AccessCheck(sd, imp, 1u << i, &map, privs, &size, &granted, &access);
+        ok(res, "right %#x: got error %lu\n", 1u << i, GetLastError());
+        if (access) ret |= 1u << i;
+    }
+    CloseHandle(imp);
+    LocalFree(sd);
+    return ret;
+}
+
+/* B370: a token made with WRITE_RESTRICTED is checked against its restricting SIDs for writing only. All of this was measured on
+ * Windows 10 and Windows 11, at both widths */
+static void test_write_restricted_token(void)
+{
+    static const struct
+    {
+        const char *name;
+        GENERIC_MAPPING map;
+        DWORD rights, granted;
+    }
+    tests[] =
+    {
+        {"file",   {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS}, 0x1f01ff, 0x1200e9},
+        {"key",    {KEY_READ, KEY_WRITE, KEY_EXECUTE, KEY_ALL_ACCESS}, 0x1f003f, 0x120039},
+        {"event",  {0x20001, 0x20002, 0x120000, EVENT_ALL_ACCESS}, 0x1f0003, 0x120001},
+        {"mutex",  {0x20001, 0x20000, 0x120000, MUTEX_ALL_ACCESS}, 0x1f0001, 0x120001},
+        {"process", {0x20410, 0x20bea, 0x121001, 0x1fffff}, 0x1f3fff, 0x123415},
+        /* a right that reading or executing has as well is no writing; the three standard rights always are */
+        {"nothing writes",       {1, 0, 0, 0x1f01ff}, 0x1f01ff, 0x1201ff},
+        {"write and read",       {1, 3, 4, 0x1f01ff}, 0x1f000f, 0x12000d},
+        {"write and execute",    {1, 6, 4, 0x1f01ff}, 0x1f000f, 0x12000d},
+        {"standard, write only", {0, 0x120002, 0, 0x1f01ff}, 0x1f0003, 0x000001},
+        {"standard, all three",  {0x1f0001, 0x1f0002, 0, 0x1f01ff}, 0x1f0003, 0x120001},
+    };
+    static const GENERIC_MAPPING *file = &tests[0].map;
+    HANDLE process_token, token, full, token2, imp, event, handle;
+    SID_AND_ATTRIBUTES sids[2] = {{0}};
+    WCHAR sddl[256], *user;
+    SECURITY_ATTRIBUTES sa = {sizeof(sa)};
+    char buffer[256];
+    DWORD size, got, i;
+    BOOL ret;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(process_token, TokenUser, buffer, sizeof(buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ConvertSidToStringSidW(((TOKEN_USER *)buffer)->User.Sid, &user);
+    ConvertStringSidToSidW(L"S-1-1-0", &sids[0].Sid);
+    ConvertStringSidToSidW(L"S-1-5-33", &sids[1].Sid);
+
+    ret = CreateRestrictedToken(process_token, WRITE_RESTRICTED, 0, NULL, 0, NULL, 2, sids, &token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(IsTokenRestricted(token), "the token is not restricted\n");
+    ret = CreateRestrictedToken(process_token, 0, 0, NULL, 0, NULL, 2, sids, &full);
+    ok(ret, "got error %lu\n", GetLastError());
+
+    /* only the user is in the descriptor, and he is not the owner */
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:SYG:SYD:(A;;0x1fffff;;;%s)", user);
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        got = granted_rights(token, sddl, &tests[i].map, tests[i].rights);
+        ok(got == tests[i].granted, "%s: got %#lx\n", tests[i].name, got);
+        got = granted_rights(full, sddl, &tests[i].map, tests[i].rights);
+        ok(!got, "%s, fully restricted: got %#lx\n", tests[i].name, got);
+    }
+
+    /* what a restricting SID has it may write, too; an entry that denies one counts for writing only */
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:SYG:SYD:(A;;0x1f01ff;;;%s)(A;;0x110002;;;WD)", user);
+    got = granted_rights(token, sddl, file, 0x1f01ff);
+    ok(got == 0x1300eb, "got %#lx\n", got);
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:SYG:SYD:(D;;0x3;;;S-1-5-33)(A;;0x1f01ff;;;%s)(A;;0x1f01ff;;;WD)", user);
+    got = granted_rights(token, sddl, file, 0x1f01ff);
+    ok(got == 0x1f01fd, "got %#lx\n", got);
+
+    /* its owner has no rights of an owner, not even to read the descriptor */
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:%sG:SYD:(A;;0x20;;;SY)", user);
+    got = granted_rights(process_token, sddl, file, READ_CONTROL | WRITE_DAC);
+    ok(got == (READ_CONTROL | WRITE_DAC), "got %#lx\n", got);
+    got = granted_rights(token, sddl, file, READ_CONTROL | WRITE_DAC);
+    ok(!got, "got %#lx\n", got);
+
+    /* the flag loosens nothing: a restricted token refuses it, also one that has it */
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:SYG:SYD:(A;;0x1f01ff;;;%s)", user);
+    for (i = 0; i < 3; i++)
+    {
+        SetLastError(0xdeadbeef);
+        ret = CreateRestrictedToken(full, WRITE_RESTRICTED, 0, NULL, 0, NULL, i, i ? sids : NULL, &token2);
+        ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "%lu SIDs: got %d, error %lu\n", i, ret, GetLastError());
+        if (ret) CloseHandle(token2);
+    }
+    SetLastError(0xdeadbeef);
+    ret = CreateRestrictedToken(token, WRITE_RESTRICTED, 0, NULL, 0, NULL, 2, sids, &token2);
+    ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError());
+    if (ret) CloseHandle(token2);
+    /* restricting it again without the flag takes the reading away */
+    ret = CreateRestrictedToken(token, 0, 0, NULL, 0, NULL, 2, sids, &token2);
+    ok(ret, "got error %lu\n", GetLastError());
+    got = granted_rights(token2, sddl, file, 0x1f01ff);
+    ok(!got, "got %#lx\n", got);
+    CloseHandle(token2);
+
+    /* a copy keeps it */
+    ret = DuplicateTokenEx(token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &token2);
+    ok(ret, "got error %lu\n", GetLastError());
+    got = granted_rights(token2, sddl, file, 0x1f01ff);
+    ok(got == 0x1200e9, "got %#lx\n", got);
+    CloseHandle(token2);
+
+    /* without restricting SIDs nobody grants the writing */
+    ret = CreateRestrictedToken(process_token, WRITE_RESTRICTED, 0, NULL, 0, NULL, 0, NULL, &token2);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(!IsTokenRestricted(token2), "the token has restricting SIDs\n");
+    got = granted_rights(token2, sddl, file, 0x1f01ff);
+    ok(got == 0x1200e9, "got %#lx\n", got);
+    /* it can be restricted fully then, by any SIDs */
+    ret = CreateRestrictedToken(token2, 0, 0, NULL, 0, NULL, 2, sids, &handle);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(IsTokenRestricted(handle), "the token is not restricted\n");
+    CloseHandle(token2);
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:SYG:SYD:(A;;0x1f01ff;;;%s)(A;;0x110002;;;WD)", user);
+    got = granted_rights(handle, sddl, file, 0x1f01ff);
+    ok(got == 0x110002, "got %#lx\n", got);
+    CloseHandle(handle);
+
+    /* an object of the server: a program that impersonates such a token opens an event */
+    swprintf(sddl, ARRAY_SIZE(sddl), L"D:P(A;;GA;;;%s)", user);
+    ret = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL);
+    ok(ret, "got error %lu\n", GetLastError());
+    event = CreateEventW(&sa, TRUE, FALSE, L"Local\\wine_test_write_restricted");
+    ok(!!event, "got error %lu\n", GetLastError());
+    ret = DuplicateTokenEx(token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = SetThreadToken(NULL, imp);
+    ok(ret, "got error %lu\n", GetLastError());
+    for (i = 0, got = 0; i < 21; i++)
+    {
+        if (!(EVENT_ALL_ACCESS & (1u << i))) continue;
+        if (!(handle = OpenEventW(1u << i, FALSE, L"Local\\wine_test_write_restricted"))) continue;
+        got |= 1u << i;
+        CloseHandle(handle);
+    }
+    RevertToSelf();
+    ok(got == 0x120001, "got %#lx\n", got);
+
+    CloseHandle(event);
+    CloseHandle(imp);
+    CloseHandle(full);
+    CloseHandle(token);
+    CloseHandle(process_token);
+    LocalFree(sa.lpSecurityDescriptor);
+    LocalFree(sids[0].Sid);
+    LocalFree(sids[1].Sid);
+    LocalFree(user);
+}
+
 static DWORD token_integrity(HANDLE token)
 {
     DWORD buf[(sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE) / sizeof(DWORD)], size;
@@ -12105,6 +12280,7 @@ START_TEST(security)
     test_NtCreateToken();
     test_token_integrity_level_roundtrip();
     test_restricted_token_sids();
+    test_write_restricted_token();
     test_lua_token();
     test_lowbox_token();
     test_mandatory_integrity_access_check();

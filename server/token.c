@@ -152,6 +152,7 @@ struct token
     unsigned int   integrity_rid;   /* integrity level RID */
     struct list    restricted_sids; /* list of restricting SIDs */
     int            is_restricted;   /* token has restricting SIDs */
+    int            write_restricted; /* B370: they count for writing only (WRITE_RESTRICTED); is_restricted is set too */
     struct sid    *app_container;   /* AppContainer package SID */
     struct list    capabilities;    /* capability SIDs */
     struct uwp_context *package;    /* package context (UWP compatibility) */
@@ -713,6 +714,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
         token->integrity_rid = SECURITY_MANDATORY_HIGH_RID;
         token->app_container = NULL;
         token->is_restricted = 0;
+        token->write_restricted = 0;
         token->package = NULL;
         token->package_pending = 0;
         token->windows_sd = 0;
@@ -943,6 +945,7 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
         list_add_tail( &token->restricted_sids, &newgroup->entry );
     }
     token->is_restricted = src_token->is_restricted;
+    token->write_restricted = src_token->write_restricted;
 
     /* The package context follows a checked token into every duplicate. A pending one (set_token_package, no
      * image checked yet) follows only primary duplicates: the activation manager and CreateProcessAsUser start
@@ -1994,6 +1997,7 @@ static unsigned int token_access_check( struct token *token,
     const struct ace *ace;
     const struct sid *owner;
     int is_owner, restricted;
+    unsigned int restricted_rights = ~0u;  /* the rights that the restricting SIDs count for */
 
     /* assume no access rights */
     *granted_access = 0;
@@ -2184,6 +2188,12 @@ static unsigned int token_access_check( struct token *token,
         unsigned int restricted_allowed = 0;
         unsigned int restricted_denied = 0;
 
+        /* B370, a token made with WRITE_RESTRICTED: only what writes, right by right as Windows 10 and 11 answer (AccessCheck and
+         * opens, 2026-12-25): the type's own write rights that neither reading nor executing has, and always these three */
+        if (token->write_restricted)
+            restricted_rights = (label_mapping->write & ~(label_mapping->read | label_mapping->exec)) |
+                                DELETE | WRITE_DAC | WRITE_OWNER;
+
         for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
         {
             const struct sid *sid = (const struct sid *)(ace + 1);
@@ -2212,7 +2222,7 @@ static unsigned int token_access_check( struct token *token,
                 else
                 {
                     restricted_denied |= (access & ~restricted_allowed);
-                    if (desired_access & access)
+                    if (desired_access & access & restricted_rights)
                     {
                         *status = STATUS_ACCESS_DENIED;
                         *granted_access = 0;
@@ -2234,16 +2244,16 @@ static unsigned int token_access_check( struct token *token,
         }
 
         if (desired_access & MAXIMUM_ALLOWED)
-            current_access &= (restricted_allowed & ~restricted_denied);
+            current_access &= (restricted_allowed & ~restricted_denied) | ~restricted_rights;
         else
         {
-            if ((restricted_allowed & desired_access) != desired_access)
+            if (desired_access & restricted_rights & ~restricted_allowed)
             {
                 *status = STATUS_ACCESS_DENIED;
                 *granted_access = 0;
                 return STATUS_SUCCESS;
             }
-            current_access &= restricted_allowed;
+            current_access &= restricted_allowed | ~restricted_rights;
         }
     }
 
@@ -3030,15 +3040,27 @@ DECL_HANDLER(filter_token)
         restrict_groups = (const struct sid *)((char *)filter_groups + disable_size);
         restrict_count = get_sid_count( restrict_groups, restrict_size );
 
+        /* B370: the flag never loosens a token that is restricted already; Windows refuses it there (Windows 11, measured) */
+        if ((req->flags & WRITE_RESTRICTED) && (src_token->is_restricted || !list_empty( &src_token->restricted_sids )))
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            release_object( src_token );
+            return;
+        }
+
         token = token_duplicate( src_token, src_token->primary, src_token->impersonation_level, NULL,
                                  filter_privileges, priv_count, filter_groups, group_count, FALSE );
         if (token)
         {
             token_apply_filter( token, req->flags );
 
-            token->is_restricted = (src_token->is_restricted || restrict_count > 0);
+            /* without the flag, filtering makes a write-restricted token a fully restricted one, as on Windows. With the flag
+             * and no restricting SIDs nobody grants the writing: such a token reads as its user and writes nowhere */
+            token->write_restricted = (req->flags & WRITE_RESTRICTED) != 0;
+            token->is_restricted = (src_token->is_restricted || restrict_count > 0 || token->write_restricted);
 
-            if (src_token->is_restricted || !list_empty( &src_token->restricted_sids ))
+            /* (one with the flag and no restricting SIDs has none to intersect with: it takes the new ones) */
+            if ((src_token->is_restricted && !src_token->write_restricted) || !list_empty( &src_token->restricted_sids ))
             {
                 if (restrict_count)
                 {
