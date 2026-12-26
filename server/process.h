@@ -180,6 +180,7 @@ extern void resume_process( struct process *process );
 extern void kill_process( struct process *process, int violent_death );
 extern int is_process_token( struct token *token );
 extern void processes_lose_system_group( struct token *token );
+extern void process_startup_handle_given( struct object *obj, struct process *holder, unsigned int access );  /* B369 */
 extern void kill_console_processes( struct thread *renderer, int exit_code );
 extern void detach_debugged_processes( struct debug_obj *debug_obj, int exit_code );
 extern void enum_processes( int (*cb)(struct process*, void*), void *user);

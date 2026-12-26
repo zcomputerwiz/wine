@@ -692,6 +692,7 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
 
     if (res && (options & DUPLICATE_SAME_ATTRIBUTES))
         set_handle_flags( dst, res, ~0u, src_flags );
+    if (res) process_startup_handle_given( obj, (options & DUPLICATE_MAKE_GLOBAL) ? NULL : dst, access );  /* B369 */
 
     release_object( obj );
     return res;

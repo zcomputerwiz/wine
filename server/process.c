@@ -748,6 +748,21 @@ struct thread *get_process_first_thread( struct process *process )
     return NULL;
 }
 
+/* B369: a starting process's loader opens are judged as its creator's token (confined_startup_open) only while no other
+ * process can change it. A handle that may do more than query it (write its memory, make threads in it, change its
+ * state), held by any process but itself, ends that: from then on its own token decides, so it may fail to start, never
+ * read more than that token may */
+void process_startup_handle_given( struct object *obj, struct process *holder, unsigned int access )
+{
+    static const unsigned int harmless = PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+                                         READ_CONTROL;
+    struct process *process = (struct process *)obj;
+
+    if (obj->ops != &process_ops || !process->startup_token || holder == process || !(access & ~harmless)) return;
+    release_object( process->startup_token );
+    process->startup_token = NULL;
+}
+
 /* set the state of the process startup info */
 static void set_process_startup_state( struct process *process, enum startup_state state )
 {
@@ -2053,7 +2068,12 @@ DECL_HANDLER(get_next_process)
     while (ptr)
     {
         process = LIST_ENTRY( ptr, struct process, entry );
-        if ((reply->handle = alloc_handle( current->process, process, req->access, req->attributes ))) return;
+        if ((reply->handle = alloc_handle( current->process, process, req->access, req->attributes )))
+        {
+            process_startup_handle_given( &process->obj, current->process,
+                                          get_handle_access( current->process, reply->handle ));
+            return;
+        }
         ptr = req->flags ? list_prev( &process_list, &process->entry )
                          : list_next( &process_list, &process->entry );
     }
@@ -2126,6 +2146,9 @@ DECL_HANDLER(open_process)
     if (process)
     {
         reply->handle = alloc_handle( current->process, process, req->access, req->attributes );
+        if (reply->handle)
+            process_startup_handle_given( &process->obj, current->process,
+                                          get_handle_access( current->process, reply->handle ));
         release_object( process );
     }
 }
