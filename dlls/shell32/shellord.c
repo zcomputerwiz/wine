@@ -2030,6 +2030,12 @@ BOOL WINAPI SHObjectProperties(HWND hwnd, DWORD dwType, LPCWSTR szObject, LPCWST
         return TRUE;
     }
 
+    if (dwType == SHOP_FILEPATH && szObject && PathIsRootW(szObject))
+    {
+        show_drive_properties(hwnd, szObject);
+        return TRUE;
+    }
+
     FIXME("%p, 0x%08lx, %s, %s - stub\n", hwnd, dwType, debugstr_w(szObject), debugstr_w(szPage));
     return TRUE;
 }

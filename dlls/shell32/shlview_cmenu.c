@@ -1914,6 +1914,20 @@ static void DoOpenProperties(ContextMenu *This, HWND hwnd)
 	}
 	psh.pszCaption = (LPCWSTR)wszFilename;
 
+    if (This->cidl == 1 && _ILIsDrive(This->apidl[0]))
+    {
+        WCHAR root[MAX_PATH];
+
+        _ILSimpleGetTextW(This->apidl[0], root, ARRAY_SIZE(root));
+        PathAddBackslashW(root);
+        init_drive_properties_pages(root, Properties_AddPropSheetCallback, (LPARAM)&psh);
+        if (psh.nPages)
+            PropertySheetW(&psh);
+        else
+            FIXME("No property pages found.\n");
+        return;
+    }
+
     get_filetype(This->apidl[0], wszFiletype);
 
 	/* Get a suitable DataObject for accessing the files */

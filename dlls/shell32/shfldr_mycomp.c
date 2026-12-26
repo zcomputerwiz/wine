@@ -23,6 +23,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <math.h>
 
 #define COBJMACROS
 #include "winerror.h"
@@ -31,6 +32,8 @@
 #include "winreg.h"
 
 #include "wingdi.h"
+#include "winuser.h"
+#include "prsht.h"
 #include "pidl.h"
 #include "shlguid.h"
 #include "shell32_main.h"
@@ -981,3 +984,521 @@ static const IPersistFolder2Vtbl vt_PersistFolder2 =
     IMCFldr_PersistFolder2_Initialize,
     IMCFldr_PersistFolder2_GetCurFolder
 };
+
+/* ----------------------------------------------------------------------
+ * Drive Properties (General page)
+ * ---------------------------------------------------------------------- */
+
+#define WM_APP_DRIVE_INFO (WM_APP + 101)
+
+struct drive_info_job
+{
+    LONG ref;
+    CRITICAL_SECTION cs;
+    HWND hwnd;
+    volatile LONG cancel;
+    WCHAR root[MAX_PATH];
+    BOOL got_vol;
+    BOOL got_space;
+    UINT drive_type;
+    DWORD fs_flags;
+    WCHAR label[MAX_PATH];
+    WCHAR fs_name[64];
+    ULARGE_INTEGER free_bytes;
+    ULARGE_INTEGER total_bytes;
+};
+
+struct drive_properties_info
+{
+    WCHAR root[MAX_PATH];
+    WCHAR orig_label[MAX_PATH];
+    BOOL has_space;
+    BOOL can_rename;
+    ULARGE_INTEGER used_bytes;
+    ULARGE_INTEGER free_bytes;
+    ULARGE_INTEGER total_bytes;
+    HICON icon;
+    struct drive_info_job *job;
+};
+
+static void drive_info_job_release(struct drive_info_job *job)
+{
+    if (!job) return;
+    if (InterlockedDecrement(&job->ref) == 0)
+    {
+        DeleteCriticalSection(&job->cs);
+        free(job);
+    }
+}
+
+static void drive_info_job_cancel(struct drive_info_job *job)
+{
+    if (!job) return;
+    EnterCriticalSection(&job->cs);
+    job->hwnd = NULL;
+    InterlockedExchange(&job->cancel, 1);
+    LeaveCriticalSection(&job->cs);
+    drive_info_job_release(job);
+}
+
+static DWORD WINAPI drive_info_worker(LPVOID param)
+{
+    struct drive_info_job *job = param;
+    WCHAR label[MAX_PATH] = {0}, fs_name[64] = {0};
+    DWORD fs_flags = 0;
+    ULARGE_INTEGER avail = {{0}}, total = {{0}}, free_b = {{0}};
+    BOOL got_vol = FALSE, got_space = FALSE;
+    UINT drive_type;
+    HWND hwnd;
+
+    drive_type = GetDriveTypeW(job->root);
+    if (!InterlockedCompareExchange(&job->cancel, 0, 0))
+    {
+        got_vol = GetVolumeInformationW(job->root, label, ARRAY_SIZE(label),
+                                        NULL, NULL, &fs_flags, fs_name, ARRAY_SIZE(fs_name));
+    }
+    if (!InterlockedCompareExchange(&job->cancel, 0, 0))
+    {
+        got_space = GetDiskFreeSpaceExW(job->root, &avail, &total, &free_b);
+        if (got_space && free_b.QuadPart == 0 && avail.QuadPart > 0)
+            free_b = avail;
+    }
+
+    EnterCriticalSection(&job->cs);
+    job->drive_type = drive_type;
+    job->got_vol = got_vol;
+    job->got_space = got_space;
+    job->fs_flags = fs_flags;
+    lstrcpynW(job->label, label, ARRAY_SIZE(job->label));
+    lstrcpynW(job->fs_name, fs_name, ARRAY_SIZE(job->fs_name));
+    job->free_bytes = free_b;
+    job->total_bytes = total;
+    hwnd = (!InterlockedCompareExchange(&job->cancel, 0, 0)) ? job->hwnd : NULL;
+    LeaveCriticalSection(&job->cs);
+
+    if (hwnd)
+        PostMessageW(hwnd, WM_APP_DRIVE_INFO, 0, (LPARAM)job);
+
+    drive_info_job_release(job);
+    return 0;
+}
+
+static void format_drive_bytes(ULONGLONG bytes, WCHAR *out, UINT len)
+{
+    WCHAR num[64];
+
+    SHELL32_FormatNumber(bytes, num, ARRAY_SIZE(num));
+    swprintf(out, len, bytes == 1 ? L"%s byte" : L"%s bytes", num);
+}
+
+static void draw_drive_swatch(HDC hdc, const RECT *rc, COLORREF color)
+{
+    HBRUSH br = CreateSolidBrush(color);
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(64, 64, 64));
+    HGDIOBJ old_br = SelectObject(hdc, br);
+    HGDIOBJ old_pen = SelectObject(hdc, pen);
+
+    Rectangle(hdc, rc->left, rc->top, rc->right, rc->bottom);
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_br);
+    DeleteObject(pen);
+    DeleteObject(br);
+}
+
+static void draw_drive_pie(HDC hdc, const RECT *rc, const struct drive_properties_info *props)
+{
+    const double pi = 3.14159265358979323846;
+    const COLORREF used_top = RGB(0, 0, 255);
+    const COLORREF used_side = RGB(0, 0, 128);
+    const COLORREF free_top = RGB(255, 0, 255);
+    const COLORREF free_side = RGB(128, 0, 128);
+    const COLORREF none_top = RGB(192, 192, 192);
+    const COLORREF none_side = RGB(128, 128, 128);
+    int dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+    int depth = MulDiv(11, dpi > 0 ? dpi : 96, 96);
+    RECT top;
+    int cx, cy, rx, ry, x1, y1, x2, y2, y;
+    double frac = 0.0, angle;
+    BOOL has_data = props->has_space && props->total_bytes.QuadPart > 0;
+    HBRUSH bg_br, br_used_top, br_used_side, br_free_top, br_free_side;
+    HPEN border_pen, null_pen;
+    HGDIOBJ old_br, old_pen;
+
+    bg_br = GetSysColorBrush(COLOR_3DFACE);
+    FillRect(hdc, rc, bg_br);
+
+    top.left = rc->left + 2;
+    top.top = rc->top + 2;
+    top.right = rc->right - 2;
+    top.bottom = rc->bottom - 2 - depth;
+    if (top.right - top.left < 10 || top.bottom - top.top < 10) return;
+
+    cx = (top.left + top.right) / 2;
+    cy = (top.top + top.bottom) / 2;
+    rx = (top.right - top.left) / 2;
+    ry = (top.bottom - top.top) / 2;
+
+    if (has_data)
+        frac = (double)props->used_bytes.QuadPart / (double)props->total_bytes.QuadPart;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+
+    /* Start at 9 o'clock sweeping counter-clockwise through the front (blue used on left/front). */
+    angle = pi + frac * 2.0 * pi;
+    x1 = top.left;
+    y1 = cy;
+    x2 = cx + (int)(rx * cos(angle) + (cos(angle) >= 0 ? 0.5 : -0.5));
+    y2 = cy - (int)(ry * sin(angle) + (sin(angle) >= 0 ? 0.5 : -0.5));
+
+    border_pen = CreatePen(PS_SOLID, 1, RGB(64, 64, 64));
+    null_pen = GetStockObject(NULL_PEN);
+    br_used_top = CreateSolidBrush(has_data ? used_top : none_top);
+    br_used_side = CreateSolidBrush(has_data ? used_side : none_side);
+    br_free_top = CreateSolidBrush(has_data ? free_top : none_top);
+    br_free_side = CreateSolidBrush(has_data ? free_side : none_side);
+
+    old_pen = SelectObject(hdc, null_pen);
+    old_br = SelectObject(hdc, br_free_side);
+
+    for (y = depth; y >= 1; y--)
+    {
+        RECT s = top;
+        s.top += y;
+        s.bottom += y;
+        if (!has_data || frac <= 0.0)
+        {
+            SelectObject(hdc, br_free_side);
+            Ellipse(hdc, s.left, s.top, s.right, s.bottom);
+        }
+        else if (frac >= 1.0)
+        {
+            SelectObject(hdc, br_used_side);
+            Ellipse(hdc, s.left, s.top, s.right, s.bottom);
+        }
+        else
+        {
+            SelectObject(hdc, br_free_side);
+            Pie(hdc, s.left, s.top, s.right, s.bottom, x2, y2 + y, x1, y1 + y);
+            SelectObject(hdc, br_used_side);
+            Pie(hdc, s.left, s.top, s.right, s.bottom, x1, y1 + y, x2, y2 + y);
+        }
+    }
+
+    /* Outer vertical silhouette lines and bottom rim. */
+    SelectObject(hdc, border_pen);
+    MoveToEx(hdc, top.left, cy, NULL);
+    LineTo(hdc, top.left, cy + depth);
+    MoveToEx(hdc, top.right - 1, cy, NULL);
+    LineTo(hdc, top.right - 1, cy + depth);
+    Arc(hdc, top.left, top.top + depth, top.right, top.bottom + depth,
+        top.left, cy + depth, top.right, cy + depth);
+
+    /* Top face. */
+    if (!has_data || frac <= 0.0)
+    {
+        SelectObject(hdc, br_free_top);
+        Ellipse(hdc, top.left, top.top, top.right, top.bottom);
+    }
+    else if (frac >= 1.0)
+    {
+        SelectObject(hdc, br_used_top);
+        Ellipse(hdc, top.left, top.top, top.right, top.bottom);
+    }
+    else
+    {
+        SelectObject(hdc, br_free_top);
+        Pie(hdc, top.left, top.top, top.right, top.bottom, x2, y2, x1, y1);
+        SelectObject(hdc, br_used_top);
+        Pie(hdc, top.left, top.top, top.right, top.bottom, x1, y1, x2, y2);
+    }
+
+    SelectObject(hdc, old_br);
+    SelectObject(hdc, old_pen);
+    DeleteObject(br_free_side);
+    DeleteObject(br_free_top);
+    DeleteObject(br_used_side);
+    DeleteObject(br_used_top);
+    DeleteObject(border_pen);
+}
+
+static void apply_drive_info(HWND dlg, struct drive_properties_info *props, struct drive_info_job *job)
+{
+    WCHAR type_name[64], buf[128], short_buf[64];
+    BOOL got_vol, got_space, can_rename = FALSE;
+    UINT drive_type;
+    DWORD fs_flags;
+    WCHAR label[MAX_PATH], fs_name[64];
+    ULARGE_INTEGER free_b, total_b, used_b;
+
+    EnterCriticalSection(&job->cs);
+    drive_type = job->drive_type;
+    got_vol = job->got_vol;
+    got_space = job->got_space;
+    fs_flags = job->fs_flags;
+    lstrcpynW(label, job->label, ARRAY_SIZE(label));
+    lstrcpynW(fs_name, job->fs_name, ARRAY_SIZE(fs_name));
+    free_b = job->free_bytes;
+    total_b = job->total_bytes;
+    LeaveCriticalSection(&job->cs);
+
+    drive_type_name(props->root, type_name, ARRAY_SIZE(type_name));
+    SetDlgItemTextW(dlg, IDC_DPROP_TYPE, type_name);
+
+    if (got_vol)
+    {
+        SetDlgItemTextW(dlg, IDC_DPROP_LABEL, label);
+        lstrcpynW(props->orig_label, label, ARRAY_SIZE(props->orig_label));
+        SetDlgItemTextW(dlg, IDC_DPROP_FS, fs_name[0] ? fs_name : L"Unknown");
+        can_rename = !(fs_flags & FILE_READ_ONLY_VOLUME) &&
+                     (drive_type == DRIVE_FIXED || drive_type == DRIVE_REMOVABLE || drive_type == DRIVE_RAMDISK) &&
+                     !wcsicmp(fs_name, L"NTFS");
+    }
+    else
+    {
+        SetDlgItemTextW(dlg, IDC_DPROP_LABEL, L"");
+        props->orig_label[0] = 0;
+        SetDlgItemTextW(dlg, IDC_DPROP_FS, L"Unknown");
+    }
+
+    props->can_rename = can_rename;
+    EnableWindow(GetDlgItem(dlg, IDC_DPROP_LABEL), can_rename);
+
+    if (got_space && total_b.QuadPart > 0)
+    {
+        if (free_b.QuadPart > total_b.QuadPart) free_b.QuadPart = total_b.QuadPart;
+        used_b.QuadPart = total_b.QuadPart - free_b.QuadPart;
+        props->has_space = TRUE;
+        props->used_bytes = used_b;
+        props->free_bytes = free_b;
+        props->total_bytes = total_b;
+
+        format_drive_bytes(used_b.QuadPart, buf, ARRAY_SIZE(buf));
+        StrFormatByteSizeW(used_b.QuadPart, short_buf, ARRAY_SIZE(short_buf));
+        SetDlgItemTextW(dlg, IDC_DPROP_USED_BYTES, buf);
+        SetDlgItemTextW(dlg, IDC_DPROP_USED_SHORT, short_buf);
+
+        format_drive_bytes(free_b.QuadPart, buf, ARRAY_SIZE(buf));
+        StrFormatByteSizeW(free_b.QuadPart, short_buf, ARRAY_SIZE(short_buf));
+        SetDlgItemTextW(dlg, IDC_DPROP_FREE_BYTES, buf);
+        SetDlgItemTextW(dlg, IDC_DPROP_FREE_SHORT, short_buf);
+
+        format_drive_bytes(total_b.QuadPart, buf, ARRAY_SIZE(buf));
+        StrFormatByteSizeW(total_b.QuadPart, short_buf, ARRAY_SIZE(short_buf));
+        SetDlgItemTextW(dlg, IDC_DPROP_TOTAL_BYTES, buf);
+        SetDlgItemTextW(dlg, IDC_DPROP_TOTAL_SHORT, short_buf);
+    }
+    else
+    {
+        props->has_space = FALSE;
+        props->used_bytes.QuadPart = 0;
+        props->free_bytes.QuadPart = 0;
+        props->total_bytes.QuadPart = 0;
+
+        format_drive_bytes(0, buf, ARRAY_SIZE(buf));
+        StrFormatByteSizeW(0, short_buf, ARRAY_SIZE(short_buf));
+        SetDlgItemTextW(dlg, IDC_DPROP_USED_BYTES, buf);
+        SetDlgItemTextW(dlg, IDC_DPROP_USED_SHORT, short_buf);
+        SetDlgItemTextW(dlg, IDC_DPROP_FREE_BYTES, buf);
+        SetDlgItemTextW(dlg, IDC_DPROP_FREE_SHORT, short_buf);
+        SetDlgItemTextW(dlg, IDC_DPROP_TOTAL_BYTES, buf);
+        SetDlgItemTextW(dlg, IDC_DPROP_TOTAL_SHORT, short_buf);
+    }
+
+    InvalidateRect(GetDlgItem(dlg, IDC_DPROP_PIE), NULL, TRUE);
+}
+
+static INT_PTR CALLBACK drive_properties_proc(HWND dlg, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    struct drive_properties_info *props = (struct drive_properties_info *)GetWindowLongPtrW(dlg, DWLP_USER);
+
+    switch (msg)
+    {
+    case WM_INITDIALOG:
+    {
+        LPPROPSHEETPAGEW page = (LPPROPSHEETPAGEW)lparam;
+        SHFILEINFOW shinfo;
+        WCHAR letter_buf[32], type_name[64];
+        struct drive_info_job *job;
+        HANDLE thread;
+
+        props = (struct drive_properties_info *)page->lParam;
+        SetWindowLongPtrW(dlg, DWLP_USER, (LONG_PTR)props);
+
+        if (SHGetFileInfoW(props->root, 0, &shinfo, sizeof(shinfo), SHGFI_ICON | SHGFI_LARGEICON) && shinfo.hIcon)
+        {
+            SendDlgItemMessageW(dlg, IDC_DPROP_ICON, STM_SETICON, (WPARAM)shinfo.hIcon, 0);
+            props->icon = shinfo.hIcon;
+        }
+        drive_type_name(props->root, type_name, ARRAY_SIZE(type_name));
+        SetDlgItemTextW(dlg, IDC_DPROP_TYPE, type_name);
+        SetDlgItemTextW(dlg, IDC_DPROP_FS, L"");
+        swprintf(letter_buf, ARRAY_SIZE(letter_buf), L"Drive %c", towupper(props->root[0]));
+        SetDlgItemTextW(dlg, IDC_DPROP_LETTER, letter_buf);
+
+        EnableWindow(GetDlgItem(dlg, IDC_DPROP_LABEL), FALSE);
+        EnableWindow(GetDlgItem(dlg, IDC_DPROP_CLEANUP), FALSE);
+        EnableWindow(GetDlgItem(dlg, IDC_DPROP_COMPRESS), FALSE);
+        EnableWindow(GetDlgItem(dlg, IDC_DPROP_INDEX), FALSE);
+
+        job = calloc(1, sizeof(*job));
+        if (job)
+        {
+            job->ref = 2;
+            InitializeCriticalSection(&job->cs);
+            job->hwnd = dlg;
+            lstrcpynW(job->root, props->root, ARRAY_SIZE(job->root));
+            thread = CreateThread(NULL, 0, drive_info_worker, job, 0, NULL);
+            if (thread)
+            {
+                CloseHandle(thread);
+                props->job = job;
+            }
+            else
+            {
+                job->ref = 1;
+                drive_info_job_release(job);
+            }
+        }
+        return TRUE;
+    }
+
+    case WM_APP_DRIVE_INFO:
+        if (props && props->job && lparam == (LPARAM)props->job)
+            apply_drive_info(dlg, props, props->job);
+        return TRUE;
+
+    case WM_DRAWITEM:
+    {
+        DRAWITEMSTRUCT *dis = (DRAWITEMSTRUCT *)lparam;
+        if (!props) return FALSE;
+        if (dis->CtlID == IDC_DPROP_USED_SWATCH)
+        {
+            draw_drive_swatch(dis->hDC, &dis->rcItem, RGB(0, 0, 255));
+            return TRUE;
+        }
+        if (dis->CtlID == IDC_DPROP_FREE_SWATCH)
+        {
+            draw_drive_swatch(dis->hDC, &dis->rcItem, RGB(255, 0, 255));
+            return TRUE;
+        }
+        if (dis->CtlID == IDC_DPROP_PIE)
+        {
+            draw_drive_pie(dis->hDC, &dis->rcItem, props);
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_COMMAND:
+        if (LOWORD(wparam) == IDC_DPROP_LABEL && HIWORD(wparam) == EN_CHANGE && props && props->can_rename)
+            SendMessageW(GetParent(dlg), PSM_CHANGED, (WPARAM)dlg, 0);
+        break;
+
+    case WM_NOTIFY:
+    {
+        LPPSHNOTIFY notify = (LPPSHNOTIFY)lparam;
+        if (notify->hdr.code == PSN_APPLY && props && props->can_rename)
+        {
+            WCHAR new_label[MAX_PATH];
+            GetDlgItemTextW(dlg, IDC_DPROP_LABEL, new_label, ARRAY_SIZE(new_label));
+            if (wcscmp(new_label, props->orig_label))
+            {
+                if (SetVolumeLabelW(props->root, new_label))
+                {
+                    lstrcpynW(props->orig_label, new_label, ARRAY_SIZE(props->orig_label));
+                    SHChangeNotify(SHCNE_RENAMEFOLDER, SHCNF_PATHW, props->root, props->root);
+                }
+                else
+                {
+                    WARN("SetVolumeLabelW(%s, %s) failed: %lu\n",
+                         debugstr_w(props->root), debugstr_w(new_label), GetLastError());
+                }
+            }
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_DESTROY:
+        if (props && props->job)
+        {
+            drive_info_job_cancel(props->job);
+            props->job = NULL;
+        }
+        break;
+    }
+    return FALSE;
+}
+
+static UINT CALLBACK drive_properties_callback(HWND hwnd, UINT msg, LPPROPSHEETPAGEW page)
+{
+    struct drive_properties_info *props = (struct drive_properties_info *)page->lParam;
+
+    if (msg == PSPCB_RELEASE)
+    {
+        if (props->job)
+        {
+            drive_info_job_cancel(props->job);
+            props->job = NULL;
+        }
+        if (props->icon) DestroyIcon(props->icon);
+        free(props);
+    }
+    return 1;
+}
+
+void init_drive_properties_pages(const WCHAR *root, LPFNADDPROPSHEETPAGE lpfnAddPage, LPARAM lParam)
+{
+    struct drive_properties_info *props;
+    PROPSHEETPAGEW psp = {0};
+    HPROPSHEETPAGE page;
+
+    if (!root || !root[0]) return;
+    props = calloc(1, sizeof(*props));
+    if (!props) return;
+    lstrcpynW(props->root, root, ARRAY_SIZE(props->root));
+    PathAddBackslashW(props->root);
+
+    psp.dwSize = sizeof(psp);
+    psp.dwFlags = PSP_DEFAULT | PSP_USECALLBACK;
+    psp.hInstance = shell32_hInstance;
+    psp.pszTemplate = MAKEINTRESOURCEW(IDD_DRIVE_PROPERTIES);
+    psp.pfnDlgProc = drive_properties_proc;
+    psp.pfnCallback = drive_properties_callback;
+    psp.lParam = (LPARAM)props;
+
+    page = CreatePropertySheetPageW(&psp);
+    if (page)
+        lpfnAddPage(page, lParam);
+    else
+        free(props);
+}
+
+static BOOL CALLBACK add_prop_page_cb(HPROPSHEETPAGE hpage, LPARAM lparam)
+{
+    LPPROPSHEETHEADERW psh = (LPPROPSHEETHEADERW)lparam;
+    psh->phpage[psh->nPages++] = hpage;
+    return TRUE;
+}
+
+void show_drive_properties(HWND hwnd, const WCHAR *root)
+{
+    WCHAR caption[MAX_PATH];
+    HPROPSHEETPAGE pages[1];
+    PROPSHEETHEADERW psh = {0};
+    SHFILEINFOW info;
+
+    if (SHGetFileInfoW(root, 0, &info, sizeof(info), SHGFI_DISPLAYNAME) && info.szDisplayName[0])
+        lstrcpynW(caption, info.szDisplayName, ARRAY_SIZE(caption));
+    else
+        lstrcpynW(caption, root, ARRAY_SIZE(caption));
+
+    psh.dwSize = sizeof(psh);
+    psh.dwFlags = PSH_PROPTITLE;
+    psh.hwndParent = hwnd;
+    psh.pszCaption = caption;
+    psh.phpage = pages;
+    init_drive_properties_pages(root, add_prop_page_cb, (LPARAM)&psh);
+    if (psh.nPages)
+        PropertySheetW(&psh);
+}
