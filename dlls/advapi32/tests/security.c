@@ -5543,7 +5543,26 @@ static void test_GetSidSubAuthority(void)
 
 static void test_CheckTokenMembership(void)
 {
+    static const struct
+    {
+        const char *name;
+        DWORD flags;
+        BOOL disable_user, restrict_user, restrict_everyone;
+        BOOL user, everyone;
+    }
+    tests[] =
+    {
+        { "as it is",                     0, FALSE, FALSE, FALSE, TRUE,  TRUE },
+        { "user for denial only",         0, TRUE,  FALSE, FALSE, FALSE, TRUE },
+        { "restricted to the user",       0, FALSE, TRUE,  FALSE, TRUE,  FALSE },
+        { "restricted to Everyone",       0, FALSE, FALSE, TRUE,  FALSE, TRUE },
+        { "write-restricted to Everyone", WRITE_RESTRICTED, FALSE, FALSE, TRUE, TRUE, TRUE },
+    };
+    char user_buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE], everyone[SECURITY_MAX_SID_SIZE];
+    char owner_rights[SECURITY_MAX_SID_SIZE];
     PTOKEN_GROUPS token_groups;
+    HANDLE restricted;
+    PSID user;
     DWORD size;
     HANDLE process_token, token;
     BOOL is_member;
@@ -5595,6 +5614,51 @@ static void test_CheckTokenMembership(void)
     ok(!ret && GetLastError() == ERROR_NO_IMPERSONATION_TOKEN,
         "CheckTokenMembership with process token %s with error %ld\n",
         ret ? "succeeded" : "failed", GetLastError());
+    ok(!is_member, "CheckTokenMembership should have cleared is_member\n");
+    CloseHandle(token);
+
+    /* it is an access check: the user counts too, a SID for denial only does not, and restricting SIDs count as well */
+    ret = GetTokenInformation(process_token, TokenUser, user_buffer, sizeof(user_buffer), &size);
+    ok(ret, "GetTokenInformation(TokenUser) failed with error %ld\n", GetLastError());
+    user = ((TOKEN_USER *)user_buffer)->User.Sid;
+    size = sizeof(everyone);
+    CreateWellKnownSid(WinWorldSid, NULL, everyone, &size);
+    size = sizeof(owner_rights);
+    CreateWellKnownSid(WinCreatorOwnerRightsSid, NULL, owner_rights, &size);
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        SID_AND_ATTRIBUTES disable = { user }, restrict_sid = { tests[i].restrict_user ? user : everyone };
+
+        winetest_push_context("%s", tests[i].name);
+        ret = CreateRestrictedToken(process_token, tests[i].flags, tests[i].disable_user, &disable, 0, NULL,
+                                    tests[i].restrict_user || tests[i].restrict_everyone, &restrict_sid, &restricted);
+        ok(ret, "CreateRestrictedToken failed with error %ld\n", GetLastError());
+        ret = DuplicateTokenEx(restricted, TOKEN_QUERY, NULL, SecurityIdentification, TokenImpersonation, &token);
+        ok(ret, "DuplicateTokenEx failed with error %ld\n", GetLastError());
+        CloseHandle(restricted);
+
+        is_member = 0xdead;
+        ret = CheckTokenMembership(token, user, &is_member);
+        ok(ret, "CheckTokenMembership failed with error %ld\n", GetLastError());
+        ok(is_member == tests[i].user, "user: got %d\n", is_member);
+        is_member = 0xdead;
+        ret = CheckTokenMembership(token, everyone, &is_member);
+        ok(ret, "CheckTokenMembership failed with error %ld\n", GetLastError());
+        ok(is_member == tests[i].everyone, "Everyone: got %d\n", is_member);
+        is_member = 0xdead;
+        ret = CheckTokenMembership(token, owner_rights, &is_member);
+        ok(ret, "CheckTokenMembership failed with error %ld\n", GetLastError());
+        ok(!is_member, "owner rights: got %d\n", is_member);
+        CloseHandle(token);
+        winetest_pop_context();
+    }
+
+    ret = DuplicateToken(process_token, SecurityAnonymous, &token);
+    ok(ret, "DuplicateToken failed with error %ld\n", GetLastError());
+    is_member = TRUE;
+    SetLastError(0xdeadbeef);
+    ret = CheckTokenMembership(token, everyone, &is_member);
+    ok(!ret && GetLastError() == ERROR_BAD_IMPERSONATION_LEVEL, "got %d, error %ld\n", ret, GetLastError());
     ok(!is_member, "CheckTokenMembership should have cleared is_member\n");
 
     free(token_groups);
