@@ -2765,7 +2765,7 @@ static void test_icon_image_choice(void)
 #pragma pack(pop)
     static const struct
     {
-        struct { int size, bits; } images[4];
+        struct { int size, bits, colors; } images[4];
         struct { int size, expect; } wanted[8];
     }
     tests[] =
@@ -2788,6 +2788,16 @@ static void test_icon_image_choice(void)
         { {{ 24, 24 }, { 32, 32 }}, {{ 24, 1 }} },
         { {{ 32, 32 }, { 24, 24 }}, {{ 24, 0 }} },
         { {{ 24, 24 }, { 33, 32 }}, {{ 24, 0 }} },
+        /* no depth: 8 bits */
+        { {{ 24, 0 }, { 32, 32 }}, {{ 24, 1 }} },
+        { {{ 24, 0 }, { 55, 32 }}, {{ 24, 0 }, { 28, 1 }} },
+        { {{ 16, 0, 16 }, { 16, 0 }, { 32, 0, 16 }, { 32, 0 }}, {{ 16, 1 }, { 24, 3 }} },
+        /* the number of colors goes before the depth */
+        { {{ 24, 0, 16 }, { 51, 32 }}, {{ 24, 1 }} },
+        { {{ 24, 0, 16 }, { 53, 32 }}, {{ 24, 0 }} },
+        { {{ 24, 0, 2 }, { 54, 32 }}, {{ 24, 1 }} },
+        { {{ 24, 0, 2 }, { 56, 32 }}, {{ 24, 0 }} },
+        { {{ 24, 32, 16 }, { 32, 32 }}, {{ 24, 1 }} },
     };
     int i, j, id;
     HDC hdc = GetDC( 0 );
@@ -2805,6 +2815,7 @@ static void test_icon_image_choice(void)
         for (j = 0; j < 4 && tests[i].images[j].size; j++)
         {
             dir.entries[j].width = dir.entries[j].height = tests[i].images[j].size;
+            dir.entries[j].colors = tests[i].images[j].colors;
             dir.entries[j].planes = 1;
             dir.entries[j].bits = tests[i].images[j].bits;
             dir.entries[j].bytes = 1000;

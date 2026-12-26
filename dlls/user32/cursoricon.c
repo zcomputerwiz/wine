@@ -485,6 +485,16 @@ static int CURSORICON_FindBestIcon( LPCVOID dir, DWORD size, fnGetCIEntry get_en
     return best;
 }
 
+/* The depth of an icon's image as its directory tells it. The number of colors goes before the bits, and without both it is 8. */
+static int icon_entry_depth( BYTE colors, WORD bits )
+{
+    int depth;
+
+    if (!colors) return bits ? bits : 8;
+    for (depth = 1; (1 << depth) < colors; depth++) ;
+    return depth;
+}
+
 static BOOL CURSORICON_GetResIconEntry( LPCVOID dir, DWORD size, int n,
                                         int *width, int *height, int *bits )
 {
@@ -498,7 +508,7 @@ static BOOL CURSORICON_GetResIconEntry( LPCVOID dir, DWORD size, int n,
     icon = &resdir->idEntries[n].ResInfo.icon;
     *width = icon->bWidth;
     *height = icon->bHeight;
-    *bits = resdir->idEntries[n].wBitCount;
+    *bits = icon_entry_depth( icon->bColorCount, resdir->idEntries[n].wBitCount );
     if (!*width && !*height) *width = *height = 256;
     return TRUE;
 }
@@ -649,6 +659,17 @@ static BOOL CURSORICON_GetFileEntry( LPCVOID dir, DWORD size, int n,
     return TRUE;
 }
 
+static BOOL CURSORICON_GetIconFileEntry( LPCVOID dir, DWORD size, int n,
+                                         int *width, int *height, int *bits )
+{
+    const CURSORICONFILEDIR *filedir = dir;
+
+    if (!CURSORICON_GetFileEntry( dir, size, n, width, height, bits )) return FALSE;
+    /* the frames of an animated cursor have the hotspot in place of planes and bits */
+    if (filedir->idType == 1) *bits = icon_entry_depth( filedir->idEntries[n].bColorCount, filedir->idEntries[n].yHotspot );
+    return TRUE;
+}
+
 static const CURSORICONFILEDIRENTRY *CURSORICON_FindBestCursorFile( const CURSORICONFILEDIR *dir, DWORD size,
                                                                     int width, int height, int depth,
                                                                     UINT loadflags )
@@ -664,7 +685,7 @@ static const CURSORICONFILEDIRENTRY *CURSORICON_FindBestIconFile( const CURSORIC
                                                                   int width, int height, int depth,
                                                                   UINT loadflags )
 {
-    int n = CURSORICON_FindBestIcon( dir, size, CURSORICON_GetFileEntry,
+    int n = CURSORICON_FindBestIcon( dir, size, CURSORICON_GetIconFileEntry,
                                      width, height, depth, loadflags );
     if ( n < 0 )
         return NULL;
