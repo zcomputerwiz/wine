@@ -2890,6 +2890,62 @@ static void test_icon_scaling(void)
     }
 }
 
+/* An icon whose header does not match its data is refused */
+static void test_icon_header_size(void)
+{
+    static const struct { int width, height, bits; } tests[] =
+    {
+        { 65536, 2 * 65536, 32 }, { 0x8000, 2 * 0x20000, 32 }, { 0x40000000, 2, 32 }, { 0x40000001, 2 * 32, 32 }, { 0x7fffffff, 2, 32 },
+        { 65536, 2 * 65536, 24 }, { 65536, 2 * 65536, 8 }, { 65536, -2 * 65536, 32 }, { 32, 0x7ffffffe, 32 }, { 32, INT_MIN, 32 },
+        { 0, 64, 32 }, { -32, 64, 32 }, { INT_MIN, 64, 32 }, { 32, 0, 32 }, { 32, 2 * 33, 32 },
+    };
+    static const int sizes[] = { 0, 24, 32 };
+    struct
+    {
+        WORD reserved, type, count;
+        BYTE width, height, colors, reserved2;
+        WORD planes, bits;
+        DWORD bytes, offset;
+        BYTE data[sizeof(BITMAPINFOHEADER) + 32 * 32 * 4 + 32 * 4];
+    } file = { 0, 1, 1, 32, 32, 0, 0, 1 };
+    BITMAPINFOHEADER *header = (BITMAPINFOHEADER *)file.data;
+    DWORD written;
+    HANDLE handle;
+    HICON icon;
+    int i, j;
+
+    C_ASSERT( offsetof( typeof(file), data ) == 24 );
+    file.bytes = sizeof(BITMAPINFOHEADER) + 32 * 32 * 4;   /* no mask */
+    file.offset = 24;
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        memset( file.data, 0xff, sizeof(file.data) );
+        memset( header, 0, sizeof(*header) );
+        header->biSize = sizeof(*header);
+        header->biWidth = tests[i].width;
+        header->biHeight = tests[i].height;
+        header->biPlanes = 1;
+        header->biBitCount = file.bits = tests[i].bits;
+
+        handle = CreateFileA( "header.ico", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+        ok( handle != INVALID_HANDLE_VALUE, "CreateFileA failed, error %lu\n", GetLastError() );
+        WriteFile( handle, &file, file.offset + file.bytes, &written, NULL );
+        CloseHandle( handle );
+        for (j = 0; j < ARRAY_SIZE(sizes); j++)
+        {
+            winetest_push_context( "%dx%d, %d bits, to %d", tests[i].width, tests[i].height, tests[i].bits, sizes[j] );
+            icon = CreateIconFromResourceEx( file.data, file.bytes, TRUE, 0x30000, sizes[j], sizes[j], 0 );
+            ok( !icon, "CreateIconFromResourceEx made an icon\n" );
+            if (icon) DestroyIcon( icon );
+            icon = LoadImageA( NULL, "header.ico", IMAGE_ICON, sizes[j], sizes[j], LR_LOADFROMFILE );
+            ok( !icon, "LoadImageA made an icon\n" );
+            if (icon) DestroyIcon( icon );
+            winetest_pop_context();
+        }
+        DeleteFileA( "header.ico" );
+    }
+}
+
 static void test_PrivateExtractIcons(void)
 {
     HICON icon;
@@ -3284,6 +3340,7 @@ START_TEST(cursoricon)
     test_DestroyCursor();
     test_icon_image_choice();
     test_icon_scaling();
+    test_icon_header_size();
     test_PrivateExtractIcons();
     test_monochrome_icon();
     test_child_process();

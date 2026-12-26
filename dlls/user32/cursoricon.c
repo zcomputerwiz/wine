@@ -105,9 +105,10 @@ static const void *map_fileW( LPCWSTR name, LPDWORD filesize )
  *
  * Return the size of a DIB bitmap in bytes.
  */
-static int get_dib_image_size( int width, int height, int depth )
+static UINT64 get_dib_image_size( int width, int height, int depth )
 {
-    return (((width * depth + 31) / 8) & ~3) * abs( height );
+    UINT64 stride = ((UINT64)width * depth + 31) / 32 * 4;
+    return stride * abs( height );
 }
 
 
@@ -793,7 +794,8 @@ static DWORD *scale_icon_bits( const DWORD *src, int src_width, int src_height, 
 static BOOL create_icon_frame( const BITMAPINFO *bmi, DWORD maxsize, POINT hotspot, BOOL is_icon,
                                INT width, INT height, UINT flags, struct cursoricon_frame *frame )
 {
-    DWORD size, color_size, mask_size, compr;
+    UINT64 color_size, mask_size;
+    DWORD size, compr;
     const void *color_bits, *mask_bits;
     void *alpha_mask_bits = NULL;
     DWORD *scaled_bits = NULL;
@@ -839,12 +841,17 @@ static BOOL create_icon_frame( const BITMAPINFO *bmi, DWORD maxsize, POINT hotsp
 
     size = bitmap_info_size( bmi, DIB_RGB_COLORS );
     DIB_GetBitmapInfo(&bmi->bmiHeader, &bmi_width, &bmi_height, &bpp, &compr);
-    color_size = get_dib_image_size( bmi_width, bmi_height / 2,
-                                     bpp );
+    if (bmi_width <= 0 || bmi_height == INT_MIN || !(bmi_height / 2))
+    {
+        WARN( "invalid size %ldx%ld\n", bmi_width, bmi_height );
+        return FALSE;
+    }
+    color_size = get_dib_image_size( bmi_width, bmi_height / 2, bpp );
     mask_size = get_dib_image_size( bmi_width, bmi_height / 2, 1 );
     if (size > maxsize || color_size > maxsize - size)
     {
-        WARN( "truncated file %lu < %lu+%lu+%lu\n", maxsize, size, color_size, mask_size );
+        WARN( "truncated file %lu < %lu+%s+%s\n", maxsize, size, wine_dbgstr_longlong(color_size),
+              wine_dbgstr_longlong(mask_size) );
         return 0;
     }
     if (mask_size > maxsize - size - color_size) mask_size = 0;  /* no mask */
