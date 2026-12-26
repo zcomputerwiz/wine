@@ -1039,10 +1039,17 @@ static BOOL load_desktop_driver( HWND hwnd )
 
 static void load_display_driver(void)
 {
+    BOOL loaded = !is_service_process() && load_desktop_driver( get_desktop_window() );
     USEROBJECTFLAGS flags;
     HWINSTA winstation;
+    HANDLE token;
 
-    if (is_service_process() || !load_desktop_driver( get_desktop_window() ) || user_driver == &lazy_load_driver)
+    if (!loaded && !is_service_process() && revert_to_process_token( &token ))
+    {
+        loaded = load_desktop_driver( get_desktop_window() );
+        restore_thread_token( token );
+    }
+    if (!loaded || user_driver == &lazy_load_driver)
     {
         winstation = NtUserGetProcessWindowStation();
         if (!NtUserGetObjectInformation( winstation, UOI_FLAGS, &flags, sizeof(flags), NULL )

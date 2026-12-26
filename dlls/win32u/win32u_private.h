@@ -404,6 +404,8 @@ static inline void release_win_ptr( struct tagWND *ptr )
 
 extern SYSTEM_BASIC_INFORMATION system_info;
 extern void shared_session_init(void);
+extern BOOL revert_to_process_token( HANDLE *token );
+extern void restore_thread_token( HANDLE token );
 extern void gdi_init(void);
 extern void winstation_init(void);
 extern void sysparams_init(void);
