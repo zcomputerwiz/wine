@@ -44,6 +44,7 @@ struct winrt_vector_iids
     const GUID *iterator;
     const GUID *vector;
     const GUID *view;
+    const WCHAR *type;      /* the name of the elements' class, for GetRuntimeClassName; NULL: not implemented */
 };
 
 #if defined(WINRT_VECTOR_HSTRING)
@@ -830,10 +831,39 @@ error:
 
 #if defined(WINRT_VECTOR_INSPECTABLE)
 
+static HRESULT winrt_collection_get_iids( const GUID *first, const GUID *second, ULONG *count, IID **iids )
+{
+    IID *list;
+
+    if (!(list = CoTaskMemAlloc( 2 * sizeof(*list) ))) return E_OUTOFMEMORY;
+    list[0] = *first;
+    if (second) list[1] = *second;
+    *count = second ? 2 : 1;
+    *iids = list;
+    return S_OK;
+}
+
+static HRESULT winrt_collection_get_name( const WCHAR *kind, const WCHAR *type, HSTRING *name )
+{
+    WCHAR buffer[256];
+    int len;
+
+    *name = NULL;
+    if (!type)
+    {
+        FIXME( "no class name for this %s.\n", debugstr_w( kind ) );
+        return E_NOTIMPL;
+    }
+    len = swprintf( buffer, ARRAY_SIZE(buffer), L"Windows.Foundation.Collections.%s`1<%s>", kind, type );
+    if (len < 0) return E_NOT_SUFFICIENT_BUFFER;
+    return WindowsCreateString( buffer, len, name );
+}
+
 struct winrt_iterator_inspectable
 {
     IIterator_IInspectable IIterator_IInspectable_iface;
     const GUID *iid;
+    const WCHAR *type;
     LONG ref;
 
     IVectorView_IInspectable *view;
@@ -892,20 +922,23 @@ static ULONG WINAPI winrt_iterator_inspectable_Release( IIterator_IInspectable *
 
 static HRESULT WINAPI winrt_iterator_inspectable_GetIids( IIterator_IInspectable *iface, ULONG *iid_count, IID **iids )
 {
-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
-    return E_NOTIMPL;
+    struct winrt_iterator_inspectable *impl = winrt_iterator_inspectable_from_iface( iface );
+    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
+    return winrt_collection_get_iids( impl->iid, NULL, iid_count, iids );
 }
 
 static HRESULT WINAPI winrt_iterator_inspectable_GetRuntimeClassName( IIterator_IInspectable *iface, HSTRING *class_name )
 {
-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
-    return E_NOTIMPL;
+    struct winrt_iterator_inspectable *impl = winrt_iterator_inspectable_from_iface( iface );
+    TRACE( "iface %p, class_name %p.\n", iface, class_name );
+    return winrt_collection_get_name( L"IIterator", impl->type, class_name );
 }
 
 static HRESULT WINAPI winrt_iterator_inspectable_GetTrustLevel( IIterator_IInspectable *iface, TrustLevel *trust_level )
 {
-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
-    return E_NOTIMPL;
+    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
+    *trust_level = BaseTrust;
+    return S_OK;
 }
 
 static HRESULT WINAPI winrt_iterator_inspectable_get_Current( IIterator_IInspectable *iface, IInspectable **value )
@@ -1036,20 +1069,23 @@ static ULONG WINAPI winrt_vector_view_inspectable_Release( IVectorView_IInspecta
 
 static HRESULT WINAPI winrt_vector_view_inspectable_GetIids( IVectorView_IInspectable *iface, ULONG *iid_count, IID **iids )
 {
-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
-    return E_NOTIMPL;
+    struct winrt_vector_view_inspectable *impl = winrt_vector_view_inspectable_from_iface( iface );
+    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
+    return winrt_collection_get_iids( impl->iids.view, impl->iids.iterable, iid_count, iids );
 }
 
 static HRESULT WINAPI winrt_vector_view_inspectable_GetRuntimeClassName( IVectorView_IInspectable *iface, HSTRING *class_name )
 {
-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
-    return E_NOTIMPL;
+    struct winrt_vector_view_inspectable *impl = winrt_vector_view_inspectable_from_iface( iface );
+    TRACE( "iface %p, class_name %p.\n", iface, class_name );
+    return winrt_collection_get_name( L"IVectorView", impl->iids.type, class_name );
 }
 
 static HRESULT WINAPI winrt_vector_view_inspectable_GetTrustLevel( IVectorView_IInspectable *iface, TrustLevel *trust_level )
 {
-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
-    return E_NOTIMPL;
+    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
+    *trust_level = BaseTrust;
+    return S_OK;
 }
 
 static HRESULT WINAPI winrt_vector_view_inspectable_GetAt( IVectorView_IInspectable *iface, UINT32 index, IInspectable **value )
@@ -1177,6 +1213,7 @@ static HRESULT WINAPI winrt_iterable_view_inspectable_First( IIterable_IInspecta
     if (!(iter = calloc( 1, sizeof(*iter) ))) return E_OUTOFMEMORY;
     iter->IIterator_IInspectable_iface.lpVtbl = &winrt_iterator_inspectable_vtbl;
     iter->iid = impl->iids.iterator;
+    iter->type = impl->iids.type;
     iter->ref = 1;
 
     IVectorView_IInspectable_AddRef( (iter->view = &impl->IVectorView_IInspectable_iface) );
@@ -1291,20 +1328,23 @@ static ULONG WINAPI winrt_vector_inspectable_Release( IVector_IInspectable *ifac
 
 static HRESULT WINAPI winrt_vector_inspectable_GetIids( IVector_IInspectable *iface, ULONG *iid_count, IID **iids )
 {
-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
-    return E_NOTIMPL;
+    struct winrt_vector_inspectable *impl = winrt_vector_inspectable_from_iface( iface );
+    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
+    return winrt_collection_get_iids( impl->iids.vector, impl->iids.iterable, iid_count, iids );
 }
 
 static HRESULT WINAPI winrt_vector_inspectable_GetRuntimeClassName( IVector_IInspectable *iface, HSTRING *class_name )
 {
-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
-    return E_NOTIMPL;
+    struct winrt_vector_inspectable *impl = winrt_vector_inspectable_from_iface( iface );
+    TRACE( "iface %p, class_name %p.\n", iface, class_name );
+    return winrt_collection_get_name( L"IVector", impl->iids.type, class_name );
 }
 
 static HRESULT WINAPI winrt_vector_inspectable_GetTrustLevel( IVector_IInspectable *iface, TrustLevel *trust_level )
 {
-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
-    return E_NOTIMPL;
+    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
+    *trust_level = BaseTrust;
+    return S_OK;
 }
 
 static HRESULT WINAPI winrt_vector_inspectable_GetAt( IVector_IInspectable *iface, UINT32 index, IInspectable **value )

@@ -425,6 +425,7 @@ struct manager
 {
     IActivationFactory IActivationFactory_iface;
     IWebAuthenticationCoreManagerStatics IWebAuthenticationCoreManagerStatics_iface;
+    IWebAuthenticationCoreManagerStatics2 IWebAuthenticationCoreManagerStatics2_iface;
     IWebAuthenticationCoreManagerStatics4 IWebAuthenticationCoreManagerStatics4_iface;
     IWebAuthenticationCoreManagerInterop IWebAuthenticationCoreManagerInterop_iface;
     LONG ref;
@@ -448,6 +449,8 @@ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID 
         *out = &impl->IActivationFactory_iface;
     else if (IsEqualGUID( iid, &IID_IWebAuthenticationCoreManagerStatics ))
         *out = &impl->IWebAuthenticationCoreManagerStatics_iface;
+    else if (IsEqualGUID( iid, &IID_IWebAuthenticationCoreManagerStatics2 ))
+        *out = &impl->IWebAuthenticationCoreManagerStatics2_iface;
     else if (IsEqualGUID( iid, &IID_IWebAuthenticationCoreManagerStatics4 ))
         *out = &impl->IWebAuthenticationCoreManagerStatics4_iface;
     else if (IsEqualGUID( iid, &IID_IWebAuthenticationCoreManagerInterop ))
@@ -643,6 +646,43 @@ static const struct IWebAuthenticationCoreManagerStaticsVtbl manager_statics_vtb
 
 /*
  *
+ * IWebAuthenticationCoreManagerStatics2
+ *
+ */
+
+DEFINE_IINSPECTABLE( manager_statics2, IWebAuthenticationCoreManagerStatics2, struct manager, IActivationFactory_iface )
+
+/* the only user is that of the process (Windows.System.User) */
+static HRESULT WINAPI manager_statics2_FindAccountProviderWithAuthorityForUserAsync( IWebAuthenticationCoreManagerStatics2 *iface,
+                                                                                     HSTRING webAccountProviderId, HSTRING authority,
+                                                                                     IUser *user,
+                                                                                     IAsyncOperation_WebAccountProvider **asyncInfo )
+{
+    TRACE( "iface %p, webAccountProviderId %s, authority %s, user %p, asyncInfo %p.\n",
+           iface, debugstr_hstring( webAccountProviderId ), debugstr_hstring( authority ), user, asyncInfo );
+
+    if (!WindowsGetStringLen( webAccountProviderId )) return E_INVALIDARG;
+    if (!asyncInfo) return E_POINTER;
+    *asyncInfo = NULL;
+
+    return find_provider( webAccountProviderId, authority, asyncInfo );
+}
+
+static const struct IWebAuthenticationCoreManagerStatics2Vtbl manager_statics2_vtbl =
+{
+    manager_statics2_QueryInterface,
+    manager_statics2_AddRef,
+    manager_statics2_Release,
+    /* IInspectable methods */
+    manager_statics2_GetIids,
+    manager_statics2_GetRuntimeClassName,
+    manager_statics2_GetTrustLevel,
+    /* IWebAuthenticationCoreManagerStatics2 methods */
+    manager_statics2_FindAccountProviderWithAuthorityForUserAsync,
+};
+
+/*
+ *
  * IWebAuthenticationCoreManagerStatics4
  *
  */
@@ -784,6 +824,7 @@ static struct manager manager_statics =
 {
     {&manager_activation_factory_vtbl},
     {&manager_statics_vtbl},
+    {&manager_statics2_vtbl},
     {&manager_statics4_vtbl},
     {&manager_interop_vtbl},
     1,

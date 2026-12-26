@@ -30,6 +30,17 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
+#define WINRT_VECTOR_INSPECTABLE
+#include "wine/winrt_vector.h"
+
+static const struct winrt_vector_iids user_view_iids =
+{
+    .iterable = &IID_IIterable_User,
+    .iterator = &IID_IIterator_User,
+    .view = &IID_IVectorView_User,
+    .type = L"Windows.System.User",
+};
+
 struct user
 {
     IUser IUser_iface;
@@ -310,23 +321,40 @@ static HRESULT WINAPI statics_CreateWatcher( IUserStatics *iface, IUserWatcher *
     return E_NOTIMPL;
 }
 
+static HRESULT find_users_async( BOOL include_current, IAsyncOperation_IVectorView_User **operation )
+{
+    IVectorView_User *view;
+    IUser *user = NULL;
+    HRESULT hr;
+
+    if (!operation) return E_POINTER;
+    *operation = NULL;
+    if (include_current && FAILED( hr = user_create( &user ) )) return hr;
+    hr = winrt_vector_view_inspectable_create( &user_view_iids, (IInspectable **)&user, user ? 1 : 0, (void **)&view );
+    if (user) IUser_Release( user );
+    if (FAILED( hr )) return hr;
+    hr = async_user_vector_view_completed( view, S_OK, operation );
+    IVectorView_User_Release( view );
+    return hr;
+}
+
 static HRESULT WINAPI statics_FindAllAsync( IUserStatics *iface, IAsyncOperation_IVectorView_User **operation )
 {
-    FIXME( "iface %p, operation %p stub!\n", iface, operation );
-    return E_NOTIMPL;
+    TRACE( "iface %p, operation %p.\n", iface, operation );
+    return find_users_async( TRUE, operation );
 }
 
 static HRESULT WINAPI statics_FindAllAsyncByType( IUserStatics *iface, UserType type, IAsyncOperation_IVectorView_User **operation )
 {
-    FIXME( "iface %p, type %d, operation %p stub!\n", iface, type, operation );
-    return E_NOTIMPL;
+    TRACE( "iface %p, type %d, operation %p.\n", iface, type, operation );
+    return find_users_async( type == UserType_LocalUser, operation );
 }
 
 static HRESULT WINAPI statics_FindAllAsyncByTypeAndStatus( IUserStatics *iface, UserType type, UserAuthenticationStatus status,
                                                            IAsyncOperation_IVectorView_User **operation )
 {
-    FIXME( "iface %p, type %d, status %d, operation %p stub!\n", iface, type, status, operation );
-    return E_NOTIMPL;
+    TRACE( "iface %p, type %d, status %d, operation %p.\n", iface, type, status, operation );
+    return find_users_async( type == UserType_LocalUser && status == UserAuthenticationStatus_LocallyAuthenticated, operation );
 }
 
 /* the user of that id, or null (S_OK) for another or no id, as on Windows */

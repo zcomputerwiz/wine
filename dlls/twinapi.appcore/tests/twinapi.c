@@ -432,8 +432,141 @@ static void check_graphing_policy( INamedPolicyData *data, IUser *expect_user )
     INamedPolicyData_Release( data );
 }
 
+/* as measured on Windows 11, whose lists have IWeakReferenceSource besides */
+static void check_collection( IInspectable *object, const WCHAR *expect_name, const GUID *iid, const GUID *iid2 )
+{
+    BOOL found = FALSE, found2 = !iid2;
+    ULONG i, count = 0;
+    TrustLevel level = -1;
+    IID *iids = NULL;
+    HSTRING name = NULL;
+    HRESULT hr;
+
+    hr = IInspectable_GetRuntimeClassName( object, &name );
+    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( name, NULL ), expect_name ), "got hr %#lx, name %s.\n", hr, debugstr_hstring( name ) );
+    WindowsDeleteString( name );
+    hr = IInspectable_GetTrustLevel( object, &level );
+    ok( hr == S_OK && level == BaseTrust, "got hr %#lx, level %d.\n", hr, level );
+    hr = IInspectable_GetIids( object, &count, &iids );
+    ok( hr == S_OK && count, "got hr %#lx, count %lu.\n", hr, count );
+    for (i = 0; i < count; i++)
+    {
+        if (IsEqualGUID( &iids[i], iid )) found = TRUE;
+        if (iid2 && IsEqualGUID( &iids[i], iid2 )) found2 = TRUE;
+    }
+    ok( found && found2, "interfaces are missing in the list of %lu.\n", count );
+    CoTaskMemFree( iids );
+}
+
+static void check_user_find_all( IAsyncOperation_IVectorView_User *op, IUser *expected_user )
+{
+    IVectorView_User *view;
+    IIterable_User *iterable;
+    IIterator_User *iter;
+    IUser *item;
+    UINT32 size;
+    boolean has;
+    HRESULT hr;
+
+    hr = IAsyncOperation_IVectorView_User_GetResults( op, &view );
+    ok( hr == S_OK && view, "got hr %#lx, view %p.\n", hr, view );
+    IAsyncOperation_IVectorView_User_Release( op );
+    if (FAILED( hr )) return;
+
+    size = 0xdeadbeef;
+    hr = IVectorView_User_get_Size( view, &size );
+    ok( hr == S_OK && size == (expected_user ? 1 : 0), "got hr %#lx, size %u.\n", hr, size );
+    if (expected_user)
+    {
+        hr = IVectorView_User_GetAt( view, 0, &item );
+        ok( hr == S_OK && item == expected_user, "got hr %#lx, item %p, expected %p.\n", hr, item, expected_user );
+        if (SUCCEEDED( hr )) IUser_Release( item );
+        hr = IVectorView_User_GetAt( view, 1, &item );
+        ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    }
+    else
+    {
+        hr = IVectorView_User_GetAt( view, 0, &item );
+        ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    }
+
+    hr = IVectorView_User_QueryInterface( view, &IID_IIterable_User, (void **)&iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IIterable_User_First( iterable, &iter );
+    ok( hr == S_OK && iter, "got hr %#lx, iter %p.\n", hr, iter );
+    check_collection( (IInspectable *)view, L"Windows.Foundation.Collections.IVectorView`1<Windows.System.User>",
+                      &IID_IVectorView_User, &IID_IIterable_User );
+    check_collection( (IInspectable *)iter, L"Windows.Foundation.Collections.IIterator`1<Windows.System.User>",
+                      &IID_IIterator_User, NULL );
+    has = !expected_user;
+    hr = IIterator_User_get_HasCurrent( iter, &has );
+    ok( hr == S_OK && has == !!expected_user, "got hr %#lx, has %d.\n", hr, has );
+    IIterator_User_Release( iter );
+    IIterable_User_Release( iterable );
+    IVectorView_User_Release( view );
+}
+
+/* a desktop has no picker to show, but an application can make one and set its properties (as on Windows 11 26300) */
+static void test_UserPicker(void)
+{
+    IUserPickerStatics *statics;
+    IActivationFactory *factory;
+    IUserStatics2 *users;
+    IInspectable *object;
+    IUserPicker *picker;
+    IUser *user, *value;
+    boolean flag;
+    HRESULT hr;
+
+    if (!(statics = get_statics( L"Windows.System.UserPicker", &IID_IUserPickerStatics ))) return;
+    flag = 0xcc;
+    hr = IUserPickerStatics_IsSupported( statics, &flag );
+    ok( hr == S_OK && !flag, "got hr %#lx, supported %d.\n", hr, flag );
+
+    hr = IUserPickerStatics_QueryInterface( statics, &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IActivationFactory_ActivateInstance( factory, &object );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( object, &IID_IUserPicker, (void **)&picker );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    flag = 0xcc;
+    hr = IUserPicker_get_AllowGuestAccounts( picker, &flag );
+    ok( hr == S_OK && !flag, "got hr %#lx, guests %d.\n", hr, flag );
+    hr = IUserPicker_put_AllowGuestAccounts( picker, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IUserPicker_get_AllowGuestAccounts( picker, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, guests %d.\n", hr, flag );
+
+    value = (void *)0xdeadbeef;
+    hr = IUserPicker_get_SuggestedSelectedUser( picker, &value );
+    ok( hr == S_OK && !value, "got hr %#lx, user %p.\n", hr, value );
+    if ((users = get_statics( L"Windows.System.User", &IID_IUserStatics2 )))
+    {
+        hr = IUserStatics2_GetDefault( users, &user );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IUserPicker_put_SuggestedSelectedUser( picker, user );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IUserPicker_get_SuggestedSelectedUser( picker, &value );
+        ok( hr == S_OK && value == user, "got hr %#lx, user %p, expected %p.\n", hr, value, user );
+        if (value) IUser_Release( value );
+        hr = IUserPicker_put_SuggestedSelectedUser( picker, NULL );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IUserPicker_get_SuggestedSelectedUser( picker, &value );
+        ok( hr == S_OK && !value, "got hr %#lx, user %p.\n", hr, value );
+        IUser_Release( user );
+        IUserStatics2_Release( users );
+    }
+
+    IUserPicker_Release( picker );
+    IInspectable_Release( object );
+    IActivationFactory_Release( factory );
+    IUserPickerStatics_Release( statics );
+}
+
 static void test_User(void)
 {
+    IAsyncOperation_IVectorView_User *find_op;
     INamedPolicyStatics *policies;
     IUserStatics2 *statics2;
     IUserStatics *statics;
@@ -466,6 +599,25 @@ static void test_User(void)
     found = (void *)0xdeadbeef;
     hr = IUserStatics_GetFromId( statics, NULL, &found );
     ok( hr == S_OK && !found, "got hr %#lx, user %p.\n", hr, found );
+
+    hr = IUserStatics_FindAllAsync( statics, &find_op );
+    ok( hr == S_OK && find_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_user_find_all( find_op, user );
+    hr = IUserStatics_FindAllAsyncByType( statics, UserType_LocalUser, &find_op );
+    ok( hr == S_OK && find_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_user_find_all( find_op, user );
+    hr = IUserStatics_FindAllAsyncByType( statics, UserType_RemoteUser, &find_op );
+    ok( hr == S_OK && find_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_user_find_all( find_op, NULL );
+    hr = IUserStatics_FindAllAsyncByTypeAndStatus( statics, UserType_LocalUser,
+                                                   UserAuthenticationStatus_LocallyAuthenticated, &find_op );
+    ok( hr == S_OK && find_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_user_find_all( find_op, user );
+    hr = IUserStatics_FindAllAsyncByTypeAndStatus( statics, UserType_LocalUser,
+                                                   UserAuthenticationStatus_Unauthenticated, &find_op );
+    ok( hr == S_OK && find_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_user_find_all( find_op, NULL );
+
     IUserStatics_Release( statics );
 
     if (!(policies = get_statics( L"Windows.Management.Policies.NamedPolicy", &IID_INamedPolicyStatics ))) goto done;
@@ -647,6 +799,7 @@ START_TEST(twinapi)
     test_CoreApplication_Properties();
     test_DataTransferManager();
     test_User();
+    test_UserPicker();
     test_MemoryManager();
     test_AppInstance();
 

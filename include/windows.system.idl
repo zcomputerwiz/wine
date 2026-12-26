@@ -64,6 +64,8 @@ namespace Windows.System
     interface IUserStatics2;
     interface IUserChangedEventArgs;
     interface IUserChangedEventArgs2;
+    interface IUserPicker;
+    interface IUserPickerStatics;
     interface IUserWatcher;
     interface IAppMemoryReport;
     interface IAppMemoryReport2;
@@ -83,6 +85,7 @@ namespace Windows.System
     runtimeclass UserAuthenticationStatusChangeDeferral;
     runtimeclass UserAuthenticationStatusChangingEventArgs;
     runtimeclass UserChangedEventArgs;
+    runtimeclass UserPicker;
     runtimeclass UserWatcher;
     runtimeclass AppMemoryReport;
     runtimeclass AppMemoryUsageLimitChangingEventArgs;
@@ -96,6 +99,8 @@ namespace Windows.System
         interface Windows.Foundation.Collections.IVectorView<Windows.System.User *>;
         interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IVectorView<Windows.System.User *> *>;
         interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<Windows.System.User *> *>;
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.System.User *>;
+        interface Windows.Foundation.IAsyncOperation<Windows.System.User *>;
         interface Windows.Foundation.TypedEventHandler<Windows.System.UserWatcher *, IInspectable *>;
         interface Windows.Foundation.TypedEventHandler<Windows.System.UserWatcher *, Windows.System.UserAuthenticationStatusChangingEventArgs *>;
         interface Windows.Foundation.TypedEventHandler<Windows.System.UserWatcher *, Windows.System.UserChangedEventArgs *>;
@@ -624,6 +629,30 @@ namespace Windows.System
     }
 
     [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.System.UserPicker),
+        uuid(7d548008-f1e3-4a6c-8ddc-a9bb0f488aed)
+    ]
+    interface IUserPicker : IInspectable
+    {
+        [propget] HRESULT AllowGuestAccounts([out, retval] boolean *value);
+        [propput] HRESULT AllowGuestAccounts([in] boolean value);
+        [propget] HRESULT SuggestedSelectedUser([out, retval] Windows.System.User **value);
+        [propput] HRESULT SuggestedSelectedUser([in] Windows.System.User *value);
+        HRESULT PickSingleUserAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.System.User *> **operation);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.System.UserPicker),
+        uuid(de3290dc-7e73-4df6-a1ae-4d7eca82b40d)
+    ]
+    interface IUserPickerStatics : IInspectable
+    {
+        HRESULT IsSupported([out, retval] boolean *result);
+    }
+
+    [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.System.AppMemoryReport),
         uuid(6d65339b-4d6f-45bc-9c5e-e49b3ff2758d)
@@ -829,6 +858,18 @@ namespace Windows.System
     runtimeclass UserAuthenticationStatusChangingEventArgs
     {
         [default] interface Windows.System.IUserAuthenticationStatusChangingEventArgs;
+    }
+
+    [
+        activatable(Windows.Foundation.UniversalApiContract, 3.0),
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        static(Windows.System.IUserPickerStatics, Windows.Foundation.UniversalApiContract, 3.0),
+        threading(both)
+    ]
+    runtimeclass UserPicker
+    {
+        [default] interface Windows.System.IUserPicker;
     }
 
     [

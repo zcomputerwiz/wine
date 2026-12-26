@@ -33,6 +33,7 @@ namespace Windows.Security.Authentication.Web.Core {
     typedef enum FindAllWebAccountsStatus FindAllWebAccountsStatus;
 
     interface IWebAuthenticationCoreManagerStatics;
+    interface IWebAuthenticationCoreManagerStatics2;
     interface IWebAuthenticationCoreManagerStatics4;
     interface IWebTokenRequest;
     interface IWebTokenRequest2;
@@ -127,6 +128,18 @@ namespace Windows.Security.Authentication.Web.Core {
                                          [out, retval] Windows.Foundation.IAsyncOperation<Windows.Security.Credentials.WebAccountProvider *> **asyncInfo);
         HRESULT FindAccountProviderWithAuthorityAsync([in] HSTRING webAccountProviderId, [in] HSTRING authority,
                                                       [out, retval] Windows.Foundation.IAsyncOperation<Windows.Security.Credentials.WebAccountProvider *> **asyncInfo);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Security.Authentication.Web.Core.WebAuthenticationCoreManager),
+        uuid(f584184a-8b57-4820-b6a4-70a5b6fcf44a)
+    ]
+    interface IWebAuthenticationCoreManagerStatics2 : IInspectable
+    {
+        HRESULT FindAccountProviderWithAuthorityForUserAsync([in] HSTRING webAccountProviderId, [in] HSTRING authority,
+                                                             [in] Windows.System.IUser *user,
+                                                             [out, retval] Windows.Foundation.IAsyncOperation<Windows.Security.Credentials.WebAccountProvider *> **asyncInfo);
     }
 
     [
@@ -283,6 +296,7 @@ namespace Windows.Security.Authentication.Web.Core {
         contract(Windows.Foundation.UniversalApiContract, 1.0),
         marshaling_behavior(agile),
         static(Windows.Security.Authentication.Web.Core.IWebAuthenticationCoreManagerStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        static(Windows.Security.Authentication.Web.Core.IWebAuthenticationCoreManagerStatics2, Windows.Foundation.UniversalApiContract, 1.0),
         static(Windows.Security.Authentication.Web.Core.IWebAuthenticationCoreManagerStatics4, Windows.Foundation.UniversalApiContract, 1.0),
         threading(both)
     ]

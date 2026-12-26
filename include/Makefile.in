@@ -1038,6 +1038,8 @@ SOURCES = \
 	windows.applicationmodel.useractivities.idl \
 	windows.applicationmodel.resources.core.idl \
 	windows.applicationmodel.resources.idl \
+	windows.applicationmodel.store.preview.idl \
+	windows.applicationmodel.store.preview.installcontrol.idl \
 	windows.data.json.idl \
 	windows.data.xml.dom.idl \
 	windows.devices.bluetooth.advertisement.idl \

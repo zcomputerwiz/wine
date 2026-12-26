@@ -43,8 +43,10 @@ namespace Windows.System.Profile {
     typedef enum PlatformDataCollectionLevel PlatformDataCollectionLevel;
     interface IEducationSettingsStatics;
     interface IPlatformDiagnosticsAndUsageDataSettingsStatics;
+    interface IWindowsIntegrityPolicyStatics;
     runtimeclass EducationSettings;
     runtimeclass PlatformDiagnosticsAndUsageDataSettings;
+    runtimeclass WindowsIntegrityPolicy;
 
     [contract(Windows.Foundation.UniversalApiContract, 3.0)]
     enum SystemIdentificationSource
@@ -191,6 +193,31 @@ namespace Windows.System.Profile {
         threading(both)
     ]
     runtimeclass PlatformDiagnosticsAndUsageDataSettings
+    {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 7.0),
+        exclusiveto(Windows.System.Profile.WindowsIntegrityPolicy),
+        uuid(7d1d81db-8d63-4789-9ea5-ddcf65a94f3c)
+    ]
+    interface IWindowsIntegrityPolicyStatics : IInspectable
+    {
+        [propget] HRESULT IsEnabled([out, retval] boolean *value);
+        [propget] HRESULT IsEnabledForTrial([out, retval] boolean *value);
+        [propget] HRESULT CanDisable([out, retval] boolean *value);
+        [propget] HRESULT IsDisableSupported([out, retval] boolean *value);
+        [eventadd] HRESULT PolicyChanged([in] Windows.Foundation.EventHandler<IInspectable *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT PolicyChanged([in] EventRegistrationToken token);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 7.0),
+        marshaling_behavior(agile),
+        static(Windows.System.Profile.IWindowsIntegrityPolicyStatics, Windows.Foundation.UniversalApiContract, 7.0),
+        threading(both)
+    ]
+    runtimeclass WindowsIntegrityPolicy
     {
     }
 }

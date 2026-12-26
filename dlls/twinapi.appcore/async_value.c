@@ -61,6 +61,14 @@ HRESULT async_jump_list_completed( IJumpList *value, HRESULT hr, IAsyncOperation
             FALSE, NULL, (IUnknown *)value, hr, (void **)out );
 }
 
+HRESULT async_user_vector_view_completed( IVectorView_User *value, HRESULT hr, IAsyncOperation_IVectorView_User **out )
+{
+    return winrt_completed_op_value_create(
+            &IID_IAsyncOperation_IVectorView_User,
+            L"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IVectorView`1<Windows.System.User>>",
+            FALSE, NULL, (IUnknown *)value, hr, (void **)out );
+}
+
 HRESULT async_secondary_tiles_completed( IVectorView_SecondaryTile *value, HRESULT hr,
                                          IAsyncOperation_IVectorView_SecondaryTile **out )
 {

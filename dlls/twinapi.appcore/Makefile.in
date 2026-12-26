@@ -47,6 +47,7 @@ SOURCES = \
 	title_bar.c \
 	twinapi.appcore.rc \
 	user.c \
+	user_picker.c \
 	user_activities.c \
 	user_activity.c \
 	view_mode_preferences.c \
