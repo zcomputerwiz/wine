@@ -2736,8 +2736,15 @@ static LRESULT handle_nc_mouse_leave( HWND hwnd )
     return 0;
 }
 
-/* As on Windows a window with a caption or a sizing border keeps its client area and grows or shrinks around it, one with scroll bars
- * alone and a maximized one keep their size. */
+/* the width of a window's border: of the two sides that of the one without a scroll bar */
+static int get_border_width( const RECT *window, const RECT *client )
+{
+    return min( client->left - window->left, window->right - client->right );
+}
+
+/* As on Windows a window with a caption or a sizing border keeps its client area and grows or shrinks around it: by another border on
+ * all four sides, by another caption or menu downwards. A maximized one follows the border alone, and one with scroll bars alone
+ * keeps its size. */
 static void update_frame_size( HWND hwnd )
 {
     DWORD style = get_window_long( hwnd, GWL_STYLE );
@@ -2748,25 +2755,39 @@ static void update_frame_size( HWND hwnd )
     if (!(style & WS_MINIMIZE) && ((style & (WS_CAPTION | WS_THICKFRAME | WS_VSCROLL | WS_HSCROLL)) || has_menu( hwnd, style )) &&
         get_window_rects( hwnd, COORDS_PARENT, &rects, get_thread_dpi() ))
     {
-        int width = rects.window.right - rects.window.left, height = rects.window.bottom - rects.window.top, border;
-        WINDOWPOS pos = { .hwnd = hwnd, .x = rects.window.left, .y = rects.window.top, .cx = width, .cy = height, .flags = flags };
+        int x = rects.window.left, y = rects.window.top, border;
+        int width = rects.window.right - x, height = rects.window.bottom - y;
+        WINDOWPOS pos = { .hwnd = hwnd, .x = x, .y = y, .cx = width, .cy = height, .flags = flags };
         NCCALCSIZE_PARAMS params = { .rgrc = { rects.window, rects.window, rects.client }, .lppos = &pos };
 
         send_message( hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&params );
         if (!EqualRect( &params.rgrc[0], &rects.client ) || has_menu( hwnd, style ))
         {
-            if (!(style & WS_MAXIMIZE) && ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME)))
+            if ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME))
             {
                 /* the borders of the left, right and bottom have one width, and what the scroll bars take does not count */
-                if ((style & WS_VSCROLL) && (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LEFTSCROLLBAR))
-                    border = rects.client.right - params.rgrc[0].right;
-                else
-                    border = params.rgrc[0].left - rects.client.left;
-                width += 2 * border;
-                height += border + params.rgrc[0].top - rects.client.top;
-                if (width > 0 && height > 0) flags &= ~SWP_NOSIZE;
+                border = get_border_width( &rects.window, &params.rgrc[0] ) - get_border_width( &rects.window, &rects.client );
+                if (!(style & WS_MAXIMIZE))
+                {
+                    x -= border;
+                    y -= border;
+                    width += 2 * border;
+                    height += border + params.rgrc[0].top - rects.client.top;
+                    if (width > 0 && height > 0) flags &= ~(SWP_NOSIZE | SWP_NOMOVE);
+                }
+                else if (border)
+                {
+                    /* asked for, because the taskbar may have placed the window for the new border already */
+                    MINMAXINFO info = get_min_max_info( hwnd );
+
+                    x = info.ptMaxPosition.x;
+                    y = info.ptMaxPosition.y;
+                    width = info.ptMaxSize.x;
+                    height = info.ptMaxSize.y;
+                    flags &= ~(SWP_NOSIZE | SWP_NOMOVE);
+                }
             }
-            NtUserSetWindowPos( hwnd, 0, 0, 0, width, height, flags );
+            NtUserSetWindowPos( hwnd, 0, x, y, width, height, flags );
         }
     }
 
