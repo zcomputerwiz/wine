@@ -449,7 +449,6 @@ struct x11drv_thread_data
     unsigned int held_mods_count;
     BYTE       non_mod_keys[32];    /* keycodes of currently pressed non-modifier keys */
     unsigned int non_mod_down;      /* count of currently pressed non-modifier keys */
-    unsigned int mouse_btn_mask;    /* pressed mouse buttons while tracking held modifiers */
     Display *display;
     XEvent  *current_event;        /* event currently being processed */
     HWND     last_focus;           /* last window that had focus */

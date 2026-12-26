@@ -1569,7 +1569,11 @@ static void update_lock_state( HWND hwnd, WORD vkey, UINT state, UINT time )
     }
 }
 
-static UINT sticky_mod_mask( Display *display, unsigned int keycode, WORD vkey )
+#define STICKY_MOUSE_BTN_MASK (Button1Mask | Button2Mask | Button3Mask)
+#define STICKY_XKB_MOD_MASK (XkbModifierStateMask | XkbModifierBaseMask | \
+                             XkbModifierLatchMask | XkbModifierLockMask)
+
+static UINT sticky_mod_mask( Display *display, unsigned int keycode, int group, WORD vkey )
 {
     switch (vkey)
     {
@@ -1582,7 +1586,7 @@ static UINT sticky_mod_mask( Display *display, unsigned int keycode, WORD vkey )
     case VK_LMENU:
         return Mod1Mask;
     case VK_RMENU:
-        if (display && XkbKeycodeToKeysym( display, keycode, 0, 0 ) == XK_ISO_Level3_Shift)
+        if (display && group_keysym( display, keycode, group, 0 ) == XK_ISO_Level3_Shift)
             return Mod5Mask;
         return Mod1Mask;
     case VK_LWIN:
@@ -1645,7 +1649,16 @@ void x11drv_sticky_release_all( HWND hwnd )
         sticky_remove_held( thread, thread->held_mods_count - 1, hwnd, TRUE, time );
     memset( thread->non_mod_keys, 0, sizeof(thread->non_mod_keys) );
     thread->non_mod_down = 0;
-    thread->mouse_btn_mask = 0;
+}
+
+static void sticky_release_missing( struct x11drv_thread_data *thread, HWND hwnd,
+                                    unsigned int state, WORD vkey, DWORD time )
+{
+    unsigned int i;
+
+    for (i = thread->held_mods_count; i--;)
+        if (thread->held_mods[i].vkey != vkey && !(state & thread->held_mods[i].mask))
+            sticky_remove_held( thread, i, hwnd, TRUE, time );
 }
 
 void x11drv_sticky_release_hwnd( HWND hwnd )
@@ -1663,7 +1676,7 @@ void x11drv_sticky_release_hwnd( HWND hwnd )
 static void sticky_release_inactive( struct x11drv_thread_data *thread, HWND hwnd,
                                      Display *display, BOOL release_latched, DWORD time )
 {
-    XkbStateRec st;
+    XkbStateRec st = {0};
     unsigned int keep = 0, i;
 
     if (!thread->held_mods_count) return;
@@ -1700,7 +1713,8 @@ void x11drv_sticky_button_event( HWND hwnd, UINT button, BOOL press, const XButt
     if (!thread) return;
     if (press)
     {
-        thread->mouse_btn_mask |= 1u << button;
+        if (thread->held_mods_count)
+            sticky_release_missing( thread, hwnd, event->state, 0, time );
         if (thread->sticky_keys && (event->state & (ShiftMask | ControlMask | Mod1Mask | Mod4Mask)))
         {
             BYTE state[256];
@@ -1724,8 +1738,9 @@ void x11drv_sticky_button_event( HWND hwnd, UINT button, BOOL press, const XButt
     }
     else
     {
-        thread->mouse_btn_mask &= ~(1u << button);
-        if (!thread->mouse_btn_mask && thread->held_mods_count)
+        unsigned int buttons = event->state & STICKY_MOUSE_BTN_MASK;
+        if (button < 3) buttons &= ~(Button1Mask << button);
+        if (!buttons && thread->held_mods_count)
             sticky_release_inactive( thread, hwnd, event->display, TRUE, time );
     }
 }
@@ -1734,7 +1749,8 @@ void x11drv_sticky_button_event( HWND hwnd, UINT button, BOOL press, const XButt
  * latched or locked after its physical key-up, so Alt+F / Win+E / Ctrl+click
  * arrive as real chords instead of a lone modifier tap. Release when the next
  * non-modifier key or click ends, or when XKB drops the latch/lock. */
-static void send_x_key( HWND hwnd, WORD vkey, WORD scan, DWORD flags, DWORD time, const XKeyEvent *event )
+static void send_x_key( HWND hwnd, WORD vkey, WORD scan, DWORD flags, DWORD time,
+                        const XKeyEvent *event, int group )
 {
     static const struct
     {
@@ -1749,9 +1765,12 @@ static void send_x_key( HWND hwnd, WORD vkey, WORD scan, DWORD flags, DWORD time
         { Mod4Mask, VK_LWIN, VK_RWIN, 0x5b, KEYEVENTF_EXTENDEDKEY },
     };
     struct x11drv_thread_data *thread = x11drv_thread_data();
-    UINT mod_mask = sticky_mod_mask( event->display, event->keycode, vkey );
+    UINT mod_mask = sticky_mod_mask( event->display, event->keycode, group, vkey );
     BYTE state[256];
     unsigned int inserted = 0, i;
+
+    if (!(flags & KEYEVENTF_KEYUP) && thread && thread->held_mods_count)
+        sticky_release_missing( thread, hwnd, event->state, vkey, time );
 
     if (mod_mask && thread)
     {
@@ -1835,6 +1854,7 @@ BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *xev )
     DWORD event_time = EVENT_x11_time_to_win32_time(event->time);
     struct x11drv_win_data *data;
     Status status = 0;
+    int group;
 
     TRACE_(key)("type %d, window %lx, state 0x%04x, keycode %u\n",
 		event->type, event->window, event->state, event->keycode);
@@ -1887,6 +1907,7 @@ BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *xev )
         event->state = set_event_group( event->state, pressed_group[event->keycode & 0xff] - 1 );
         pressed_group[event->keycode & 0xff] = 0;
     }
+    group = event_group( event->state );
 
     if (TRACE_ON(key)){
 	const char *ksname;
@@ -1919,7 +1940,7 @@ BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *xev )
 
     update_lock_state( hwnd, vkey, event->state, event_time );
 
-    send_x_key( hwnd, vkey & 0xff, scan & 0xff, dwFlags, event_time, event );
+    send_x_key( hwnd, vkey & 0xff, scan & 0xff, dwFlags, event_time, event, group );
     return TRUE;
 }
 
@@ -2724,6 +2745,7 @@ static struct
     XkbControlsRec saved;
     HWND desktop;
     BOOL refused;
+    BOOL was_owner;
     KeyCode scroll_feedback;
 } accessx;
 
@@ -2982,85 +3004,110 @@ static void accessx_write_saved_prop( Display *display, Window root, Atom prop, 
 
 BOOL x11drv_accessx_selection_clear( const XSelectionClearEvent *event )
 {
+    BOOL was_owner;
+
     if (!accessx.display || event->window != accessx.owner_win || event->selection != accessx.selection)
         return FALSE;
 
     WARN( "lost %s selection; stopping keyboard aid control\n", "_WINE_KEYBOARD_AIDS" );
+    was_owner = accessx.was_owner;
     accessx_scroll_feedback( accessx.display, FALSE );
     X11DRV_expect_error( accessx.display, accessx_error, NULL );
     XDestroyWindow( accessx.display, accessx.owner_win );
     XSync( accessx.display, False );
     X11DRV_check_error();
     memset( &accessx, 0, sizeof(accessx) );
+    accessx.was_owner = was_owner;
     return TRUE;
+}
+
+static BOOL accessx_on_winlogon(void)
+{
+    static const WCHAR winlogonW[] = { 'W','i','n','l','o','g','o','n',0 };
+    WCHAR name[64];
+    HDESK desktop;
+    DWORD needed;
+
+    if (!(desktop = NtUserGetThreadDesktop( GetCurrentThreadId() ))) return FALSE;
+    if (!NtUserGetObjectInformation( desktop, UOI_NAME, name, sizeof(name), &needed )) return FALSE;
+    return !wcsicmp( name, winlogonW );
+}
+
+static void accessx_start( HWND hwnd )
+{
+    Display *display;
+    Window root, owner_win;
+    Atom selection, saved_prop;
+    XkbControlsRec initial;
+
+    if (!xkb_event_base || accessx.display || accessx_on_winlogon()) return;
+    display = x11drv_init_thread_data()->display;
+    root = DefaultRootWindow( display );
+    selection = XInternAtom( display, "_WINE_KEYBOARD_AIDS", False );
+    saved_prop = XInternAtom( display, "_WINE_KEYBOARD_AIDS_SAVED", False );
+    /* If another desktop already owns the selection, stay passive; a shell or
+     * former-owner desktop retries on REFRESH if the owner goes away. */
+    if (XGetSelectionOwner( display, selection ) != None)
+    {
+        TRACE( "keyboard aids already owned on this X server; staying passive\n" );
+        return;
+    }
+    if (!accessx_get_controls( display, &initial ))
+    {
+        WARN( "XKB controls not available on the desktop connection\n" );
+        return;
+    }
+    owner_win = XCreateWindow( display, root, -1, -1, 1, 1, 0, 0, InputOnly, CopyFromParent, 0, NULL );
+    XGrabServer( display );
+    if (XGetSelectionOwner( display, selection ) != None)
+    {
+        XUngrabServer( display );
+        XDestroyWindow( display, owner_win );
+        XFlush( display );
+        TRACE( "lost keyboard aids ownership race; staying passive\n" );
+        return;
+    }
+    XSetSelectionOwner( display, selection, owner_win, CurrentTime );
+    if (XGetSelectionOwner( display, selection ) != owner_win)
+    {
+        XUngrabServer( display );
+        XDestroyWindow( display, owner_win );
+        XFlush( display );
+        TRACE( "could not acquire keyboard aids selection; staying passive\n" );
+        return;
+    }
+    if (!accessx_read_saved_prop( display, root, saved_prop, &accessx.saved ))
+    {
+        accessx.saved = initial;
+        accessx_write_saved_prop( display, root, saved_prop, &accessx.saved );
+    }
+    XUngrabServer( display );
+    XFlush( display );
+    accessx.display = display;
+    accessx.owner_win = owner_win;
+    accessx.selection = selection;
+    accessx.saved_prop = saved_prop;
+    accessx.desktop = hwnd;
+    accessx.refused = FALSE;
+    accessx.was_owner = TRUE;
+    accessx_refresh( FALSE );
 }
 
 void x11drv_keyboard_aids( HWND hwnd, enum wine_keyboard_aids_op op )
 {
     Display *display;
-    Window root, owner_win;
-    Atom selection, saved_prop;
-    BOOL have_saved;
+    Window root;
 
     switch (op)
     {
     case WINE_KEYBOARD_AIDS_START:
-        if (!xkb_event_base || accessx.display) break;
-        display = x11drv_init_thread_data()->display;
-        root = DefaultRootWindow( display );
-        selection = XInternAtom( display, "_WINE_KEYBOARD_AIDS", False );
-        saved_prop = XInternAtom( display, "_WINE_KEYBOARD_AIDS_SAVED", False );
-        /* If another desktop already owns the selection, stay passive; we remain
-         * passive even if that owner exits later. */
-        if (XGetSelectionOwner( display, selection ) != None)
-        {
-            TRACE( "keyboard aids already owned on this X server; staying passive\n" );
-            return;
-        }
-        owner_win = XCreateWindow( display, root, -1, -1, 1, 1, 0, 0, InputOnly, CopyFromParent, 0, NULL );
-        XGrabServer( display );
-        if (XGetSelectionOwner( display, selection ) != None)
-        {
-            XUngrabServer( display );
-            XDestroyWindow( display, owner_win );
-            XFlush( display );
-            TRACE( "lost keyboard aids ownership race; staying passive\n" );
-            return;
-        }
-        XSetSelectionOwner( display, selection, owner_win, CurrentTime );
-        if (XGetSelectionOwner( display, selection ) != owner_win)
-        {
-            XUngrabServer( display );
-            XDestroyWindow( display, owner_win );
-            XFlush( display );
-            TRACE( "could not acquire keyboard aids selection; staying passive\n" );
-            return;
-        }
-        have_saved = accessx_read_saved_prop( display, root, saved_prop, &accessx.saved );
-        if (!have_saved)
-        {
-            if (!accessx_get_controls( display, &accessx.saved ))
-            {
-                XSetSelectionOwner( display, selection, None, CurrentTime );
-                XUngrabServer( display );
-                XDestroyWindow( display, owner_win );
-                XFlush( display );
-                WARN( "XKB controls not available on the desktop connection\n" );
-                return;
-            }
-            accessx_write_saved_prop( display, root, saved_prop, &accessx.saved );
-        }
-        XUngrabServer( display );
-        XFlush( display );
-        accessx.display = display;
-        accessx.owner_win = owner_win;
-        accessx.selection = selection;
-        accessx.saved_prop = saved_prop;
-        accessx.desktop = hwnd;
-        accessx_refresh( FALSE );
+        accessx_start( hwnd );
         break;
     case WINE_KEYBOARD_AIDS_REFRESH:
         if (accessx.desktop == hwnd) accessx_refresh( FALSE );
+        else if (!accessx.display && !accessx_on_winlogon() &&
+                 (accessx.was_owner || (hwnd && hwnd == NtUserGetShellWindow())))
+            accessx_start( hwnd );
         break;
     case WINE_KEYBOARD_AIDS_STOP:
         if (accessx.desktop != hwnd) break;
@@ -3149,6 +3196,14 @@ static void accessx_controls_notify( const XkbControlsNotifyEvent *event )
     }
 }
 
+static void sticky_select_xkb_state( Display *display, BOOL sticky_keys )
+{
+    unsigned long all = XkbGroupStateMask | STICKY_XKB_MOD_MASK;
+    unsigned long on = XkbGroupStateMask | (sticky_keys ? STICKY_XKB_MOD_MASK : 0);
+
+    XkbSelectEventDetails( display, XkbUseCoreKbd, XkbStateNotify, all, on );
+}
+
 static BOOL X11DRV_XkbEvent( HWND hwnd, XEvent *xev )
 {
     XkbEvent *event = (XkbEvent *)xev;
@@ -3156,19 +3211,21 @@ static BOOL X11DRV_XkbEvent( HWND hwnd, XEvent *xev )
 
     if (event->any.xkb_type == XkbControlsNotify)
     {
-        if (thread)
+        BOOL sticky = !!(event->ctrls.enabled_ctrls & XkbStickyKeysMask);
+        if (thread && sticky != thread->sticky_keys)
         {
-            thread->sticky_keys = !!(event->ctrls.enabled_ctrls & XkbStickyKeysMask);
-            if (!thread->sticky_keys && thread->held_mods_count)
+            thread->sticky_keys = sticky;
+            sticky_select_xkb_state( event->any.display, sticky );
+            if (!sticky && thread->held_mods_count)
                 x11drv_sticky_release_all( hwnd ? hwnd : thread->last_focus );
         }
         accessx_controls_notify( &event->ctrls );
         return TRUE;
     }
     if (event->any.xkb_type != XkbStateNotify) return FALSE;
-    if ((event->state.changed & (XkbModifierStateMask | XkbModifierBaseMask |
-                                 XkbModifierLatchMask | XkbModifierLockMask)) &&
-        thread && thread->held_mods_count && !thread->non_mod_down && !thread->mouse_btn_mask)
+    if ((event->state.changed & STICKY_XKB_MOD_MASK) &&
+        thread && thread->held_mods_count && !thread->non_mod_down &&
+        !(event->state.ptr_buttons & STICKY_MOUSE_BTN_MASK))
         sticky_release_inactive( thread, hwnd ? hwnd : thread->last_focus,
                                  event->any.display, FALSE, NtGetTickCount() );
     if (event->state.changed & XkbGroupStateMask)
@@ -3186,14 +3243,11 @@ void x11drv_init_thread_keyboard( struct x11drv_thread_data *thread )
 {
     Display *display = thread->display;
     XkbControlsRec ctrls;
-    const unsigned long state_mask = XkbGroupStateMask | XkbModifierStateMask |
-                                     XkbModifierBaseMask | XkbModifierLatchMask |
-                                     XkbModifierLockMask;
 
     if (!xkb_event_base) return;
-    XkbSelectEventDetails( display, XkbUseCoreKbd, XkbStateNotify, state_mask, state_mask );
     XkbSelectEventDetails( display, XkbUseCoreKbd, XkbControlsNotify, XkbAllControlsMask, XkbControlsEnabledMask );
     if (accessx_get_controls( display, &ctrls )) thread->sticky_keys = !!(ctrls.enabled_ctrls & XkbStickyKeysMask);
+    sticky_select_xkb_state( display, thread->sticky_keys );
 }
 
 /***********************************************************************
