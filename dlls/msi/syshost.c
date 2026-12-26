@@ -565,6 +565,19 @@ static void log_failure( MSIPACKAGE *package, const WCHAR *what, DWORD err )
 #define SERVICE_WAIT_MS 15000
 #define ANSWER_WAIT_MS  60000
 #define READY_WAIT_MS   60000
+#define ANSWER_AGAIN_MS 2000   /* after one that did not answer in time */
+
+/* every SYSTEM action asks for its host: only the first failure of an install, and the first of its rollback, is waited for */
+static BOOL waited_before( const MSIPACKAGE *package )
+{
+    return package->script == SCRIPT_ROLLBACK ? package->syshost_waited_rollback : package->syshost_waited;
+}
+
+static void set_waited( MSIPACKAGE *package, BOOL waited )
+{
+    if (package->script == SCRIPT_ROLLBACK) package->syshost_waited_rollback = waited;
+    else package->syshost_waited = waited;
+}
 
 UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
 {
@@ -611,12 +624,13 @@ UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
         }
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
         {
-            if (GetTickCount() - start < SERVICE_WAIT_MS)
+            if (!waited_before( package ) && GetTickCount() - start < SERVICE_WAIT_MS)
             {
                 Sleep( 250 );
                 tries--;
                 continue;
             }
+            set_waited( package, TRUE );
             log_failure( package, L"the session 0 service wexmsiserver is not running", err );
             return err;
         }
@@ -632,9 +646,10 @@ UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
     request.flags = WEX_MSISYS_PER_MACHINE;  /* msi_syshost_wanted: package->Context is MSIINSTALLCONTEXT_MACHINE */
     if (package->ProductCode) lstrcpynW( request.product, package->ProductCode, ARRAY_SIZE(request.product) );
     if (package->PackagePath) lstrcpynW( request.package, package->PackagePath, ARRAY_SIZE(request.package) );
-    if (!write_full( pipe, &request, sizeof(request) ) || !wait_readable( pipe, sizeof(status), ANSWER_WAIT_MS ) ||
+    if (!write_full( pipe, &request, sizeof(request) ) || !wait_readable( pipe, sizeof(status), waited_before( package ) ? ANSWER_AGAIN_MS : ANSWER_WAIT_MS ) ||
         !read_full( pipe, &status, sizeof(status) ))
     {
+        set_waited( package, TRUE );
         log_failure( package, L"the service did not answer", GetLastError() );
         CloseHandle( pipe );
         return ERROR_BROKEN_PIPE;
@@ -646,9 +661,11 @@ UINT msi_syshost_connect( MSIPACKAGE *package, DWORD arch )
         CloseHandle( pipe );
         return status;
     }
-    /* a host that is ready only after this finds the pipe closed: it ends and runs nothing */
+    set_waited( package, FALSE );
+    /* READY is the one right answer now, so its whole length is waited for. A host that is ready only after this finds the pipe closed: it
+     * ends and runs nothing */
     data = NULL;
-    if (!wait_readable( pipe, sizeof(frame), READY_WAIT_MS ) || !(data = read_frame( pipe, &frame )) ||
+    if (!wait_readable( pipe, sizeof(frame) + sizeof(struct wex_msisys_ready), READY_WAIT_MS ) || !(data = read_frame( pipe, &frame )) ||
         frame.type != WEX_MSISYS_READY || frame.size != sizeof(struct wex_msisys_ready))
     {
         log_failure( package, L"the SYSTEM host did not start", GetLastError() );

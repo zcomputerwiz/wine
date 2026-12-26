@@ -483,6 +483,8 @@ typedef struct tagMSIPACKAGE
     unsigned char need_rollback : 1;
     unsigned char rpc_server_started : 1;
     unsigned char syshost_unavailable : 1;  /* WineExplorer: no session 0 service; SYSTEM actions run as the user */
+    unsigned char syshost_waited : 1;       /* WineExplorer: the service did not come or answer: the next action does not wait again */
+    unsigned char syshost_waited_rollback : 1;  /* the same for the rollback's actions, which get one wait of their own */
 } MSIPACKAGE;
 
 typedef struct tagMSIPREVIEW
