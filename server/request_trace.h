@@ -4136,6 +4136,7 @@ static void dump_get_elevation_policy_request( const struct get_elevation_policy
 static void dump_get_elevation_policy_reply( const struct get_elevation_policy_reply *req )
 {
     fprintf( stderr, " enforced=%d", req->enforced );
+    fprintf( stderr, ", boot_mode=%d", req->boot_mode );
 }
 
 static void dump_set_user_shared_data_request( const struct set_user_shared_data_request *req )

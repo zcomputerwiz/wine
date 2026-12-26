@@ -1797,6 +1797,7 @@
 # Unix interface
 @ stdcall __wine_unix_spawnvp(long ptr)
 @ stdcall __wine_ctrl_routine(ptr)
+@ cdecl __wine_boot_mode()
 @ cdecl __wine_elevation_enforced()
 @ extern -private __wine_syscall_dispatcher
 @ extern -private __wine_unix_call_dispatcher

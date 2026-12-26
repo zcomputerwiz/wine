@@ -72,6 +72,8 @@
 #include <wine/asm.h>
 #include <wine/debug.h>
 #include <wine/server.h>
+#define WEX_BOOTMODE_CONSTANTS_ONLY
+#include <wine/wex_bootmode.h>
 
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -837,29 +839,20 @@ static void create_dynamic_registry_keys(void)
 /* SafeBoot\Option's OptionValue for this start (0: a normal start); process_run_key reads it */
 static DWORD safeboot_option;
 
-/* WineExplorer Safe Mode: the boot mode is in the file /run/wineexplorer/bootmode, which only root can create
- * ("safe", "safenet" or "safecmd"; anything else is a normal start). As the Windows kernel does, publish it as the
- * volatile key SafeBoot\Option, which does not exist in a normal start. Without the file nothing changes. */
+/* WineExplorer Safe Mode: the server knows the mode of this start (wine/wex_bootmode.h). As the Windows kernel does, publish it as
+ * the volatile key SafeBoot\Option, which does not exist in a normal start. */
 static void create_safeboot_option_key(void)
 {
     static const WCHAR safeboot_keyW[] = L"System\\CurrentControlSet\\Control\\SafeBoot";
-    DWORD option = 0, alternate_shell = 0, size = 0;
-    char buffer[16];
-    HANDLE file;
+    DWORD option = 0, alternate_shell = 0;
     HKEY key, option_key;
 
-    file = CreateFileW( L"\\\\?\\unix\\run\\wineexplorer\\bootmode", GENERIC_READ,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
-    if (file != INVALID_HANDLE_VALUE)
+    switch (__wine_boot_mode())
     {
-        if (!ReadFile( file, buffer, sizeof(buffer) - 1, &size, NULL )) size = 0;
-        CloseHandle( file );
+    case WEX_BOOT_SAFE:    option = 1; break;
+    case WEX_BOOT_SAFENET: option = 2; break;
+    case WEX_BOOT_SAFECMD: option = alternate_shell = 1; break;
     }
-    buffer[size] = 0;
-    buffer[strcspn( buffer, "\r\n" )] = 0;
-    if (!strcmp( buffer, "safe" )) option = 1;
-    else if (!strcmp( buffer, "safenet" )) option = 2;
-    else if (!strcmp( buffer, "safecmd" )) option = alternate_shell = 1;
     safeboot_option = option;
 
     /* SafeBoot itself is the machine's (session 0 holds it where there is one): only read access is asked for. Option

@@ -364,6 +364,7 @@ int elevation_helper_unset(void)
 DECL_HANDLER(get_elevation_policy)
 {
     reply->enforced = elevation_enforced();
+    reply->boot_mode = sysrun_boot_mode();
 }
 
 /* Same administrator-group policy as accounts.c: an unsafe or invalid file

@@ -67,6 +67,7 @@
 #include "request.h"
 #include "thread.h"
 #include "sysrun.h"
+#include "wine/wex_bootmode.h"
 #include "wine/wex_sysrun_conf.h"
 #include "security.h"
 #include "file.h"
@@ -248,31 +249,19 @@ static int system_role_enabled(void)
     return sysrun_active && elevation_enforced();
 }
 
-/* Safe Mode (docs/SAFE_MODE.md): /run/wineexplorer/bootmode, a regular file that root owns and others cannot write,
- * in a root-owned directory that others cannot write, says safe, safenet or safecmd. Read once: the mode does not
- * change during a start. The same source of truth as the launcher's and the broker's; SafeBoot\Option is not used
- * (an elevated program can write it). */
+/* WEX_BOOT_* (docs/SAFE_MODE.md, wine/wex_bootmode.h). Once the boot has recorded a mode it does not change during a start.
+ * SafeBoot\Option is not used (an elevated program can write it). */
+int sysrun_boot_mode(void)
+{
+    static int mode = -1;
+
+    if (mode == -1) mode = wex_boot_mode_read();
+    return mode == -1 ? WEX_BOOT_NORMAL : mode;
+}
+
 int sysrun_safe_boot(void)
 {
-    static int safe = -1;
-    struct stat st;
-    char buf[16];
-    ssize_t n;
-    int fd;
-
-    if (safe != -1) return safe;
-    safe = 0;
-    if (lstat( "/run/wineexplorer", &st ) || !S_ISDIR( st.st_mode ) || st.st_uid || (st.st_mode & 022)) return 0;
-    if ((fd = open( "/run/wineexplorer/bootmode", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return 0;
-    if (!fstat( fd, &st ) && S_ISREG( st.st_mode ) && !st.st_uid && !(st.st_mode & 022) &&
-        (n = read( fd, buf, sizeof(buf) - 1 )) > 0)
-    {
-        buf[n] = 0;
-        buf[strcspn( buf, "\r\n" )] = 0;
-        safe = !strcmp( buf, "safe" ) || !strcmp( buf, "safenet" ) || !strcmp( buf, "safecmd" );
-    }
-    close( fd );
-    return safe;
+    return sysrun_boot_mode() != WEX_BOOT_NORMAL;
 }
 
 static const struct sid authenticated_users_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_AUTHENTICATED_USER_RID } };
