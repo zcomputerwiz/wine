@@ -559,6 +559,8 @@ HRGN wayland_window_get_dwm_opaque_region(HWND hwnd, const RECT *surface_rect);
 
 void wayland_keyboard_init(struct wl_keyboard *wl_keyboard);
 void wayland_keyboard_deinit(void);
+HKL WAYLAND_GetKeyboardLayout(void);
+UINT WAYLAND_GetKeyboardLayoutList(INT size, HKL *layouts);
 const KBDTABLES *WAYLAND_KbdLayerDescriptor(HKL hkl);
 void WAYLAND_ReleaseKbdTables(const KBDTABLES *);
 void activate_keyboard_hkl(HWND hwnd, BOOL ime);

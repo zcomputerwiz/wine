@@ -106,9 +106,11 @@ struct layout
 static pthread_mutex_t xkb_layouts_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct list xkb_layouts = LIST_INIT(xkb_layouts);
 
-/* These are only used from the wayland event thread and don't need locking */
+/* These are only changed by the wayland event thread and don't need locking */
 static struct rxkb_context *rxkb_context;
-static HKL keyboard_hkl; /* the HKL matching the currently active xkb group */
+static HKL keyboard_hkl; /* the HKL matching the currently active xkb group; other threads read it */
+static BOOL keyboard_altgr; /* the right Alt key is AltGr in that group */
+static BOOL right_control_sent; /* with the right Alt key that is down */
 
 void activate_keyboard_hkl(HWND hwnd, BOOL ime)
 {
@@ -386,10 +388,18 @@ static inline LANGID langid_from_xkb_layout(const char *layout, size_t layout_le
     return MAKELANGID(LANG_NEUTRAL, SUBLANG_CUSTOM_UNSPECIFIED);
 };
 
-static HKL get_layout_hkl(struct layout *layout, LCID locale)
+/* as on Windows and in winex11: the low word is the user's language, or that of the layout if it is another one */
+static HKL get_layout_hkl(struct layout *layout)
 {
-    if (!layout->layout_id) return (HKL)(UINT_PTR)MAKELONG(locale, layout->lang);
-    else return (HKL)(UINT_PTR)MAKELONG(locale, 0xf000 | layout->layout_id);
+    LANGID lang;
+    LCID locale;
+
+    NtQueryDefaultLocale(TRUE, &locale);
+    lang = LOWORD(locale);
+    if (PRIMARYLANGID(layout->lang) != LANG_NEUTRAL && PRIMARYLANGID(layout->lang) != PRIMARYLANGID(lang))
+        lang = layout->lang;
+    if (!layout->layout_id) return (HKL)(UINT_PTR)MAKELONG(lang, layout->lang);
+    else return (HKL)(UINT_PTR)MAKELONG(lang, 0xf000 | layout->layout_id);
 }
 
 static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap,
@@ -403,8 +413,10 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     VSC_LPWSTR *names_entry, *names_ext_entry;
     VSC_VK *vsc2vk_e0_entry, *vsc2vk_e1_entry;
     VK_TO_WCHARS8 *vk2wchars_entry;
+    const xkb_keysym_t *altgr_sym;
     struct layout *layout;
     const USHORT *scan2vk;
+    BOOL altgr;
     WCHAR *names_str;
     WORD index = 0;
     char *ptr;
@@ -460,7 +472,10 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     layout->tables.pVSCtoVK_E1 = layout->vsc2vk_e1;
     layout->tables.pCharModifiers = &layout->modifiers;
     layout->tables.pVkToWcharTable = layout->vk_to_wchar_table;
-    layout->tables.fLocaleFlags = MAKELONG(KLLF_ALTGR, KBD_VERSION);
+    /* the right Alt key is AltGr in some layouts only */
+    altgr = xkb_keymap_key_get_syms_by_level(xkb_keymap, KEY_RIGHTALT + 8, xkb_group, 0, &altgr_sym) == 1 &&
+            (*altgr_sym == XKB_KEY_ISO_Level3_Shift || *altgr_sym == XKB_KEY_Mode_switch);
+    layout->tables.fLocaleFlags = MAKELONG(altgr ? KLLF_ALTGR : 0, KBD_VERSION);
 
     layout->vk_to_wchar_table[0].pVkToWchars = (VK_TO_WCHARS1 *)layout->vk_to_wchars8;
     layout->vk_to_wchar_table[0].cbSize = sizeof(*layout->vk_to_wchars8);
@@ -564,8 +579,8 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
 
             if (mod & (1 << 0)) mod_mask |= shift_mask;
             if (mod & (1 << 1)) mod_mask |= control_mask;
-            /* Windows uses VK_CTRL + VK_MENU for AltGr, we cannot combine Ctrl and Alt */
-            if (mod & (1 << 2)) mod_mask = (mod_mask & ~control_mask) | altgr_mask;
+            /* Windows uses VK_CTRL + VK_MENU for AltGr, we cannot combine Ctrl and Alt; Alt alone changes nothing */
+            if ((mod & (1 << 1)) && (mod & (1 << 2))) mod_mask = (mod_mask & ~control_mask) | altgr_mask;
 
             xkb_state_update_mask(xkb_state, 0, 0, mod_mask, 0, 0, xkb_group);
 
@@ -616,7 +631,6 @@ static void set_current_xkb_group(xkb_layout_index_t xkb_group)
 {
     struct wayland_text_input *text_input = &process_wayland.text_input;
     struct wayland_keyboard *keyboard = &process_wayland.keyboard;
-    LCID locale = LOWORD(NtUserGetKeyboardLayout(0));
     struct layout *layout;
     BOOL ime;
     HKL hkl;
@@ -626,7 +640,10 @@ static void set_current_xkb_group(xkb_layout_index_t xkb_group)
     LIST_FOR_EACH_ENTRY(layout, &xkb_layouts, struct layout, entry)
         if (layout->xkb_group == xkb_group) break;
     if (&layout->entry != &xkb_layouts)
-        hkl = get_layout_hkl(layout, locale);
+    {
+        hkl = get_layout_hkl(layout);
+        keyboard_altgr = !!(layout->tables.fLocaleFlags & KLLF_ALTGR);
+    }
     else
     {
         ERR("Failed to find Xkb Layout for group %d\n", xkb_group);
@@ -637,6 +654,8 @@ static void set_current_xkb_group(xkb_layout_index_t xkb_group)
 
     if (hkl == keyboard_hkl) return;
     keyboard_hkl = hkl;
+    /* this thread sends the keys, and its layout gives them their virtual keys */
+    NtUserActivateKeyboardLayout(hkl, 0);
 
     pthread_mutex_lock(&text_input->mutex);
     ime = text_input->focused_hwnd == keyboard->focused_hwnd;
@@ -916,8 +935,12 @@ static void keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
 
     TRACE_(key)("serial=%u hwnd=%p key=%d scan=%#x state=%#x\n", serial, hwnd, key, scan, state);
 
-    /* NOTE: Windows normally sends VK_CONTROL + VK_MENU only if the layout has KLLF_ALTGR */
-    if (key == KEY_RIGHTALT) send_right_control(hwnd, state);
+    /* Windows sends VK_CONTROL + VK_MENU only if the layout has KLLF_ALTGR */
+    if (key == KEY_RIGHTALT && (state == WL_KEYBOARD_KEY_STATE_RELEASED ? right_control_sent : keyboard_altgr))
+    {
+        send_right_control(hwnd, state);
+        right_control_sent = state != WL_KEYBOARD_KEY_STATE_RELEASED;
+    }
 
     input.type = INPUT_KEYBOARD;
     input.ki.wScan = (scan & 0x300) ? scan + 0xdf00 : scan;
@@ -1042,6 +1065,34 @@ void wayland_keyboard_deinit(void)
 }
 
 /***********************************************************************
+ *    GetKeyboardLayout (WAYLANDDRV.@)
+ */
+HKL WAYLAND_GetKeyboardLayout(void)
+{
+    return keyboard_hkl;
+}
+
+/***********************************************************************
+ *    GetKeyboardLayoutList (WAYLANDDRV.@)
+ */
+UINT WAYLAND_GetKeyboardLayoutList(INT size, HKL *layouts)
+{
+    struct layout *layout;
+    UINT count = 0;
+
+    pthread_mutex_lock(&xkb_layouts_mutex);
+    LIST_FOR_EACH_ENTRY(layout, &xkb_layouts, struct layout, entry)
+    {
+        if (size && layouts && count < size) layouts[count] = get_layout_hkl(layout);
+        count++;
+    }
+    pthread_mutex_unlock(&xkb_layouts_mutex);
+
+    if (!count) return ~0u;  /* no keyboard yet: the registry has the list */
+    return size && layouts ? min(count, size) : count;
+}
+
+/***********************************************************************
  *    KbdLayerDescriptor (WAYLANDDRV.@)
  */
 const KBDTABLES *WAYLAND_KbdLayerDescriptor(HKL hkl)
@@ -1055,7 +1106,7 @@ const KBDTABLES *WAYLAND_KbdLayerDescriptor(HKL hkl)
     pthread_mutex_lock(&xkb_layouts_mutex);
 
     LIST_FOR_EACH_ENTRY(layout, &xkb_layouts, struct layout, entry)
-        if (hkl == get_layout_hkl(layout, LOWORD(hkl))) break;
+        if (HIWORD(hkl) == HIWORD(get_layout_hkl(layout))) break;
     if (&layout->entry == &xkb_layouts) layout = NULL;
     else xkb_layout_addref(layout);
 
