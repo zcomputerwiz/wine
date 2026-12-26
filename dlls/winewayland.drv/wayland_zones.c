@@ -385,7 +385,9 @@ static void request_position(struct wayland_surface *surface, POINT point)
     xx_zone_item_v1_set_position(surface->zone_item, point.x, point.y);
 }
 
-/* xdg_toplevel.set_maximized has no output: the compositor maximizes a window on the output it is on, and takes one of its own
+/* Before a window is maximized, and when a maximized one has been moved to another monitor: there the compositor only takes the
+ * output, for which the request's corner counts.
+ * xdg_toplevel.set_maximized has no output: the compositor maximizes a window on the output it is on, and takes one of its own
  * choice (the one with the pointer) for a window that it has not shown yet. Win32 has chosen the monitor already: put the
  * window on it first. Where on it does not matter, Win32 asks for the window's place when it is restored. The compositor
  * takes the output that the window's middle is on: a window wider or higher than the output is centred on it. */
@@ -404,7 +406,8 @@ void wayland_zone_choose_output(struct wayland_surface *surface)
     /* a window without a picture may be placed, but its size is not known to the compositor, and so not its middle */
     if (id == surface->zone_output_id && surface->content_width) return;
     /* a maximized window's present size is not the one it is placed with */
-    if (!(surface->current.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
+    if (!((surface->current.state | (surface->state_asked ? surface->asked_state : 0)) &
+          (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
     {
         width = surface->content_width / surface->window.scale;
         height = surface->content_height / surface->window.scale;
@@ -420,7 +423,7 @@ void wayland_zone_choose_output(struct wayland_surface *surface)
         }
     pthread_mutex_unlock(&process_wayland.output_mutex);
     if (!found) return;
-    TRACE("hwnd %p to output %u at %d,%d before it is maximized\n", surface->hwnd, id, point.x, point.y);
+    TRACE("hwnd %p to output %u at %d,%d to be maximized there\n", surface->hwnd, id, point.x, point.y);
     surface->zone_output_id = id;
     surface->zone_has_reported = FALSE;
     request_position(surface, point);
