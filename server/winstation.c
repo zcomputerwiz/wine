@@ -635,7 +635,7 @@ static bool is_valid_monitor_list( const struct monitor_info *monitors, data_siz
 {
     const struct monitor_info *monitor, *end = monitors + size / sizeof(*monitors);
 
-    if (size % sizeof(*monitors) || size / sizeof(*monitors) > MAX_MONITORS) return false;
+    if (!size || size % sizeof(*monitors) || size / sizeof(*monitors) > MAX_MONITORS) return false;
     for (monitor = monitors; monitor < end; monitor++)
     {
         if (monitor->flags & MONITOR_FLAG_INACTIVE) continue;
