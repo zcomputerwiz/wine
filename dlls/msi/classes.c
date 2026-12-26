@@ -656,11 +656,24 @@ static UINT load_classes_and_such( MSIPACKAGE *package )
     return load_all_mimes( package );
 }
 
-static UINT register_appid(const MSIAPPID *appid, LPCWSTR app )
+/* Where the classes, file types and program ids of the package go. HKEY_CLASSES_ROOT makes them in the machine's part, which a program that is
+ * not elevated cannot write: those of a product in the user's part (registry.c) are the user's, HKCU\Software\Classes, as on Windows */
+static HKEY get_classes_root( MSIPACKAGE *package )
+{
+    if (package->Context == MSIINSTALLCONTEXT_MACHINE || !msi_has_user_part()) return HKEY_CLASSES_ROOT;
+    if (!package->classes_root && RegCreateKeyExW( HKEY_CURRENT_USER, L"Software\\Classes", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &package->classes_root, NULL ))
+    {
+        package->classes_root = NULL;
+        return HKEY_CLASSES_ROOT;
+    }
+    return package->classes_root;
+}
+
+static UINT register_appid( MSIPACKAGE *package, const MSIAPPID *appid, const WCHAR *app )
 {
     HKEY hkey2, hkey3;
 
-    RegCreateKeyW( HKEY_CLASSES_ROOT, L"AppID", &hkey2 );
+    RegCreateKeyW( get_classes_root( package ), L"AppID", &hkey2 );
     RegCreateKeyW( hkey2, appid->AppID, &hkey3 );
     RegCloseKey(hkey2);
     msi_reg_set_val_str( hkey3, NULL, app );
@@ -707,7 +720,7 @@ UINT ACTION_RegisterClassInfo(MSIPACKAGE *package)
     else
         access |= KEY_WOW64_64KEY;
 
-    if (RegCreateKeyExW( HKEY_CLASSES_ROOT, L"CLSID", 0, NULL, 0, access, NULL, &hkey, NULL ))
+    if (RegCreateKeyExW( get_classes_root( package ), L"CLSID", 0, NULL, 0, access, NULL, &hkey, NULL ))
         return ERROR_FUNCTION_FAILED;
 
     LIST_FOR_EACH_ENTRY( cls, &package->classes, MSICLASS, entry )
@@ -804,7 +817,7 @@ UINT ACTION_RegisterClassInfo(MSIPACKAGE *package)
         {
             MSIAPPID *appid = cls->AppID;
             msi_reg_set_val_str( hkey2, L"AppID", appid->AppID );
-            register_appid( appid, cls->Description );
+            register_appid( package, appid, cls->Description );
         }
 
         if (cls->IconPath)
@@ -833,7 +846,7 @@ UINT ACTION_RegisterClassInfo(MSIPACKAGE *package)
                 swprintf( keyname, lstrlenW(L"FileType\\%s\\%d") + lstrlenW(cls->clsid) + 4,
                           L"FileType\\%s\\%d", cls->clsid, index );
 
-                msi_reg_set_subkey_val( HKEY_CLASSES_ROOT, keyname, NULL, ptr );
+                msi_reg_set_subkey_val( get_classes_root( package ), keyname, NULL, ptr );
                 free( keyname );
 
                 if (ptr2)
@@ -874,7 +887,7 @@ UINT ACTION_UnregisterClassInfo( MSIPACKAGE *package )
     else
         access |= KEY_WOW64_64KEY;
 
-    if (RegCreateKeyExW( HKEY_CLASSES_ROOT, L"CLSID", 0, NULL, 0, access, NULL, &hkey, NULL ))
+    if (RegCreateKeyExW( get_classes_root( package ), L"CLSID", 0, NULL, 0, access, NULL, &hkey, NULL ))
         return ERROR_FUNCTION_FAILED;
 
     LIST_FOR_EACH_ENTRY( cls, &package->classes, MSICLASS, entry )
@@ -915,7 +928,7 @@ UINT ACTION_UnregisterClassInfo( MSIPACKAGE *package )
 
         if (cls->AppID)
         {
-            res = RegOpenKeyW( HKEY_CLASSES_ROOT, L"AppID", &hkey2 );
+            res = RegOpenKeyW( get_classes_root( package ), L"AppID", &hkey2 );
             if (res == ERROR_SUCCESS)
             {
                 res = RegDeleteKeyW( hkey2, cls->AppID->AppID );
@@ -931,7 +944,7 @@ UINT ACTION_UnregisterClassInfo( MSIPACKAGE *package )
             {
                 lstrcpyW( filetype, L"FileType\\" );
                 lstrcatW( filetype, cls->clsid );
-                res = RegDeleteTreeW( HKEY_CLASSES_ROOT, filetype );
+                res = RegDeleteTreeW( get_classes_root( package ), filetype );
                 free( filetype );
 
                 if (res != ERROR_SUCCESS)
@@ -961,12 +974,12 @@ static LPCWSTR get_clsid_of_progid( const MSIPROGID *progid )
     return NULL;
 }
 
-static UINT register_progid( const MSIPROGID* progid )
+static UINT register_progid( MSIPACKAGE *package, const MSIPROGID *progid )
 {
     HKEY hkey = 0;
     UINT rc;
 
-    rc = RegCreateKeyW( HKEY_CLASSES_ROOT, progid->ProgID, &hkey );
+    rc = RegCreateKeyW( get_classes_root( package ), progid->ProgID, &hkey );
     if (rc == ERROR_SUCCESS)
     {
         LPCWSTR clsid = get_clsid_of_progid( progid );
@@ -1045,7 +1058,7 @@ UINT ACTION_RegisterProgIdInfo(MSIPACKAGE *package)
         }
         TRACE("Registering progid %s\n", debugstr_w(progid->ProgID));
 
-        register_progid( progid );
+        register_progid( package, progid );
 
         uirow = MSI_CreateRecord( 1 );
         MSI_RecordSetStringW( uirow, 1, progid->ProgID );
@@ -1109,7 +1122,7 @@ UINT ACTION_UnregisterProgIdInfo( MSIPACKAGE *package )
         }
         TRACE("Unregistering progid %s\n", debugstr_w(progid->ProgID));
 
-        res = RegDeleteTreeW( HKEY_CLASSES_ROOT, progid->ProgID );
+        res = RegDeleteTreeW( get_classes_root( package ), progid->ProgID );
         if (res != ERROR_SUCCESS)
             TRACE("failed to delete progid key %ld\n", res);
 
@@ -1134,7 +1147,7 @@ static UINT register_verb(MSIPACKAGE *package, LPCWSTR progid,
     keyname = msi_build_directory_name(4, progid, L"shell", verb->Verb, L"command");
 
     TRACE("Making Key %s\n",debugstr_w(keyname));
-    RegCreateKeyW(HKEY_CLASSES_ROOT, keyname, &key);
+    RegCreateKeyW(get_classes_root( package ), keyname, &key);
     size = lstrlenW(component->FullKeypath);
     if (verb->Argument)
         size += lstrlenW(verb->Argument);
@@ -1176,7 +1189,7 @@ static UINT register_verb(MSIPACKAGE *package, LPCWSTR progid,
      if (verb->Command)
      {
         keyname = msi_build_directory_name( 3, progid, L"shell", verb->Verb );
-        msi_reg_set_subkey_val( HKEY_CLASSES_ROOT, keyname, NULL, verb->Command );
+        msi_reg_set_subkey_val( get_classes_root( package ), keyname, NULL, verb->Command );
         free(keyname);
      }
 
@@ -1186,7 +1199,7 @@ static UINT register_verb(MSIPACKAGE *package, LPCWSTR progid,
         {
             *Sequence = verb->Sequence;
             keyname = msi_build_directory_name( 2, progid, L"shell" );
-            msi_reg_set_subkey_val( HKEY_CLASSES_ROOT, keyname, NULL, verb->Verb );
+            msi_reg_set_subkey_val( get_classes_root( package ), keyname, NULL, verb->Verb );
             free(keyname);
         }
     }
@@ -1253,7 +1266,7 @@ UINT ACTION_RegisterExtensionInfo(MSIPACKAGE *package)
         {
             extension[0] = '.';
             lstrcpyW( extension + 1, ext->Extension );
-            res = RegCreateKeyW( HKEY_CLASSES_ROOT, extension, &hkey );
+            res = RegCreateKeyW( get_classes_root( package ), extension, &hkey );
             free( extension );
             if (res != ERROR_SUCCESS)
                 WARN("failed to create extension key %ld\n", res);
@@ -1352,7 +1365,7 @@ UINT ACTION_UnregisterExtensionInfo( MSIPACKAGE *package )
         {
             extension[0] = '.';
             lstrcpyW( extension + 1, ext->Extension );
-            res = RegDeleteTreeW( HKEY_CLASSES_ROOT, extension );
+            res = RegDeleteTreeW( get_classes_root( package ), extension );
             free( extension );
             if (res != ERROR_SUCCESS)
                 WARN("failed to delete extension key %ld\n", res);
@@ -1373,11 +1386,11 @@ UINT ACTION_UnregisterExtensionInfo( MSIPACKAGE *package )
             {
                 lstrcpyW( progid_shell, progid );
                 lstrcatW( progid_shell, L"\\shell" );
-                res = RegDeleteTreeW( HKEY_CLASSES_ROOT, progid_shell );
+                res = RegDeleteTreeW( get_classes_root( package ), progid_shell );
                 free( progid_shell );
                 if (res != ERROR_SUCCESS)
                     WARN("failed to delete shell key %ld\n", res);
-                RegDeleteKeyW( HKEY_CLASSES_ROOT, progid );
+                RegDeleteKeyW( get_classes_root( package ), progid );
             }
         }
 
@@ -1430,10 +1443,10 @@ UINT ACTION_RegisterMIMEInfo(MSIPACKAGE *package)
 
             lstrcpyW( key, L"MIME\\Database\\Content Type\\" );
             lstrcatW( key, mt->ContentType );
-            msi_reg_set_subkey_val( HKEY_CLASSES_ROOT, key, L"Extension", extension );
+            msi_reg_set_subkey_val( get_classes_root( package ), key, L"Extension", extension );
 
             if (mt->clsid)
-                msi_reg_set_subkey_val( HKEY_CLASSES_ROOT, key, L"CLSID", mt->clsid );
+                msi_reg_set_subkey_val( get_classes_root( package ), key, L"CLSID", mt->clsid );
         }
         free( extension );
         free( key );
@@ -1480,7 +1493,7 @@ UINT ACTION_UnregisterMIMEInfo( MSIPACKAGE *package )
         {
             lstrcpyW( mime_key, L"MIME\\Database\\Content Type\\" );
             lstrcatW( mime_key, mime->ContentType );
-            res = RegDeleteKeyW( HKEY_CLASSES_ROOT, mime_key );
+            res = RegDeleteKeyW( get_classes_root( package ), mime_key );
             if (res != ERROR_SUCCESS)
                 WARN("failed to delete MIME key %ld\n", res);
             free( mime_key );

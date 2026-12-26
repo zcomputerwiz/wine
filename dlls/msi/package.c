@@ -339,6 +339,7 @@ static void MSI_FreePackage( MSIOBJECTHDR *arg)
         msi_basic_ui_destroy( package );
 
     msiobj_release( &package->db->hdr );
+    if (package->classes_root) RegCloseKey( package->classes_root );
     free_package_structures(package);
     CloseHandle( package->log_file );
 
@@ -454,7 +455,7 @@ static UINT set_installed_prop( MSIPACKAGE *package )
 
     if (!package->ProductCode) return ERROR_FUNCTION_FAILED;
 
-    r = MSIREG_OpenUninstallKey( package->ProductCode, package->platform, &hkey, FALSE );
+    r = MSIREG_OpenUninstallKey( package->ProductCode, package->platform, MSIINSTALLCONTEXT_NONE, &hkey, FALSE );
     if (r == ERROR_SUCCESS)
     {
         RegCloseKey( hkey );
@@ -1070,15 +1071,29 @@ UINT msi_download_file( LPCWSTR szUrl, LPWSTR filename )
     return ERROR_SUCCESS;
 }
 
+/* where msi keeps its copies of packages and patches, with a backslash: %windir%\Installer, or the user's part (registry.c): of the user's
+ * folders the one that does not roam */
+static BOOL get_installer_folder( WCHAR path[MAX_PATH] )
+{
+    if (!msi_has_user_part()) GetWindowsDirectoryW( path, MAX_PATH );
+    else
+    {
+        if (FAILED(SHGetFolderPathW( NULL, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, NULL, 0, path )) || wcslen( path ) > MAX_PATH - 40) return FALSE;
+        lstrcatW( path, L"\\Microsoft" );
+        CreateDirectoryW( path, NULL );
+    }
+    lstrcatW( path, L"\\Installer\\" );
+    CreateDirectoryW( path, NULL );
+    return TRUE;
+}
+
 UINT msi_create_empty_local_file( LPWSTR path, LPCWSTR suffix )
 {
     DWORD time, len, i, offset;
     HANDLE handle;
 
     time = GetTickCount();
-    GetWindowsDirectoryW( path, MAX_PATH );
-    lstrcatW( path, L"\\Installer\\" );
-    CreateDirectoryW( path, NULL );
+    if (!get_installer_folder( path )) return ERROR_FUNCTION_FAILED;
 
     len = lstrlenW(path);
     for (i = 0; i < 0x10000; i++)
@@ -1406,8 +1421,7 @@ static void report_local_copy_failure( const WCHAR *file, UINT error )
     HANDLE log;
 
     WARN( "unable to make a local copy of package %s (%u)\n", debugstr_w(file), error );
-    GetWindowsDirectoryW( dir, MAX_PATH );
-    lstrcatW( dir, L"\\Installer" );
+    if (!get_installer_folder( dir )) dir[0] = 0;
     if (gszLogFile && (log = CreateFileW( gszLogFile, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL )) != INVALID_HANDLE_VALUE)
     {
