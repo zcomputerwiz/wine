@@ -137,13 +137,6 @@ HRESULT SIC_get_location( int list_idx, WCHAR *file, DWORD *size, int *res_idx )
     return hr;
 }
 
-/*****************************************************************************
- * SIC_OverlayShortcutImage			[internal]
- *
- * NOTES
- *  Creates a new icon as a copy of the passed-in icon, overlaid with a
- *  shortcut image. 
- */
 static LONG s_shortcut_img_idx = -1;
 
 /* Must be called with SHELL32_SicCS held, or before any worker thread starts. */

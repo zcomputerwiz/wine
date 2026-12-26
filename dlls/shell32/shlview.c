@@ -2445,12 +2445,7 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	      if (HAS_THUMBNAILS(This->FolderSettings.ViewMode) && This->thumbnails)
 	        lpdi->item.iImage = thumbnail_index(This, pidl);
 	      else
-	      {
-	        int top = (int)SendMessageW(This->hWndList, LVM_GETTOPINDEX, 0, 0);
-	        int page = (int)SendMessageW(This->hWndList, LVM_GETCOUNTPERPAGE, 0, 0);
-	        BOOL visible = (lpdi->item.iItem >= top && lpdi->item.iItem < top + page + 4);
-	        lpdi->item.iImage = icon_async_get_icon(This->icon_view, This->pSFParent, pidl, visible);
-	      }
+	        lpdi->item.iImage = icon_async_get_icon(This->icon_view, This->pSFParent, pidl, TRUE);
 	    }
 	    break;
 
