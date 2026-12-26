@@ -88,6 +88,7 @@ struct icon_async_job
     WCHAR icon_file[MAX_PATH];
     INT icon_idx;
     LPITEMIDLIST target_pidl;
+    WCHAR *target_path;      /* of a shortcut without an item list */
 };
 
 struct place_state
@@ -169,6 +170,7 @@ static void free_job(struct icon_async_job *job)
     ILFree(job->item_pidl);
     ILFree(job->abs_pidl);
     ILFree(job->target_pidl);
+    free(job->target_path);
     free(job);
 }
 
@@ -556,10 +558,21 @@ static DWORD WINAPI icon_async_worker(void *arg)
                     IShellLinkW_GetIconLocation(psl, icon_file, ARRAY_SIZE(icon_file), &icon_idx);
                     if (!icon_file[0])
                     {
+                        char extension[MAX_PATH];
+
                         /* the path as the link has it: SHGetPathFromIDListW() would read the desktop.ini of the
                          * target's folder, while this thread still holds the place of the link */
                         IShellLinkW_GetIDList(psl, &target_pidl);
                         IShellLinkW_GetPath(psl, target_path, ARRAY_SIZE(target_path), NULL, SLGP_RAWPATH);
+                        /* a shortcut to a shortcut is not followed, as in IExtractIconW::GetIconLocation */
+                        if (target_pidl ? _ILGetExtension(target_pidl, extension, ARRAY_SIZE(extension)) &&
+                                          !lstrcmpiA(extension, "lnk")
+                                        : !wcsicmp(PathFindExtensionW(target_path), L".lnk"))
+                        {
+                            ILFree(target_pidl);
+                            target_pidl = NULL;
+                            target_path[0] = 0;
+                        }
                     }
                     IShellLinkW_Release(psl);
                 }
@@ -574,6 +587,7 @@ static DWORD WINAPI icon_async_worker(void *arg)
                 if (!icon_file[0] && target_pidl && _ILIsFolder(ILFindLastID(target_pidl)))
                     PathAddBackslashW(expanded);
                 get_place(expanded, target_place, ARRAY_SIZE(target_place));
+                if (!icon_file[0] && !target_pidl) job->target_path = wcsdup(expanded);
             }
             else if (target_pidl) lstrcpyW(target_place, L"no path");
 
@@ -632,6 +646,12 @@ static DWORD WINAPI icon_async_worker(void *arg)
                     extract_location_to_result(job->icon_file, job->icon_idx, job->gil_flags, res);
                 else if (job->target_pidl)
                     resolve_pidl_extract_icon(job->target_pidl, job->gil_flags, res);
+                else if (job->target_path && !PathIsRelativeW(job->target_path))
+                {
+                    LPITEMIDLIST pidl = ILCreateFromPathW(job->target_path);
+                    resolve_pidl_extract_icon(pidl, job->gil_flags, res);
+                    ILFree(pidl);
+                }
             }
             else
             {
