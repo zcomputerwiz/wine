@@ -4460,6 +4460,12 @@ static void test_registry_denied( char **argv )
     BOOL ret;
     LONG res;
 
+    if (strcmp( winetest_platform, "wine" ))
+    {
+        skip( "not changing the lists of the machine's keys\n" );
+        return;
+    }
+
     /* a restricted token is refused where there is a list that does not name its restricting SID: give the keys one that lets
      * everybody else do everything */
     ret = CreateWellKnownSid( WinWorldSid, NULL, sid, &size );
