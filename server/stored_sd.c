@@ -425,6 +425,21 @@ static const struct security_descriptor *read_stored_sd( int unix_fd, struct sta
 static struct acl *label_acl( unsigned int rid, unsigned char flags, unsigned int policy );
 static struct security_descriptor *with_mode_dacl( const struct security_descriptor *sd, const struct stat *st );
 
+/* step 3, THE reader of a file's access ACL, also through an O_PATH descriptor (fgetxattr fails there with EBADF), as
+ * get_attr reads the descriptor: its length when it has one (size 0: only the length), 0 when it has none (ENODATA,
+ * ENOTSUP), -1 when that is not known (any other error, or an empty value). Not known is never "none" */
+static int get_access_acl( int unix_fd, void *buf, size_t size )
+{
+    char name[32];
+    const char *path = path_fd_name( unix_fd, name );
+    int len = path ? xattr_get( path, "system.posix_acl_access", buf, size )
+                   : xattr_fget( unix_fd, "system.posix_acl_access", buf, size );
+
+    if (len > 0) return len;
+    if (len < 0 && (errno == ENODATA || errno == ENOTSUP)) return 0;
+    return -1;
+}
+
 /* step 3: the POSIX ACL of a file lets nobody write but its owner and the system group: no named user, others without
  * write, the owning group and named groups with write only when that group is the system group. 1 with no ACL */
 static int acl_writers_trusted( int unix_fd, const struct stat *st, gid_t system )
@@ -433,9 +448,8 @@ static int acl_writers_trusted( int unix_fd, const struct stat *st, gid_t system
     unsigned char buf[1024];
     int len, i;
 
-    len = xattr_fget( unix_fd, "system.posix_acl_access", buf, sizeof(buf) );
-    if (len < 0) return errno == ENODATA || errno == ENOTSUP;
-    if (len < 4 || (len - 4) % sizeof(entry)) return 0;
+    if (!(len = get_access_acl( unix_fd, buf, sizeof(buf) ))) return 1;
+    if (len < 4 || (len - 4) % sizeof(entry)) return 0;  /* not known (-1) or not an ACL: not trusted */
     for (i = 4; i < len; i += sizeof(entry))
     {
         memcpy( &entry, buf + i, sizeof(entry) );
@@ -1141,7 +1155,7 @@ static struct security_descriptor *stored_sd_above( int dir, dev_t dev, unsigned
     {
         if (fstat( dir, &st_dir ) || st_dir.st_dev != dev || (*levels && st_dir.st_ino == below) ||
             ((st_dir.st_uid != getuid() || (st_dir.st_mode & (S_IWGRP | S_IWOTH)) ||
-              xattr_fget( dir, "system.posix_acl_access", NULL, 0 ) >= 0) && !trusted_by_ownership( dir, &st_dir )))
+              get_access_acl( dir, NULL, 0 )) && !trusted_by_ownership( dir, &st_dir )))  /* an ACL, or not known */
             break;
         if ((stored = stored_sd_get( dir, &st_dir )))
         {
