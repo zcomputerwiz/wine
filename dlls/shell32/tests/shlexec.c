@@ -2392,6 +2392,40 @@ static void test_exes(void)
     }
 }
 
+static void test_exe_class(void)
+{
+    WCHAR path[MAX_PATH], buf[MAX_PATH], type[MAX_PATH];
+    SHFILEINFOW info, unknown;
+    DWORD len;
+    LONG size;
+    HRESULT hr;
+
+    buf[0] = 0;
+    size = sizeof(buf);
+    ok(!RegQueryValueW(HKEY_CLASSES_ROOT, L".exe", buf, &size), ".exe has no class\n");
+    ok(!wcscmp(buf, L"exefile"), "got class %s\n", debugstr_w(buf));
+
+    len = ARRAY_SIZE(buf);
+    hr = AssocQueryStringW(0, ASSOCSTR_COMMAND, L".exe", L"open", buf, &len);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (hr == S_OK) ok(!wcscmp(buf, L"\"%1\" %*"), "got command %s\n", debugstr_w(buf));
+
+    len = ARRAY_SIZE(type);
+    hr = AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".exe", NULL, type, &len);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (hr != S_OK) type[0] = 0;
+
+    GetWindowsDirectoryW(path, ARRAY_SIZE(path));
+    wcscat(path, L"\\regedit.exe");
+    ok(!!SHGetFileInfoW(path, 0, &info, sizeof(info), SHGFI_TYPENAME | SHGFI_SYSICONINDEX), "SHGetFileInfo failed\n");
+    ok(!wcscmp(info.szTypeName, type), "got type %s instead of %s\n", debugstr_w(info.szTypeName), debugstr_w(type));
+
+    /* the icon is the program's own one */
+    ok(!!SHGetFileInfoW(L"c:\\file.noassoc", FILE_ATTRIBUTE_NORMAL, &unknown, sizeof(unknown),
+                        SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX), "SHGetFileInfo failed\n");
+    ok(info.iIcon != unknown.iIcon, "a program has the icon %d of an unknown type\n", info.iIcon);
+}
+
 typedef struct
 {
     const char* command;
@@ -3062,6 +3096,7 @@ START_TEST(shlexec)
     test_find_executable();
     test_lnks();
     test_exes();
+    test_exe_class();
     test_dde();
     test_dde_default_app();
     test_directory();
