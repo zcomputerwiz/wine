@@ -1980,7 +1980,7 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
 
     TRACE( "name %s, state_flags %#x\n", name, state_flags );
 
-    assert( !list_empty( &gpus ) );
+    if (list_empty( &gpus )) return;  /* its entry could not be written */
     gpu = LIST_ENTRY( list_tail( &gpus ), struct gpu, entry );
 
     /* in virtual desktop mode, report all physical sources as detached, unless the desktop has the host's monitors */
@@ -2129,7 +2129,7 @@ static void add_monitor( const struct gdi_monitor *gdi_monitor, void *param )
     char buffer[MAX_PATH];
     char monitor_id_string[16];
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (!(monitor = calloc( 1, sizeof(*monitor) ))) return;
@@ -2324,7 +2324,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     TRACE( "current %s, host_modes_count %u, host_modes %p, param %p\n", debugstr_devmodew( current ),
            host_modes_count, host_modes, param );
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (emulate_modeset)
@@ -2939,7 +2939,7 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
         last_query_display_time = key.LastWriteTime.QuadPart;
 
     set_default_screen();
-    set_winstation_monitors( FALSE );
+    if (ret) set_winstation_monitors( FALSE );
     release_display_device_init_mutex( mutex );
     return ret;
 }
@@ -2979,7 +2979,7 @@ static NTSTATUS default_update_display_devices( struct device_manager_ctx *ctx )
     add_gpu( NULL, &pci_id, NULL, ctx );
     add_source( "Default", source_flags, system_dpi, ctx );
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return STATUS_ACCESS_DENIED;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &mode ))
@@ -3202,6 +3202,47 @@ void reset_monitor_update_serial(void)
     pthread_mutex_unlock( &display_lock );
 }
 
+/* May this thread not read what is stored of the display devices, as with the token of a browser's sandbox, or, to make them
+ * anew, not store the sources? */
+static BOOL is_display_registry_denied( BOOL store )
+{
+    static const char * const names[] = { enum_keyA, devicemap_video_keyA };
+    const ACCESS_MASK access[] = { KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE | (store ? KEY_SET_VALUE : 0) };
+    WCHAR nameW[MAX_PATH];
+    UNICODE_STRING str = { .Buffer = nameW };
+    OBJECT_ATTRIBUTES attr = { .Length = sizeof(attr), .ObjectName = &str };
+    NTSTATUS status;
+    HANDLE hkey;
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        str.Length = str.MaximumLength = asciiz_to_unicode( nameW, names[i] ) - sizeof(WCHAR);
+        status = NtOpenKeyEx( &hkey, access[i], &attr, 0 );
+        if (status == STATUS_ACCESS_DENIED) return TRUE;
+        if (!status) NtClose( hkey );
+    }
+    return FALSE;
+}
+
+/* The virtual monitor of services, for this call only: another thread of the process may be able to do more. The keys are closed
+ * too, they may have been opened with this thread's rights. */
+static void use_virtual_monitor(void)
+{
+    HKEY *keys[] = { &enum_key, &control_key, &video_key };
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(keys); i++)
+    {
+        if (*keys[i]) NtClose( *keys[i] );
+        *keys[i] = 0;
+    }
+    clear_display_devices();
+    list_add_tail( &monitors, &virtual_monitor.entry );
+    last_query_display_time = 0;
+    monitor_update_serial = 0;
+}
+
 static BOOL lock_display_devices( BOOL force )
 {
     static const WCHAR wine_service_station_name[] =
@@ -3214,7 +3255,7 @@ static BOOL lock_display_devices( BOOL force )
     UINT64 serial;
     UINT status;
     WCHAR name[MAX_PATH];
-    BOOL ret = TRUE;
+    BOOL ret = TRUE, is_update;
 
     init_display_driver(); /* make sure to load the driver before anything else */
 
@@ -3233,7 +3274,16 @@ static BOOL lock_display_devices( BOOL force )
         return TRUE;
     }
 
+    /* with an update that was asked for, what is stored already can still be read */
+    is_update = force;
     if (!force && !update_display_cache_from_registry( serial )) force = TRUE;
+    if (force && is_display_registry_denied( !is_update ))
+    {
+        /* Without the registry there is no display driver either: the devices would be the null driver's. As a service it gets
+         * the virtual monitor, for itself only. */
+        use_virtual_monitor();
+        return TRUE;
+    }
     if (force)
     {
         if (!get_vulkan_gpus( &ctx.vulkan_gpus )) WARN( "Failed to find any Vulkan GPU\n" );
@@ -3243,6 +3293,13 @@ static BOOL lock_display_devices( BOOL force )
         release_display_manager_ctx( &ctx );
 
         ret = update_display_cache_from_registry( serial );
+        if (!ret && !ctx.source_count)
+        {
+            /* the entries are missing or incomplete, and this process may not write them */
+            WARN( "No display device could be stored, using the virtual monitor\n" );
+            use_virtual_monitor();
+            ret = TRUE;
+        }
     }
 
     if (!ret)
@@ -3448,6 +3505,7 @@ static BOOL set_monitor_work_area( const RECT *rect, BOOL reposition )
     {
         /* the rectangle has to lie on one monitor */
         RECT rc = monitor_get_rect( monitor, dpi, MDT_DEFAULT );
+        if (!monitor->source) continue;  /* the virtual one is of this process only */
         if (!intersect_rect( &work, rect, &rc ) || !EqualRect( &work, rect )) continue;
         old = monitor->rc_work;
         monitor->rc_work = map_monitor_rect_virt_to_raw( monitor, work, dpi );
@@ -6717,6 +6775,7 @@ void sysparams_init(void)
     if (!(hkey = reg_create_ascii_key( hkcu_key, "Software\\Wine", 0, NULL )))
     {
         ERR("Can't create wine registry branch\n");
+        system_dpi = USER_DEFAULT_SCREEN_DPI;
         return;
     }
 
