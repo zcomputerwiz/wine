@@ -19,13 +19,16 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <stdarg.h>
 #include <string.h>
 
 #define COBJMACROS
 #include "winerror.h"
 
 #include "windef.h"
+#include "winbase.h"
 #include "wingdi.h"
+#include "winternl.h"
 #include "pidl.h"
 #include "shlobj.h"
 #include "winreg.h"
@@ -954,19 +957,438 @@ out:
     return ret;
 }
 
-/* "6 bytes (6 bytes)", "1.37 MB (1,441,792 bytes)" */
-static void format_size(ULONGLONG size, WCHAR *buffer, UINT len)
-{
-    WCHAR bytes[32], number[64], *short_size = malloc(len * sizeof(WCHAR));
-    NUMBERFMTW format = { 0, 0, 3, (WCHAR *)L".", (WCHAR *)L",", 0 };
+#define WM_APP_FOLDER_SIZE (WM_APP + 100)
 
-    swprintf(bytes, ARRAY_SIZE(bytes), L"%I64u", size);
-    if (!GetNumberFormatW(LOCALE_USER_DEFAULT, 0, bytes, &format, number, ARRAY_SIZE(number)))
-        lstrcpyW(number, bytes);
-    if (!short_size) return;
-    StrFormatByteSizeW(size, short_size, len);
-    swprintf(buffer, len, L"%s (%s bytes)", short_size, number);
-    free(short_size);
+/* Format an unsigned 64-bit integer using the user's locale separators and grouping. */
+void SHELL32_FormatNumber(ULONGLONG value, WCHAR *buf, UINT len)
+{
+    WCHAR digits[32], dec[16], sep[16], grp_str[16];
+    NUMBERFMTW fmt = {0};
+    UINT grouping = 3;
+
+    if (!len) return;
+    swprintf(digits, ARRAY_SIZE(digits), L"%I64u", value);
+    if (GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SDECIMAL, dec, ARRAY_SIZE(dec)) &&
+        GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STHOUSAND, sep, ARRAY_SIZE(sep)))
+    {
+        if (GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SGROUPING, grp_str, ARRAY_SIZE(grp_str)))
+        {
+            UINT g = 0;
+            const WCHAR *p = grp_str;
+            while (*p)
+            {
+                if (*p >= '0' && *p <= '9')
+                {
+                    if (*p == '0' && !p[1]) break;
+                    g = g * 10 + (*p - '0');
+                }
+                p++;
+            }
+            grouping = g;
+        }
+        fmt.NumDigits = 0;
+        fmt.LeadingZero = 1;
+        fmt.Grouping = grouping;
+        fmt.lpDecimalSep = dec;
+        fmt.lpThousandSep = sep;
+        fmt.NegativeOrder = 1;
+        if (GetNumberFormatW(LOCALE_USER_DEFAULT, 0, digits, &fmt, buf, len))
+            return;
+    }
+    lstrcpynW(buf, digits, len);
+}
+
+/* "6 bytes (6 bytes)", "1 byte (1 byte)", "1.37 MB (1,441,792 bytes)" */
+void SHELL32_FormatSize(ULONGLONG size, WCHAR *buffer, UINT len)
+{
+    WCHAR number[64], short_size[64];
+
+    if (!len) return;
+    SHELL32_FormatNumber(size, number, ARRAY_SIZE(number));
+    StrFormatByteSizeW(size, short_size, ARRAY_SIZE(short_size));
+    swprintf(buffer, len, size == 1 ? L"%s (%s byte)" : L"%s (%s bytes)", short_size, number);
+}
+
+static void format_contains(ULONGLONG files, ULONGLONG folders, WCHAR *buffer, UINT len)
+{
+    WCHAR fbuf[64], dbuf[64];
+
+    SHELL32_FormatNumber(files, fbuf, ARRAY_SIZE(fbuf));
+    SHELL32_FormatNumber(folders, dbuf, ARRAY_SIZE(dbuf));
+    swprintf(buffer, len, L"%s %s, %s %s",
+             fbuf, files == 1 ? L"File" : L"Files",
+             dbuf, folders == 1 ? L"Folder" : L"Folders");
+}
+
+struct file_id_entry
+{
+    ULONGLONG vol;
+    ULONGLONG id;
+    BOOL used;
+};
+
+struct file_id_set
+{
+    struct file_id_entry *entries;
+    size_t cap;
+    size_t count;
+};
+
+static ULONG64 file_id_hash(ULONGLONG vol, ULONGLONG id)
+{
+    ULONGLONG h = id ^ (vol * 0x9e3779b97f4a7c15ULL);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+}
+
+static BOOL file_id_set_insert(struct file_id_set *set, ULONGLONG vol, ULONGLONG id)
+{
+    size_t mask, idx;
+
+    if (!set->cap || set->count * 2 >= set->cap)
+    {
+        size_t new_cap = set->cap ? set->cap * 2 : 256;
+        struct file_id_entry *ne = calloc(new_cap, sizeof(*ne));
+        if (!ne) return FALSE;
+        for (size_t i = 0; i < set->cap; i++)
+        {
+            if (set->entries[i].used)
+            {
+                size_t pos = (size_t)file_id_hash(set->entries[i].vol, set->entries[i].id) & (new_cap - 1);
+                while (ne[pos].used) pos = (pos + 1) & (new_cap - 1);
+                ne[pos] = set->entries[i];
+            }
+        }
+        free(set->entries);
+        set->entries = ne;
+        set->cap = new_cap;
+    }
+
+    mask = set->cap - 1;
+    idx = (size_t)file_id_hash(vol, id) & mask;
+    while (set->entries[idx].used)
+    {
+        if (set->entries[idx].vol == vol && set->entries[idx].id == id)
+            return FALSE; /* already visited */
+        idx = (idx + 1) & mask;
+    }
+    set->entries[idx].vol = vol;
+    set->entries[idx].id = id;
+    set->entries[idx].used = TRUE;
+    set->count++;
+    return TRUE;
+}
+
+struct dir_stack
+{
+    WCHAR **items;
+    size_t count;
+    size_t cap;
+};
+
+static BOOL dir_stack_push(struct dir_stack *st, WCHAR *path)
+{
+    if (st->count == st->cap)
+    {
+        size_t new_cap = st->cap ? st->cap * 2 : 64;
+        WCHAR **ni = realloc(st->items, new_cap * sizeof(*ni));
+        if (!ni) { free(path); return FALSE; }
+        st->items = ni;
+        st->cap = new_cap;
+    }
+    st->items[st->count++] = path;
+    return TRUE;
+}
+
+static WCHAR *join_child_path(const WCHAR *dir, const WCHAR *name, UINT name_chars)
+{
+    size_t dlen = wcslen(dir);
+    BOOL need_sep = dlen > 0 && dir[dlen - 1] != '\\';
+    WCHAR *out = malloc((dlen + (need_sep ? 1 : 0) + name_chars + 1) * sizeof(WCHAR));
+    if (!out) return NULL;
+    memcpy(out, dir, dlen * sizeof(WCHAR));
+    if (need_sep) out[dlen++] = '\\';
+    memcpy(out + dlen, name, name_chars * sizeof(WCHAR));
+    out[dlen + name_chars] = 0;
+    return out;
+}
+
+static BOOL query_file_sizes(const WCHAR *path, ULONGLONG *logical, ULONGLONG *on_disk)
+{
+    UNICODE_STRING nt_name;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    FILE_STANDARD_INFORMATION std;
+    HANDLE h;
+    NTSTATUS st;
+
+    if (RtlDosPathNameToNtPathName_U(path, &nt_name, NULL, NULL))
+    {
+        InitializeObjectAttributes(&attr, &nt_name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        st = NtOpenFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT);
+        RtlFreeUnicodeString(&nt_name);
+        if (!st)
+        {
+            st = NtQueryInformationFile(h, &io, &std, sizeof(std), FileStandardInformation);
+            NtClose(h);
+            if (!st)
+            {
+                *logical = std.EndOfFile.QuadPart;
+                *on_disk = std.AllocationSize.QuadPart;
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+struct folder_size_job
+{
+    LONG ref;
+    CRITICAL_SECTION cs;
+    HWND hwnd;
+    volatile LONG cancel;
+    volatile LONG update_pending;
+    HANDLE cancel_event;
+    WCHAR **roots;
+    UINT root_count;
+    BOOL include_root_items;
+    BOOL done;
+    ULONGLONG size;
+    ULONGLONG size_on_disk;
+    ULONGLONG files;
+    ULONGLONG folders;
+};
+
+static void folder_size_job_release(struct folder_size_job *job)
+{
+    if (!job) return;
+    if (InterlockedDecrement(&job->ref) == 0)
+    {
+        for (UINT i = 0; i < job->root_count; i++) free(job->roots[i]);
+        free(job->roots);
+        if (job->cancel_event) CloseHandle(job->cancel_event);
+        DeleteCriticalSection(&job->cs);
+        free(job);
+    }
+}
+
+static void folder_size_job_cancel(struct folder_size_job *job)
+{
+    if (!job) return;
+    EnterCriticalSection(&job->cs);
+    job->hwnd = NULL;
+    InterlockedExchange(&job->cancel, 1);
+    LeaveCriticalSection(&job->cs);
+    if (job->cancel_event) SetEvent(job->cancel_event);
+    folder_size_job_release(job);
+}
+
+static void folder_size_job_publish(struct folder_size_job *job, ULONGLONG size, ULONGLONG on_disk,
+                                    ULONGLONG files, ULONGLONG folders, BOOL done)
+{
+    HWND hwnd;
+
+    EnterCriticalSection(&job->cs);
+    job->size = size;
+    job->size_on_disk = on_disk;
+    job->files = files;
+    job->folders = folders;
+    if (done) job->done = TRUE;
+    hwnd = (!InterlockedCompareExchange(&job->cancel, 0, 0)) ? job->hwnd : NULL;
+    LeaveCriticalSection(&job->cs);
+
+    if (hwnd && (done || InterlockedExchange(&job->update_pending, 1) == 0))
+        PostMessageW(hwnd, WM_APP_FOLDER_SIZE, 0, (LPARAM)job);
+}
+
+static DWORD WINAPI folder_size_worker(LPVOID param)
+{
+    struct folder_size_job *job = param;
+    struct dir_stack stack = {0};
+    struct file_id_set visited = {0};
+    ULONGLONG size = 0, on_disk = 0, files = 0, folders = 0;
+    ULONGLONG last_post = GetTickCount64();
+    const ULONG buf_size = 65536;
+    BYTE *buf = malloc(buf_size);
+
+    if (!buf) goto out;
+
+    for (UINT i = 0; i < job->root_count && !InterlockedCompareExchange(&job->cancel, 0, 0); i++)
+    {
+        DWORD attr = GetFileAttributesW(job->roots[i]);
+        if (attr == INVALID_FILE_ATTRIBUTES) continue;
+        if (attr & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            if (job->include_root_items) folders++;
+            if (job->include_root_items && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            dir_stack_push(&stack, wcsdup(job->roots[i]));
+        }
+        else
+        {
+            ULONGLONG lsize = 0, dsize = 0;
+            if (query_file_sizes(job->roots[i], &lsize, &dsize))
+            {
+                size += lsize;
+                on_disk += dsize;
+            }
+            else
+            {
+                WIN32_FILE_ATTRIBUTE_DATA data;
+                if (GetFileAttributesExW(job->roots[i], GetFileExInfoStandard, &data))
+                {
+                    lsize = ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+                    size += lsize;
+                    on_disk += lsize;
+                }
+            }
+            files++;
+        }
+    }
+
+    while (stack.count && !InterlockedCompareExchange(&job->cancel, 0, 0))
+    {
+        WCHAR *dir = stack.items[--stack.count];
+        UNICODE_STRING nt_name;
+        OBJECT_ATTRIBUTES attr;
+        IO_STATUS_BLOCK io;
+        BY_HANDLE_FILE_INFORMATION bhfi;
+        HANDLE hdir;
+        NTSTATUS st;
+        BOOL restart = TRUE;
+
+        if (!RtlDosPathNameToNtPathName_U(dir, &nt_name, NULL, NULL))
+        {
+            free(dir);
+            continue;
+        }
+        InitializeObjectAttributes(&attr, &nt_name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        st = NtOpenFile(&hdir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT);
+        RtlFreeUnicodeString(&nt_name);
+        if (st)
+        {
+            /* Access denied, dead drive, or gone directory: skip and continue counting the rest. */
+            free(dir);
+            continue;
+        }
+
+        if (GetFileInformationByHandle(hdir, &bhfi))
+        {
+            ULONGLONG file_id = ((ULONGLONG)bhfi.nFileIndexHigh << 32) | bhfi.nFileIndexLow;
+            if ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                !file_id_set_insert(&visited, bhfi.dwVolumeSerialNumber, file_id))
+            {
+                NtClose(hdir);
+                free(dir);
+                continue;
+            }
+        }
+
+        while (!InterlockedCompareExchange(&job->cancel, 0, 0))
+        {
+            FILE_DIRECTORY_INFORMATION *info;
+
+            st = NtQueryDirectoryFile(hdir, NULL, NULL, NULL, &io, buf, buf_size,
+                                      FileDirectoryInformation, FALSE, NULL, restart);
+            restart = FALSE;
+            if (st) break;
+
+            info = (FILE_DIRECTORY_INFORMATION *)buf;
+            for (;;)
+            {
+                UINT name_chars;
+                BOOL is_dot;
+
+                if (InterlockedCompareExchange(&job->cancel, 0, 0)) break;
+                name_chars = info->FileNameLength / sizeof(WCHAR);
+                is_dot = (name_chars == 1 && info->FileName[0] == '.') ||
+                         (name_chars == 2 && info->FileName[0] == '.' && info->FileName[1] == '.');
+                if (!is_dot)
+                {
+                    if (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                    {
+                        folders++;
+                        if (!(info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                        {
+                            WCHAR *child = join_child_path(dir, info->FileName, name_chars);
+                            if (child) dir_stack_push(&stack, child);
+                        }
+                    }
+                    else
+                    {
+                        files++;
+                        size += info->EndOfFile.QuadPart;
+                        on_disk += info->AllocationSize.QuadPart;
+                    }
+                }
+                if (!info->NextEntryOffset) break;
+                info = (FILE_DIRECTORY_INFORMATION *)((BYTE *)info + info->NextEntryOffset);
+            }
+
+            if (GetTickCount64() - last_post >= 100)
+            {
+                last_post = GetTickCount64();
+                folder_size_job_publish(job, size, on_disk, files, folders, FALSE);
+            }
+        }
+
+        NtClose(hdir);
+        free(dir);
+    }
+
+out:
+    for (size_t i = 0; i < stack.count; i++) free(stack.items[i]);
+    free(stack.items);
+    free(visited.entries);
+    free(buf);
+    if (!InterlockedCompareExchange(&job->cancel, 0, 0))
+        folder_size_job_publish(job, size, on_disk, files, folders, TRUE);
+    folder_size_job_release(job);
+    return 0;
+}
+
+static struct folder_size_job *folder_size_job_start(HWND hwnd, WCHAR *const *paths, UINT count, BOOL include_roots)
+{
+    struct folder_size_job *job = calloc(1, sizeof(*job));
+    HANDLE thread;
+
+    if (!job) return NULL;
+    job->ref = 2; /* dialog + worker */
+    InitializeCriticalSection(&job->cs);
+    job->hwnd = hwnd;
+    job->cancel_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    job->include_root_items = include_roots;
+    job->roots = calloc(count, sizeof(*job->roots));
+    if (!job->roots)
+    {
+        CloseHandle(job->cancel_event);
+        DeleteCriticalSection(&job->cs);
+        free(job);
+        return NULL;
+    }
+    for (UINT i = 0; i < count; i++)
+    {
+        job->roots[i] = wcsdup(paths[i]);
+        if (!job->roots[i]) break;
+        job->root_count++;
+    }
+    thread = CreateThread(NULL, 0, folder_size_worker, job, 0, NULL);
+    if (!thread)
+    {
+        job->ref = 1;
+        folder_size_job_release(job);
+        return NULL;
+    }
+    CloseHandle(thread);
+    return job;
 }
 
 struct file_properties_info
@@ -975,14 +1397,123 @@ struct file_properties_info
     WCHAR dir[MAX_PATH];
     WCHAR *filename;
     DWORD attrib;
+    BOOL is_folder;
+    BOOL is_multi;
+    UINT count;
+    WCHAR **paths;
+    struct folder_size_job *job;
     HICON icon, program_icon;   /* shown by the page, destroyed with it */
 };
+
+static void update_folder_size_controls(HWND hwndDlg, struct folder_size_job *job)
+{
+    ULONGLONG size, on_disk, files, folders;
+    WCHAR buf[256];
+
+    if (!job) return;
+    InterlockedExchange(&job->update_pending, 0);
+    EnterCriticalSection(&job->cs);
+    size = job->size;
+    on_disk = job->size_on_disk;
+    files = job->files;
+    folders = job->folders;
+    LeaveCriticalSection(&job->cs);
+
+    SHELL32_FormatSize(size, buf, ARRAY_SIZE(buf));
+    SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZE, buf);
+    SHELL32_FormatSize(on_disk, buf, ARRAY_SIZE(buf));
+    SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZEONDISK, buf);
+    format_contains(files, folders, buf, ARRAY_SIZE(buf));
+    SetDlgItemTextW(hwndDlg, IDC_FPROP_CONTAINS, buf);
+}
 
 static void init_file_properties_dlg(HWND hwndDlg, struct file_properties_info *props)
 {
     WCHAR buffer[MAX_PATH], buffer2[MAX_PATH];
     WIN32_FILE_ATTRIBUTE_DATA exinfo;
     SHFILEINFOW shinfo;
+
+    if (props->is_multi)
+    {
+        UINT top_files = 0, top_folders = 0;
+        BOOL same_dir = TRUE, same_type = TRUE;
+        WCHAR first_type[80] = {0};
+        DWORD all_set = ~0u, any_set = 0;
+        static const struct { int id; DWORD flag; } checks[] = {
+            { IDC_FPROP_READONLY, FILE_ATTRIBUTE_READONLY },
+            { IDC_FPROP_HIDDEN,   FILE_ATTRIBUTE_HIDDEN },
+            { IDC_FPROP_ARCHIVE,  FILE_ATTRIBUTE_ARCHIVE },
+        };
+
+        for (UINT i = 0; i < props->count; i++)
+        {
+            WCHAR item_dir[MAX_PATH], *p;
+            DWORD a = GetFileAttributesW(props->paths[i]);
+            if (a != INVALID_FILE_ATTRIBUTES)
+            {
+                if (a & FILE_ATTRIBUTE_DIRECTORY) top_folders++;
+                else top_files++;
+                all_set &= a;
+                any_set |= a;
+            }
+            lstrcpynW(item_dir, props->paths[i], ARRAY_SIZE(item_dir));
+            if ((p = wcsrchr(item_dir, '\\'))) *p = 0;
+            if (i == 0) lstrcpynW(props->dir, item_dir, ARRAY_SIZE(props->dir));
+            else if (wcsicmp(props->dir, item_dir)) same_dir = FALSE;
+
+            if (SHGetFileInfoW(props->paths[i], 0, &shinfo, sizeof(shinfo), SHGFI_TYPENAME))
+            {
+                if (i == 0) lstrcpynW(first_type, shinfo.szTypeName, ARRAY_SIZE(first_type));
+                else if (wcsicmp(first_type, shinfo.szTypeName)) same_type = FALSE;
+            }
+        }
+
+        format_contains(top_files, top_folders, buffer, ARRAY_SIZE(buffer));
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_PATH, buffer);
+        SendDlgItemMessageW(hwndDlg, IDC_FPROP_PATH, EM_SETREADONLY, TRUE, 0);
+
+        if (same_type && first_type[0])
+        {
+            swprintf(buffer, ARRAY_SIZE(buffer), L"All of type %s", first_type);
+            SetDlgItemTextW(hwndDlg, IDC_FPROP_TYPE, buffer);
+        }
+        else
+            SetDlgItemTextW(hwndDlg, IDC_FPROP_TYPE, L"Multiple Types");
+
+        if (same_dir && props->dir[0])
+        {
+            swprintf(buffer, ARRAY_SIZE(buffer), L"All in %s", props->dir);
+            SetDlgItemTextW(hwndDlg, IDC_FPROP_LOCATION, buffer);
+        }
+        else
+            SetDlgItemTextW(hwndDlg, IDC_FPROP_LOCATION, L"");
+
+        if (SHGetFileInfoW(props->paths[0], 0, &shinfo, sizeof(shinfo), SHGFI_ICON) && shinfo.hIcon)
+        {
+            SendDlgItemMessageW(hwndDlg, IDC_FPROP_ICON, STM_SETICON, (WPARAM)shinfo.hIcon, 0);
+            if (props->icon) DestroyIcon(props->icon);
+            props->icon = shinfo.hIcon;
+        }
+
+        for (UINT i = 0; i < ARRAY_SIZE(checks); i++)
+        {
+            HWND chk = GetDlgItem(hwndDlg, checks[i].id);
+            LONG_PTR style = GetWindowLongPtrW(chk, GWL_STYLE);
+            SetWindowLongPtrW(chk, GWL_STYLE, (style & ~BS_TYPEMASK) | BS_AUTO3STATE);
+            if (all_set & checks[i].flag) SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
+            else if (any_set & checks[i].flag) SendMessageW(chk, BM_SETCHECK, BST_INDETERMINATE, 0);
+            else SendMessageW(chk, BM_SETCHECK, BST_UNCHECKED, 0);
+        }
+
+        SHELL32_FormatSize(0, buffer, ARRAY_SIZE(buffer));
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZE, buffer);
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZEONDISK, buffer);
+        format_contains(0, 0, buffer, ARRAY_SIZE(buffer));
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_CONTAINS, buffer);
+
+        props->job = folder_size_job_start(hwndDlg, props->paths, props->count, TRUE);
+        return;
+    }
 
     SetDlgItemTextW(hwndDlg, IDC_FPROP_PATH, props->filename);
     SetDlgItemTextW(hwndDlg, IDC_FPROP_LOCATION, props->dir);
@@ -1015,25 +1546,33 @@ static void init_file_properties_dlg(HWND hwndDlg, struct file_properties_info *
 
     if (exinfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
     {
-        SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZE, L"(unknown)");
-        /* TODO: Implement counting for directories */
+        SHELL32_FormatSize(0, buffer, ARRAY_SIZE(buffer));
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZE, buffer);
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZEONDISK, buffer);
+        format_contains(0, 0, buffer, ARRAY_SIZE(buffer));
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_CONTAINS, buffer);
+        props->job = folder_size_job_start(hwndDlg, props->paths, 1, FALSE);
         return;
     }
 
     /* Information about files only: "1.37 MB (1,441,792 bytes)" and the clusters it takes */
     {
         ULONGLONG size = ((ULONGLONG)exinfo.nFileSizeHigh << 32) | exinfo.nFileSizeLow, disk = size;
-        DWORD sectors, bytes, free_clusters, clusters;
-        WCHAR root[MAX_PATH];
 
-        format_size(size, buffer, ARRAY_SIZE(buffer));
+        if (!query_file_sizes(props->path, &size, &disk))
+        {
+            DWORD sectors, bytes, free_clusters, clusters;
+            WCHAR root[MAX_PATH];
+
+            lstrcpynW(root, props->path, ARRAY_SIZE(root));
+            PathStripToRootW(root);
+            PathAddBackslashW(root);
+            if (GetDiskFreeSpaceW(root, &sectors, &bytes, &free_clusters, &clusters) && sectors && bytes)
+                disk = (size + sectors * bytes - 1) / (sectors * bytes) * (sectors * bytes);
+        }
+        SHELL32_FormatSize(size, buffer, ARRAY_SIZE(buffer));
         SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZE, buffer);
-        lstrcpynW(root, props->path, ARRAY_SIZE(root));
-        PathStripToRootW(root);
-        PathAddBackslashW(root);
-        if (GetDiskFreeSpaceW(root, &sectors, &bytes, &free_clusters, &clusters) && sectors && bytes)
-            disk = (size + sectors * bytes - 1) / (sectors * bytes) * (sectors * bytes);
-        format_size(disk, buffer, ARRAY_SIZE(buffer));
+        SHELL32_FormatSize(disk, buffer, ARRAY_SIZE(buffer));
         SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZEONDISK, buffer);
     }
 
@@ -1076,6 +1615,25 @@ static INT_PTR CALLBACK file_properties_proc(HWND hwndDlg, UINT uMsg, WPARAM wPa
             break;
         }
 
+        case WM_APP_FOLDER_SIZE:
+        {
+            struct file_properties_info *props = (struct file_properties_info *)GetWindowLongPtrW(hwndDlg, DWLP_USER);
+            if (props && props->job && lParam == (LPARAM)props->job)
+                update_folder_size_controls(hwndDlg, props->job);
+            return TRUE;
+        }
+
+        case WM_DESTROY:
+        {
+            struct file_properties_info *props = (struct file_properties_info *)GetWindowLongPtrW(hwndDlg, DWLP_USER);
+            if (props && props->job)
+            {
+                folder_size_job_cancel(props->job);
+                props->job = NULL;
+            }
+            break;
+        }
+
         case WM_COMMAND:
             if (LOWORD(wParam) == IDC_FPROP_PROG_CHANGE)
             {
@@ -1094,7 +1652,9 @@ static INT_PTR CALLBACK file_properties_proc(HWND hwndDlg, UINT uMsg, WPARAM wPa
             }
             else if (LOWORD(wParam) == IDC_FPROP_PATH && HIWORD(wParam) == EN_CHANGE)
             {
-                SendMessageW(GetParent(hwndDlg), PSM_CHANGED, (WPARAM)hwndDlg, 0);
+                struct file_properties_info *props = (struct file_properties_info *)GetWindowLongPtrW(hwndDlg, DWLP_USER);
+                if (props && !props->is_multi)
+                    SendMessageW(GetParent(hwndDlg), PSM_CHANGED, (WPARAM)hwndDlg, 0);
             }
             break;
 
@@ -1105,18 +1665,38 @@ static INT_PTR CALLBACK file_properties_proc(HWND hwndDlg, UINT uMsg, WPARAM wPa
                 {
                     struct file_properties_info *props = (struct file_properties_info *)GetWindowLongPtrW(hwndDlg, DWLP_USER);
                     WCHAR newname[MAX_PATH], newpath[MAX_PATH];
+                    DWORD ro = SendDlgItemMessageW(hwndDlg, IDC_FPROP_READONLY, BM_GETCHECK, 0, 0);
+                    DWORD hid = SendDlgItemMessageW(hwndDlg, IDC_FPROP_HIDDEN, BM_GETCHECK, 0, 0);
+                    DWORD arc = SendDlgItemMessageW(hwndDlg, IDC_FPROP_ARCHIVE, BM_GETCHECK, 0, 0);
                     DWORD attributes;
+
+                    if (props->is_multi)
+                    {
+                        for (UINT i = 0; i < props->count; i++)
+                        {
+                            attributes = GetFileAttributesW(props->paths[i]);
+                            if (attributes == INVALID_FILE_ATTRIBUTES) continue;
+                            if (ro == BST_CHECKED) attributes |= FILE_ATTRIBUTE_READONLY;
+                            else if (ro == BST_UNCHECKED) attributes &= ~FILE_ATTRIBUTE_READONLY;
+                            if (hid == BST_CHECKED) attributes |= FILE_ATTRIBUTE_HIDDEN;
+                            else if (hid == BST_UNCHECKED) attributes &= ~FILE_ATTRIBUTE_HIDDEN;
+                            if (arc == BST_CHECKED) attributes |= FILE_ATTRIBUTE_ARCHIVE;
+                            else if (arc == BST_UNCHECKED) attributes &= ~FILE_ATTRIBUTE_ARCHIVE;
+                            SetFileAttributesW(props->paths[i], attributes);
+                        }
+                        return TRUE;
+                    }
 
                     attributes = GetFileAttributesW(props->path);
                     if (attributes != INVALID_FILE_ATTRIBUTES)
                     {
                         attributes &= ~(FILE_ATTRIBUTE_READONLY|FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_ARCHIVE);
 
-                        if (SendDlgItemMessageW(hwndDlg, IDC_FPROP_READONLY, BM_GETCHECK, 0, 0) == BST_CHECKED)
+                        if (ro == BST_CHECKED)
                             attributes |= FILE_ATTRIBUTE_READONLY;
-                        if (SendDlgItemMessageW(hwndDlg, IDC_FPROP_HIDDEN, BM_GETCHECK, 0, 0) == BST_CHECKED)
+                        if (hid == BST_CHECKED)
                             attributes |= FILE_ATTRIBUTE_HIDDEN;
-                        if (SendDlgItemMessageW(hwndDlg, IDC_FPROP_ARCHIVE, BM_GETCHECK, 0, 0) == BST_CHECKED)
+                        if (arc == BST_CHECKED)
                             attributes |= FILE_ATTRIBUTE_ARCHIVE;
 
                         if (!SetFileAttributesW(props->path, attributes))
@@ -1166,8 +1746,15 @@ static UINT CALLBACK file_properties_callback(HWND hwnd, UINT uMsg, LPPROPSHEETP
     struct file_properties_info *props = (struct file_properties_info *)page->lParam;
     if (uMsg == PSPCB_RELEASE)
     {
+        if (props->job)
+        {
+            folder_size_job_cancel(props->job);
+            props->job = NULL;
+        }
         if (props->icon) DestroyIcon(props->icon);
         if (props->program_icon) DestroyIcon(props->program_icon);
+        for (UINT i = 0; i < props->count; i++) free(props->paths[i]);
+        free(props->paths);
         free(props);
     }
     return 1;
@@ -1181,6 +1768,7 @@ static void init_file_properties_pages(IDataObject *dataobject, LPFNADDPROPSHEET
     FORMATETC format;
     STGMEDIUM stgm;
     HRESULT hr;
+    UINT count;
     WCHAR *p;
 
     props = calloc(1, sizeof(*props));
@@ -1195,17 +1783,37 @@ static void init_file_properties_pages(IDataObject *dataobject, LPFNADDPROPSHEET
     hr = IDataObject_GetData(dataobject, &format, &stgm);
     if (FAILED(hr)) goto error;
 
-    if (!DragQueryFileW((HDROP)stgm.hGlobal, 0, props->path, ARRAY_SIZE(props->path)))
+    count = DragQueryFileW((HDROP)stgm.hGlobal, 0xffffffff, NULL, 0);
+    if (!count)
     {
         ReleaseStgMedium(&stgm);
         goto error;
     }
 
+    props->paths = calloc(count, sizeof(*props->paths));
+    if (!props->paths)
+    {
+        ReleaseStgMedium(&stgm);
+        goto error;
+    }
+    for (UINT i = 0; i < count; i++)
+    {
+        UINT len = DragQueryFileW((HDROP)stgm.hGlobal, i, NULL, 0);
+        WCHAR *buf = malloc((len + 1) * sizeof(WCHAR));
+        if (!buf) break;
+        DragQueryFileW((HDROP)stgm.hGlobal, i, buf, len + 1);
+        props->paths[props->count++] = buf;
+    }
     ReleaseStgMedium(&stgm);
 
+    if (!props->count) goto error;
+    lstrcpynW(props->path, props->paths[0], ARRAY_SIZE(props->path));
     props->attrib = GetFileAttributesW(props->path);
     if (props->attrib == INVALID_FILE_ATTRIBUTES)
         goto error;
+
+    props->is_multi = props->count > 1;
+    props->is_folder = !props->is_multi && (props->attrib & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
     lstrcpyW(props->dir, props->path);
     if ((p = wcsrchr(props->dir, '\\')))
@@ -1220,7 +1828,7 @@ static void init_file_properties_pages(IDataObject *dataobject, LPFNADDPROPSHEET
     propsheet.dwSize        = sizeof(propsheet);
     propsheet.dwFlags       = PSP_DEFAULT | PSP_USECALLBACK;
     propsheet.hInstance     = shell32_hInstance;
-    if (props->attrib & FILE_ATTRIBUTE_DIRECTORY)
+    if (props->is_folder || props->is_multi)
         propsheet.pszTemplate = (LPWSTR)MAKEINTRESOURCE(IDD_FOLDER_PROPERTIES);
     else
         propsheet.pszTemplate = (LPWSTR)MAKEINTRESOURCE(IDD_FILE_PROPERTIES);
@@ -1234,6 +1842,8 @@ static void init_file_properties_pages(IDataObject *dataobject, LPFNADDPROPSHEET
     return;
 
 error:
+    for (UINT i = 0; i < props->count; i++) free(props->paths[i]);
+    free(props->paths);
     free(props);
 }
 

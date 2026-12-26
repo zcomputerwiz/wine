@@ -299,6 +299,8 @@ typedef struct
 } CWTESTPATHSTRUCT;
 
 WCHAR *shell_get_resource_string(UINT id);
+void SHELL32_FormatNumber(ULONGLONG value, WCHAR *buf, UINT len);
+void SHELL32_FormatSize(ULONGLONG size, WCHAR *buf, UINT len);
 void show_recycle_bin_properties(HWND hwnd);
 void show_folder_options_dialog(UINT page, BOOL async);
 
