@@ -500,7 +500,7 @@ static HBITMAP make_thumbnail(IShellViewImpl *This, LPCITEMIDLIST pidl)
     {
         IImageList *icons;
         HICON icon = NULL;
-        int index = icon_async_get_icon(This->icon_view, This->pSFParent, pidl, TRUE);
+        int index = icon_async_get_icon(This->icon_view, This->pSFParent, pidl);
 
         if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, &IID_IImageList, (void **)&icons)))
         {
@@ -538,6 +538,25 @@ static int thumbnail_index(IShellViewImpl *This, LPCITEMIDLIST pidl)
     map[This->thumbnail_count].pidl = pidl;
     map[This->thumbnail_count++].index = index;
     return index;
+}
+
+static void refresh_item_thumbnail(void *ctx, LPCITEMIDLIST pidl, int row)
+{
+    IShellViewImpl *This = ctx;
+    UINT i;
+
+    if (!HAS_THUMBNAILS(This->FolderSettings.ViewMode) || !This->thumbnails) return;
+    for (i = 0; i < This->thumbnail_count; i++)
+    {
+        if (This->thumbnail_map[i].pidl == pidl)
+        {
+            HBITMAP bitmap = make_thumbnail(This, pidl);
+            ImageList_Replace(This->thumbnails, This->thumbnail_map[i].index, bitmap, NULL);
+            DeleteObject(bitmap);
+            if (This->preview) InvalidateRect(This->preview, NULL, TRUE);
+            return;
+        }
+    }
 }
 
 /* ---- Filmstrip ---- */
@@ -2445,7 +2464,7 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	      if (HAS_THUMBNAILS(This->FolderSettings.ViewMode) && This->thumbnails)
 	        lpdi->item.iImage = thumbnail_index(This, pidl);
 	      else
-	        lpdi->item.iImage = icon_async_get_icon(This->icon_view, This->pSFParent, pidl, TRUE);
+	        lpdi->item.iImage = icon_async_get_icon(This->icon_view, This->pSFParent, pidl);
 	    }
 	    break;
 
@@ -2734,6 +2753,11 @@ static LRESULT ShellView_OnChange(IShellViewImpl * This, const LPCITEMIDLIST *pi
             break;
         case SHCNE_UPDATEITEM:
 	    break;
+        case SHCNE_ASSOCCHANGED:
+            icon_async_clear_cache(This->icon_view);
+            free_thumbnails(This);
+            InvalidateRect(This->hWndList, NULL, TRUE);
+            break;
     }
     return ret;
 }
@@ -2823,7 +2847,7 @@ static LRESULT CALLBACK ShellView_WndProc(HWND hWnd, UINT uMessage, WPARAM wPara
 				}
 				return 0;
 	  case SHV_SETTINGS_CHANGED: refresh_settings(pThis); return 0;
-	  case SHV_ICON_READY: icon_async_handle_ready(pThis->icon_view, pThis->hWndList, (void *)lParam); return 0;
+	  case SHV_ICON_READY: icon_async_handle_ready(pThis->icon_view, pThis->hWndList, refresh_item_thumbnail, pThis); return 0;
 
 	  case WM_CONTEXTMENU:  ShellView_DoContextMenu(pThis, LOWORD(lParam), HIWORD(lParam), FALSE);
 	                        return 0;
