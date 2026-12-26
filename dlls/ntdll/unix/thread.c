@@ -1546,6 +1546,7 @@ void abort_thread( int status )
     /* terminated in a server call inside an uninterrupted section: nobody else could release its lock */
     while (data->nb_sections)
         if (--data->nb_sections < ARRAY_SIZE(data->sections)) mutex_unlock( data->sections[data->nb_sections] );
+    wexkey_abort_thread();
     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
     pthread_exit_wrapper( status );
 }
