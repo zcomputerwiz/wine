@@ -365,6 +365,8 @@ static void execute_verb(ContextMenu *menu, const CMINVOKECOMMANDINFO *invoke, c
         directory = ((const CMINVOKECOMMANDINFOEX *)invoke)->lpDirectoryW;
     else if (invoke->lpDirectory && MultiByteToWideChar(CP_ACP, 0, invoke->lpDirectory, -1, buffer, ARRAY_SIZE(buffer)))
         directory = buffer;
+    /* what runs as administrator does not start in the folder it lies in (Windows: always in system32) */
+    if (!wcsicmp(verb, L"runas")) directory = NULL;
 
     /* When the default "open" verb is invoked on a folder inside a hosting shell browser
      * (e.g. the common file dialog), navigate the browser into the folder instead of handing

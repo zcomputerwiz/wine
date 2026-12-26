@@ -2421,6 +2421,7 @@ static void test_context_menu_directory(void)
         { "Open", TRUE,  FALSE, 1, 2, SW_SHOWNORMAL,      1, SW_SHOWNORMAL },
         { "Open", TRUE,  TRUE,  0, 0, SW_SHOWNORMAL,      0, SW_SHOWNORMAL },
         { "Open", FALSE, FALSE, 1, 0, 0,                  1, SW_SHOWNORMAL, TRUE },
+        { "runas", TRUE, TRUE,  1, 1, SW_SHOWNORMAL,      0, SW_SHOWNORMAL, TRUE },
     };
     char dirs[3][MAX_PATH], buffer[MAX_PATH + 16];
     WCHAR dirsW[3][MAX_PATH], file[MAX_PATH + 16];
@@ -2438,6 +2439,7 @@ static void test_context_menu_directory(void)
         skip("No context menu tests due to lack of .shlexec association\n");
         return;
     }
+    if (winetest_platform_is_wine) create_test_verb("shlexec.shlexec", "runas", 0, "runas \"%1\"");
 
     GetCurrentDirectoryA(MAX_PATH, dirs[0]);
     get_long_path_name(tmpdir, dirs[1], MAX_PATH);
@@ -2495,6 +2497,7 @@ static void test_context_menu_directory(void)
 
     IShellFolder_Release(folder);
     ILFree(pidl);
+    if (winetest_platform_is_wine) myRegDeleteTreeA(HKEY_CLASSES_ROOT, "shlexec.shlexec\\shell\\runas");
 }
 
 static void test_exe_class(void)
