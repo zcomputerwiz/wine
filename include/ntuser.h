@@ -46,6 +46,16 @@ typedef enum MONITOR_DPI_TYPE
 /* fWinIni of SPI_GETNONCLIENTMETRICS: the caption heights that are set, not the larger ones of the frame style (DwmFrameStyle) */
 #define SPIF_WINE_SET_HEIGHTS 0x80000000
 
+/* Messages to the desktop window. The driver owns the XKB connection; Explorer owns the UI. */
+#define WM_WINE_KEYBOARD_AIDS          (WM_USER + 3)
+#define WM_WINE_CONFIRM_KEYBOARD_AID   (WM_USER + 4)
+enum wine_keyboard_aids_op
+{
+    WINE_KEYBOARD_AIDS_REFRESH,
+    WINE_KEYBOARD_AIDS_START,
+    WINE_KEYBOARD_AIDS_STOP,
+};
+
 typedef NTSTATUS (WINAPI *ntuser_callback)( void *args, ULONG len );
 NTSYSAPI NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_ptr, ULONG *ret_len );
 

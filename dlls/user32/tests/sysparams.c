@@ -2511,6 +2511,13 @@ static void test_SPI_SETKEYBOARDAIDS( void )
     rc = SystemParametersInfoA( SPI_GETSTICKYKEYS, sizeof(sk), &sk, 0 );
     ok( !rc, "SPI_GETSTICKYKEYS with cbSize 0 succeeded\n" );
     sk.cbSize = sizeof(sk);
+    sk.dwFlags = 0xdeadbeef;
+    rc = SystemParametersInfoA( SPI_GETSTICKYKEYS, 3, &sk, 0 );
+    ok( !rc && sk.dwFlags == 0xdeadbeef, "bad uiParam: got %d, flags %#lx\n", rc, sk.dwFlags );
+    sk.cbSize = sizeof(sk) + 4;
+    rc = SystemParametersInfoA( SPI_GETSTICKYKEYS, 0, &sk, 0 );
+    ok( !rc && sk.dwFlags == 0xdeadbeef, "bad cbSize: got %d, flags %#lx\n", rc, sk.dwFlags );
+    sk.cbSize = sizeof(sk);
 
     sk.dwFlags = SKF_AVAILABLE | SKF_HOTKEYACTIVE | SKF_STICKYKEYSON;
     rc = SystemParametersInfoA( SPI_SETSTICKYKEYS, sizeof(sk), &sk, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
@@ -2560,7 +2567,7 @@ static void test_SPI_SETKEYBOARDAIDS( void )
     memset( &mk, 0, sizeof(mk) );
     mk.cbSize = sizeof(mk);
     SystemParametersInfoA( SPI_GETMOUSEKEYS, sizeof(mk), &mk, 0 );
-    eq( mk.dwFlags, (DWORD)3, "SPI_{GET,SET}MOUSEKEYS", "%lu" );
+    eq( mk.dwFlags, (DWORD)(3 | MKF_LEFTBUTTONSEL), "SPI_{GET,SET}MOUSEKEYS", "%lu" );
     eq( mk.iMaxSpeed, (DWORD)40, "SPI_{GET,SET}MOUSEKEYS speed", "%lu" );
     eq( mk.iTimeToMaxSpeed, (DWORD)2000, "SPI_{GET,SET}MOUSEKEYS time", "%lu" );
 

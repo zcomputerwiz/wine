@@ -35,6 +35,10 @@ STRINGTABLE
     IDS_EXIT_LABEL      "E&xit desktop"
     IDS_EXIT_PROMPT     "Are you sure you want to close all programs and exit the virtual desktop?"
     IDS_DESKTOP_TITLE   "Wine Desktop"
+    IDS_KEYBOARD_AIDS   "Accessibility Options"
+    IDS_CONFIRM_STICKYKEYS "Do you want to turn on Sticky Keys?"
+    IDS_CONFIRM_FILTERKEYS "Do you want to turn on Filter Keys?"
+    IDS_CONFIRM_MOUSEKEYS "Do you want to turn on Mouse Keys?"
 }
 
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL

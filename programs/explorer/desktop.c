@@ -792,6 +792,58 @@ static DWORD WINAPI display_settings_restorer_thread( void *param )
 
 static WNDPROC desktop_orig_wndproc;
 
+static void confirm_keyboard_aid( UINT action )
+{
+    static BOOL confirming;
+    WCHAR title[64], prompt[128];
+    STICKYKEYS sticky = { sizeof(sticky) };
+    FILTERKEYS filter = { sizeof(filter) };
+    MOUSEKEYS mouse = { sizeof(mouse) };
+    UINT string_id;
+    int answer;
+
+    if (confirming) return;
+    switch (action)
+    {
+    case SPI_SETSTICKYKEYS: string_id = IDS_CONFIRM_STICKYKEYS; break;
+    case SPI_SETFILTERKEYS: string_id = IDS_CONFIRM_FILTERKEYS; break;
+    case SPI_SETMOUSEKEYS:  string_id = IDS_CONFIRM_MOUSEKEYS; break;
+    default: return;
+    }
+    if (!LoadStringW( NULL, IDS_KEYBOARD_AIDS, title, ARRAY_SIZE(title) ) ||
+        !LoadStringW( NULL, string_id, prompt, ARRAY_SIZE(prompt) )) return;
+
+    confirming = TRUE;
+    answer = MessageBoxW( NULL, prompt, title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND );
+    confirming = FALSE;
+    if (answer == IDYES) return;
+
+    switch (action)
+    {
+    case SPI_SETSTICKYKEYS:
+        if (SystemParametersInfoW( SPI_GETSTICKYKEYS, 0, &sticky, 0 ) && (sticky.dwFlags & SKF_STICKYKEYSON))
+        {
+            sticky.dwFlags &= ~SKF_STICKYKEYSON;
+            SystemParametersInfoW( action, 0, &sticky, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
+        }
+        break;
+    case SPI_SETFILTERKEYS:
+        if (SystemParametersInfoW( SPI_GETFILTERKEYS, 0, &filter, 0 ) && (filter.dwFlags & FKF_FILTERKEYSON))
+        {
+            filter.dwFlags &= ~FKF_FILTERKEYSON;
+            SystemParametersInfoW( action, 0, &filter, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
+        }
+        break;
+    case SPI_SETMOUSEKEYS:
+        if (SystemParametersInfoW( SPI_GETMOUSEKEYS, 0, &mouse, 0 ) && (mouse.dwFlags & MKF_MOUSEKEYSON))
+        {
+            mouse.dwFlags &= ~MKF_MOUSEKEYSON;
+            SystemParametersInfoW( action, 0, &mouse, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
+        }
+        break;
+    }
+}
+
 /* window procedure for the desktop window */
 static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPARAM lp )
 {
@@ -810,6 +862,14 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
 
     case WM_CLOSE:
         PostQuitMessage(0);
+        return 0;
+
+    case WM_ENDSESSION:
+        if (wp) desktop_orig_wndproc( hwnd, WM_WINE_KEYBOARD_AIDS, WINE_KEYBOARD_AIDS_STOP, 0 );
+        break;
+
+    case WM_WINE_CONFIRM_KEYBOARD_AID:
+        confirm_keyboard_aid( wp );
         return 0;
 
     case WM_SETCURSOR:
@@ -1311,6 +1371,7 @@ void manage_desktop( WCHAR *arg )
 
         desktop_orig_wndproc = (WNDPROC)SetWindowLongPtrW( hwnd, GWLP_WNDPROC,
             (LONG_PTR)desktop_wnd_proc );
+        SendMessageW( hwnd, WM_WINE_KEYBOARD_AIDS, WINE_KEYBOARD_AIDS_START, 0 );
         SendMessageW( hwnd, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW( 0, MAKEINTRESOURCEW(OIC_WINLOGO)));
         if (name) set_desktop_window_title( hwnd, name );
         SetWindowPos( hwnd, 0, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -1383,6 +1444,7 @@ void manage_desktop( WCHAR *arg )
             if (plugin_started) TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        SendMessageW( hwnd, WM_WINE_KEYBOARD_AIDS, WINE_KEYBOARD_AIDS_STOP, 0 );
         TRACE( "desktop message loop exiting for hwnd %p\n", hwnd );
     }
 

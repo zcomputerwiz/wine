@@ -6468,7 +6468,7 @@ static PATH_ENTRY( DESKWALLPAPER, DESKTOP_KEY, "Wallpaper", desk_wallpaper_path 
 static PATH_ENTRY( HIGHCONTRASTSCHEME, HIGHCONTRAST_KEY, "High Contrast Scheme", high_contrast_scheme );
 static UINT_ENTRY( HIGHCONTRAST, HCF_AVAILABLE | HCF_HOTKEYACTIVE | HCF_CONFIRMHOTKEY | HCF_HOTKEYSOUND | HCF_INDICATOR | HCF_HOTKEYAVAILABLE,
                    HIGHCONTRAST_KEY, "Flags" );
-/* keyboard aids: Windows' value names and XP's defaults, stored as decimal strings */
+/* Keyboard aids: Windows' value names and defaults, stored as decimal strings. */
 static UINT_ENTRY( STICKYKEYS_FLAGS, 510, STICKYKEYS_KEY, "Flags" );
 static UINT_ENTRY( FILTERKEYS_FLAGS, 126, FILTERKEYS_KEY, "Flags" );
 static UINT_ENTRY( FILTERKEYS_WAIT, 1000, FILTERKEYS_KEY, "DelayBeforeAcceptance" );
@@ -7261,9 +7261,14 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_GETFILTERKEYS:
     {
         FILTERKEYS *filter_keys = ptr;
-        if (filter_keys && filter_keys->cbSize == sizeof(FILTERKEYS))
+        if ((!val || val == sizeof(*filter_keys)) && filter_keys && filter_keys->cbSize == sizeof(*filter_keys))
         {
-            entry_FILTERKEYS_FLAGS.hdr.loaded = FALSE;  /* the hot key may have switched it in another process */
+            /* Settings can have been changed by another process, including the desktop. */
+            entry_FILTERKEYS_FLAGS.hdr.loaded = FALSE;
+            entry_FILTERKEYS_WAIT.hdr.loaded = FALSE;
+            entry_FILTERKEYS_DELAY.hdr.loaded = FALSE;
+            entry_FILTERKEYS_REPEAT.hdr.loaded = FALSE;
+            entry_FILTERKEYS_BOUNCE.hdr.loaded = FALSE;
             ret = get_entry( &entry_FILTERKEYS_FLAGS, 0, &filter_keys->dwFlags ) &&
                   get_entry( &entry_FILTERKEYS_WAIT, 0, &filter_keys->iWaitMSec ) &&
                   get_entry( &entry_FILTERKEYS_DELAY, 0, &filter_keys->iDelayMSec ) &&
@@ -7275,7 +7280,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_SETFILTERKEYS:
     {
         FILTERKEYS *filter_keys = ptr;
-        if (filter_keys && filter_keys->cbSize == sizeof(FILTERKEYS))
+        if ((!val || val == sizeof(*filter_keys)) && filter_keys && filter_keys->cbSize == sizeof(*filter_keys))
             ret = set_entry( &entry_FILTERKEYS_WAIT, filter_keys->iWaitMSec, NULL, winini ) &&
                   set_entry( &entry_FILTERKEYS_DELAY, filter_keys->iDelayMSec, NULL, winini ) &&
                   set_entry( &entry_FILTERKEYS_REPEAT, filter_keys->iRepeatMSec, NULL, winini ) &&
@@ -7286,7 +7291,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_GETTOGGLEKEYS:
     {
         TOGGLEKEYS *toggle_keys = ptr;
-        if (toggle_keys && toggle_keys->cbSize == sizeof(TOGGLEKEYS))
+        if ((!val || val == sizeof(*toggle_keys)) && toggle_keys && toggle_keys->cbSize == sizeof(*toggle_keys))
         {
             entry_TOGGLEKEYS_FLAGS.hdr.loaded = FALSE;
             ret = get_entry( &entry_TOGGLEKEYS_FLAGS, 0, &toggle_keys->dwFlags );
@@ -7296,20 +7301,23 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_SETTOGGLEKEYS:
     {
         TOGGLEKEYS *toggle_keys = ptr;
-        if (toggle_keys && toggle_keys->cbSize == sizeof(TOGGLEKEYS))
+        if ((!val || val == sizeof(*toggle_keys)) && toggle_keys && toggle_keys->cbSize == sizeof(*toggle_keys))
             ret = set_entry( &entry_TOGGLEKEYS_FLAGS, toggle_keys->dwFlags, NULL, winini );
         break;
     }
     case SPI_GETMOUSEKEYS:
     {
         MOUSEKEYS *mouse_keys = ptr;
-        if (mouse_keys && mouse_keys->cbSize == sizeof(MOUSEKEYS))
+        if ((!val || val == sizeof(*mouse_keys)) && mouse_keys && mouse_keys->cbSize == sizeof(*mouse_keys))
         {
             entry_MOUSEKEYS_FLAGS.hdr.loaded = FALSE;
+            entry_MOUSEKEYS_MAXSPEED.hdr.loaded = FALSE;
+            entry_MOUSEKEYS_TIMETOMAX.hdr.loaded = FALSE;
             ret = get_entry( &entry_MOUSEKEYS_FLAGS, 0, &mouse_keys->dwFlags ) &&
                   get_entry( &entry_MOUSEKEYS_MAXSPEED, 0, &mouse_keys->iMaxSpeed ) &&
                   get_entry( &entry_MOUSEKEYS_TIMETOMAX, 0, &mouse_keys->iTimeToMaxSpeed );
-            /* not stored in the registry; to be measured on Windows */
+            if (ret && !(mouse_keys->dwFlags & (MKF_LEFTBUTTONSEL | MKF_RIGHTBUTTONSEL)))
+                mouse_keys->dwFlags |= MKF_LEFTBUTTONSEL;
             mouse_keys->iCtrlSpeed = 0;
             mouse_keys->dwReserved1 = 0;
             mouse_keys->dwReserved2 = 0;
@@ -7319,10 +7327,11 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_SETMOUSEKEYS:
     {
         MOUSEKEYS *mouse_keys = ptr;
-        if (mouse_keys && mouse_keys->cbSize == sizeof(MOUSEKEYS))
+        if ((!val || val == sizeof(*mouse_keys)) && mouse_keys && mouse_keys->cbSize == sizeof(*mouse_keys))
             ret = set_entry( &entry_MOUSEKEYS_MAXSPEED, mouse_keys->iMaxSpeed, NULL, winini ) &&
                   set_entry( &entry_MOUSEKEYS_TIMETOMAX, mouse_keys->iTimeToMaxSpeed, NULL, winini ) &&
-                  set_entry( &entry_MOUSEKEYS_FLAGS, mouse_keys->dwFlags, NULL, winini );
+                  set_entry( &entry_MOUSEKEYS_FLAGS,
+                             mouse_keys->dwFlags & ~(MKF_LEFTBUTTONSEL | MKF_RIGHTBUTTONSEL), NULL, winini );
         break;
     }
 
@@ -7335,7 +7344,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_GETSTICKYKEYS:
     {
         STICKYKEYS *sticky_keys = ptr;
-        if (sticky_keys && sticky_keys->cbSize == sizeof(STICKYKEYS))
+        if ((!val || val == sizeof(*sticky_keys)) && sticky_keys && sticky_keys->cbSize == sizeof(*sticky_keys))
         {
             entry_STICKYKEYS_FLAGS.hdr.loaded = FALSE;
             ret = get_entry( &entry_STICKYKEYS_FLAGS, 0, &sticky_keys->dwFlags );
@@ -7345,7 +7354,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_SETSTICKYKEYS:
     {
         STICKYKEYS *sticky_keys = ptr;
-        if (sticky_keys && sticky_keys->cbSize == sizeof(STICKYKEYS))
+        if ((!val || val == sizeof(*sticky_keys)) && sticky_keys && sticky_keys->cbSize == sizeof(*sticky_keys))
             ret = set_entry( &entry_STICKYKEYS_FLAGS, sticky_keys->dwFlags, NULL, winini );
         break;
     }
@@ -7827,6 +7836,13 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
 	RtlSetLastWin32Error( ERROR_INVALID_SPI_VALUE );
 	ret = FALSE;
 	break;
+    }
+
+    if (ret && (action == SPI_SETSTICKYKEYS || action == SPI_SETFILTERKEYS ||
+                action == SPI_SETTOGGLEKEYS || action == SPI_SETMOUSEKEYS))
+    {
+        HWND desktop = get_desktop_window();
+        if (desktop) NtUserPostMessage( desktop, WM_WINE_KEYBOARD_AIDS, WINE_KEYBOARD_AIDS_REFRESH, 0 );
     }
 
     if (ret && (winini & SPIF_UPDATEINIFILE))

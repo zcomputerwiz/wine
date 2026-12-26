@@ -263,6 +263,9 @@ extern BOOL X11DRV_SystemParametersInfo( UINT action, UINT int_param, void *ptr_
                                          UINT flags );
 extern LRESULT X11DRV_WintabProc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, void *buffer );
 extern void X11DRV_ThreadDetach(void);
+extern void x11drv_keyboard_aids( HWND hwnd, enum wine_keyboard_aids_op op );
+extern void x11drv_select_accessx_raw_key( BOOL enable );
+extern BOOL x11drv_accessx_raw_key( Display *display, unsigned int keycode );
 
 /* X11 driver internal functions */
 
@@ -425,6 +428,7 @@ struct display_state
 
 struct x11drv_thread_data
 {
+    BOOL       sticky_keys;         /* XKB sticky modifiers can outlive their physical keys */
     Display *display;
     XEvent  *current_event;        /* event currently being processed */
     HWND     last_focus;           /* last window that had focus */
@@ -802,7 +806,7 @@ extern void move_resize_window( HWND hwnd, int dir, POINT pos );
 extern void x11drv_init_keyboard( Display *display );
 extern BOOL X11DRV_ResetKeyboardGroup( void );
 extern BOOL X11DRV_GetKeyboardGroup( struct x11drv_escape_kbd_group *out );
-extern void x11drv_init_thread_keyboard( Display *display );
+extern void x11drv_init_thread_keyboard( struct x11drv_thread_data *thread );
 extern void x11drv_update_keyboard_layout(void);
 extern int xkb_event_base;
 extern void x11drv_init_mouse( Display *display );

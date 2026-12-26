@@ -3070,6 +3070,9 @@ LRESULT X11DRV_DesktopWindowProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 {
     switch (msg)
     {
+    case WM_WINE_KEYBOARD_AIDS:
+        x11drv_keyboard_aids( hwnd, wp );
+        return 0;
     case WM_WINE_NOTIFY_ACTIVITY:
     {
         static ULONG last = 0;
