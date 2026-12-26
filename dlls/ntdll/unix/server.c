@@ -331,8 +331,17 @@ NTSTATUS unixcall_wine_server_call( void *args )
  */
 void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
 {
+    struct thread_data *data = get_thread_data();
+
     pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
     mutex_lock( mutex );
+    /* The section can still end in a server call: when another thread terminates this one, the server closes
+     * the pipes and the call doesn't return. abort_thread() then has to release the lock (B381). */
+    if (data)
+    {
+        if (data->nb_sections < ARRAY_SIZE(data->sections)) data->sections[data->nb_sections] = mutex;
+        data->nb_sections++;
+    }
 }
 
 
@@ -341,6 +350,9 @@ void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigse
  */
 void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
 {
+    struct thread_data *data = get_thread_data();
+
+    if (data && data->nb_sections) data->nb_sections--;
     mutex_unlock( mutex );
     pthread_sigmask( SIG_SETMASK, sigset, NULL );
 }

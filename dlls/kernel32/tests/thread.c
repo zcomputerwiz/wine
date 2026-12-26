@@ -648,6 +648,67 @@ static VOID test_TerminateThread(void)
   ok(CloseHandle(thread)!=0,"Error Closing thread handle\n");
 }
 
+/* Threads that are terminated while they open and close handles must not
+   leave anything locked that the other threads of the process need. */
+static LONG handle_threads_running;
+
+static DWORD WINAPI handle_thread(void *event)
+{
+  HANDLE dup;
+
+  InterlockedIncrement(&handle_threads_running);
+  for (;;)
+  {
+    if (DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+      CloseHandle(dup);
+  }
+  return 0;
+}
+
+static void terminate_handle_threads(void)
+{
+  HANDLE threads[4], event = CreateEventW(NULL, TRUE, TRUE, NULL), dup;
+  DWORD ret;
+  int i, round;
+
+  ok(event != NULL, "CreateEvent failed\n");
+  for (round = 0; round < 200; round++)
+  {
+    handle_threads_running = 0;
+    for (i = 0; i < ARRAY_SIZE(threads); i++)
+    {
+      threads[i] = CreateThread(NULL, 0, handle_thread, event, 0, NULL);
+      ok(threads[i] != NULL, "CreateThread failed\n");
+    }
+    /* a thread that is terminated while it starts can hold the loader lock */
+    while (handle_threads_running < ARRAY_SIZE(threads)) Sleep(0);
+    for (i = 0; i < ARRAY_SIZE(threads); i++)
+      ok(TerminateThread(threads[i], 99), "TerminateThread failed\n");
+    ret = WaitForMultipleObjects(ARRAY_SIZE(threads), threads, TRUE, 10000);
+    ok(ret == WAIT_OBJECT_0, "got %lu\n", ret);
+    for (i = 0; i < ARRAY_SIZE(threads); i++) CloseHandle(threads[i]);
+    ret = DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    ok(ret, "DuplicateHandle failed\n");
+    CloseHandle(dup);
+  }
+  CloseHandle(event);
+}
+
+static void test_terminate_handle_threads(void)
+{
+  HANDLE process = create_target_process("terminate");
+  DWORD ret = WaitForSingleObject(process, 60000), code = ~0u;
+
+  ok(ret == WAIT_OBJECT_0, "the process hangs\n");
+  if (ret) TerminateProcess(process, 1);
+  else
+  {
+    GetExitCodeProcess(process, &code);
+    ok(!code, "%lu failures in the process\n", code);
+  }
+  CloseHandle(process);
+}
+
 /* Check if CreateThread obeys the specified stack size.  This code does
    not work properly, and is currently disabled
 */
@@ -2893,6 +2954,11 @@ START_TEST(thread)
            Sleep(5000); /* spawned process runs for at most 5 seconds */
            return;
        }
+       if (!strcmp(argv[2], "terminate"))
+       {
+           terminate_handle_threads();
+           return;
+       }
        while (1)
        {
            HANDLE hThread;
@@ -2915,6 +2981,7 @@ START_TEST(thread)
    test_CreateThread_suspended();
    test_SuspendThread();
    test_TerminateThread();
+   test_terminate_handle_threads();
    test_CreateThread_stack();
    test_thread_priority();
    test_GetCurrentThreadStackLimits();

@@ -1,12 +1,14 @@
 MODULE  = windows.media.playback.mediaplayer.dll
-IMPORTS = combase user32
+IMPORTS = combase mfuuid ole32 oleaut32 uuid user32
+DELAYIMPORTS = mfplat
 
 SOURCES = \
 	classes.idl \
+	engine.c \
 	event_args.c \
 	handlers.c \
+	list_args.c \
 	main.c \
 	managers.c \
 	playbacklist.c \
-	session.c \
-	weakref.c
+	session.c

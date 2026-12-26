@@ -1,5 +1,6 @@
 MODULE  = windows.storage.dll
-IMPORTS = shell32 combase user32 gdi32 advapi32
+IMPORTS = shell32 combase user32 gdi32 advapi32 mfuuid
+DELAYIMPORTS = mfplat mf propsys ole32
 
 SOURCES = \
 	accesscache.c \
@@ -7,12 +8,14 @@ SOURCES = \
 	async_private.idl \
 	classes.idl \
 	fileio.c \
+	fileprops.c \
 	filestream.c \
 	folder.c \
 	knownfolders.c \
 	library.c \
 	main.c \
 	pickers.c \
+	provider.c \
 	query.c \
 	storage_private.idl \
 	streams.c \

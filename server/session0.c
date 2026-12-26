@@ -1561,7 +1561,8 @@ static void session0_listen_event( struct fd *fd, int event )
 /* A token that a session's server describes stands for that server's own user (the account map's SID of the
  * peer's uid) or for its session's system role (SYSTEM, LocalService, NetworkService). Another user's account is
  * refused: a session's server cannot act as another user in session 0 (T5 review). What the description says
- * beyond the user (groups, privileges, elevation) rests on the launcher-started server, as everything since T1. */
+ * beyond the user (groups, privileges, elevation) rests on the launcher-started server, as everything since T1.
+ * Whose token it is counts here, not what it may do: a user for denial only is bound as any other. */
 static int described_token_bound( struct token *token, uid_t uid )
 {
     static const unsigned char nt_authority[6] = { 0, 0, 0, 0, 0, 5 };
@@ -1569,7 +1570,7 @@ static int described_token_bound( struct token *token, uid_t uid )
     unsigned int subauth[5], i;
 
     if (session0_dev) return 1;
-    if (token_service_account( token ) != -1) return 1;
+    if (token_user_service_account( token ) != -1) return 1;
     if (!accounts_own_sid( uid, subauth )) return 0;
     if (user->sub_count != 5 || memcmp( user->id_auth, nt_authority, sizeof(nt_authority) )) return 0;
     for (i = 0; i < 5; i++) if (user->sub_auth[i] != subauth[i]) return 0;
@@ -1594,7 +1595,7 @@ static int link_policy( struct token *token, uid_t uid )
 
     if (lookup_account( NULL, uid, WEX_ACCOUNT_MAP_V1, &account ) == WEX_ACCOUNT_OK && account.administrator)
         flags |= LINK_POLICY_ADMIN;
-    if (token_service_account( token ) != -1)
+    if (token_user_service_account( token ) != -1)
     {
         if (!accounts_own_sid( uid, subauth ) || !token_map_service_user( token, subauth )) return 0;
         flags |= LINK_POLICY_MAPPED;

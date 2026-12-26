@@ -32,7 +32,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 struct jump_list_item
 {
     IJumpListItem IJumpListItem_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     JumpListItemKind kind;
     HSTRING arguments;
     HSTRING description;
@@ -58,19 +58,25 @@ static HRESULT WINAPI item_QueryInterface( IJumpListItem *iface, REFIID iid, voi
         IInspectable_AddRef( (*out = &impl->IJumpListItem_iface) );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IJumpListItem_AddRef( iface );
+        return S_OK;
+    }
     *out = NULL;
     return E_NOINTERFACE;
 }
 
 static ULONG WINAPI item_AddRef( IJumpListItem *iface )
 {
-    return InterlockedIncrement( &impl_from_IJumpListItem( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IJumpListItem( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI item_Release( IJumpListItem *iface )
 {
     struct jump_list_item *impl = impl_from_IJumpListItem( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref)
     {
@@ -208,7 +214,11 @@ static HRESULT item_create( JumpListItemKind kind, HSTRING arguments, HSTRING di
     *out = NULL;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IJumpListItem_iface.lpVtbl = &item_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IJumpListItem_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     impl->kind = kind;
     if (FAILED(hr = WindowsDuplicateString( arguments, &impl->arguments )) ||
         FAILED(hr = WindowsDuplicateString( display_name, &impl->display_name )))
@@ -349,7 +359,7 @@ static HRESULT saved_item_make( const struct saved_item *saved, IJumpListItem **
 struct jump_list
 {
     IJumpList IJumpList_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     IVector_JumpListItem *items;
     JumpListSystemGroupKind group_kind;
 };
@@ -371,19 +381,25 @@ static HRESULT WINAPI list_QueryInterface( IJumpList *iface, REFIID iid, void **
         IInspectable_AddRef( (*out = &impl->IJumpList_iface) );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IJumpList_AddRef( iface );
+        return S_OK;
+    }
     *out = NULL;
     return E_NOINTERFACE;
 }
 
 static ULONG WINAPI list_AddRef( IJumpList *iface )
 {
-    return InterlockedIncrement( &impl_from_IJumpList( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IJumpList( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI list_Release( IJumpList *iface )
 {
     struct jump_list *impl = impl_from_IJumpList( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref)
     {
@@ -499,9 +515,14 @@ static HRESULT list_create_from_saved( IJumpList **out )
     *out = NULL;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IJumpList_iface.lpVtbl = &list_vtbl;
-    impl->ref = 1;
     if (FAILED(hr = jump_list_item_vector_create( TRUE, NULL, 0, (void **)&impl->items )))
     {
+        free( impl );
+        return hr;
+    }
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IJumpList_iface )))
+    {
+        IVector_JumpListItem_Release( impl->items );
         free( impl );
         return hr;
     }

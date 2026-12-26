@@ -31,13 +31,19 @@
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_UI_ViewManagement
+#define WIDL_using_Windows_ApplicationModel
 #define WIDL_using_Windows_ApplicationModel_Core
+#define WIDL_using_Windows_ApplicationModel_Activation
+#define WIDL_using_Windows_ApplicationModel_DataTransfer
 #include "windows.foundation.h"
 #include "windows.ui.core.h"
 #include "windows.ui.viewmanagement.h"
+#include "windows.applicationmodel.h"
 #include "windows.applicationmodel.core.h"
+#include "windows.applicationmodel.datatransfer.h"
 #include "windows.ui.core.corewindow.interop.h"
 
+#include "weakreference.h"
 #include "wine/test.h"
 
 /* twinapi.c defines the common GUIDs (initguid.h); this is this file's own */
@@ -48,6 +54,7 @@ static const GUID iid_core_window_interop = {0x45d64a29, 0xa63e, 0x4cb6, {0xb4, 
 
 static ICoreApplicationViewTitleBar *title_bar;
 static HWND core_hwnd;
+static ICoreWindow *core_window;
 
 static void flush_events(void)
 {
@@ -413,6 +420,255 @@ static void test_full_screen_minimized( IApplicationView3 *view )
         GetWindowLongW( core_hwnd, GWL_STYLE ), style );
 }
 
+static LONG suspending_count;
+
+static HRESULT WINAPI suspending_QueryInterface( IEventHandler_SuspendingEventArgs *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IEventHandler_SuspendingEventArgs ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI suspending_AddRef( IEventHandler_SuspendingEventArgs *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI suspending_Release( IEventHandler_SuspendingEventArgs *iface )
+{
+    return 1;
+}
+
+static void check_class_name( IInspectable *object, const WCHAR *expected )
+{
+    HSTRING str = NULL;
+    HRESULT hr;
+
+    hr = IInspectable_GetRuntimeClassName( object, &str );
+    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), expected ), "got hr %#lx, %s.\n", hr, wine_dbgstr_hstring( str ) );
+    WindowsDeleteString( str );
+}
+
+/* The operation is not the arguments: .NET takes an identity that it knows already for the object it has made for it, of the
+ * class of the arguments, and the application ends with InvalidCastException. */
+static HRESULT WINAPI suspending_Invoke( IEventHandler_SuspendingEventArgs *iface, IInspectable *sender, ISuspendingEventArgs *args )
+{
+    ISuspendingOperation *operation, *other;
+    ISuspendingDeferral *deferral;
+    IUnknown *unk1, *unk2;
+    HRESULT hr;
+
+    suspending_count++;
+    hr = ISuspendingEventArgs_get_SuspendingOperation( args, &operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return S_OK;
+    ISuspendingEventArgs_QueryInterface( args, &IID_IUnknown, (void **)&unk1 );
+    ISuspendingOperation_QueryInterface( operation, &IID_IUnknown, (void **)&unk2 );
+    ok( unk1 != unk2, "the operation is the arguments.\n" );
+    IUnknown_Release( unk1 );
+    IUnknown_Release( unk2 );
+    hr = ISuspendingEventArgs_QueryInterface( args, &IID_ISuspendingOperation, (void **)&other );
+    ok( hr == E_NOINTERFACE, "got hr %#lx.\n", hr );
+    check_class_name( (IInspectable *)args, L"Windows.ApplicationModel.SuspendingEventArgs" );
+    check_class_name( (IInspectable *)operation, L"Windows.ApplicationModel.SuspendingOperation" );
+    hr = ISuspendingOperation_GetDeferral( operation, &deferral );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_class_name( (IInspectable *)deferral, L"Windows.ApplicationModel.SuspendingDeferral" );
+    hr = ISuspendingDeferral_Complete( deferral );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ISuspendingDeferral_Release( deferral );
+    ISuspendingOperation_Release( operation );
+    return S_OK;
+}
+
+static const IEventHandler_SuspendingEventArgsVtbl suspending_vtbl =
+{
+    suspending_QueryInterface,
+    suspending_AddRef,
+    suspending_Release,
+    suspending_Invoke,
+};
+
+static IEventHandler_SuspendingEventArgs suspending_handler = { &suspending_vtbl };
+
+static ICoreApplication *get_core_application(void)
+{
+    ICoreApplication *application = NULL;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( RuntimeClass_Windows_ApplicationModel_Core_CoreApplication,
+                         wcslen( RuntimeClass_Windows_ApplicationModel_Core_CoreApplication ), &str );
+    hr = RoGetActivationFactory( str, &IID_ICoreApplication, (void **)&application );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    return application;
+}
+
+static void test_suspending(void)
+{
+    ICoreApplication *application;
+    EventRegistrationToken token;
+    ICoreDispatcher *dispatcher;
+    HRESULT hr;
+
+    if (!(application = get_core_application())) return;
+    hr = ICoreWindow_get_Dispatcher( core_window, &dispatcher );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreApplication_add_Suspending( application, &suspending_handler, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreWindow_Activate( core_window );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    flush_events();
+    ICoreDispatcher_ProcessEvents( dispatcher, CoreProcessEventsOption_ProcessAllIfPresent );
+    ShowWindow( core_hwnd, SW_MINIMIZE );
+    flush_events();
+    ICoreDispatcher_ProcessEvents( dispatcher, CoreProcessEventsOption_ProcessAllIfPresent );
+    ok( suspending_count == 1, "got %ld events.\n", suspending_count );
+    ShowWindow( core_hwnd, SW_RESTORE );
+    flush_events();
+    ICoreDispatcher_ProcessEvents( dispatcher, CoreProcessEventsOption_ProcessAllIfPresent );
+    hr = ICoreApplication_remove_Suspending( application, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICoreDispatcher_Release( dispatcher );
+    ICoreApplication_Release( application );
+}
+
+static ULONG check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
+{
+    IUnknown *object = instance, *identity, *actual, *requested = NULL;
+    IWeakReference *weak = NULL, *other;
+    IWeakReferenceSource *source;
+    IInspectable *resolved;
+    HRESULT hr;
+    ULONG ref;
+
+    if (factory)
+    {
+        source = (void *)0xdeadbeef;
+        hr = IActivationFactory_QueryInterface( factory, &IID_IWeakReferenceSource, (void **)&source );
+        ok( hr == E_NOINTERFACE && !source, "Factory QueryInterface returned %#lx, %p.\n", hr, source );
+        if (SUCCEEDED(hr) && source) IWeakReferenceSource_Release( source );
+    }
+
+    hr = IUnknown_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr))
+        return IUnknown_Release( object );
+    hr = IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&identity );
+    ok( hr == S_OK, "Object QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReferenceSource_QueryInterface( source, &IID_IUnknown, (void **)&actual );
+    ok( hr == S_OK && actual == identity, "Source identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+    if (SUCCEEDED(hr)) IUnknown_Release( actual );
+
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK && !!weak, "GetWeakReference returned %#lx, %p.\n", hr, weak );
+    if (FAILED(hr) || !weak)
+    {
+        IWeakReferenceSource_Release( source );
+        IUnknown_Release( identity );
+        return IUnknown_Release( object );
+    }
+    hr = IWeakReferenceSource_GetWeakReference( source, &other );
+    ok( hr == S_OK && other == weak, "GetWeakReference returned %#lx, %p, expected %p.\n", hr, other, weak );
+    if (SUCCEEDED(hr)) IWeakReference_Release( other );
+    IWeakReferenceSource_Release( source );
+
+    hr = IUnknown_QueryInterface( object, iid, (void **)&requested );
+    ok( hr == S_OK, "Requested interface QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReference_Resolve( weak, iid, &resolved );
+    ok( hr == S_OK && resolved == (void *)requested, "Resolve returned %#lx, %p, expected %p.\n", hr, resolved, requested );
+    if (requested) IUnknown_Release( requested );
+    IUnknown_Release( identity );
+    ref = IUnknown_Release( object );
+    if (SUCCEEDED(hr) && resolved)
+    {
+        hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&actual );
+        ok( hr == S_OK && actual == identity, "Resolve identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+        if (SUCCEEDED(hr) && actual) IUnknown_Release( actual );
+        ref = IInspectable_Release( resolved );
+    }
+    if (final_release)
+    {
+        resolved = (IInspectable *)0xdeadbeef;
+        hr = IWeakReference_Resolve( weak, iid, &resolved );
+        ok( hr == S_OK && !resolved, "Resolve after destruction returned %#lx, %p.\n", hr, resolved );
+        if (SUCCEEDED(hr) && resolved && resolved != (void *)0xdeadbeef) IInspectable_Release( resolved );
+    }
+    IWeakReference_Release( weak );
+    return ref;
+}
+
+static void test_current_view_weak_reference(void)
+{
+    static const WCHAR name[] = L"Windows.UI.ViewManagement.ApplicationView";
+    IApplicationViewStatics2 *statics;
+    IApplicationViewTitleBar *app_title_bar;
+    IActivationFactory *factory;
+    IApplicationView3 *view3;
+    IApplicationView *view;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( name, ARRAY_SIZE(name) - 1, &str );
+    hr = RoGetActivationFactory( str, &IID_IApplicationViewStatics2, (void **)&statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IApplicationViewStatics2_GetForCurrentView( statics, &view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr))
+    {
+        IApplicationViewStatics2_Release( statics );
+        return;
+    }
+    hr = IApplicationViewStatics2_QueryInterface( statics, &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) factory = NULL;
+    IApplicationViewStatics2_Release( statics );
+    hr = IApplicationView_QueryInterface( view, &IID_IApplicationView3, (void **)&view3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IApplicationView3_get_TitleBar( view3, &app_title_bar );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr)) check_weak_reference( NULL, app_title_bar, &IID_IApplicationViewTitleBar, FALSE );
+        IApplicationView3_Release( view3 );
+    }
+    check_weak_reference( factory, view, &IID_IApplicationView3, FALSE );
+    if (factory) IActivationFactory_Release( factory );
+}
+
+static void test_data_transfer_manager(void)
+{
+    static const WCHAR name[] = L"Windows.ApplicationModel.DataTransfer.DataTransferManager";
+    IDataTransferManagerStatics *statics;
+    IDataTransferManager *manager;
+    IActivationFactory *factory;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( name, ARRAY_SIZE(name) - 1, &str );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IActivationFactory_QueryInterface( factory, &IID_IDataTransferManagerStatics, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IDataTransferManagerStatics_GetForCurrentView( statics, &manager );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr)) check_weak_reference( factory, manager, &IID_IDataTransferManager, FALSE );
+        IDataTransferManagerStatics_Release( statics );
+    }
+    IActivationFactory_Release( factory );
+}
+
 static void test_full_screen(void)
 {
     static const WCHAR name[] = L"Windows.UI.ViewManagement.ApplicationView";
@@ -497,6 +753,51 @@ static ULONG WINAPI view_Release( IFrameworkView *iface )
     return 1;
 }
 
+static HRESULT WINAPI activated_QueryInterface( ITypedEventHandler_CoreApplicationView_IActivatedEventArgs *iface,
+                                                REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_CoreApplicationView_IActivatedEventArgs ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI activated_AddRef( ITypedEventHandler_CoreApplicationView_IActivatedEventArgs *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI activated_Release( ITypedEventHandler_CoreApplicationView_IActivatedEventArgs *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI activated_Invoke( ITypedEventHandler_CoreApplicationView_IActivatedEventArgs *iface,
+                                         ICoreApplicationView *view, IActivatedEventArgs *args )
+{
+    ISplashScreen *splash;
+    HRESULT hr;
+
+    hr = IActivatedEventArgs_get_SplashScreen( args, &splash );
+    ok( hr == S_OK && !!splash, "got hr %#lx, splash %p.\n", hr, splash );
+    if (SUCCEEDED(hr) && splash) check_weak_reference( NULL, splash, &IID_ISplashScreen, FALSE );
+    return S_OK;
+}
+
+static const ITypedEventHandler_CoreApplicationView_IActivatedEventArgsVtbl activated_vtbl =
+{
+    activated_QueryInterface,
+    activated_AddRef,
+    activated_Release,
+    activated_Invoke,
+};
+
+static ITypedEventHandler_CoreApplicationView_IActivatedEventArgs activated_handler = {&activated_vtbl};
+
 static HRESULT WINAPI view_GetIids( IFrameworkView *iface, ULONG *count, IID **iids )
 {
     return E_NOTIMPL;
@@ -515,6 +816,7 @@ static HRESULT WINAPI view_GetTrustLevel( IFrameworkView *iface, TrustLevel *lev
 static HRESULT WINAPI view_Initialize( IFrameworkView *iface, ICoreApplicationView *view )
 {
     ICoreApplicationView3 *view3;
+    EventRegistrationToken token;
     HRESULT hr;
 
     hr = ICoreApplicationView_QueryInterface( view, &IID_ICoreApplicationView3, (void **)&view3 );
@@ -522,7 +824,12 @@ static HRESULT WINAPI view_Initialize( IFrameworkView *iface, ICoreApplicationVi
     if (FAILED(hr)) return hr;
     hr = ICoreApplicationView3_get_TitleBar( view3, &title_bar );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    ICoreApplicationView3_Release( view3 );
+    check_weak_reference( NULL, view3, &IID_ICoreApplicationView, FALSE );
+    if (FAILED(hr)) return hr;
+    ICoreApplicationViewTitleBar_AddRef( title_bar );
+    check_weak_reference( NULL, title_bar, &IID_ICoreApplicationViewTitleBar, FALSE );
+    hr = ICoreApplicationView_add_Activated( view, &activated_handler, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
     return hr;
 }
 
@@ -539,6 +846,7 @@ static HRESULT WINAPI view_SetWindow( IFrameworkView *iface, ICoreWindow *window
     ICoreWindowInterop_Release( interop );
     /* before the title bar subclasses the window: a procedure the title bar's must still call */
     if (core_hwnd) inner_proc = (WNDPROC)SetWindowLongPtrW( core_hwnd, GWLP_WNDPROC, (LONG_PTR)inner_window_proc );
+    ICoreWindow_AddRef( (core_window = window) );
     return hr;
 }
 
@@ -552,8 +860,11 @@ static HRESULT WINAPI view_Run( IFrameworkView *iface )
     ShowWindow( core_hwnd, SW_SHOWNORMAL );
     SetWindowPos( core_hwnd, NULL, 100, 80, 500, 400, SWP_NOZORDER );
     flush_events();
+    test_current_view_weak_reference();
+    test_data_transfer_manager();
     test_title_bar();
     test_full_screen();
+    test_suspending();
     /* Run ends the process with 0: the failures are for the parent */
     fflush( stdout );
     ExitProcess( min( winetest_get_failures(), 255 ) );

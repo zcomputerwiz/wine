@@ -19,6 +19,7 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "weakreference.h"
 #include "knownfolders.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(storage);

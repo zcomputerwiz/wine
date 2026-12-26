@@ -36,7 +36,6 @@
 #include "windows.applicationmodel.datatransfer.h"
 #include "ole2.h"
 #include "shcore.h"
-#include "initguid.h"
 #include "weakreference.h"
 
 #include "wine/test.h"
@@ -69,12 +68,18 @@ static void check_string( HSTRING value, const WCHAR *expected, const char *what
 }
 
 /* takes the only reference to object: its weak reference resolves to it, and to NULL once it is released */
-static void check_weak_reference( IInspectable *object, const char *what )
+static void check_weak_reference( IActivationFactory *factory, IInspectable *object, const char *what )
 {
     IWeakReferenceSource *source;
-    IWeakReference *weak;
+    IWeakReference *weak, *other;
+    IUnknown *identity, *actual;
     IInspectable *resolved;
     HRESULT hr;
+
+    source = (void *)0xdeadbeef;
+    hr = IActivationFactory_QueryInterface( factory, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == E_NOINTERFACE && !source, "%s: factory returned %#lx, %p.\n", what, hr, source );
+    if (SUCCEEDED(hr) && source) IWeakReferenceSource_Release( source );
 
     hr = IInspectable_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
     ok( hr == S_OK, "%s: got hr %#lx.\n", what, hr );
@@ -83,13 +88,34 @@ static void check_weak_reference( IInspectable *object, const char *what )
         IInspectable_Release( object );
         return;
     }
-    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    hr = IInspectable_QueryInterface( object, &IID_IUnknown, (void **)&identity );
     ok( hr == S_OK, "%s: got hr %#lx.\n", what, hr );
+    hr = IWeakReferenceSource_QueryInterface( source, &IID_IUnknown, (void **)&actual );
+    ok( hr == S_OK && actual == identity, "%s: got hr %#lx, %p, expected %p.\n", what, hr, actual, identity );
+    if (SUCCEEDED(hr)) IUnknown_Release( actual );
+    IUnknown_Release( identity );
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK && !!weak, "%s: got hr %#lx, %p.\n", what, hr, weak );
+    if (FAILED(hr) || !weak)
+    {
+        IWeakReferenceSource_Release( source );
+        IInspectable_Release( object );
+        return;
+    }
+    hr = IWeakReferenceSource_GetWeakReference( source, &other );
+    ok( hr == S_OK && other == weak, "%s: got hr %#lx, %p, expected %p.\n", what, hr, other, weak );
+    if (SUCCEEDED(hr) && other) IWeakReference_Release( other );
     IWeakReferenceSource_Release( source );
     hr = IWeakReference_Resolve( weak, &IID_IInspectable, &resolved );
     ok( hr == S_OK && resolved == object, "%s: got hr %#lx, %p.\n", what, hr, resolved );
-    if (resolved) IInspectable_Release( resolved );
     IInspectable_Release( object );
+    if (SUCCEEDED(hr) && resolved)
+    {
+        hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&actual );
+        ok( hr == S_OK && actual == identity, "%s: got hr %#lx, %p, expected %p.\n", what, hr, actual, identity );
+        if (SUCCEEDED(hr) && actual) IUnknown_Release( actual );
+        IInspectable_Release( resolved );
+    }
     resolved = (IInspectable *)0xdeadbeef;
     hr = IWeakReference_Resolve( weak, &IID_IInspectable, &resolved );
     ok( hr == S_OK && !resolved, "%s: got hr %#lx, %p.\n", what, hr, resolved );
@@ -296,7 +322,7 @@ static void test_DataPackage(void)
 
     hr = IActivationFactory_ActivateInstance( factory, &inspectable );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    check_weak_reference( inspectable, "DataPackage" );
+    check_weak_reference( factory, inspectable, "DataPackage" );
     IActivationFactory_Release( factory );
 }
 
@@ -454,7 +480,7 @@ static void test_ClipboardContentOptions(void)
     IVector_HSTRING_Release( history );
     hr = IActivationFactory_ActivateInstance( factory, &inspectable );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    check_weak_reference( inspectable, "ClipboardContentOptions" );
+    check_weak_reference( factory, inspectable, "ClipboardContentOptions" );
     IActivationFactory_Release( factory );
 
     /* the options go to SetContentWithOptions (Snipping Tool copies its snip with them) */

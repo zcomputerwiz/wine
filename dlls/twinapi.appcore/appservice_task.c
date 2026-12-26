@@ -217,7 +217,7 @@ static HRESULT details_create( IAppServiceConnection *connection, HSTRING caller
 struct task
 {
     IBackgroundTaskInstance IBackgroundTaskInstance_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
     struct list entry;              /* in tasks while running (tasks_cs) */
     BOOL running;
     GUID id;
@@ -246,19 +246,25 @@ static HRESULT WINAPI task_QueryInterface( IBackgroundTaskInstance *iface, REFII
         IBackgroundTaskInstance_AddRef( (*out = &impl->IBackgroundTaskInstance_iface) );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
+        IBackgroundTaskInstance_AddRef( iface );
+        return S_OK;
+    }
     *out = NULL;
     return E_NOINTERFACE;
 }
 
 static ULONG WINAPI task_AddRef( IBackgroundTaskInstance *iface )
 {
-    return InterlockedIncrement( &impl_from_IBackgroundTaskInstance( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IBackgroundTaskInstance( iface )->weak_source );
 }
 
 static ULONG WINAPI task_Release( IBackgroundTaskInstance *iface )
 {
     struct task *impl = impl_from_IBackgroundTaskInstance( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_source );
 
     if (!ref)
     {
@@ -535,7 +541,12 @@ static HRESULT task_create( IAppServiceConnection *connection, HSTRING caller_fa
         return hr;
     }
     impl->IBackgroundTaskInstance_iface.lpVtbl = &task_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->IBackgroundTaskInstance_iface )))
+    {
+        IAppServiceTriggerDetails_Release( &impl->details->IAppServiceTriggerDetails_iface );
+        free( impl );
+        return hr;
+    }
     impl->outstanding = 1;      /* the handlers' phase */
     CoCreateGuid( &impl->id );
     IAppServiceConnection_AddRef( (impl->connection = connection) );

@@ -22,10 +22,15 @@
 #pragma winrt ns_prefix
 
 import "windows.media.closedcaptioning.idl";
+import "windows.media.playback.idl";
 import "windows.media.transcoding.idl";
 
 namespace Windows.Media.ClosedCaptioning {
     runtimeclass ClosedCaptionProperties;
+}
+namespace Windows.Media.Core {
+    runtimeclass MediaBinder;
+    runtimeclass MediaSource;
 }
 namespace Windows.Media.MediaProperties {
     runtimeclass AudioEncodingProperties;
@@ -33,6 +38,9 @@ namespace Windows.Media.MediaProperties {
     runtimeclass MediaEncodingProfile;
     runtimeclass MediaPropertySet;
     runtimeclass VideoEncodingProperties;
+}
+namespace Windows.Media.Playback {
+    runtimeclass MediaPlaybackItem;
 }
 namespace Windows.Media.Transcoding {
     runtimeclass MediaTranscoder;

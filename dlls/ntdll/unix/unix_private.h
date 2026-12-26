@@ -126,6 +126,8 @@ struct thread_data
     void        *start;             /* thread entry point */
     void        *param;             /* thread entry point parameter */
     struct list  entry;             /* entry in TEB list */
+    unsigned int     nb_sections;   /* uninterrupted sections that the thread is in */
+    pthread_mutex_t *sections[4];   /* and their locks, released when the thread is aborted */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */

@@ -985,6 +985,10 @@ static void test_CreateStreamOverRandomAccessStream(void)
     hr = IStream_Read(stream, buffer, sizeof(buffer), &count);
     ok(hr == S_OK || hr == S_FALSE, "Got hr %#lx.\n", hr);
     ok(count == 3 && !memcmp(buffer, "rld", 3), "Got %lu bytes %s.\n", count, debugstr_an(buffer, count));
+    count = 0xdeadbeef;
+    hr = IStream_Read(stream, buffer, sizeof(buffer), &count);
+    ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
+    ok(!count, "Got %lu bytes.\n", count);
 
     size.QuadPart = 4;
     hr = IStream_SetSize(stream, size);

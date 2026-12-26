@@ -24,6 +24,7 @@
  */
 
 #include "private.h"
+#include "wine/weakref.h"
 #include "bcrypt.h"
 
 #include "initguid.h"
@@ -1075,7 +1076,7 @@ struct channel
     ILoggingChannel2 ILoggingChannel2_iface;
     ILoggingTarget ILoggingTarget_iface;
     IClosable IClosable_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
     HSTRING name;
     GUID id;
 };
@@ -1113,6 +1114,8 @@ static HRESULT WINAPI channel_QueryInterface( ILoggingChannel *iface, REFIID iid
         *out = &impl->ILoggingTarget_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &impl->IClosable_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
     else
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
@@ -1125,13 +1128,13 @@ static HRESULT WINAPI channel_QueryInterface( ILoggingChannel *iface, REFIID iid
 
 static ULONG WINAPI channel_AddRef( ILoggingChannel *iface )
 {
-    return InterlockedIncrement( &impl_from_ILoggingChannel( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_ILoggingChannel( iface )->weak_source );
 }
 
 static ULONG WINAPI channel_Release( ILoggingChannel *iface )
 {
     struct channel *impl = impl_from_ILoggingChannel( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_source );
 
     if (!ref)
     {
@@ -1336,9 +1339,14 @@ static HRESULT channel_create( HSTRING name, const GUID *id, ILoggingChannel **o
     impl->ILoggingChannel2_iface.lpVtbl = &channel2_vtbl;
     impl->ILoggingTarget_iface.lpVtbl = &channel_target_vtbl;
     impl->IClosable_iface.lpVtbl = &channel_closable_vtbl;
-    impl->ref = 1;
     if (FAILED(hr = WindowsDuplicateString( name, &impl->name )))
     {
+        free( impl );
+        return hr;
+    }
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->ILoggingChannel_iface )))
+    {
+        WindowsDeleteString( impl->name );
         free( impl );
         return hr;
     }

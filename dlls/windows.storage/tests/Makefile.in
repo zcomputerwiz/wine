@@ -2,5 +2,6 @@ TESTDLL = windows.storage.dll
 IMPORTS = combase shell32 ole32 user32
 
 SOURCES = \
+	fileprops.c \
 	library.c \
 	storage.c

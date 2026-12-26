@@ -157,7 +157,7 @@ struct application_view
     IApplicationView2 IApplicationView2_iface;
     IApplicationView3 IApplicationView3_iface;
     IApplicationView4 IApplicationView4_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
     ApplicationViewMode view_mode;
     struct list entry;
     DWORD thread_id;
@@ -208,6 +208,8 @@ static HRESULT WINAPI application_view_QueryInterface( IApplicationView *iface, 
         *out = &impl->IApplicationView3_iface;
     else if (IsEqualGUID( iid, &IID_IApplicationView4 ))
         *out = &impl->IApplicationView4_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
     else
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
@@ -220,13 +222,13 @@ static HRESULT WINAPI application_view_QueryInterface( IApplicationView *iface, 
 
 static ULONG WINAPI application_view_AddRef( IApplicationView *iface )
 {
-    return InterlockedIncrement( &impl_from_IApplicationView( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IApplicationView( iface )->weak_source );
 }
 
 /* the views live as long as their thread's view does: the list keeps a reference */
 static ULONG WINAPI application_view_Release( IApplicationView *iface )
 {
-    return InterlockedDecrement( &impl_from_IApplicationView( iface )->ref );
+    return weak_reference_strong_release( &impl_from_IApplicationView( iface )->weak_source );
 }
 
 static HRESULT WINAPI application_view_GetIids( IApplicationView *iface, ULONG *iid_count, IID **iids )
@@ -815,6 +817,7 @@ static HRESULT application_view_for_current_thread( IApplicationView **out )
 {
     ICoreApplicationView *core = core_view_for_current_thread();
     struct application_view *view, *found = NULL;
+    HRESULT hr;
 
     *out = NULL;
     if (!core) return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
@@ -829,7 +832,12 @@ static HRESULT application_view_for_current_thread( IApplicationView **out )
         found->IApplicationView2_iface.lpVtbl = &application_view2_vtbl;
         found->IApplicationView3_iface.lpVtbl = &application_view3_vtbl;
         found->IApplicationView4_iface.lpVtbl = &application_view4_vtbl;
-        found->ref = 1;   /* the list's */
+        if (FAILED(hr = weak_reference_source_init( &found->weak_source, (IUnknown *)&found->IApplicationView_iface )))
+        {
+            free( found );
+            LeaveCriticalSection( &application_views_cs );
+            return hr;
+        }
         found->thread_id = GetCurrentThreadId();
         found->id = next_view_id++;
         list_add_tail( &application_views, &found->entry );

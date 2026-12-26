@@ -1885,12 +1885,15 @@ HANDLE WINAPI NtUserGetProp( HWND hwnd, const WCHAR *str )
  * always finds nothing. Only dwmapi sets it, and only on windows of its own process, so a process that never set it
  * has nothing to read. */
 BOOL dwm_backdrop_used = FALSE;
+/* the same for __wine_dwm_alpha, which scaled_surface_flush reads */
+BOOL dwm_alpha_used = FALSE;
 
 static void invalidate_dcomp_underlay_dc( HWND hwnd, const WCHAR *str )
 {
     WND *win;
 
     if (!IS_INTRESOURCE(str) && !wcscmp(str, WINE_DWM_BACKDROP_PROP)) dwm_backdrop_used = TRUE;
+    if (!IS_INTRESOURCE(str) && !wcscmp(str, WINE_DWM_ALPHA_PROP)) dwm_alpha_used = TRUE;
     if (IS_INTRESOURCE(str) || wcscmp(str, WINE_DCOMP_UNDERLAY_PROP)) return;
     if (!(win = get_win_ptr(hwnd)) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return;
     invalidate_dce(win, NULL);

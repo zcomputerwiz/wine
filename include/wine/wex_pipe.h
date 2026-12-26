@@ -153,6 +153,25 @@ static inline HANDLE wex_pipe_connect( const WCHAR *name, DWORD timeout_ms )
     return pipe;
 }
 
+/* FSCTL_WINE_PIPE_GET_CLIENT_TOKEN (wine/pipe.h, which builds with MinGW's headers alone do not have) */
+#define WEX_PIPE_FSCTL_OPENER_TOKEN 0x00116000
+
+/* On a server end: the token of who OPENED the client end, its thread's token at the open or else its process's primary
+ * token, for TOKEN_QUERY; NULL when there is none. It is given whatever the client has made of the token's own descriptor,
+ * and does not change with later writes, as what ImpersonateNamedPipeClient gives does (the token of who wrote last). */
+static inline HANDLE wex_pipe_opener_token( HANDLE pipe )
+{
+    OVERLAPPED ov = { 0 };
+    DWORD handle = 0, done = 0;
+    BOOL ret;
+
+    if (!(ov.hEvent = CreateEventW( NULL, TRUE, FALSE, NULL ))) return NULL;
+    ret = DeviceIoControl( pipe, WEX_PIPE_FSCTL_OPENER_TOKEN, NULL, 0, &handle, sizeof(handle), NULL, &ov );
+    if (ret || GetLastError() == ERROR_IO_PENDING) ret = GetOverlappedResult( pipe, &ov, &done, TRUE );
+    CloseHandle( ov.hEvent );
+    return ret && done == sizeof(handle) ? (HANDLE)(ULONG_PTR)handle : NULL;
+}
+
 /* An ordinary user's token: not an AppContainer, not restricted, integrity medium or above. */
 static inline BOOL wex_token_is_ordinary( HANDLE token )
 {
