@@ -3296,16 +3296,16 @@ static void test_wex_get_place(void)
 
     for (i = 0; i < ARRAY_SIZE(tests); i++)
     {
-        BOOL small = i >= ARRAY_SIZE(tests) - 2;
+        BOOL short_buffer = i >= ARRAY_SIZE(tests) - 2;
 
         winetest_push_context("%u: %s", i, debugstr_w(tests[i].path));
         memset(place, 0xcc, sizeof(place));
-        wex_get_place(tests[i].path, place, small ? 17 : ARRAY_SIZE(place));
-        if (small && tests[i].path[0] == 'C')
+        wex_get_place(tests[i].path, place, short_buffer ? 17 : ARRAY_SIZE(place));
+        if (short_buffer && tests[i].path[0] == 'C')
             ok(!wcsncmp(place, L"c:\\a long name th", 16) && wcslen(place) == 16, "got %s\n", debugstr_w(place));
         else
             ok(!wcscmp(place, tests[i].place), "got %s\n", debugstr_w(place));
-        if (small) ok(place[17] == 0xcccc, "written past the end\n");
+        if (short_buffer) ok(place[17] == 0xcccc, "written past the end\n");
         winetest_pop_context();
     }
 }
