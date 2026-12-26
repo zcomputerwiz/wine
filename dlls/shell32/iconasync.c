@@ -35,6 +35,7 @@
 #include "commoncontrols.h"
 #include "wine/debug.h"
 #include "wine/list.h"
+#include "wine/wex_place.h"
 
 #include "pidl.h"
 #include "shell32_main.h"
@@ -192,82 +193,6 @@ static void drain_result_list(struct list *head)
         list_remove(&res->entry);
         free_result(res);
     }
-}
-
-/* Place key matching the desktop queue:
- * - \\server\share (or \\?\UNC\server\share) -> \\server: a server that is gone is gone with all its shares
- * - C:\ or Z:\ -> drive + first two directory components (lowercased)
- * - any other drive X:\ -> "x:"
- * - fallback -> "local" */
-static void get_place(const WCHAR *path, WCHAR *out, size_t cch)
-{
-    const WCHAR *p = path;
-    size_t i = 0;
-
-    if (!cch) return;
-    out[0] = 0;
-    if (!path || !path[0])
-    {
-        lstrcpynW(out, L"local", cch);
-        return;
-    }
-
-    if (p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\')
-    {
-        p += 4;
-        if (!wcsnicmp(p, L"UNC\\", 4))
-        {
-            const WCHAR *srv = p + 4;
-            if (cch < 3) return;
-            out[i++] = '\\';
-            out[i++] = '\\';
-            while (*srv && *srv != '\\' && i + 1 < cch)
-                out[i++] = towlower(*srv++);
-            out[i] = 0;
-            return;
-        }
-    }
-
-    if (p[0] == '\\' && p[1] == '\\')
-    {
-        out[i++] = '\\';
-        out[i++] = '\\';
-        p += 2;
-        while (*p && *p != '\\' && i + 1 < cch)
-            out[i++] = towlower(*p++);
-        out[i] = 0;
-        return;
-    }
-
-    if (p[0] && p[1] == ':')
-    {
-        WCHAR drive = towlower(p[0]);
-        if (cch < 3) return;
-        out[i++] = drive;
-        out[i++] = ':';
-        if ((drive == 'c' || drive == 'z') && (p[2] == '\\' || p[2] == '/'))
-        {
-            const WCHAR *q = p + 3;
-            int comps = 0;
-            while (*q && comps < 2 && i + 1 < cch)
-            {
-                const WCHAR *start = q, *sep = q;
-                while (*sep && *sep != '\\' && *sep != '/') sep++;
-                if (sep == start) { q = sep + (*sep ? 1 : 0); continue; }
-                /* Only include directory components (skip trailing file name). */
-                if (!*sep) break;
-                out[i++] = '\\';
-                while (start < sep && i + 1 < cch)
-                    out[i++] = towlower(*start++);
-                comps++;
-                q = sep + 1;
-            }
-        }
-        out[i] = 0;
-        return;
-    }
-
-    lstrcpynW(out, L"local", cch);
 }
 
 static struct place_state *find_place_locked(const WCHAR *key)
@@ -582,7 +507,7 @@ static DWORD WINAPI icon_async_worker(void *arg)
                 expand_path(key_path, expanded, ARRAY_SIZE(expanded));
                 if (!icon_file[0] && target_pidl && _ILIsFolder(ILFindLastID(target_pidl)))
                     PathAddBackslashW(expanded);
-                get_place(expanded, target_place, ARRAY_SIZE(target_place));
+                wex_get_place(expanded, target_place, ARRAY_SIZE(target_place));
                 if (!icon_file[0] && !target_pidl) job->target_path = wcsdup(expanded);
             }
             else if (target_pidl) lstrcpyW(target_place, L"no path");
@@ -744,7 +669,7 @@ static void enqueue_job(struct icon_async_view *view, UINT64 item_id, LPCITEMIDL
     {
         lstrcpynW(job->icon_file, icon_file, ARRAY_SIZE(job->icon_file));
         job->icon_idx = icon_idx;
-        get_place(icon_file, job->place, ARRAY_SIZE(job->place));
+        wex_get_place(icon_file, job->place, ARRAY_SIZE(job->place));
     }
     else
     {
@@ -754,7 +679,7 @@ static void enqueue_job(struct icon_async_view *view, UINT64 item_id, LPCITEMIDL
             if (_ILIsFolder(ILFindLastID(job->abs_pidl)))
                 PathAddBackslashW(path);
         }
-        get_place(path, job->place, ARRAY_SIZE(job->place));
+        wex_get_place(path, job->place, ARRAY_SIZE(job->place));
     }
 
     if (!job->item_pidl || !job->abs_pidl)
