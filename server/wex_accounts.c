@@ -223,7 +223,10 @@ static uid_t helper_uid(void)
     return uid ? uid : (uid_t)-1;
 }
 
-/* a connection to the helper, after checking that its account serves the socket; -1 if not */
+/* a connection to the helper, after checking whose socket it is; -1 if it is not the helper's. The kernel names the process that
+ * called listen(): on an installed machine that is systemd (wex-accountsd.socket), so root, and only root can put a socket into
+ * /run/wineexplorer; a helper that listens itself runs as helper_user (B404: only the second was taken, so no request ever
+ * reached the helper of an installed machine) */
 static int connect_helper(void)
 {
     struct sockaddr_un addr;
@@ -238,7 +241,7 @@ static int connect_helper(void)
     strcpy( addr.sun_path, WEX_ACCOUNTS_SOCKET );
     if ((sock = socket( AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0 )) == -1) return -1;
     if (connect( sock, (struct sockaddr *)&addr, sizeof(addr) ) == -1 ||
-        getsockopt( sock, SOL_SOCKET, SO_PEERCRED, &cred, &len ) || cred.uid != uid)
+        getsockopt( sock, SOL_SOCKET, SO_PEERCRED, &cred, &len ) || (cred.uid && cred.uid != uid))
     {
         close( sock );
         return -1;
