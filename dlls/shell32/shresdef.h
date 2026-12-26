@@ -262,6 +262,7 @@
 /* Properties dialog */
 #define IDD_FILE_PROPERTIES        8
 #define IDD_FOLDER_PROPERTIES      9
+#define IDD_DRIVE_PROPERTIES       15
 
 #define IDD_ICON                0x4300
 #define IDD_MESSAGE             0x4301
@@ -539,6 +540,25 @@ FIXME: Need to add them, but for now just let them use the same: searching.avi
 #define IDC_FPROP_SIZEONDISK        13023
 #define IDC_FPROP_CONTAINS_LABEL    13024
 #define IDC_FPROP_CONTAINS          13025
+
+/* drive property dialog */
+#define IDC_DPROP_ICON              13100
+#define IDC_DPROP_LABEL             13101
+#define IDC_DPROP_TYPE              13102
+#define IDC_DPROP_FS                13103
+#define IDC_DPROP_USED_BYTES        13104
+#define IDC_DPROP_USED_SHORT        13105
+#define IDC_DPROP_FREE_BYTES        13106
+#define IDC_DPROP_FREE_SHORT        13107
+#define IDC_DPROP_TOTAL_BYTES       13108
+#define IDC_DPROP_TOTAL_SHORT       13109
+#define IDC_DPROP_PIE               13110
+#define IDC_DPROP_LETTER            13111
+#define IDC_DPROP_CLEANUP           13112
+#define IDC_DPROP_COMPRESS          13113
+#define IDC_DPROP_INDEX             13114
+#define IDC_DPROP_USED_SWATCH       13115
+#define IDC_DPROP_FREE_SWATCH       13116
 
 /* bitmaps */
 #define IDB_SORT_INCR           133
