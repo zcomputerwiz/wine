@@ -986,6 +986,7 @@ struct folder_count_ctx
     ULONGLONG files;
     ULONGLONG folders;
     BOOL done;
+    HMODULE module;
 };
 
 struct file_properties_info
@@ -1195,7 +1196,13 @@ static DWORD WINAPI folder_count_thread(void *arg)
     if (!InterlockedCompareExchange(&ctx->stop, 0, 0))
         count_post_update(ctx, size, disk, files, folders, TRUE, &last_tick);
 
-    count_ctx_release(ctx);
+    {
+        HMODULE mod = ctx->module;
+        ctx->module = NULL;
+        count_ctx_release(ctx);
+        if (mod)
+            FreeLibraryAndExitThread(mod, 0);
+    }
     return 0;
 }
 
@@ -1258,11 +1265,23 @@ static void start_folder_count(HWND hwndDlg, struct file_properties_info *props)
         if (ctx->paths[i]) ctx->path_count++;
     }
 
-    thread = CreateThread(NULL, 0, folder_count_thread, ctx, 0, NULL);
-    if (!thread)
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            (LPCWSTR)folder_count_thread, &ctx->module))
     {
         count_ctx_release(ctx);
         count_ctx_release(ctx);
+        SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZE, L"(unknown)");
+        return;
+    }
+
+    thread = CreateThread(NULL, 0, folder_count_thread, ctx, 0, NULL);
+    if (!thread)
+    {
+        HMODULE mod = ctx->module;
+        ctx->module = NULL;
+        count_ctx_release(ctx);
+        count_ctx_release(ctx);
+        FreeLibrary(mod);
         SetDlgItemTextW(hwndDlg, IDC_FPROP_SIZE, L"(unknown)");
         return;
     }
