@@ -3953,9 +3953,8 @@ static void test_file_owner_rights(void)
         { 0, FALSE },
     };
     static const DWORD levels[] = { SecurityIdentification, SecurityImpersonation };
-    char acl_buf[256], owner_rights[SECURITY_MAX_SID_SIZE], low_sid[SECURITY_MAX_SID_SIZE], info_buf[600], user_buf[256];
+    char acl_buf[256], owner_rights[SECURITY_MAX_SID_SIZE], low_sid[SECURITY_MAX_SID_SIZE], info_buf[600];
     SECURITY_DESCRIPTOR dacl_sd;
-    BOOL local_system;
     WCHAR dir[MAX_PATH], path[MAX_PATH], other[MAX_PATH];
     ACL empty_acl, *acl = (ACL *)acl_buf;
     FILE_RENAME_INFORMATION *rename = (FILE_RENAME_INFORMATION *)info_buf;
@@ -3979,9 +3978,6 @@ static void test_file_owner_rights(void)
     InitializeAcl( &empty_acl, sizeof(empty_acl), ACL_REVISION );
     ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token );
     ok( ret, "OpenProcessToken error %lu\n", GetLastError() );
-    ret = GetTokenInformation( process_token, TokenUser, user_buf, sizeof(user_buf), &size );
-    ok( ret, "TokenUser error %lu\n", GetLastError() );
-    local_system = IsWellKnownSid( ((TOKEN_USER *)user_buf)->User.Sid, WinLocalSystemSid );
 
     for (kind = 0; kind < 2; kind++)  /* a file, then a directory */
     {
@@ -4149,8 +4145,8 @@ static void test_file_owner_rights(void)
             CloseHandle( token );
         }
 
-        /* an OWNER RIGHTS ACE replaces the implicit rights. Outside session 0 the server keeps a file's mode only, which
-         * cannot hold the ACE. Afterwards the DACL can only be set through a handle opened before */
+        /* an OWNER RIGHTS ACE replaces the implicit rights; every server keeps the ACE in the stored descriptor.
+         * Afterwards the DACL can only be set through a handle opened before */
         if (kind) goto next;
         status = open_for_rights( path, 0, WRITE_DAC, &handle2 );
         ok( !status, "got %#lx\n", status );
@@ -4164,7 +4160,6 @@ static void test_file_owner_rights(void)
         ok( !status, "OWNER RIGHTS, READ_CONTROL: got %#lx\n", status );
         if (!status) CloseHandle( handle );
         status = open_for_rights( path, 0, WRITE_DAC, &handle );
-        todo_wine_if( !local_system )
         ok( status == STATUS_ACCESS_DENIED, "OWNER RIGHTS, WRITE_DAC: got %#lx\n", status );
         if (!status) CloseHandle( handle );
         InitializeSecurityDescriptor( &dacl_sd, SECURITY_DESCRIPTOR_REVISION );
