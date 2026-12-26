@@ -595,27 +595,36 @@ static void refresh_item_thumbnail(void *ctx, LPCITEMIDLIST pidl, int row)
 
 /* ---- Filmstrip ---- */
 
+/* the path of the view's folder; FALSE for one that is not in the file system */
+static BOOL get_folder_path(IShellViewImpl *This, WCHAR path[MAX_PATH])
+{
+    IPersistFolder2 *folder;
+    LPITEMIDLIST pidl;
+    BOOL ret = FALSE;
+
+    if (FAILED(IShellFolder_QueryInterface(This->pSFParent, &IID_IPersistFolder2, (void **)&folder))) return FALSE;
+    if (SUCCEEDED(IPersistFolder2_GetCurFolder(folder, &pidl)))
+    {
+        ret = SHGetPathFromIDListW(pidl, path);
+        ILFree(pidl);
+    }
+    IPersistFolder2_Release(folder);
+    return ret;
+}
+
 /* My Pictures, Shared Pictures and the folders in them */
 static BOOL is_picture_folder(IShellViewImpl *This)
 {
     static const int csidls[] = { CSIDL_MYPICTURES, CSIDL_COMMON_PICTURES };
     WCHAR path[MAX_PATH], pictures[MAX_PATH];
-    IPersistFolder2 *folder;
-    LPITEMIDLIST pidl;
     BOOL ret = FALSE;
     size_t len;
     UINT i;
 
-    if (FAILED(IShellFolder_QueryInterface(This->pSFParent, &IID_IPersistFolder2, (void **)&folder))) return FALSE;
-    if (SUCCEEDED(IPersistFolder2_GetCurFolder(folder, &pidl)))
-    {
-        if (SHGetPathFromIDListW(pidl, path))
-            for (i = 0; i < ARRAY_SIZE(csidls) && !ret; i++)
-                ret = SUCCEEDED(SHGetFolderPathW(NULL, csidls[i], NULL, SHGFP_TYPE_CURRENT, pictures)) &&
-                      !wcsnicmp(path, pictures, (len = wcslen(pictures))) && (!path[len] || path[len] == '\\');
-        ILFree(pidl);
-    }
-    IPersistFolder2_Release(folder);
+    if (!get_folder_path(This, path)) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(csidls) && !ret; i++)
+        ret = SUCCEEDED(SHGetFolderPathW(NULL, csidls[i], NULL, SHGFP_TYPE_CURRENT, pictures)) &&
+              !wcsnicmp(path, pictures, (len = wcslen(pictures))) && (!path[len] || path[len] == '\\');
     return ret;
 }
 
@@ -1862,12 +1871,7 @@ static HRESULT ShellView_OpenSelectedItems(IShellViewImpl * This)
 	pIDList = GlobalLock(stgm.hGlobal);
 
 	parent_pidl = (LPCITEMIDLIST) ((LPBYTE)pIDList+pIDList->aoffset[0]);
-	hr = IShellFolder_GetAttributesOf(This->pSFParent, 1, &parent_pidl, &attribs);
-	if (SUCCEEDED(hr) && (attribs & SFGAO_FILESYSTEM) &&
-	    SHGetPathFromIDListW(parent_pidl, parent_path))
-	{
-	  parent_dir = parent_path;
-	}
+	if (get_folder_path(This, parent_path)) parent_dir = parent_path;
 
 	for (i = pIDList->cidl; i > 0; --i)
 	{
@@ -1959,11 +1963,16 @@ static void ShellView_DoContextMenu(IShellViewImpl * This, WORD x, WORD y, BOOL 
 
 		if(uCommand > 0)
 		{
-		    ZeroMemory(&cmi, sizeof(cmi));
-		    cmi.cbSize = sizeof(cmi);
-		    cmi.hwnd = This->hWndParent; /* this window has to answer CWM_GETISHELLBROWSER */
-                    cmi.lpVerb = MAKEINTRESOURCEA(uCommand);
-		    IContextMenu_InvokeCommand(pContextMenu, &cmi);
+		    /* a program that is opened starts in this folder, as after a double click */
+		    CMINVOKECOMMANDINFOEX item = { sizeof(item), CMIC_MASK_UNICODE };
+		    WCHAR directory[MAX_PATH];
+
+		    item.hwnd = This->hWndParent; /* this window has to answer CWM_GETISHELLBROWSER */
+		    item.lpVerb = MAKEINTRESOURCEA(uCommand);
+		    item.lpVerbW = MAKEINTRESOURCEW(uCommand);
+		    item.nShow = SW_SHOWNORMAL;
+		    if (get_folder_path(This, directory)) item.lpDirectoryW = directory;
+		    IContextMenu_InvokeCommand(pContextMenu, (CMINVOKECOMMANDINFO *)&item);
 		}
 		DestroyMenu(hMenu);
 	      }
