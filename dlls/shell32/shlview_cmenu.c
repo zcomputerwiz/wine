@@ -1245,7 +1245,7 @@ static void get_filetype(LPCITEMIDLIST pidl, WCHAR filetype[MAX_PATH])
 
         if (_ILGetExtension(pidl, ext, 64))
         {
-            HCR_MapTypeToValueA(ext, filetypeA, 64, TRUE);
+            if (!HCR_MapTypeToValueA(ext, filetypeA, 64, TRUE)) filetypeA[0] = 0;
             MultiByteToWideChar(CP_ACP, 0, filetypeA, -1, filetype, MAX_PATH);
         }
         else
