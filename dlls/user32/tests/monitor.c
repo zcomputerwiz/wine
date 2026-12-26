@@ -4398,6 +4398,151 @@ static void test_CalculatePopupWindowPosition(void)
     ok( !ret, "got %d\n", ret );
 }
 
+/* The child: the first use of the screen in its process is by a thread that may not read the machine's registry. */
+static void test_denied_child( const char *kind )
+{
+    SID_IDENTIFIER_AUTHORITY null_authority = { SECURITY_NULL_SID_AUTHORITY };
+    HANDLE token, restricted, copy;
+    SID_AND_ATTRIBUTES sid = { 0 };
+    MONITORINFO info = { sizeof(info) };
+    HMONITOR monitor;
+    COLORREF color;
+    BOOL ret;
+    HDC hdc;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &token );
+    ok( ret, "OpenProcessToken failed, error %lu\n", GetLastError() );
+    ret = AllocateAndInitializeSid( &null_authority, 1, SECURITY_NULL_RID, 0, 0, 0, 0, 0, 0, 0, &sid.Sid );
+    ok( ret, "AllocateAndInitializeSid failed, error %lu\n", GetLastError() );
+    ret = CreateRestrictedToken( token, !strcmp( kind, "write" ) ? WRITE_RESTRICTED : 0, 0, NULL, 0, NULL, 1, &sid, &restricted );
+    ok( ret, "CreateRestrictedToken failed, error %lu\n", GetLastError() );
+    ret = DuplicateTokenEx( restricted, MAXIMUM_ALLOWED, NULL, SecurityImpersonation, TokenImpersonation, &copy );
+    ok( ret, "DuplicateTokenEx failed, error %lu\n", GetLastError() );
+
+    ret = SetThreadToken( NULL, copy );
+    ok( ret, "SetThreadToken failed, error %lu\n", GetLastError() );
+    /* which of these work depends on the token; the program has to go on */
+    hdc = GetDC( NULL );
+    color = hdc ? GetPixel( hdc, 1, 1 ) : 0;
+    monitor = MonitorFromPoint( (POINT){ 1, 1 }, MONITOR_DEFAULTTOPRIMARY );
+    trace( "%s: dc %p, color %#lx, monitor %p, size %d x %d\n", kind, hdc, color, monitor, GetSystemMetrics( SM_CXSCREEN ),
+           GetSystemMetrics( SM_CYSCREEN ) );
+    if (hdc) ReleaseDC( NULL, hdc );
+    RevertToSelf();
+
+    /* the process itself may read it, and is not left with what the thread saw */
+    monitor = MonitorFromPoint( (POINT){ 1, 1 }, MONITOR_DEFAULTTOPRIMARY );
+    ret = GetMonitorInfoA( monitor, &info );
+    ok( ret, "GetMonitorInfoA failed, error %lu\n", GetLastError() );
+    printf( "size %ld %ld\n", info.rcMonitor.right - info.rcMonitor.left, info.rcMonitor.bottom - info.rcMonitor.top );
+    fflush( stdout );
+
+    CloseHandle( copy );
+    CloseHandle( restricted );
+    CloseHandle( token );
+    FreeSid( sid.Sid );
+}
+
+static void test_registry_denied( char **argv )
+{
+    static const char * const names[] = { "System\\CurrentControlSet\\Enum", "HARDWARE\\DEVICEMAP\\VIDEO" };
+    static const char * const kinds[] = { "read", "write" };
+    SECURITY_DESCRIPTOR *old[ARRAY_SIZE(names)] = { 0 };
+    SECURITY_DESCRIPTOR everyone;
+    HKEY keys[ARRAY_SIZE(names)] = { 0 };
+    char cmdline[MAX_PATH * 2];
+    RECT rect[2];
+    MONITORINFO info = { sizeof(info) };
+    BYTE acl_buffer[256];
+    ACL *acl = (ACL *)acl_buffer;
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(sid), i;
+    BOOL ret;
+    LONG res;
+
+    /* a restricted token is refused where there is a list that does not name its restricting SID: give the keys one that lets
+     * everybody else do everything */
+    ret = CreateWellKnownSid( WinWorldSid, NULL, sid, &size );
+    ok( ret, "CreateWellKnownSid failed, error %lu\n", GetLastError() );
+    InitializeAcl( acl, sizeof(acl_buffer), ACL_REVISION );
+    AddAccessAllowedAceEx( acl, ACL_REVISION, CONTAINER_INHERIT_ACE, KEY_ALL_ACCESS, sid );
+    InitializeSecurityDescriptor( &everyone, SECURITY_DESCRIPTOR_REVISION );
+    SetSecurityDescriptorDacl( &everyone, TRUE, acl, FALSE );
+
+    GetMonitorInfoA( MonitorFromPoint( (POINT){ 1, 1 }, MONITOR_DEFAULTTOPRIMARY ), &info );
+    rect[0] = info.rcMonitor;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        res = RegOpenKeyExA( HKEY_LOCAL_MACHINE, names[i], 0, READ_CONTROL | WRITE_DAC, &keys[i] );
+        if (res)
+        {
+            skip( "%s cannot be given a list, error %ld\n", names[i], res );
+            goto done;
+        }
+        size = 0;
+        RegGetKeySecurity( keys[i], DACL_SECURITY_INFORMATION, NULL, &size );
+        old[i] = malloc( size );
+        res = RegGetKeySecurity( keys[i], DACL_SECURITY_INFORMATION, old[i], &size );
+        ok( !res, "RegGetKeySecurity failed, error %ld\n", res );
+        res = RegSetKeySecurity( keys[i], DACL_SECURITY_INFORMATION, &everyone );
+        ok( !res, "RegSetKeySecurity failed, error %ld\n", res );
+    }
+
+    for (i = 0; i < ARRAY_SIZE(kinds); i++)
+    {
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+        STARTUPINFOA si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        char output[4096], *p;
+        HANDLE read, write;
+        DWORD len = 0, count;
+        int cx = 0, cy = 0;
+
+        winetest_push_context( "%s", kinds[i] );
+        CreatePipe( &read, &write, &sa, 0 );
+        SetHandleInformation( read, HANDLE_FLAG_INHERIT, 0 );
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = si.hStdError = write;
+        sprintf( cmdline, "\"%s\" monitor denied %s", argv[0], kinds[i] );
+        ret = CreateProcessA( NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi );
+        ok( ret, "CreateProcessA failed, error %lu\n", GetLastError() );
+        CloseHandle( write );
+        while (len < sizeof(output) - 1 && ReadFile( read, output + len, sizeof(output) - 1 - len, &count, NULL ) && count) len += count;
+        output[len] = 0;
+        CloseHandle( read );
+        wait_child_process( &pi );
+        CloseHandle( pi.hProcess );
+        CloseHandle( pi.hThread );
+
+        trace( "%s", output );
+        p = strstr( output, "size " );
+        while (p && strstr( p + 1, "\nsize " )) p = strstr( p + 1, "\nsize " ) + 1;
+        ok( p && sscanf( p, "size %d %d", &cx, &cy ) == 2, "the child did not finish\n" );
+        ok( cx == rect[0].right - rect[0].left && cy == rect[0].bottom - rect[0].top, "the child's screen is %d x %d, not %s\n",
+            cx, cy, wine_dbgstr_rect( &rect[0] ) );
+
+        /* the screen is as before */
+        SetRectEmpty( &info.rcMonitor );
+        GetMonitorInfoA( MonitorFromPoint( (POINT){ 1, 1 }, MONITOR_DEFAULTTOPRIMARY ), &info );
+        rect[1] = info.rcMonitor;
+        ok( EqualRect( &rect[0], &rect[1] ), "the screen changed from %s to %s\n", wine_dbgstr_rect( &rect[0] ), wine_dbgstr_rect( &rect[1] ) );
+        winetest_pop_context();
+    }
+
+done:
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        if (old[i])
+        {
+            res = RegSetKeySecurity( keys[i], DACL_SECURITY_INFORMATION, old[i] );
+            ok( !res, "RegSetKeySecurity failed, error %ld\n", res );
+            free( old[i] );
+        }
+        if (keys[i]) RegCloseKey( keys[i] );
+    }
+}
+
 START_TEST(monitor)
 {
     char** myARGV;
@@ -4418,8 +4563,14 @@ START_TEST(monitor)
             test_fullscreen(myARGC, myARGV);
             return;
         }
+        else if (myARGC >= 4 && strcmp(myARGV[2], "denied") == 0)
+        {
+            test_denied_child(myARGV[3]);
+            return;
+        }
     }
 
+    test_registry_denied(myARGV);
     test_enumdisplaydevices();
     test_ChangeDisplaySettingsEx(myARGC, myARGV);
     test_DisplayConfigSetDeviceInfo();

@@ -3194,6 +3194,27 @@ void reset_monitor_update_serial(void)
     pthread_mutex_unlock( &display_lock );
 }
 
+/* May this thread not read what is stored of the display devices, as with the token of a browser's sandbox? */
+static BOOL is_display_registry_denied(void)
+{
+    static const char * const names[] = { enum_keyA, devicemap_video_keyA };
+    WCHAR nameW[MAX_PATH];
+    UNICODE_STRING str = { .Buffer = nameW };
+    OBJECT_ATTRIBUTES attr = { .Length = sizeof(attr), .ObjectName = &str };
+    NTSTATUS status;
+    HANDLE hkey;
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        str.Length = str.MaximumLength = asciiz_to_unicode( nameW, names[i] ) - sizeof(WCHAR);
+        status = NtOpenKeyEx( &hkey, KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS, &attr, 0 );
+        if (status == STATUS_ACCESS_DENIED) return TRUE;
+        if (!status) NtClose( hkey );
+    }
+    return FALSE;
+}
+
 static BOOL lock_display_devices( BOOL force )
 {
     static const WCHAR wine_service_station_name[] =
@@ -3226,6 +3247,17 @@ static BOOL lock_display_devices( BOOL force )
     }
 
     if (!force && !update_display_cache_from_registry( serial )) force = TRUE;
+    if (force && is_display_registry_denied())
+    {
+        /* Nothing can be read or stored, and without the registry there is no display driver either: the devices would be the
+         * null driver's. As a service it gets the virtual monitor, for itself only. Nothing of it stays for the next call: only
+         * this thread may be impersonating such a token. */
+        clear_display_devices();
+        list_add_tail( &monitors, &virtual_monitor.entry );
+        last_query_display_time = 0;
+        monitor_update_serial = 0;
+        return TRUE;
+    }
     if (force)
     {
         if (!get_vulkan_gpus( &ctx.vulkan_gpus )) WARN( "Failed to find any Vulkan GPU\n" );
