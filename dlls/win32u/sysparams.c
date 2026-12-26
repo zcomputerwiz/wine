@@ -2931,7 +2931,7 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
         last_query_display_time = key.LastWriteTime.QuadPart;
 
     set_default_screen();
-    set_winstation_monitors( FALSE );
+    if (ret) set_winstation_monitors( FALSE );
     release_display_device_init_mutex( mutex );
     return ret;
 }
