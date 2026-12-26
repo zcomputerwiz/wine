@@ -900,8 +900,8 @@ IShellFolder_fnGetDisplayNameOf (IShellFolder2 * iface, LPCITEMIDLIST pidl,
                 lstrcpynW(ini, This->sPathTarget, MAX_PATH);
                 PathAppendW(ini, pszPath);
                 PathAppendW(ini, L"desktop.ini");
-                if (SHELL32_GetIniStringW(L".ShellClassInfo", L"LocalizedResourceName", raw,
-                                          MAX_PATH, ini) &&
+                if (GetPrivateProfileStringW(L".ShellClassInfo", L"LocalizedResourceName", L"", raw,
+                                             MAX_PATH, ini) &&
                     ExpandEnvironmentStringsW(raw, value, MAX_PATH) &&
                     FAILED(SHLoadIndirectString(value, pszPath, MAX_PATH, NULL)))
                     _ILSimpleGetTextW(pidl, pszPath, MAX_PATH);
@@ -976,7 +976,7 @@ static HRESULT WINAPI IShellFolder_fnSetNameOf (IShellFolder2 * iface,
 
         lstrcpynW(ini, szSrc, MAX_PATH);
         PathAppendW(ini, L"desktop.ini");
-        if (SHELL32_GetIniStringW(L".ShellClassInfo", L"LocalizedResourceName", raw, MAX_PATH, ini))
+        if (GetPrivateProfileStringW(L".ShellClassInfo", L"LocalizedResourceName", L"", raw, MAX_PATH, ini))
         {
             if (!WritePrivateProfileStringW(L".ShellClassInfo", L"LocalizedResourceName", lpName, ini))
                 return HRESULT_FROM_WIN32(GetLastError());
