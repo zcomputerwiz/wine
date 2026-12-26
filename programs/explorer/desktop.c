@@ -791,11 +791,18 @@ static DWORD WINAPI display_settings_restorer_thread( void *param )
 }
 
 static WNDPROC desktop_orig_wndproc;
+static UINT shellwindows_retry_message;
 
 /* window procedure for the desktop window */
 static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPARAM lp )
 {
     TRACE( "got msg %04x wp %Ix lp %Ix\n", message, wp, lp );
+
+    if (shellwindows_retry_message && message == shellwindows_retry_message)
+    {
+        shellwindows_init();
+        return 0;
+    }
 
     switch(message)
     {
@@ -1367,6 +1374,7 @@ void manage_desktop( WCHAR *arg )
         }
     }
 
+    shellwindows_retry_message = RegisterWindowMessageW( L"__wine_shellwindows_retry" );
     desktopshellbrowserwindow_init();
     shellwindows_init();
 
@@ -2632,13 +2640,19 @@ static void desktopshellbrowserwindow_init(void)
 
 static void shellwindows_init(void)
 {
+    static BOOL initialized;
     HRESULT hr;
 
-    CoInitialize(NULL);
+    if (shellwindows_classfactory.classreg) return;
 
-    shellwindows.IShellWindows_iface.lpVtbl = &shellwindowsvtbl;
-    InitializeCriticalSectionEx(&shellwindows.cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
-    shellwindows.cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": shellwindows.cs");
+    if (!initialized)
+    {
+        CoInitialize(NULL);
+        shellwindows.IShellWindows_iface.lpVtbl = &shellwindowsvtbl;
+        InitializeCriticalSectionEx(&shellwindows.cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+        shellwindows.cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": shellwindows.cs");
+        initialized = TRUE;
+    }
 
     hr = CoRegisterClassObject(&CLSID_ShellWindows,
         (IUnknown*)&shellwindows_classfactory.IClassFactory_iface,
@@ -2647,5 +2661,13 @@ static void shellwindows_init(void)
         &shellwindows_classfactory.classreg);
 
     if (FAILED(hr))
+    {
+        /* CoRegisterClassObject may create a local registration before marshaling fails. */
+        if (shellwindows_classfactory.classreg)
+        {
+            CoRevokeClassObject(shellwindows_classfactory.classreg);
+            shellwindows_classfactory.classreg = 0;
+        }
         WARN("Failed to register ShellWindows object: %08lx\n", hr);
+    }
 }
