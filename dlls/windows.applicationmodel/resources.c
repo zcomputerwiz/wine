@@ -2132,7 +2132,8 @@ static HRESULT loader_string( struct resource_loader *impl, const WCHAR *resourc
  * the 198 packages of a user (Package.DisplayName and friends against the manifest's Properties):
  *  - a name without a slash is under the map "Resources/" ("ms-resource:AppStoreName", Calculator's);
  *  - a name with a slash is a path from the root of the package's map ("ms-resource:Resources/AppStoreName", Notepad's;
- *    "ms-resource:StartMenuExperienceHost/PkgDisplayName", "ms-resource:LensSDK/Resources/AppStoreName");
+ *    "ms-resource:StartMenuExperienceHost/PkgDisplayName", "ms-resource:LensSDK/Resources/AppStoreName"), or, when there
+ *    is none, from "Resources/" ("ms-resource:AppName/Text", the Clock's: its window is "Clock" on Windows 10 19045);
  *  - "ms-resource://name/path" is the path from the root, in any case ("ms-resource://.../resources/APP_WINDOW_NAME");
  *  - a name the package's resources do not hold gives an empty string, not an error and not the name;
  *  - any other text is the value itself.
@@ -2140,10 +2141,16 @@ static HRESULT loader_string( struct resource_loader *impl, const WCHAR *resourc
 static HRESULT pri_manifest_string( struct pri *pri, const WCHAR *text, HSTRING *value )
 {
     struct resource_loader loader = {0};
+    HRESULT hr;
 
     loader.pri = pri;
     /* resource_full_name makes an "ms-resource://name/" or "/" name absolute whatever the prefix */
-    loader.prefix = (WCHAR *)(wcschr( text + 12, '/' ) ? L"" : L"Resources/");
+    if (wcschr( text + 12, '/' ))
+    {
+        loader.prefix = (WCHAR *)L"";
+        if (FAILED(hr = loader_string( &loader, text, value )) || *value || text[12] == '/') return hr;
+    }
+    loader.prefix = (WCHAR *)L"Resources/";
     return loader_string( &loader, text, value );
 }
 

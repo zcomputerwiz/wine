@@ -31,12 +31,14 @@
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_UI_ViewManagement
+#define WIDL_using_Windows_ApplicationModel
 #define WIDL_using_Windows_ApplicationModel_Core
 #define WIDL_using_Windows_ApplicationModel_Activation
 #define WIDL_using_Windows_ApplicationModel_DataTransfer
 #include "windows.foundation.h"
 #include "windows.ui.core.h"
 #include "windows.ui.viewmanagement.h"
+#include "windows.applicationmodel.h"
 #include "windows.applicationmodel.core.h"
 #include "windows.applicationmodel.datatransfer.h"
 #include "windows.ui.core.corewindow.interop.h"
@@ -52,6 +54,8 @@ static const GUID iid_core_window_interop = {0x45d64a29, 0xa63e, 0x4cb6, {0xb4, 
 
 static ICoreApplicationViewTitleBar *title_bar;
 static HWND core_hwnd;
+static ICoreWindow *core_window;
+static const char *place_case;
 
 static void flush_events(void)
 {
@@ -417,6 +421,225 @@ static void test_full_screen_minimized( IApplicationView3 *view )
         GetWindowLongW( core_hwnd, GWL_STYLE ), style );
 }
 
+static LONG suspending_count;
+
+static HRESULT WINAPI suspending_QueryInterface( IEventHandler_SuspendingEventArgs *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IEventHandler_SuspendingEventArgs ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI suspending_AddRef( IEventHandler_SuspendingEventArgs *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI suspending_Release( IEventHandler_SuspendingEventArgs *iface )
+{
+    return 1;
+}
+
+static void check_class_name( IInspectable *object, const WCHAR *expected )
+{
+    HSTRING str = NULL;
+    HRESULT hr;
+
+    hr = IInspectable_GetRuntimeClassName( object, &str );
+    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), expected ), "got hr %#lx, %s.\n", hr, wine_dbgstr_hstring( str ) );
+    WindowsDeleteString( str );
+}
+
+/* The operation is not the arguments: .NET takes an identity that it knows already for the object it has made for it, of the
+ * class of the arguments, and the application ends with InvalidCastException. */
+static HRESULT WINAPI suspending_Invoke( IEventHandler_SuspendingEventArgs *iface, IInspectable *sender, ISuspendingEventArgs *args )
+{
+    ISuspendingOperation *operation, *other;
+    ISuspendingDeferral *deferral;
+    IUnknown *unk1, *unk2;
+    HRESULT hr;
+
+    suspending_count++;
+    hr = ISuspendingEventArgs_get_SuspendingOperation( args, &operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return S_OK;
+    ISuspendingEventArgs_QueryInterface( args, &IID_IUnknown, (void **)&unk1 );
+    ISuspendingOperation_QueryInterface( operation, &IID_IUnknown, (void **)&unk2 );
+    ok( unk1 != unk2, "the operation is the arguments.\n" );
+    IUnknown_Release( unk1 );
+    IUnknown_Release( unk2 );
+    hr = ISuspendingEventArgs_QueryInterface( args, &IID_ISuspendingOperation, (void **)&other );
+    ok( hr == E_NOINTERFACE, "got hr %#lx.\n", hr );
+    check_class_name( (IInspectable *)args, L"Windows.ApplicationModel.SuspendingEventArgs" );
+    check_class_name( (IInspectable *)operation, L"Windows.ApplicationModel.SuspendingOperation" );
+    hr = ISuspendingOperation_GetDeferral( operation, &deferral );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_class_name( (IInspectable *)deferral, L"Windows.ApplicationModel.SuspendingDeferral" );
+    hr = ISuspendingDeferral_Complete( deferral );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ISuspendingDeferral_Release( deferral );
+    ISuspendingOperation_Release( operation );
+    return S_OK;
+}
+
+static const IEventHandler_SuspendingEventArgsVtbl suspending_vtbl =
+{
+    suspending_QueryInterface,
+    suspending_AddRef,
+    suspending_Release,
+    suspending_Invoke,
+};
+
+static IEventHandler_SuspendingEventArgs suspending_handler = { &suspending_vtbl };
+
+static ICoreApplication *get_core_application(void)
+{
+    ICoreApplication *application = NULL;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( RuntimeClass_Windows_ApplicationModel_Core_CoreApplication,
+                         wcslen( RuntimeClass_Windows_ApplicationModel_Core_CoreApplication ), &str );
+    hr = RoGetActivationFactory( str, &IID_ICoreApplication, (void **)&application );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    return application;
+}
+
+static void test_suspending(void)
+{
+    ICoreApplication *application;
+    EventRegistrationToken token;
+    ICoreDispatcher *dispatcher;
+    HRESULT hr;
+
+    if (!(application = get_core_application())) return;
+    hr = ICoreWindow_get_Dispatcher( core_window, &dispatcher );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreApplication_add_Suspending( application, &suspending_handler, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICoreWindow_Activate( core_window );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    flush_events();
+    ICoreDispatcher_ProcessEvents( dispatcher, CoreProcessEventsOption_ProcessAllIfPresent );
+    ShowWindow( core_hwnd, SW_MINIMIZE );
+    flush_events();
+    ICoreDispatcher_ProcessEvents( dispatcher, CoreProcessEventsOption_ProcessAllIfPresent );
+    ok( suspending_count == 1, "got %ld events.\n", suspending_count );
+    ShowWindow( core_hwnd, SW_RESTORE );
+    flush_events();
+    ICoreDispatcher_ProcessEvents( dispatcher, CoreProcessEventsOption_ProcessAllIfPresent );
+    hr = ICoreApplication_remove_Suspending( application, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICoreDispatcher_Release( dispatcher );
+    ICoreApplication_Release( application );
+}
+
+/* the place of the window of an application is kept when it is closed (window.c of windows.ui) */
+static const WCHAR place_key[] = L"Software\\WineExplorer\\ApplicationFrame\\Positions";
+static const WCHAR place_app[] = L"Wine.PlaceTest_8wekyb3d8bbwe!App";
+
+struct place
+{
+    DWORD version;
+    RECT rect;
+    DWORD maximized;
+};
+
+static const struct place_test
+{
+    const char *name;
+    struct place before, after;
+    BOOL zoomed;
+    RECT start;             /* when it is not zoomed */
+}
+place_tests[] =
+{
+    { "moved",     { 1, { 120, 50, 620, 450 } }, { 1, { 60, 40, 460, 390 } }, FALSE, { 120, 50, 620, 450 } },
+    { "minimized", { 1, { 120, 50, 620, 450 } }, { 1, { 60, 40, 460, 390 } }, FALSE, { 120, 50, 620, 450 } },
+    { "topmost",   { 1, { 120, 50, 620, 450 } }, { 1, { 120, 50, 620, 450 } }, FALSE, { 120, 50, 620, 450 } },
+    { "zoomed",    { 1, { 120, 50, 620, 450 }, 1 }, { 1, { 120, 50, 620, 450 }, 1 }, TRUE },
+    { "outside",   { 1, { -300, -100, 100, 250 } }, { 1, { 0, 0, 400, 350 } }, FALSE, { 0, 0, 400, 350 } },   /* counted from the work area */
+    { "large",     { 1, { 0, 0, 20000, 400 } }, { 1 }, TRUE },
+};
+
+static void run_place_test(void)
+{
+    const struct place_test *test;
+    WINDOWPLACEMENT placement = { sizeof(placement) };
+    RECT rect, start, normal, work;
+    unsigned int i;
+    HRESULT hr;
+
+    for (i = 0; i < ARRAY_SIZE(place_tests); i++) if (!strcmp( place_tests[i].name, place_case )) break;
+    test = &place_tests[i];
+    SystemParametersInfoW( SPI_GETWORKAREA, 0, &work, 0 );
+    start = test->start;
+    if (!strcmp( place_case, "outside" )) OffsetRect( &start, work.left, work.top );
+    winetest_push_context( "%s", test->name );
+    hr = ICoreWindow_Activate( core_window );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    flush_events();
+    GetWindowRect( core_hwnd, &rect );
+    GetWindowPlacement( core_hwnd, &placement );
+    ok( !!IsZoomed( core_hwnd ) == test->zoomed, "got zoomed %d.\n", IsZoomed( core_hwnd ) );
+    normal = placement.rcNormalPosition;
+    OffsetRect( &normal, work.left, work.top );
+    if (!test->zoomed) ok( EqualRect( &rect, &start ), "got %s.\n", wine_dbgstr_rect( &rect ) );
+    else if (test->before.maximized) ok( EqualRect( &normal, &test->before.rect ), "got %s.\n", wine_dbgstr_rect( &normal ) );
+    else ok( placement.rcNormalPosition.right - placement.rcNormalPosition.left < 20000, "got %s.\n", wine_dbgstr_rect( &placement.rcNormalPosition ) );
+    if (!strcmp( place_case, "topmost" )) SetWindowPos( core_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
+    if (strcmp( place_case, "outside" ) && !test->zoomed) SetWindowPos( core_hwnd, NULL, 60, 40, 400, 350, SWP_NOZORDER );
+    if (!strcmp( place_case, "minimized" )) ShowWindow( core_hwnd, SW_MINIMIZE );
+    flush_events();
+    SendMessageW( core_hwnd, WM_CLOSE, 0, 0 );
+    winetest_pop_context();
+}
+
+static void test_place( const char *program )
+{
+    char cmdline[MAX_PATH + 32];
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si = { sizeof(si) };
+    struct place place, after;
+    unsigned int i;
+    LSTATUS ret;
+    DWORD size;
+    RECT work;
+
+    SystemParametersInfoW( SPI_GETWORKAREA, 0, &work, 0 );
+    for (i = 0; i < ARRAY_SIZE(place_tests); i++)
+    {
+        after = place_tests[i].after;
+        if (!strcmp( place_tests[i].name, "outside" )) OffsetRect( &after.rect, work.left, work.top );
+        winetest_push_context( "%s", place_tests[i].name );
+        ret = RegSetKeyValueW( HKEY_CURRENT_USER, place_key, place_app, REG_BINARY, &place_tests[i].before, sizeof(place) );
+        ok( !ret, "got %ld.\n", ret );
+        sprintf( cmdline, "\"%s\" titlebar place %s", program, place_tests[i].name );
+        if (!CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
+        {
+            ok( 0, "CreateProcess failed, error %lu.\n", GetLastError() );
+            winetest_pop_context();
+            break;
+        }
+        wait_child_process( &pi );
+        memset( &place, 0xcc, sizeof(place) );
+        size = sizeof(place);
+        ret = RegGetValueW( HKEY_CURRENT_USER, place_key, place_app, RRF_RT_REG_BINARY, NULL, &place, &size );
+        ok( !ret && size == sizeof(place), "got %ld, size %lu.\n", ret, size );
+        if (place_tests[i].after.rect.right)
+            ok( !memcmp( &place, &after, sizeof(place) ), "got %s, maximized %lu.\n", wine_dbgstr_rect( &place.rect ), place.maximized );
+        else
+            ok( place.maximized == 1 && place.rect.right - place.rect.left < 20000, "got %s, maximized %lu.\n", wine_dbgstr_rect( &place.rect ), place.maximized );
+        winetest_pop_context();
+    }
+    RegDeleteKeyValueW( HKEY_CURRENT_USER, place_key, place_app );
+}
+
 static ULONG check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
 {
     IUnknown *object = instance, *identity, *actual, *requested = NULL;
@@ -725,6 +948,7 @@ static HRESULT WINAPI view_SetWindow( IFrameworkView *iface, ICoreWindow *window
     ICoreWindowInterop_Release( interop );
     /* before the title bar subclasses the window: a procedure the title bar's must still call */
     if (core_hwnd) inner_proc = (WNDPROC)SetWindowLongPtrW( core_hwnd, GWLP_WNDPROC, (LONG_PTR)inner_window_proc );
+    ICoreWindow_AddRef( (core_window = window) );
     return hr;
 }
 
@@ -735,6 +959,12 @@ static HRESULT WINAPI view_Load( IFrameworkView *iface, HSTRING entry )
 
 static HRESULT WINAPI view_Run( IFrameworkView *iface )
 {
+    if (place_case)
+    {
+        run_place_test();
+        fflush( stdout );
+        ExitProcess( min( winetest_get_failures(), 255 ) );
+    }
     ShowWindow( core_hwnd, SW_SHOWNORMAL );
     SetWindowPos( core_hwnd, NULL, 100, 80, 500, 400, SWP_NOZORDER );
     flush_events();
@@ -742,6 +972,7 @@ static HRESULT WINAPI view_Run( IFrameworkView *iface )
     test_data_transfer_manager();
     test_title_bar();
     test_full_screen();
+    test_suspending();
     /* Run ends the process with 0: the failures are for the parent */
     fflush( stdout );
     ExitProcess( min( winetest_get_failures(), 255 ) );
@@ -831,12 +1062,20 @@ static LONG WINAPI fake_GetCurrentPackageFullName( UINT32 *length, WCHAR *name )
     return ERROR_INSUFFICIENT_BUFFER;
 }
 
-/* CoreApplication.Run needs a packaged process; a package needs an installation. Only twinapi.appcore's own import is
- * changed, in this process. */
-static BOOL fake_package(void)
+static LONG WINAPI fake_GetCurrentApplicationUserModelId( UINT32 *length, WCHAR *id )
 {
-    char *module = (char *)GetModuleHandleW( L"twinapi.appcore.dll" );
-    void *function = GetProcAddress( GetModuleHandleW( L"kernelbase.dll" ), "GetCurrentPackageFullName" );
+    if (*length < ARRAY_SIZE(place_app)) return ERROR_INSUFFICIENT_BUFFER;
+    *length = ARRAY_SIZE(place_app);
+    wcscpy( id, place_app );
+    return ERROR_SUCCESS;
+}
+
+/* CoreApplication.Run needs a packaged process; a package needs an installation. Only the module's own import is
+ * changed, in this process. */
+static BOOL fake_import( const WCHAR *name, const char *function_name, void *fake )
+{
+    char *module = (char *)LoadLibraryW( name );
+    void *function = GetProcAddress( GetModuleHandleW( L"kernelbase.dll" ), function_name );
     const IMAGE_NT_HEADERS *nt = (void *)(module + ((IMAGE_DOS_HEADER *)module)->e_lfanew);
     const IMAGE_IMPORT_DESCRIPTOR *import = (void *)(module +
         nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
@@ -851,7 +1090,7 @@ static BOOL fake_package(void)
         {
             if (*thunk != function) continue;
             VirtualProtect( thunk, sizeof(*thunk), PAGE_READWRITE, &protect );
-            *thunk = fake_GetCurrentPackageFullName;
+            *thunk = fake;
             VirtualProtect( thunk, sizeof(*thunk), protect, &protect );
             found = TRUE;
         }
@@ -873,7 +1112,9 @@ static void run_application(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     WindowsDeleteString( str );
     if (FAILED(hr)) return;
-    ok( fake_package(), "the import was not found.\n" );
+    ok( fake_import( L"twinapi.appcore.dll", "GetCurrentPackageFullName", fake_GetCurrentPackageFullName ), "the import was not found.\n" );
+    if (place_case)
+        ok( fake_import( L"windows.ui.dll", "GetCurrentApplicationUserModelId", fake_GetCurrentApplicationUserModelId ), "the import was not found.\n" );
     hr = ICoreApplication_Run( application, &view_source );
     ok( 0, "Run returned %#lx.\n", hr );
 }
@@ -892,6 +1133,7 @@ START_TEST(titlebar)
     }
     if (argc > 2)
     {
+        if (argc > 3) place_case = argv[3];
         run_application();
         return;
     }
@@ -902,4 +1144,5 @@ START_TEST(titlebar)
         return;
     }
     wait_child_process( &pi );
+    test_place( argv[0] );
 }

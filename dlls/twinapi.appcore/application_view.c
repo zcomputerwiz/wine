@@ -475,6 +475,8 @@ static void full_screen_apply( struct application_view *view )
         if (!(view->style & WS_MAXIMIZE) && GetWindowPlacement( hwnd, &placement ))
         {
             placement.rcNormalPosition = rect;
+            if (GetMonitorInfoW( MonitorFromRect( &rect, MONITOR_DEFAULTTONEAREST ), &info ))   /* counted from its work area */
+                OffsetRect( &placement.rcNormalPosition, info.rcMonitor.left - info.rcWork.left, info.rcMonitor.top - info.rcWork.top );
             placement.showCmd = SW_SHOWMINNOACTIVE;
             SetWindowPlacement( hwnd, &placement );
         }
