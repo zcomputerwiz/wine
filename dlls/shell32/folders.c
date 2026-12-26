@@ -233,6 +233,21 @@ static HRESULT WINAPI IExtractIconW_fnGetIconLocation(IExtractIconW * iface, UIN
 
 	else if (_ILIsDrive (pSimplePidl))
 	{
+	  if (uFlags & GIL_ASYNC)
+	      return E_PENDING;
+	  if (uFlags & GIL_DEFAULTICON)
+	  {
+	      if (HCR_GetDefaultIconW(L"Drive", szIconFile, cchMax, &icon_idx))
+	          *piIndex = icon_idx;
+	      else
+	      {
+	          lstrcpynW(szIconFile, swShell32Name, cchMax);
+	          *piIndex = -IDI_SHELL_DRIVE;
+	      }
+	      TRACE("-- default drive %s %x\n", debugstr_w(szIconFile), *piIndex);
+	      return S_OK;
+	  }
+
 	  icon_idx = -1;
 
 	  if (_ILGetDrive(pSimplePidl, sTemp, MAX_PATH))
@@ -282,7 +297,15 @@ static HRESULT WINAPI IExtractIconW_fnGetIconLocation(IExtractIconW * iface, UIN
 
 	  if (_ILIsCPanelStruct(pSimplePidl))
 	  {
-	    if (SUCCEEDED(CPanel_GetIconLocationW(pSimplePidl, szIconFile, cchMax, piIndex)))
+	    if (uFlags & GIL_ASYNC)
+	        return E_PENDING;
+	    if (uFlags & GIL_DEFAULTICON)
+	    {
+	        lstrcpynW(szIconFile, swShell32Name, cchMax);
+	        *piIndex = -IDI_SHELL_CONTROL_PANEL;
+	        found = TRUE;
+	    }
+	    else if (SUCCEEDED(CPanel_GetIconLocationW(pSimplePidl, szIconFile, cchMax, piIndex)))
 		found = TRUE;
 	  }
 	  else if (_ILGetExtension(pSimplePidl, sTemp, MAX_PATH))

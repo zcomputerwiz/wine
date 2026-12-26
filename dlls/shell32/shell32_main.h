@@ -57,12 +57,15 @@ HRESULT SIC_get_location( int list_idx, WCHAR *file, DWORD *size, int *res_idx )
 
 /* iconasync.c */
 struct icon_async_view;
+typedef void (*icon_async_redraw_fn)(void *ctx, LPCITEMIDLIST pidl, int row);
 struct icon_async_view *icon_async_create_view(HWND hwnd, UINT msg);
 void icon_async_destroy_view(struct icon_async_view *view);
 void icon_async_reset_view(struct icon_async_view *view, LPCITEMIDLIST folder_pidl);
+void icon_async_clear_cache(struct icon_async_view *view);
 void icon_async_remove_item(struct icon_async_view *view, LPCITEMIDLIST pidl);
-int icon_async_get_icon(struct icon_async_view *view, IShellFolder *parent, LPCITEMIDLIST pidl, BOOL visible);
-void icon_async_handle_ready(struct icon_async_view *view, HWND list_hwnd, void *result);
+int icon_async_get_icon(struct icon_async_view *view, IShellFolder *parent, LPCITEMIDLIST pidl);
+void icon_async_handle_ready(struct icon_async_view *view, HWND list_hwnd,
+                             icon_async_redraw_fn on_redraw, void *redraw_ctx);
 
 /* Classes Root */
 BOOL HCR_MapTypeToValueW(LPCWSTR szExtension, LPWSTR szFileType, LONG len, BOOL bPrependDot);
