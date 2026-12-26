@@ -140,6 +140,71 @@ HRESULT SIC_get_location( int list_idx, WCHAR *file, DWORD *size, int *res_idx )
 /* declare SIC_LoadOverlayIcon() */
 static int SIC_LoadOverlayIcon(int icon_idx);
 
+/* the pixels of an icon, top down with straight alpha; one without an alpha channel is opaque where its mask says so */
+static DWORD *get_icon_pixels(const ICONINFO *info, int width, int height, BOOL *has_alpha)
+{
+    BITMAPINFO bmi = {{ sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB }};
+    DWORD *pixels = calloc(width * height, sizeof(*pixels)), *mask = NULL;
+    HDC hdc = CreateCompatibleDC(NULL);
+    int i;
+
+    if (!pixels || !hdc || !GetDIBits(hdc, info->hbmColor, 0, height, pixels, &bmi, DIB_RGB_COLORS)) goto failed;
+    for (i = 0; i < width * height && !(pixels[i] >> 24); i++) {}
+    if (i < width * height) *has_alpha = TRUE;
+    else
+    {
+        if (!(mask = calloc(width * height, sizeof(*mask))) ||
+            !GetDIBits(hdc, info->hbmMask, 0, height, mask, &bmi, DIB_RGB_COLORS)) goto failed;
+        for (i = 0; i < width * height; i++) pixels[i] = (mask[i] & 0xffffff) ? 0 : pixels[i] | 0xff000000;
+    }
+    free(mask);
+    DeleteDC(hdc);
+    return pixels;
+
+failed:
+    free(mask);
+    free(pixels);
+    DeleteDC(hdc);
+    return NULL;
+}
+
+/* The masks say nothing about the alpha channel, and the raster operations with them clear it: with an alpha channel in either
+ * icon the arrow is blended over the image. */
+static void blend_shortcut_image(const ICONINFO *source_info, const BITMAP *source_bm, const ICONINFO *shortcut_info,
+                                 const BITMAP *shortcut_bm, HBITMAP target)
+{
+    int width = source_bm->bmWidth, height = source_bm->bmHeight, top = height - shortcut_bm->bmHeight, x, y, i;
+    BITMAPINFO bmi = {{ sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB }};
+    BOOL has_alpha = FALSE;
+    DWORD *source = get_icon_pixels(source_info, width, height, &has_alpha);
+    DWORD *shortcut = get_icon_pixels(shortcut_info, shortcut_bm->bmWidth, shortcut_bm->bmHeight, &has_alpha);
+    HDC hdc;
+
+    if (source && shortcut && has_alpha)
+    {
+        for (y = max(top, 0); y < height; y++)
+        {
+            for (x = 0; x < min(width, shortcut_bm->bmWidth); x++)
+            {
+                DWORD over = shortcut[(y - top) * shortcut_bm->bmWidth + x], *pixel = &source[y * width + x], color = 0;
+                DWORD a = over >> 24, below = (*pixel >> 24) * (255 - a) / 255, alpha = a + below;
+
+                if (!a) continue;
+                for (i = 0; i < 24; i += 8)
+                    color |= ((((over >> i) & 0xff) * a + ((*pixel >> i) & 0xff) * below) / alpha) << i;
+                *pixel = alpha << 24 | color;
+            }
+        }
+        if ((hdc = CreateCompatibleDC(NULL)))
+        {
+            SetDIBits(hdc, target, 0, height, source, &bmi, DIB_RGB_COLORS);
+            DeleteDC(hdc);
+        }
+    }
+    free(source);
+    free(shortcut);
+}
+
 /*****************************************************************************
  * SIC_OverlayShortcutImage			[internal]
  *
@@ -262,6 +327,8 @@ static HICON SIC_OverlayShortcutImage(HICON SourceIcon, int type)
 	DeleteObject(ShortcutDC);
 	SelectObject(SourceDC, OldSourceBitmap);
 	DeleteObject(SourceDC);
+
+	blend_shortcut_image(&SourceIconInfo, &SourceBitmapInfo, &ShortcutIconInfo, &ShortcutBitmapInfo, TargetIconInfo.hbmColor);
 
 	/* Create the icon using the bitmaps prepared earlier */
 	TargetIcon = CreateIconIndirect(&TargetIconInfo);
