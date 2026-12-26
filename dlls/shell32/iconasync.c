@@ -501,7 +501,7 @@ static struct icon_async_job *pick_next_job_locked(struct place_state **place_ou
     return NULL;
 }
 
-static void maybe_spawn_worker_locked(void);
+static void serve_queue_locked(void);
 
 static DWORD WINAPI icon_async_worker(void *arg)
 {
@@ -521,7 +521,13 @@ static DWORD WINAPI icon_async_worker(void *arg)
         for (;;)
         {
             job = pick_next_job_locked(&place, &slot);
-            if (job) break;
+            if (job)
+            {
+                /* idle_workers counted this thread while the window filled the queue: now that this job may
+                 * hang, somebody else has to look at the rest */
+                serve_queue_locked();
+                break;
+            }
             if (timed_out)
             {
                 /* No runnable job after idle wait: exit atomically under pool_cs. */
@@ -598,15 +604,13 @@ static DWORD WINAPI icon_async_worker(void *arg)
                         list_add_tail(&job_queue, &job->entry);
                     else
                         free_job(job);
-                    if (!list_empty(&job_queue))
-                        WakeConditionVariable(&pool_cv);
+                    serve_queue_locked();
                     LeaveCriticalSection(&pool_cs);
                     goto drain_msgs;
                 }
                 place = tplace;
                 slot = tslot;
-                if (!list_empty(&job_queue))
-                    WakeConditionVariable(&pool_cv);
+                serve_queue_locked();
                 LeaveCriticalSection(&pool_cs);
             }
             else if (loaded)
@@ -642,11 +646,7 @@ static DWORD WINAPI icon_async_worker(void *arg)
 
         EnterCriticalSection(&pool_cs);
         place_release_locked(place, slot);
-        if (!list_empty(&job_queue))
-        {
-            maybe_spawn_worker_locked();
-            WakeConditionVariable(&pool_cv);
-        }
+        serve_queue_locked();
         LeaveCriticalSection(&pool_cs);
 
         if (res)
@@ -690,6 +690,14 @@ static void maybe_spawn_worker_locked(void)
     {
         FreeLibrary(self);
     }
+}
+
+/* see to it that a worker looks at the jobs that wait */
+static void serve_queue_locked(void)
+{
+    if (list_empty(&job_queue)) return;
+    maybe_spawn_worker_locked();
+    WakeConditionVariable(&pool_cv);
 }
 
 static void cancel_view_jobs_locked(UINT64 view_id)
@@ -751,8 +759,7 @@ static void enqueue_job(struct icon_async_view *view, UINT64 item_id, LPCITEMIDL
     if (view->client->active)
     {
         list_add_tail(&job_queue, &job->entry);
-        maybe_spawn_worker_locked();
-        WakeConditionVariable(&pool_cv);
+        serve_queue_locked();
         job = NULL;
     }
     LeaveCriticalSection(&pool_cs);
