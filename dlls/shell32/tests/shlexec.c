@@ -2431,7 +2431,7 @@ static void test_context_menu_directory(void)
     ITEMIDLIST *pidl;
     HMENU popup;
     HRESULT hr;
-    UINT i, id;
+    UINT i, id = 0;
     int pos;
 
     if (skip_shlexec_tests)
