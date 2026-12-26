@@ -537,6 +537,8 @@ FIXME: Need to add them, but for now just let them use the same: searching.avi
 #define IDC_FPROP_ARCHIVE           13021
 #define IDC_FPROP_SIZEONDISK_LABEL  13022
 #define IDC_FPROP_SIZEONDISK        13023
+#define IDC_FPROP_CONTAINS_LABEL    13024
+#define IDC_FPROP_CONTAINS          13025
 
 /* bitmaps */
 #define IDB_SORT_INCR           133
