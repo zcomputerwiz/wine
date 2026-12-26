@@ -305,7 +305,10 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
     /* The fullscreen state is implied by the window position and style. */
     if (data->is_fullscreen)
     {
-        if ((style & WS_MAXIMIZE) && (style & WS_CAPTION) == WS_CAPTION)
+        /* The host of a native that draws its own frame has no caption: the shell says when it is full screen. Maximized on
+         * a monitor without a taskbar it covers it just the same, and the native would be told full screen (BINT-128). */
+        if ((style & WS_MAXIMIZE) && ((style & WS_CAPTION) == WS_CAPTION ||
+            (NtUserGetProp(data->hwnd, WEX_WAYLAND_HOST_PROP) && !NtUserGetProp(data->hwnd, WEX_WAYLAND_FULLSCREEN_HOST_PROP))))
             window_state |= WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
         else if (!(style & WS_MINIMIZE))
             window_state |= WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;

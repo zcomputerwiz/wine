@@ -280,8 +280,13 @@ static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, i
         !((win->wayland_surface->window.state | win->wayland_surface->current.state) &
         (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN));
     /* Hosted proxies reconcile actual native geometry through the bridge.
-     * An older zone placement echo must not undo a newer Win32 move/cancel. */
-    if (win->wayland_surface->wex_window && NtUserGetProp(data, WEX_WAYLAND_HOST_PROP))
+     * An older zone placement echo must not undo a newer Win32 move/cancel.
+     * Only those with the Windows frame, which the shell marks for as long as they live (their caption goes in full
+     * screen). A native that draws its own frame is moved and sized by the compositor with its host when it asks for that.
+     * A resize by the left edge brings the size with a configure and the place with this event; taking the size only, the
+     * next one asked for the old place again (BINT-123). Older echoes are told apart below. */
+    if (win->wayland_surface->wex_window && NtUserGetProp(data, WEX_WAYLAND_HOST_PROP) &&
+        NtUserGetProp(data, WEX_WAYLAND_RESIZE_ENABLE_PROP))
     {
         wayland_win_data_release(win);
         return;
