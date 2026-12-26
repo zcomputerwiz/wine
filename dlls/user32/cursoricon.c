@@ -438,21 +438,25 @@ static BITMAPINFO *load_png(const char *png_data, DWORD *size)
 typedef BOOL (*fnGetCIEntry)( LPCVOID dir, DWORD size, int n,
                               int *width, int *height, int *bits );
 
+/* what it costs to scale an image: Windows rather makes one smaller */
+static UINT icon_size_cost( int wanted, int size )
+{
+    return size < wanted ? 2 * (wanted - size) : size - wanted;
+}
+
 /**********************************************************************
  *	    CURSORICON_FindBestIcon
  *
- * Find the icon closest to the requested size and bit depth.
+ * Find the best image for the requested size and bit depth, as measured on Windows 11 (scripts/icon-pick-probe.c of WineExplorer):
+ * size and depth count together, so that a good image of another size is better than one of the right size with few colors.
+ * Of images that cost the same the one with the better depth is taken, then the first one.
  */
 static int CURSORICON_FindBestIcon( LPCVOID dir, DWORD size, fnGetCIEntry get_entry,
                                     int width, int height, int depth, UINT loadflags )
 {
-    int i, cx, cy, bits, bestEntry = -1;
-    UINT iTotalDiff, iXDiff=0, iYDiff=0, iColorDiff;
-    UINT iTempXDiff, iTempYDiff, iTempColorDiff;
-
-    /* Find Best Fit */
-    iTotalDiff = 0xFFFFFFFF;
-    iColorDiff = 0xFFFFFFFF;
+    int i, cx, cy, bits, best = -1;
+    UINT cost, color_cost, best_cost = 0, best_color_cost = 0;
+    BOOL exact = FALSE;
 
     if (loadflags & LR_DEFAULTSIZE)
     {
@@ -463,39 +467,21 @@ static int CURSORICON_FindBestIcon( LPCVOID dir, DWORD size, fnGetCIEntry get_en
     {
         /* use the size of the first entry */
         if (!get_entry( dir, size, 0, &width, &height, &bits )) return -1;
-        iTotalDiff = 0;
+        exact = TRUE;
     }
 
-    for ( i = 0; iTotalDiff && get_entry( dir, size, i, &cx, &cy, &bits ); i++ )
+    for (i = 0; get_entry( dir, size, i, &cx, &cy, &bits ); i++)
     {
-        iTempXDiff = abs(width - cx);
-        iTempYDiff = abs(height - cy);
-
-        if(iTotalDiff > (iTempXDiff + iTempYDiff))
-        {
-            iXDiff = iTempXDiff;
-            iYDiff = iTempYDiff;
-            iTotalDiff = iXDiff + iYDiff;
-        }
+        TRACE( "entry %d: %d x %d, %d bpp\n", i, cx, cy, bits );
+        if (exact && (cx != width || cy != height)) continue;
+        color_cost = 2 * abs( depth - bits );
+        cost = icon_size_cost( width, cx ) + icon_size_cost( height, cy ) + color_cost;
+        if (best != -1 && (cost > best_cost || (cost == best_cost && color_cost >= best_color_cost))) continue;
+        best = i;
+        best_cost = cost;
+        best_color_cost = color_cost;
     }
-
-    /* Find Best Colors for Best Fit */
-    for ( i = 0; get_entry( dir, size, i, &cx, &cy, &bits ); i++ )
-    {
-        TRACE("entry %d: %d x %d, %d bpp\n", i, cx, cy, bits);
-
-        if(abs(width - cx) == iXDiff && abs(height - cy) == iYDiff)
-        {
-            iTempColorDiff = abs(depth - bits);
-            if(iColorDiff > iTempColorDiff)
-            {
-                bestEntry = i;
-                iColorDiff = iTempColorDiff;
-            }
-        }
-    }
-
-    return bestEntry;
+    return best;
 }
 
 static BOOL CURSORICON_GetResIconEntry( LPCVOID dir, DWORD size, int n,
@@ -658,6 +644,7 @@ static BOOL CURSORICON_GetFileEntry( LPCVOID dir, DWORD size, int n,
     }
     *width = entry->bWidth;
     *height = entry->bHeight;
+    if (!*width && !*height) *width = *height = 256;
     return TRUE;
 }
 
@@ -765,12 +752,51 @@ done:
     return alpha;
 }
 
+/* Scale pixels of 32 bits as Windows does with icons: linear between the closest pixels, the first and the last stay what they are,
+ * and each channel for itself. The result is to be freed. */
+static DWORD *scale_icon_bits( const DWORD *src, int src_width, int src_height, int width, int height )
+{
+    DWORD *ret, *dst;
+    int x, y, i;
+
+    if (src_width <= 0 || src_height <= 0 || width <= 0 || height <= 0) return NULL;
+    if (width > INT_MAX / 4 / height) return NULL;
+    if (!(dst = ret = malloc( width * height * sizeof(*dst) ))) return NULL;
+
+    for (y = 0; y < height; y++)
+    {
+        ULONGLONG pos_y = height > 1 ? ((ULONGLONG)y * (src_height - 1) << 8) / (height - 1) : 0;
+        const DWORD *row = src + (pos_y >> 8) * src_width;
+        const DWORD *next_row = (pos_y >> 8) < src_height - 1 ? row + src_width : row;
+        UINT part_y = pos_y & 0xff;
+
+        for (x = 0; x < width; x++)
+        {
+            ULONGLONG pos_x = width > 1 ? ((ULONGLONG)x * (src_width - 1) << 8) / (width - 1) : 0;
+            int left = pos_x >> 8, right = min( left + 1, src_width - 1 );
+            UINT part_x = pos_x & 0xff;
+            DWORD pixel = 0;
+
+            for (i = 0; i < 32; i += 8)
+            {
+                UINT top = ((row[left] >> i) & 0xff) * (256 - part_x) + ((row[right] >> i) & 0xff) * part_x;
+                UINT bottom = ((next_row[left] >> i) & 0xff) * (256 - part_x) + ((next_row[right] >> i) & 0xff) * part_x;
+
+                pixel |= (top * (256 - part_y) + bottom * part_y + 0x8000) >> 16 << i;
+            }
+            *dst++ = pixel;
+        }
+    }
+    return ret;
+}
+
 static BOOL create_icon_frame( const BITMAPINFO *bmi, DWORD maxsize, POINT hotspot, BOOL is_icon,
                                INT width, INT height, UINT flags, struct cursoricon_frame *frame )
 {
     DWORD size, color_size, mask_size, compr;
     const void *color_bits, *mask_bits;
     void *alpha_mask_bits = NULL;
+    DWORD *scaled_bits = NULL;
     LONG bmi_width, bmi_height;
     BITMAPINFO *bmi_copy;
     BOOL do_stretch;
@@ -851,6 +877,8 @@ static BOOL create_icon_frame( const BITMAPINFO *bmi, DWORD maxsize, POINT hotsp
         return 0;
     if (!(hdc = CreateCompatibleDC( 0 ))) goto done;
 
+    /* without it scaling mixes the bits of neighbors; cursors are not measured yet */
+    if (is_icon) SetStretchBltMode( hdc, COLORONCOLOR );
     memcpy( bmi_copy, bmi, size );
     if (bmi_copy->bmiHeader.biSize != sizeof(BITMAPCOREHEADER))
         bmi_copy->bmiHeader.biHeight /= 2;
@@ -876,13 +904,25 @@ static BOOL create_icon_frame( const BITMAPINFO *bmi, DWORD maxsize, POINT hotsp
         if (!(frame->mask = CreateBitmap( width, height, 1, 1, NULL ))) goto done;
         if (!(frame->color = create_color_bitmap( width, height ))) goto done;
         SelectObject( hdc, frame->color );
-        StretchDIBits( hdc, 0, 0, width, height,
-                       0, 0, bmi_width, bmi_height,
-                       color_bits, bmi_copy, DIB_RGB_COLORS, SRCCOPY );
+        if (is_icon && do_stretch && bpp == 32 && compr == BI_RGB && bmi_height > 0)
+            scaled_bits = scale_icon_bits( color_bits, bmi_width, bmi_height, width, height );
+        if (scaled_bits)
+        {
+            BITMAPINFO scaled = { .bmiHeader = { sizeof(BITMAPINFOHEADER), width, height, 1, 32, BI_RGB }};
+
+            SetDIBitsToDevice( hdc, 0, 0, width, height, 0, 0, 0, height, scaled_bits, &scaled, DIB_RGB_COLORS );
+            if (bmi_has_alpha( bmi_copy, color_bits )) frame->alpha = create_alpha_bitmap( frame->color, &scaled, scaled_bits );
+        }
+        else
+        {
+            StretchDIBits( hdc, 0, 0, width, height,
+                           0, 0, bmi_width, bmi_height,
+                           color_bits, bmi_copy, DIB_RGB_COLORS, SRCCOPY );
+            if (bmi_has_alpha( bmi_copy, color_bits )) frame->alpha = create_alpha_bitmap( frame->color, bmi_copy, color_bits );
+        }
 
         if (bmi_has_alpha( bmi_copy, color_bits ))
         {
-            frame->alpha = create_alpha_bitmap( frame->color, bmi_copy, color_bits );
             if (!mask_size)  /* generate mask from alpha */
             {
                 LONG x, y, dst_stride = ((bmi_width + 31) / 8) & ~3;
@@ -942,6 +982,7 @@ done:
     DeleteDC( hdc );
     free( bmi_copy );
     free( alpha_mask_bits );
+    free( scaled_bits );
     return ret;
 }
 
@@ -2254,6 +2295,29 @@ static void stretch_bitmap( HBITMAP dst, HBITMAP src, int dst_width, int dst_hei
 }
 
 
+/* the colors of an icon are scaled as when it is loaded, whatever depth its image had */
+static void stretch_icon_bitmap( HBITMAP dst, HBITMAP src, int dst_width, int dst_height, int src_width, int src_height )
+{
+    BITMAPINFO info = { .bmiHeader = { sizeof(BITMAPINFOHEADER), src_width, -src_height, 1, 32, BI_RGB }};
+    DWORD *bits = NULL, *scaled = NULL;
+    HDC hdc = CreateCompatibleDC( 0 );
+
+    if (src_width > 0 && src_height > 0 && src_width <= INT_MAX / 4 / src_height &&
+        (bits = malloc( src_width * src_height * sizeof(*bits) )) &&
+        GetDIBits( hdc, src, 0, src_height, bits, &info, DIB_RGB_COLORS ) == src_height)
+        scaled = scale_icon_bits( bits, src_width, src_height, dst_width, dst_height );
+    if (scaled)
+    {
+        info.bmiHeader.biWidth = dst_width;
+        info.bmiHeader.biHeight = -dst_height;
+        SetDIBits( hdc, dst, 0, dst_height, scaled, &info, DIB_RGB_COLORS );
+    }
+    else stretch_bitmap( dst, src, dst_width, dst_height, src_width, src_height );
+    free( scaled );
+    free( bits );
+    DeleteDC( hdc );
+}
+
 /******************************************************************************
  *		CopyImage (USER32.@) Creates new image and copies attributes to it
  *
@@ -2510,8 +2574,10 @@ HANDLE WINAPI CopyImage( HANDLE hnd, UINT type, INT desiredx,
                         if (resource_icon) DestroyIcon( resource_icon );
                         return 0;
                     }
-                    stretch_bitmap( info.hbmColor, icon_info.hbmColor, desiredx, desiredy,
-                                    width, height );
+                    if (icon_info.fIcon)
+                        stretch_icon_bitmap( info.hbmColor, icon_info.hbmColor, desiredx, desiredy, width, height );
+                    else
+                        stretch_bitmap( info.hbmColor, icon_info.hbmColor, desiredx, desiredy, width, height );
 
                     if (!(info.hbmMask = CreateBitmap( desiredx, desiredy, 1, 1, NULL )))
                     {

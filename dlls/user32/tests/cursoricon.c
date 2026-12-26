@@ -2753,6 +2753,143 @@ static void test_DestroyCursor(void)
     ok(cursor2 != cursor, "cursor == %p, cursor2 == %p\n", cursor, cursor2);
 }
 
+/* Which image is taken for a size that the icon does not have: numbers of Windows 11 */
+static void test_icon_image_choice(void)
+{
+#pragma pack(push, 2)
+    struct
+    {
+        WORD reserved, type, count;
+        struct { BYTE width, height, colors, reserved; WORD planes, bits; DWORD bytes; WORD id; } entries[4];
+    } dir = { 0, 1 };
+#pragma pack(pop)
+    static const struct
+    {
+        struct { int size, bits; } images[4];
+        struct { int size, expect; } wanted[8];
+    }
+    tests[] =
+    {
+        /* making an image larger counts twice */
+        { {{ 16, 32 }, { 32, 32 }, { 48, 32 }}, {{ 16, 0 }, { 20, 0 }, { 22, 1 }, { 24, 1 }, { 36, 1 }, { 40, 2 }, { 64, 2 }} },
+        { {{ 48, 32 }, { 32, 32 }, { 16, 32 }}, {{ 16, 2 }, { 20, 2 }, { 22, 1 }, { 24, 1 }, { 36, 1 }, { 40, 0 }, { 64, 0 }} },
+        /* the first of two that cost the same */
+        { {{ 23, 32 }, { 26, 32 }}, {{ 24, 0 }, { 25, 1 }} },
+        { {{ 26, 32 }, { 23, 32 }}, {{ 24, 0 }, { 25, 0 }} },
+        /* each missing bit of color counts as much as a pixel */
+        { {{ 24, 4 }, { 16, 32 }, { 32, 32 }, { 48, 32 }}, {{ 20, 1 }, { 24, 2 }, { 28, 2 }} },
+        { {{ 16, 32 }, { 32, 8 }, { 48, 32 }}, {{ 24, 0 }, { 28, 2 }, { 32, 2 }} },
+        { {{ 16, 32 }, { 32, 8 }}, {{ 24, 0 }, { 28, 0 }, { 32, 1 }} },
+        { {{ 24, 8 }, { 47, 32 }}, {{ 24, 1 }} },
+        { {{ 24, 8 }, { 49, 32 }}, {{ 24, 0 }} },
+        { {{ 24, 4 }, { 51, 32 }}, {{ 24, 1 }} },
+        { {{ 24, 4 }, { 53, 32 }}, {{ 24, 0 }} },
+        /* the same cost: the better depth */
+        { {{ 24, 24 }, { 32, 32 }}, {{ 24, 1 }} },
+        { {{ 32, 32 }, { 24, 24 }}, {{ 24, 0 }} },
+        { {{ 24, 24 }, { 33, 32 }}, {{ 24, 0 }} },
+    };
+    int i, j, id;
+    HDC hdc = GetDC( 0 );
+    int bpp = GetDeviceCaps( hdc, BITSPIXEL ) * GetDeviceCaps( hdc, PLANES );
+
+    ReleaseDC( 0, hdc );
+    if (bpp != 32)
+    {
+        skip( "the display has %d bits per pixel\n", bpp );
+        return;
+    }
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        memset( dir.entries, 0, sizeof(dir.entries) );
+        for (j = 0; j < 4 && tests[i].images[j].size; j++)
+        {
+            dir.entries[j].width = dir.entries[j].height = tests[i].images[j].size;
+            dir.entries[j].planes = 1;
+            dir.entries[j].bits = tests[i].images[j].bits;
+            dir.entries[j].bytes = 1000;
+            dir.entries[j].id = j + 1;
+        }
+        dir.count = j;
+        for (j = 0; j < 8 && tests[i].wanted[j].size; j++)
+        {
+            id = LookupIconIdFromDirectoryEx( (BYTE *)&dir, TRUE, tests[i].wanted[j].size, tests[i].wanted[j].size, LR_DEFAULTCOLOR );
+            ok( id == tests[i].wanted[j].expect + 1, "test %d, size %d: got image %d instead of %d\n", i, tests[i].wanted[j].size,
+                id - 1, tests[i].wanted[j].expect );
+        }
+    }
+}
+
+/* An icon that is loaded in another size than its image: 32 bits are scaled linearly, others are not mixed. Numbers of Windows 11. */
+static void test_icon_scaling(void)
+{
+    static const BYTE to_24[24] = { 0xff, 0, 0, 0xf3, 0, 0, 0xe8, 0, 0, 0xdd, 0, 0, 0xd2, 0, 0, 0xc7, 0, 0, 0xbc, 0, 0, 0xb1, 0, 0 };
+    static const BYTE to_24_plain[24] = { 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0 };
+    static const BYTE to_40[40] = { 0xff, 0x34, 0, 0, 0x2d, 0xf8, 0x3a, 0, 0, 0x27, 0xf1, 0x41, 0, 0, 0x20, 0xeb, 0x47, 0, 0, 0x1a,
+                                    0xe4, 0x4e, 0, 0, 0x13, 0xde, 0x55, 0, 0, 0x0c, 0xd7, 0x5b, 0, 0, 0x06, 0xd1, 0x62, 0, 0, 0 };
+    static const struct { int bits, size; const BYTE *expect; BOOL copy; } tests[] =
+    {
+        { 32, 24, to_24 }, { 32, 40, to_40 }, { 24, 24, to_24_plain }, { 32, 24, to_24, TRUE }, { 24, 24, to_24, TRUE },
+    };
+    static BYTE data[sizeof(BITMAPINFOHEADER) + 32 * 32 * 4 + 32 * 4];
+    BITMAPINFOHEADER *header = (BITMAPINFOHEADER *)data;
+    BITMAPINFO info = {{ .biSize = sizeof(info.bmiHeader), .biPlanes = 1, .biBitCount = 32 }};
+    DWORD pixels[40 * 40];
+    ICONINFO icon_info;
+    HICON icon, copy;
+    int i, x, y, size;
+    HDC hdc;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "test %d", i );
+        size = tests[i].size;
+        memset( data, 0, sizeof(data) );
+        header->biSize = sizeof(*header);
+        header->biWidth = 32;
+        header->biHeight = 64;
+        header->biPlanes = 1;
+        header->biBitCount = tests[i].bits;
+        for (y = 0; y < 32; y++)
+            for (x = 0; x < 32; x++)
+            {
+                BYTE *pixel = data + sizeof(*header) + (y * 32 + x) * tests[i].bits / 8;
+                memset( pixel, x % 4 ? 0 : 0xff, 3 );
+                if (tests[i].bits == 32) pixel[3] = 0xff;
+            }
+        icon = CreateIconFromResourceEx( data, sizeof(*header) + 32 * 32 * tests[i].bits / 8 + 32 * 4, TRUE, 0x30000,
+                                         tests[i].copy ? 0 : size, tests[i].copy ? 0 : size, 0 );
+        ok( icon != 0, "no icon\n" );
+        if (tests[i].copy)
+        {
+            copy = CopyImage( icon, IMAGE_ICON, size, size, 0 );
+            ok( copy != 0, "no copy\n" );
+            DestroyIcon( icon );
+            icon = copy;
+        }
+        ret = GetIconInfo( icon, &icon_info );
+        ok( ret, "GetIconInfo failed\n" );
+        info.bmiHeader.biWidth = size;
+        info.bmiHeader.biHeight = -size;
+        hdc = CreateCompatibleDC( 0 );
+        ret = GetDIBits( hdc, icon_info.hbmColor, 0, size, pixels, &info, DIB_RGB_COLORS );
+        ok( ret == size, "got %d rows\n", ret );
+        DeleteDC( hdc );
+        for (x = 0; x < size; x++)
+        {
+            int got = pixels[size / 2 * size + x] & 0xff, expect = tests[i].expect[x];
+            if (abs( got - expect ) > 2) break;
+        }
+        ok( x == size, "column %d is %06lx instead of %02x\n", x, x < size ? pixels[size / 2 * size + x] & 0xffffff : 0,
+            x < size ? tests[i].expect[x] : 0 );
+        DeleteObject( icon_info.hbmColor );
+        DeleteObject( icon_info.hbmMask );
+        DestroyIcon( icon );
+        winetest_pop_context();
+    }
+}
+
 static void test_PrivateExtractIcons(void)
 {
     HICON icon;
@@ -3145,6 +3282,8 @@ START_TEST(cursoricon)
     test_SetCursor();
     test_ShowCursor();
     test_DestroyCursor();
+    test_icon_image_choice();
+    test_icon_scaling();
     test_PrivateExtractIcons();
     test_monochrome_icon();
     test_child_process();
