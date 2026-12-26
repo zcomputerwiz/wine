@@ -822,6 +822,7 @@ static BOOL X11DRV_FocusOut( HWND hwnd, XEvent *xev )
         }
         return TRUE;
     }
+    x11drv_sticky_release_all( hwnd );
     if (event->mode != NotifyWhileGrabbed && event->detail != NotifyVirtual && event->detail != NotifyNonlinearVirtual)
         x11drv_xinput2_disable( event->display, DefaultRootWindow( event->display ) );
 

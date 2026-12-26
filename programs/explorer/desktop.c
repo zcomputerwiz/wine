@@ -795,53 +795,99 @@ static WNDPROC desktop_orig_wndproc;
 static void confirm_keyboard_aid( UINT action )
 {
     static BOOL confirming;
+    static UINT current_action;
+    static UINT pending[3];
+    static unsigned int pending_count;
     WCHAR title[64], prompt[128];
-    STICKYKEYS sticky = { sizeof(sticky) };
-    FILTERKEYS filter = { sizeof(filter) };
-    MOUSEKEYS mouse = { sizeof(mouse) };
-    UINT string_id;
-    int answer;
+    unsigned int i;
 
-    if (confirming) return;
-    switch (action)
+    if (action != SPI_SETSTICKYKEYS && action != SPI_SETFILTERKEYS && action != SPI_SETMOUSEKEYS)
+        return;
+
+    if (confirming)
     {
-    case SPI_SETSTICKYKEYS: string_id = IDS_CONFIRM_STICKYKEYS; break;
-    case SPI_SETFILTERKEYS: string_id = IDS_CONFIRM_FILTERKEYS; break;
-    case SPI_SETMOUSEKEYS:  string_id = IDS_CONFIRM_MOUSEKEYS; break;
-    default: return;
+        if (action == current_action) return;
+        for (i = 0; i < pending_count; i++)
+            if (pending[i] == action) return;
+        if (pending_count < ARRAY_SIZE(pending))
+            pending[pending_count++] = action;
+        return;
     }
-    if (!LoadStringW( NULL, IDS_KEYBOARD_AIDS, title, ARRAY_SIZE(title) ) ||
-        !LoadStringW( NULL, string_id, prompt, ARRAY_SIZE(prompt) )) return;
+
+    if (!LoadStringW( NULL, IDS_KEYBOARD_AIDS, title, ARRAY_SIZE(title) )) return;
 
     confirming = TRUE;
-    answer = MessageBoxW( NULL, prompt, title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND );
-    confirming = FALSE;
-    if (answer == IDYES) return;
-
-    switch (action)
+    for (;;)
     {
-    case SPI_SETSTICKYKEYS:
-        if (SystemParametersInfoW( SPI_GETSTICKYKEYS, 0, &sticky, 0 ) && (sticky.dwFlags & SKF_STICKYKEYSON))
+        STICKYKEYS sticky = { sizeof(sticky) };
+        FILTERKEYS filter = { sizeof(filter) };
+        MOUSEKEYS mouse = { sizeof(mouse) };
+        UINT string_id;
+        BOOL is_on = FALSE;
+        int answer;
+
+        current_action = action;
+        switch (action)
         {
-            sticky.dwFlags &= ~SKF_STICKYKEYSON;
-            SystemParametersInfoW( action, 0, &sticky, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
+        case SPI_SETSTICKYKEYS:
+            string_id = IDS_CONFIRM_STICKYKEYS;
+            is_on = SystemParametersInfoW( SPI_GETSTICKYKEYS, 0, &sticky, 0 ) &&
+                    (sticky.dwFlags & SKF_STICKYKEYSON);
+            break;
+        case SPI_SETFILTERKEYS:
+            string_id = IDS_CONFIRM_FILTERKEYS;
+            is_on = SystemParametersInfoW( SPI_GETFILTERKEYS, 0, &filter, 0 ) &&
+                    (filter.dwFlags & FKF_FILTERKEYSON);
+            break;
+        case SPI_SETMOUSEKEYS:
+            string_id = IDS_CONFIRM_MOUSEKEYS;
+            is_on = SystemParametersInfoW( SPI_GETMOUSEKEYS, 0, &mouse, 0 ) &&
+                    (mouse.dwFlags & MKF_MOUSEKEYSON);
+            break;
+        default:
+            string_id = 0;
+            break;
         }
-        break;
-    case SPI_SETFILTERKEYS:
-        if (SystemParametersInfoW( SPI_GETFILTERKEYS, 0, &filter, 0 ) && (filter.dwFlags & FKF_FILTERKEYSON))
+        if (is_on && string_id && LoadStringW( NULL, string_id, prompt, ARRAY_SIZE(prompt) ))
         {
-            filter.dwFlags &= ~FKF_FILTERKEYSON;
-            SystemParametersInfoW( action, 0, &filter, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
+            answer = MessageBoxW( NULL, prompt, title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND );
+            if (answer != IDYES)
+            {
+                switch (action)
+                {
+                case SPI_SETSTICKYKEYS:
+                    if (SystemParametersInfoW( SPI_GETSTICKYKEYS, 0, &sticky, 0 ) && (sticky.dwFlags & SKF_STICKYKEYSON))
+                    {
+                        sticky.dwFlags &= ~SKF_STICKYKEYSON;
+                        if (SystemParametersInfoW( action, 0, &sticky, SPIF_UPDATEINIFILE ))
+                            SendNotifyMessageW( HWND_BROADCAST, WM_SETTINGCHANGE, action, (LPARAM)L"" );
+                    }
+                    break;
+                case SPI_SETFILTERKEYS:
+                    if (SystemParametersInfoW( SPI_GETFILTERKEYS, 0, &filter, 0 ) && (filter.dwFlags & FKF_FILTERKEYSON))
+                    {
+                        filter.dwFlags &= ~FKF_FILTERKEYSON;
+                        if (SystemParametersInfoW( action, 0, &filter, SPIF_UPDATEINIFILE ))
+                            SendNotifyMessageW( HWND_BROADCAST, WM_SETTINGCHANGE, action, (LPARAM)L"" );
+                    }
+                    break;
+                case SPI_SETMOUSEKEYS:
+                    if (SystemParametersInfoW( SPI_GETMOUSEKEYS, 0, &mouse, 0 ) && (mouse.dwFlags & MKF_MOUSEKEYSON))
+                    {
+                        mouse.dwFlags &= ~MKF_MOUSEKEYSON;
+                        if (SystemParametersInfoW( action, 0, &mouse, SPIF_UPDATEINIFILE ))
+                            SendNotifyMessageW( HWND_BROADCAST, WM_SETTINGCHANGE, action, (LPARAM)L"" );
+                    }
+                    break;
+                }
+            }
         }
-        break;
-    case SPI_SETMOUSEKEYS:
-        if (SystemParametersInfoW( SPI_GETMOUSEKEYS, 0, &mouse, 0 ) && (mouse.dwFlags & MKF_MOUSEKEYSON))
-        {
-            mouse.dwFlags &= ~MKF_MOUSEKEYSON;
-            SystemParametersInfoW( action, 0, &mouse, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE );
-        }
-        break;
+        if (!pending_count) break;
+        action = pending[0];
+        memmove( pending, pending + 1, (--pending_count) * sizeof(pending[0]) );
     }
+    current_action = 0;
+    confirming = FALSE;
 }
 
 /* window procedure for the desktop window */

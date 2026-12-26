@@ -2889,6 +2889,7 @@ void X11DRV_DestroyWindow( HWND hwnd )
     destroy_whole_window( data, FALSE );
     if (thread_data->last_focus == hwnd) thread_data->last_focus = 0;
     if (thread_data->last_xic_hwnd == hwnd) thread_data->last_xic_hwnd = 0;
+    x11drv_sticky_release_hwnd( hwnd );
     if (data->icon_pixmap) XFreePixmap( gdi_display, data->icon_pixmap );
     if (data->icon_mask) XFreePixmap( gdi_display, data->icon_mask );
     if (data->parent) host_window_release( data->parent );
@@ -2913,6 +2914,7 @@ BOOL X11DRV_DestroyNotify( HWND hwnd, XEvent *event )
 
     destroy_whole_window( data, TRUE );
     release_win_data( data );
+    x11drv_sticky_release_hwnd( hwnd );
     if (embedded) send_message( hwnd, WM_CLOSE, 0, 0 );
     return TRUE;
 }

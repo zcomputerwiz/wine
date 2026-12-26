@@ -1592,6 +1592,7 @@ BOOL X11DRV_ButtonPress( HWND hwnd, XEvent *xev )
     }
 
     pt = map_event_coords( hwnd, event->window, event->root, root, pt );
+    x11drv_sticky_button_event( hwnd, button, TRUE, event );
     send_mouse_input( hwnd, pt, MOUSEEVENTF_ABSOLUTE | flags, button_down_data[button], time, NULL );
     return TRUE;
 }
@@ -1612,6 +1613,7 @@ BOOL X11DRV_ButtonRelease( HWND hwnd, XEvent *xev )
 
     pt = map_event_coords( hwnd, event->window, event->root, root, pt );
     send_mouse_input( hwnd, pt, MOUSEEVENTF_ABSOLUTE | flags, button_up_data[button], time, NULL );
+    x11drv_sticky_button_event( hwnd, button, FALSE, event );
     return TRUE;
 }
 

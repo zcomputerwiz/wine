@@ -267,6 +267,11 @@ extern void x11drv_keyboard_aids( HWND hwnd, enum wine_keyboard_aids_op op );
 extern void x11drv_select_accessx_raw_key( BOOL enable );
 extern BOOL x11drv_accessx_raw_key( Display *display, unsigned int keycode );
 
+extern BOOL x11drv_accessx_selection_clear( const XSelectionClearEvent *event );
+extern void x11drv_sticky_release_all( HWND hwnd );
+extern void x11drv_sticky_release_hwnd( HWND hwnd );
+extern void x11drv_sticky_button_event( HWND hwnd, UINT button, BOOL press, const XButtonEvent *event );
+
 /* X11 driver internal functions */
 
 extern void X11DRV_Xcursor_Init(void);
@@ -426,9 +431,25 @@ struct display_state
     Window net_active_window;
 };
 
+#define MAX_STICKY_HELD_MODS 8
+
+struct sticky_held_mod
+{
+    HWND  hwnd;
+    WORD  vkey;
+    WORD  scan;
+    DWORD flags;
+    UINT  mask;
+};
+
 struct x11drv_thread_data
 {
     BOOL       sticky_keys;         /* XKB sticky modifiers can outlive their physical keys */
+    struct sticky_held_mod held_mods[MAX_STICKY_HELD_MODS];
+    unsigned int held_mods_count;
+    BYTE       non_mod_keys[32];    /* keycodes of currently pressed non-modifier keys */
+    unsigned int non_mod_down;      /* count of currently pressed non-modifier keys */
+    unsigned int mouse_btn_mask;    /* pressed mouse buttons while tracking held modifiers */
     Display *display;
     XEvent  *current_event;        /* event currently being processed */
     HWND     last_focus;           /* last window that had focus */

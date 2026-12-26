@@ -2244,6 +2244,7 @@ BOOL X11DRV_SelectionClear( HWND hwnd, XEvent *xev )
 {
     XSelectionClearEvent *event = &xev->xselectionclear;
 
+    if (x11drv_accessx_selection_clear( event )) return TRUE;
     if (event->window != selection_window) return FALSE;
     if (event->selection != x11drv_atom(CLIPBOARD)) return FALSE;
 

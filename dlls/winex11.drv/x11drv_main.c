@@ -701,6 +701,7 @@ void X11DRV_ThreadDetach(void)
 
     if (data)
     {
+        x11drv_sticky_release_all( 0 );
         if (data->xim) XCloseIM( data->xim );
         if (data->font_set) XFreeFontSet( data->display, data->font_set );
         if (data->net_supported) XFree( data->net_supported );
