@@ -1954,7 +1954,20 @@ static int token_system_security_enabled( struct token *token )
     return token_check_privileges( token, TRUE, &security_priv, 1, NULL );
 }
 
-int token_sid_present( struct token *token, const struct sid *sid, int deny )
+/* a SID of the application package authority of this kind: a package's (S-1-15-2-...) or a capability's (S-1-15-3-...). Nothing else
+ * may be one in a token: it would match the entries for a group, Administrators for one, that the token does not have */
+static int is_app_sid( const struct sid *sid, unsigned int base_rid )
+{
+    static const unsigned char authority[6] = SECURITY_APP_PACKAGE_AUTHORITY;
+
+    return sid->revision == SID_REVISION && sid->sub_count >= 2 && sid->sub_auth[0] == base_rid &&
+           !memcmp( sid->id_auth, authority, sizeof(authority) );
+}
+
+/* The token's user and groups, not its AppContainer and capabilities: who is let in is asked with this one (token_access_check).
+ * token_sid_present asks for the container's SIDs as well: for entries that deny, and for what a program's own files look like in
+ * Unix (sd_to_mode in file.c), where nobody is let in by the answer */
+static int token_user_sid_present( struct token *token, const struct sid *sid, int deny )
 {
     struct group *group;
 
@@ -1973,7 +1986,17 @@ int token_sid_present( struct token *token, const struct sid *sid, int deny )
         if (equal_sid( &group->sid, sid )) return TRUE;
     }
 
-    if (token->app_container)
+    return FALSE;
+}
+
+int token_sid_present( struct token *token, const struct sid *sid, int deny )
+{
+    struct group *group;
+
+    if (token_user_sid_present( token, sid, deny )) return TRUE;
+
+    /* (the token of another server, from its description, may hold what create_lowbox_token refuses) */
+    if (token->app_container && is_app_sid( token->app_container, SECURITY_APP_PACKAGE_BASE_RID ))
     {
         if (equal_sid( token->app_container, sid )) return TRUE;
         if (equal_sid( &all_app_packages_sid, sid )) return TRUE;
@@ -1981,7 +2004,7 @@ int token_sid_present( struct token *token, const struct sid *sid, int deny )
 
     LIST_FOR_EACH_ENTRY( group, &token->capabilities, struct group, entry )
     {
-        if (!(group->attrs & SE_GROUP_ENABLED)) continue;
+        if (!(group->attrs & SE_GROUP_ENABLED) || !is_app_sid( &group->sid, SECURITY_CAPABILITY_BASE_RID )) continue;
         if (equal_sid( &group->sid, sid )) return TRUE;
     }
 
@@ -2142,7 +2165,7 @@ static unsigned int token_access_check( struct token *token,
     /* NOTE: SeTakeOwnershipPrivilege is not checked for here - it is instead
      * checked when a "set owner" call is made, overriding the access rights
      * determined here. */
-    is_owner = token_sid_present( token, owner, FALSE );
+    is_owner = token_user_sid_present( token, owner, FALSE );  /* (a package that owns something owns it for nobody) */
     restricted = token->is_restricted || !list_empty( &token->restricted_sids );
     if (is_owner && !restricted)
     {
@@ -2184,7 +2207,10 @@ static unsigned int token_access_check( struct token *token,
             }
             break;
         case ACCESS_ALLOWED_ACE_TYPE:
-            if (owner_ace ? is_owner && !restricted : token_sid_present( token, sid, FALSE ))
+            /* An entry for a package or a capability lets nobody in by itself: Windows wants the user to be let in as well, by an entry of
+             * his own (measured on Windows 11). Anybody can name any package in a token, so such an entry would open one user's
+             * objects to another's programs. The container's own half, which narrows what the user has, is not checked here yet. */
+            if (owner_ace ? is_owner && !restricted : token_user_sid_present( token, sid, FALSE ))
             {
                 unsigned int access = map_access( ace->mask, mapping );
                 if (desired_access & MAXIMUM_ALLOWED)
@@ -3171,7 +3197,17 @@ DECL_HANDLER(create_lowbox_token)
         data_size_t capabilities_size = get_req_data_size() - package_sid_size;
         struct sid low_label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_LOW_RID } };
 
-        if (!package_sid_size || !sid_valid_size( package_sid, package_sid_size ))
+        const struct sid *capability = capabilities_data;
+        data_size_t left = capabilities_size;
+
+        /* as on Windows (11, measured): only capabilities, and no other SID as the package */
+        while (left && sid_valid_size( capability, left ) && is_app_sid( capability, SECURITY_CAPABILITY_BASE_RID ))
+        {
+            left -= sid_len( capability );
+            capability = (const struct sid *)((const char *)capability + sid_len( capability ));
+        }
+        if (left || !package_sid_size || !sid_valid_size( package_sid, package_sid_size ) ||
+            !is_app_sid( package_sid, SECURITY_APP_PACKAGE_BASE_RID ))
         {
             set_error( STATUS_INVALID_PARAMETER );
             release_object( src_token );
