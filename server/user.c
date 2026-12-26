@@ -82,7 +82,11 @@ static void user_handle_inc( struct process *process )
 
 static void user_handle_dec( unsigned int pid )
 {
+    unsigned int saved_error = get_error();
     struct process *process = get_process_from_id( pid );
+
+    /* Do not let a missing/exited owner clobber the caller's request status with STATUS_INVALID_CID. */
+    set_error( saved_error );
     if (!process) return;
     if (process->user_handles) process->user_handles--;
     release_object( process );
