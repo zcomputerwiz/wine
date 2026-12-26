@@ -46,6 +46,22 @@
 #define WEX_PIPE_CLIENT_ACCESS         L"0x12018b"
 #define WEX_PIPE_CLIENT_ACCESS_GENERIC L"0x12019b"   /* GRGW without that right */
 
+/* The descriptor of a pipe that a program of the user's serves for the user's other programs, and with containers for those in
+ * an AppContainer as well (a low label, so that they may write). OWNER RIGHTS takes the owner's READ_CONTROL and WRITE_DAC
+ * away, or any process of the user could open the pipe and grant itself the right to make instances; the process that made
+ * the first instance needs no right for the next (server/named_pipe.c, create_named_pipe). user: the SID as a string. */
+static inline BOOL wex_pipe_user_sddl( const WCHAR *user, BOOL containers, WCHAR *sddl, SIZE_T count )
+{
+    static const WCHAR start[] = L"D:P(A;;" WEX_PIPE_CLIENT_ACCESS L";;;OW)(A;;" WEX_PIPE_CLIENT_ACCESS L";;;";
+    static const WCHAR rest[] = L")(A;;" WEX_PIPE_CLIENT_ACCESS L";;;AC)S:(ML;;NW;;;LW)";
+
+    if (WEX_PIPE_COUNT(start) + wcslen( user ) + WEX_PIPE_COUNT(rest) > count) return FALSE;
+    wcscpy( sddl, start );
+    wcscat( sddl, user );
+    wcscat( sddl, containers ? rest : L")" );
+    return TRUE;
+}
+
 /* Ends the thread's impersonation of a client. A thread that cannot would go on with the client's identity: the process ends
  * instead, at once (ExitProcess would run the DLLs' code as the client). */
 static inline void wex_revert_to_self(void)
