@@ -1204,10 +1204,12 @@ SOURCES = \
 	wine/vulkan_driver.h \
 	wine/weakref.h \
 	wine/wex_accounts.h \
+	wine/wex_activation.h \
 	wine/wex_appx_record.h \
 	wine/wex_caller.h \
 	wine/wex_eventlog.h \
 	wine/wex_journal.h \
+	wine/wex_link.h \
 	wine/wex_msisys.h \
 	wine/wex_session0.h \
 	wine/wex_sysrun_conf.h \

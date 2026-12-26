@@ -4,6 +4,7 @@ IMPORTS   = combase advapi32 kernelbase bcrypt user32
 DELAYIMPORTS = shell32 ole32 gdi32 shcore
 
 SOURCES = \
+	activation.c \
 	activation_manager.c \
 	advertising_manager.c \
 	analytics_info.c \

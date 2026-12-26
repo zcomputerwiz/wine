@@ -127,5 +127,7 @@
 @ stdcall UnregisterAppStateChangeNotification(ptr)
 @ stdcall -private WexActivateForAppService(wstr wstr ptr)
 @ stdcall -private WexActivateFullTrust(wstr wstr wstr ptr)
+@ stdcall -private WexActivateForActivation(wstr ptr)
+@ stdcall -private WexActivateLink(wstr ptr long ptr)
 @ stdcall -private WexBackgroundActivationDeferAccept()
 @ stdcall -private WexBackgroundActivationAccept(ptr)

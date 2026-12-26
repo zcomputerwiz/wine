@@ -111,4 +111,11 @@ extern void as_connection_closed( IAppServiceConnection *connection, UINT32 stat
 extern HRESULT as_connection_create_provider( const WCHAR *name, UINT32 name_len, struct as_end **end,
                                               IAppServiceConnection **out );
 
+/* activation_link.c and what it uses of appservice_link.c (wine/wex_activation.h) */
+extern HRESULT as_link_control( UINT16 kind, UINT16 answer, const void *data, UINT32 size, UINT32 *flags, UINT64 *total );
+extern void as_link_activation_done( UINT32 id, HRESULT hr );
+extern BOOL as_own_record_names( const char *keyword );
+extern void as_activation_chunk( const struct appservice_header *hdr, const BYTE *payload, UINT32 len );
+extern void as_activation_broken(void);
+
 #endif /* __WINE_WINDOWS_APPLICATIONMODEL_APPSERVICE_PRIVATE_H */

@@ -247,6 +247,7 @@ static HRESULT WINAPI statics_GetActivatedEventArgs( IAppInstanceStatics *iface,
 
     *result = NULL;
     if (!get_application_id( id, ARRAY_SIZE(id) )) return HRESULT_FROM_NT( 0xc0000225 /* STATUS_NOT_FOUND */ );
+    if (activation_get_start( result )) return S_OK;
     return launch_args_create( launch_arguments(), id, result );
 }
 

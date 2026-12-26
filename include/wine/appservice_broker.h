@@ -73,6 +73,20 @@
  *              unknown application, 0x80080204 for an application without a full-trust process, E_INVALIDARG for
  *              an unknown group (group ids are compared exactly, application ids ignoring case).
  *
+ * Activations of view applications (a link, wine/wex_activation.h; DESIGN_PROTOCOL_ACTIVATION.md):
+ *   ACTIVATE   an ordinary, unelevated program asks for one: struct appservice_activation, the application's user model id, the
+ *              text, in chunks (FIRST with hdr.total the whole length, at most APPSERVICE_ACTIVATION_MAX; LAST; all with the same
+ *              hdr.request_id). One at a time per process. Answer: ACTIVATED (hdr.request_id the ACTIVATE's) with hdr.status 0 or
+ *              an HRESULT and hdr.total the application's process id, once the application has taken it.
+ *   LISTEN     no payload; the caller, a packaged application with a view, takes activations from now on. Answer: LISTENING with
+ *              hdr.status 0 or an HRESULT; hdr.flags has APPSERVICE_LISTENING_STARTED when the broker started this process for
+ *              an activation, which follows at once. The process learns it only from here: the environment marker of its start
+ *              (APPSERVICE_ACTIVATION_VARIABLE) is a hint, never trusted.
+ *   ACTIVATION broker to application: an activation, in chunks as ACTIVATE's, with the caller's package family (empty for a desktop
+ *              program) in the place of the id; hdr.request_id names it.
+ *   ACTIVATION_DONE  application to broker: the activation hdr.request_id has reached the application (hdr.status 0), or could
+ *              not (an HRESULT).
+ *
  * The payload of a message is opaque to the broker: the ends encode a ValueSet (wine/appservice_valueset.h) and
  * check every length against the bytes they actually received.
  */
@@ -102,7 +116,25 @@ enum appservice_kind
     APPSERVICE_LAUNCH,
     APPSERVICE_LAUNCHED,
     APPSERVICE_ACCEPT,
+    APPSERVICE_ACTIVATE,
+    APPSERVICE_ACTIVATED,
+    APPSERVICE_LISTEN,
+    APPSERVICE_LISTENING,
+    APPSERVICE_ACTIVATION,
+    APPSERVICE_ACTIVATION_DONE,
 };
+
+struct appservice_activation
+{
+    UINT32 kind;            /* APPSERVICE_ACTIVATION_PROTOCOL */
+    UINT32 id_len;          /* characters of the first string, not terminated */
+    UINT32 text_len;        /* characters of the second */
+    UINT32 reserved;        /* 0 */
+};
+
+#define APPSERVICE_ACTIVATION_PROTOCOL  4       /* ActivationKind_Protocol: the text is a link (wine/wex_link.h) */
+#define APPSERVICE_ACTIVATION_ID_MAX    130     /* APPLICATION_USER_MODEL_ID_MAX_LENGTH */
+#define APPSERVICE_ACTIVATION_MAX       (sizeof(struct appservice_activation) + (APPSERVICE_ACTIVATION_ID_MAX + 32767) * sizeof(WCHAR))
 
 /* the longest parameter group id, in characters (the catalog's limit) */
 #define APPSERVICE_GROUP_MAX        255
@@ -117,6 +149,10 @@ enum appservice_kind
 
 /* The environment marker of a background start (a hint: "ask the broker"); twinapi.appcore reads and removes it */
 #define APPSERVICE_BACKGROUND_VARIABLE  L"WINE_APPSERVICE_BACKGROUND"
+
+#define APPSERVICE_LISTENING_STARTED    0x0001  /* LISTENING: a process the broker started for an activation */
+/* the environment marker of a start for an activation, a hint as well */
+#define APPSERVICE_ACTIVATION_VARIABLE  L"WINE_APPSERVICE_ACTIVATION"
 
 struct appservice_header
 {
