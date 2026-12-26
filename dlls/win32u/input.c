@@ -449,19 +449,46 @@ static void kbd_tables_init_vsc2vk( const KBDTABLES *tables, USHORT vsc2vk[0x300
 
 #define NEXT_ENTRY(t, e) ((void *)&(e)->wch[(t)->nModifications])
 
-static void kbd_tables_init_vk2char( const KBDTABLES *tables, BYTE vk2char[0x100] )
+/* A dead key has WCH_DEAD in its entry, and its accent at the same place of the next one, whose virtual key is VK__none_ */
+static WCHAR kbd_tables_get_wchar( const VK_TO_WCHAR_TABLE *table, const VK_TO_WCHARS1 *entry, UINT mod, BOOL *dead )
+{
+    WCHAR wch = entry->wch[mod];
+
+    *dead = FALSE;
+    if (wch != WCH_DEAD) return wch;
+    entry = NEXT_ENTRY(table, entry);
+    if (entry->VirtualKey != VK__none_) return WCH_NONE;
+    *dead = TRUE;
+    return entry->wch[mod];
+}
+
+/* the character of an accent and a letter, 0 if there is none */
+static WCHAR kbd_tables_compose( const KBDTABLES *tables, WCHAR accent, WCHAR wch )
+{
+    const DEADKEY *entry;
+
+    for (entry = tables->pDeadKey; entry && entry->dwBoth; entry++)
+        if (entry->dwBoth == MAKELONG(wch, accent)) return entry->wchComposed;
+    return 0;
+}
+
+static void kbd_tables_init_vk2char( const KBDTABLES *tables, UINT vk2char[0x100] )
 {
     const VK_TO_WCHAR_TABLE *table;
     const VK_TO_WCHARS1 *entry;
 
-    memset( vk2char, 0, 0x100 );
+    memset( vk2char, 0, 0x100 * sizeof(*vk2char) );
 
     for (table = tables->pVkToWcharTable; table->pVkToWchars; table++)
     {
         for (entry = table->pVkToWchars; entry->VirtualKey; entry = NEXT_ENTRY(table, entry))
         {
-            if (entry->VirtualKey & ~0xff) continue;
-            vk2char[entry->VirtualKey] = entry->wch[0];
+            BOOL dead;
+            WCHAR wch;
+
+            if (entry->VirtualKey == VK__none_) continue;
+            wch = kbd_tables_get_wchar( table, entry, 0, &dead );
+            vk2char[entry->VirtualKey] = wch == WCH_NONE ? 0 : wch | (dead ? 0x80000000 : 0);
         }
     }
 }
@@ -491,22 +518,27 @@ static UINT kbd_tables_get_mod_num( const KBDTABLES *tables, const BYTE *state, 
     return mods->ModNumber[bits];
 }
 
+/* the key of a character with as few of Shift, Ctrl and Alt as possible */
 static WORD kbd_tables_wchar_to_vkey( const KBDTABLES *tables, WCHAR wch )
 {
     const VK_TO_WCHAR_TABLE *table;
     const VK_TO_WCHARS1 *entry;
+    BOOL dead;
     WORD bits;
     BYTE mod;
 
     if (wch == '\x001b') return VK_ESCAPE;
 
-    for (table = tables->pVkToWcharTable; table->pVkToWchars; table++)
+    for (mod = 0; mod < 8; ++mod)
     {
-        for (entry = table->pVkToWchars; entry->VirtualKey; entry = NEXT_ENTRY(table, entry))
+        for (table = tables->pVkToWcharTable; table->pVkToWchars; table++)
         {
-            for (mod = 0; mod < table->nModifications; ++mod)
+            if (mod >= table->nModifications) continue;
+            for (entry = table->pVkToWchars; entry->VirtualKey; entry = NEXT_ENTRY(table, entry))
             {
-                if (entry->wch[mod] == WCH_NONE || entry->wch[mod] != wch) continue;
+                /* neither the accents of dead keys, which their keys find, nor the characters with Caps Lock */
+                if (entry->VirtualKey == VK__none_ || (entry->Attributes & SGCAPS)) continue;
+                if (entry->wch[mod] == WCH_NONE || kbd_tables_get_wchar( table, entry, mod, &dead ) != wch) continue;
                 bits = kbd_tables_get_mod_bits( tables, mod );
                 return (bits << 8) | entry->VirtualKey;
             }
@@ -517,7 +549,7 @@ static WORD kbd_tables_wchar_to_vkey( const KBDTABLES *tables, WCHAR wch )
     return wch >= 0x0080 ? -1 : 0;
 }
 
-static WCHAR kbd_tables_vkey_to_wchar( const KBDTABLES *tables, UINT vkey, const BYTE *state )
+static WCHAR kbd_tables_vkey_to_wchar( const KBDTABLES *tables, UINT vkey, const BYTE *state, BOOL *dead )
 {
     UINT mod, caps_mod, alt, ctrl, caps;
     const VK_TO_WCHAR_TABLE *table;
@@ -527,6 +559,8 @@ static WCHAR kbd_tables_vkey_to_wchar( const KBDTABLES *tables, UINT vkey, const
     ctrl = state[VK_CONTROL] & 0x80;
     caps = state[VK_CAPITAL] & 1;
 
+    *dead = FALSE;
+    if (vkey == VK__none_) return WCH_NONE;
     if (ctrl && alt && !(tables->fLocaleFlags & KLLF_ALTGR)) return WCH_NONE;
     if (!ctrl && vkey == VK_ESCAPE) return VK_ESCAPE;
     if (ctrl && !alt)
@@ -547,11 +581,12 @@ static WCHAR kbd_tables_vkey_to_wchar( const KBDTABLES *tables, UINT vkey, const
             if (entry->VirtualKey != vkey) continue;
             /* SGCAPS attribute may be set on entries where VK_CAPITAL and VK_SHIFT behave differently.
              * The entry corresponds to the mapping when Caps Lock is on, and a second entry follows it
-             * with the mapping when Caps Lock is off.
+             * with the mapping when Caps Lock is off. Each may have the accents of its dead keys behind it.
              */
-            if ((entry->Attributes & SGCAPS) && !caps) entry = NEXT_ENTRY(table, entry);
-            if ((entry->Attributes & CAPLOK) && table->nModifications > caps_mod) return entry->wch[caps_mod];
-            return entry->wch[mod];
+            if ((entry->Attributes & SGCAPS) && !caps)
+                do entry = NEXT_ENTRY(table, entry); while (entry->VirtualKey == VK__none_);
+            if ((entry->Attributes & CAPLOK) && table->nModifications > caps_mod) mod = caps_mod;
+            return kbd_tables_get_wchar( table, entry, mod, dead );
         }
     }
 
@@ -1250,7 +1285,7 @@ WORD WINAPI NtUserVkKeyScanEx( WCHAR chr, HKL layout )
 UINT WINAPI NtUserMapVirtualKeyEx( UINT code, UINT type, HKL layout )
 {
     USHORT vsc2vk[0x300];
-    BYTE vk2char[0x100];
+    UINT vk2char[0x100];
     const KBDTABLES *kbd_tables;
     UINT ret = 0;
 
@@ -1424,7 +1459,10 @@ INT WINAPI NtUserGetKeyNameText( LONG lparam, WCHAR *buffer, INT size )
 INT WINAPI NtUserToUnicodeEx( UINT virt, UINT scan, const BYTE *state,
                               WCHAR *str, int size, UINT flags, HKL layout )
 {
+    struct user_thread_info *info = get_user_thread_info();
     const KBDTABLES *kbd_tables;
+    WCHAR wch = 0, composed;
+    BOOL dead = FALSE;
     INT len;
 
     TRACE_(keyboard)( "virt %#x, scan %#x, state %p, str %p, size %d, flags %#x, layout %p.\n",
@@ -1438,16 +1476,38 @@ INT WINAPI NtUserToUnicodeEx( UINT virt, UINT scan, const BYTE *state,
     }
 
     if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = &kbdus_tables;
-    if (scan & 0x8000) str[0] = 0; /* key up */
-    else str[0] = kbd_tables_vkey_to_wchar( kbd_tables, virt, state );
+    if (!(scan & 0x8000)) wch = kbd_tables_vkey_to_wchar( kbd_tables, virt, state, &dead ); /* not key up */
     if (size > 1) str[1] = 0;
 
-    if (str[0] != WCH_NONE) len = 1;
-    else str[0] = len = 0;
+    if (wch != WCH_NONE) len = 1;
+    else wch = len = 0;
+    str[0] = wch;
+
+    /* As on Windows: an accent and a letter that has it are one character, an accent and anything else are two. Keys without
+     * a character and control characters leave the accent waiting, and so do all with flag 4, which changes no state. */
+    if (len && !(scan & 0x8000) && (!(state[VK_CONTROL] & 0x80) || (state[VK_MENU] & 0x80)))
+    {
+        if (info->dead_char)
+        {
+            if (!dead && (composed = kbd_tables_compose( kbd_tables, info->dead_char, wch ))) str[0] = composed;
+            else
+            {
+                str[0] = info->dead_char;
+                if (size > 1) str[len++] = wch;
+                if (size > 2) str[2] = 0;
+            }
+            if (!(flags & 4)) info->dead_char = 0;
+        }
+        else if (dead)
+        {
+            if (!(flags & 4)) info->dead_char = wch;
+            len = -1;
+        }
+    }
 
     if (kbd_tables != &kbdus_tables) user_driver->pReleaseKbdTables( kbd_tables );
 
-    TRACE_(keyboard)( "ret %d, str %s.\n", len, debugstr_wn(str, len) );
+    TRACE_(keyboard)( "ret %d, str %s.\n", len, debugstr_wn(str, abs(len)) );
     return len;
 }
 

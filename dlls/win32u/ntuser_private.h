@@ -130,6 +130,7 @@ struct user_thread_info
     HIMC                          default_imc;            /* default input context */
     HKL                           kbd_layout;             /* Current keyboard layout */
     UINT                          kbd_layout_id;          /* Current keyboard layout ID */
+    WCHAR                         dead_char;              /* accent of a dead key that waits for the next character */
     struct raw_mouse              raw_mouse;              /* accumulated hardware raw mouse frames */
     INPUT                         mouse_motion;           /* accumulated hardware mouse motion */
     HWND                          mouse_hwnd;             /* hardware mouse motion target window */

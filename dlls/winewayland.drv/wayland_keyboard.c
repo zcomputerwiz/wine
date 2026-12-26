@@ -24,6 +24,7 @@
 #endif
 
 #include "config.h"
+#include <locale.h>
 #include <stdlib.h>
 
 #include <linux/input.h>
@@ -94,7 +95,7 @@ struct layout
     VSC_VK vsc2vk_e1[0x100];
 
     VK_TO_WCHAR_TABLE vk_to_wchar_table[2];
-    VK_TO_WCHARS8 vk_to_wchars8[0x100 * 2 /* SGCAPS */];
+    VK_TO_WCHARS8 vk_to_wchars8[0x100 * 4 /* SGCAPS, accents of dead keys */];
     VK_TO_BIT vk2bit[4];
     union
     {
@@ -127,7 +128,10 @@ static void xkb_layout_addref(struct layout *layout)
 static void xkb_layout_release(struct layout *layout)
 {
     if (!InterlockedDecrement(&layout->ref))
+    {
+        free(layout->tables.pDeadKey);
         free(layout);
+    }
 }
 
 #define EXTRA_SCAN2VK \
@@ -402,7 +406,147 @@ static HKL get_layout_hkl(struct layout *layout)
     else return (HKL)(UINT_PTR)MAKELONG(lang, 0xf000 | layout->layout_id);
 }
 
-static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap,
+/* the accent that a dead key shows, as in the keyboard layouts of Windows where they have it */
+static WCHAR accent_from_keysym(xkb_keysym_t keysym)
+{
+    switch (keysym)
+    {
+    case XKB_KEY_dead_grave:            return '`';
+    case XKB_KEY_dead_acute:            return 0x00b4;
+    case XKB_KEY_dead_circumflex:       return '^';
+    case XKB_KEY_dead_tilde:            return '~';
+    case XKB_KEY_dead_macron:           return 0x00af;
+    case XKB_KEY_dead_breve:            return 0x02d8;
+    case XKB_KEY_dead_abovedot:         return 0x02d9;
+    case XKB_KEY_dead_diaeresis:        return 0x00a8;
+    case XKB_KEY_dead_abovering:        return 0x00b0;
+    case XKB_KEY_dead_doubleacute:      return 0x02dd;
+    case XKB_KEY_dead_caron:            return 0x02c7;
+    case XKB_KEY_dead_cedilla:          return 0x00b8;
+    case XKB_KEY_dead_ogonek:           return 0x02db;
+    case XKB_KEY_dead_iota:             return 0x037a;
+    case XKB_KEY_dead_voiced_sound:     return 0x309b;
+    case XKB_KEY_dead_semivoiced_sound: return 0x309c;
+    case XKB_KEY_dead_belowdot:         return '.';
+    case XKB_KEY_dead_stroke:           return '/';
+    case XKB_KEY_dead_currency:         return 0x00a4;
+    case XKB_KEY_dead_greek:            return 0x00b5;
+    default:                            return 0;
+    }
+}
+
+/* the character of a key in a state; WCH_DEAD for a dead key, whose accent goes to *accent */
+static WCHAR get_key_wchar(struct xkb_state *xkb_state, xkb_keycode_t keyc, WCHAR *accent)
+{
+    uint32_t ret = xkb_state_key_get_utf32(xkb_state, keyc);
+
+    *accent = WCH_NONE;
+    if (ret) return ret;
+    if (!(ret = accent_from_keysym(xkb_state_key_get_one_sym(xkb_state, keyc)))) return WCH_NONE;
+    *accent = ret;
+    return WCH_DEAD;
+}
+
+/* The accents and letters of the layout that are one character, by the user's Compose rules. Those have accents on digits and
+ * signs too, which the layouts of Windows do not. */
+static void add_dead_keys(struct layout *layout, struct xkb_context *xkb_context)
+{
+    static const xkb_keysym_t dead_keysyms[] =
+    {
+        XKB_KEY_dead_grave, XKB_KEY_dead_acute, XKB_KEY_dead_circumflex, XKB_KEY_dead_tilde, XKB_KEY_dead_macron,
+        XKB_KEY_dead_breve, XKB_KEY_dead_abovedot, XKB_KEY_dead_diaeresis, XKB_KEY_dead_abovering, XKB_KEY_dead_doubleacute,
+        XKB_KEY_dead_caron, XKB_KEY_dead_cedilla, XKB_KEY_dead_ogonek, XKB_KEY_dead_iota, XKB_KEY_dead_voiced_sound,
+        XKB_KEY_dead_semivoiced_sound, XKB_KEY_dead_belowdot, XKB_KEY_dead_stroke, XKB_KEY_dead_currency, XKB_KEY_dead_greek,
+    };
+    static struct xkb_compose_table *compose_table; /* it takes a while to read, and only layouts with dead keys need it */
+    struct xkb_compose_state *compose = NULL;
+    unsigned int i, j, mod, accent_count = 0, letter_count = 0, count = 0;
+    WCHAR accents[ARRAY_SIZE(dead_keysyms)], letters[0x200];
+    xkb_keysym_t keysyms[ARRAY_SIZE(dead_keysyms)];
+    const VK_TO_WCHARS8 *entry;
+    DEADKEY *dead_keys;
+
+    for (entry = layout->vk_to_wchars8; entry->VirtualKey; entry++)
+    {
+        for (mod = 0; mod < 8; mod++)
+        {
+            WCHAR wch = entry->wch[mod];
+
+            if (wch == WCH_NONE || wch == WCH_DEAD) continue;
+            if (entry->VirtualKey == VK__none_)
+            {
+                for (i = 0; i < accent_count; i++) if (accents[i] == wch) break;
+                for (j = 0; i == accent_count && j < ARRAY_SIZE(dead_keysyms); j++)
+                {
+                    if (accent_from_keysym(dead_keysyms[j]) != wch) continue;
+                    keysyms[accent_count] = dead_keysyms[j];
+                    accents[accent_count++] = wch;
+                }
+            }
+            else if ((wch >= 'A' && wch <= 'Z') || (wch >= 'a' && wch <= 'z') || (wch >= 0xc0 && wch != 0xd7 && wch != 0xf7))
+            {
+                for (i = 0; i < letter_count; i++) if (letters[i] == wch) break;
+                if (i == letter_count && letter_count < ARRAY_SIZE(letters)) letters[letter_count++] = wch;
+            }
+        }
+    }
+    if (!accent_count) return;
+
+    if (!compose_table)
+    {
+        const char *locale = setlocale(LC_CTYPE, NULL);
+        if (locale) compose_table = xkb_compose_table_new_from_locale(xkb_context, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+        if (!compose_table) compose_table = xkb_compose_table_new_from_locale(xkb_context, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
+    }
+    if (compose_table) compose = xkb_compose_state_new(compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
+    if (!compose) WARN("no Compose rules, dead keys give accents only\n");
+
+    if (!(dead_keys = calloc(accent_count * (letter_count + 1) + 1, sizeof(*dead_keys))))
+    {
+        xkb_compose_state_unref(compose);
+        return;
+    }
+    for (i = 0; i < accent_count; i++)
+    {
+        /* Space gives the accent itself */
+        dead_keys[count].dwBoth = MAKELONG(' ', accents[i]);
+        dead_keys[count++].wchComposed = accents[i];
+
+        for (j = 0; compose && j < letter_count; j++)
+        {
+            uint32_t ch;
+
+            xkb_compose_state_reset(compose);
+            xkb_compose_state_feed(compose, keysyms[i]);
+            xkb_compose_state_feed(compose, xkb_utf32_to_keysym(letters[j]));
+            if (xkb_compose_state_get_status(compose) != XKB_COMPOSE_COMPOSED) continue;
+            ch = xkb_keysym_to_utf32(xkb_compose_state_get_one_sym(compose));
+            if (!ch || ch > 0xffff) continue;
+            dead_keys[count].dwBoth = MAKELONG(letters[j], accents[i]);
+            dead_keys[count++].wchComposed = ch;
+        }
+    }
+    xkb_compose_state_unref(compose);
+    layout->tables.pDeadKey = dead_keys;
+    TRACE("%u accents, %u letters, %u pairs\n", accent_count, letter_count, count);
+}
+
+/* an entry of the characters' table, with one for the accents if some of them are dead */
+static VK_TO_WCHARS8 *add_vk_to_wchars(VK_TO_WCHARS8 *entry, const VK_TO_WCHARS8 *vkey2wch, const WCHAR accents[8])
+{
+    unsigned int mod;
+
+    *entry++ = *vkey2wch;
+    for (mod = 0; mod < 8; ++mod) if (vkey2wch->wch[mod] == WCH_DEAD) break;
+    if (mod == 8) return entry;
+
+    entry->VirtualKey = VK__none_;
+    memcpy(entry->wch, accents, sizeof(entry->wch));
+    TRACE("vkey %#06x, accents %s\n", vkey2wch->VirtualKey, debugstr_wn(accents, 8));
+    return entry + 1;
+}
+
+static void add_xkb_layout(const char *xkb_layout, struct xkb_context *xkb_context, struct xkb_keymap *xkb_keymap,
                             xkb_layout_index_t xkb_group, LANGID lang)
 {
     static WORD next_layout_id = 1;
@@ -555,6 +699,7 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     {
         WORD scan = key2scan(keyc - 8), vkey = scan2vk[scan];
         VK_TO_WCHARS8 vkey2wch = {.VirtualKey = vkey}, caps_vkey2wch = vkey2wch;
+        WCHAR accents[8], caps_accents[8];
         BOOL found = FALSE, caps_found = FALSE;
         uint32_t caps_ret, shift_ret;
         unsigned int mod;
@@ -575,7 +720,6 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
         for (mod = 0; mod < 8; ++mod)
         {
             xkb_mod_mask_t mod_mask = 0;
-            uint32_t ret;
 
             if (mod & (1 << 0)) mod_mask |= shift_mask;
             if (mod & (1 << 1)) mod_mask |= control_mask;
@@ -584,20 +728,19 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
 
             xkb_state_update_mask(xkb_state, 0, 0, mod_mask, 0, 0, xkb_group);
 
+            accents[mod] = caps_accents[mod] = WCH_NONE;
             if (mod_mask & control_mask) vkey2wch.wch[mod] = WCH_NONE; /* on Windows CTRL+key behave specifically */
-            else if (!(ret = xkb_state_key_get_utf32(xkb_state, keyc))) vkey2wch.wch[mod] = WCH_NONE;
-            else vkey2wch.wch[mod] = ret;
+            else vkey2wch.wch[mod] = get_key_wchar(xkb_state, keyc, &accents[mod]);
 
             if (vkey2wch.wch[mod] != WCH_NONE) found = TRUE;
 
             xkb_state_update_mask(xkb_state, 0, 0, mod_mask | capslock_mask, 0, 0, xkb_group);
 
             if (mod_mask & control_mask) caps_vkey2wch.wch[mod] = WCH_NONE; /* on Windows CTRL+key behave specifically */
-            else if (!(ret = xkb_state_key_get_utf32(xkb_state, keyc))) caps_vkey2wch.wch[mod] = WCH_NONE;
-            else if (ret == vkey2wch.wch[mod]) caps_vkey2wch.wch[mod] = WCH_NONE;
-            else caps_vkey2wch.wch[mod] = ret;
+            else caps_vkey2wch.wch[mod] = get_key_wchar(xkb_state, keyc, &caps_accents[mod]);
 
-            if (caps_vkey2wch.wch[mod] != WCH_NONE) caps_found = TRUE;
+            if (caps_vkey2wch.wch[mod] != WCH_NONE &&
+                (caps_vkey2wch.wch[mod] != vkey2wch.wch[mod] || caps_accents[mod] != accents[mod])) caps_found = TRUE;
         }
 
         if (!found) continue;
@@ -606,7 +749,7 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
         {
             TRACE("vkey %#06x + CAPS -> %s\n", caps_vkey2wch.VirtualKey, debugstr_wn(caps_vkey2wch.wch, 8));
             caps_vkey2wch.Attributes = SGCAPS;
-            *vk2wchars_entry++ = caps_vkey2wch;
+            vk2wchars_entry = add_vk_to_wchars(vk2wchars_entry, &caps_vkey2wch, caps_accents);
         }
         else
         {
@@ -618,10 +761,11 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
         }
 
         TRACE("vkey %#06x -> %s\n", vkey2wch.VirtualKey, debugstr_wn(vkey2wch.wch, 8));
-        *vk2wchars_entry++ = vkey2wch;
+        vk2wchars_entry = add_vk_to_wchars(vk2wchars_entry, &vkey2wch, accents);
     }
 
     xkb_state_unref(xkb_state);
+    add_dead_keys(layout, xkb_context);
 
     TRACE("Created layout entry=%p index=%04x lang=%04x id=%04x\n", layout, layout->index, layout->lang, layout->layout_id);
     list_add_tail(&xkb_layouts, &layout->entry);
@@ -783,7 +927,7 @@ static void keyboard_handle_keymap(void *data, struct wl_keyboard *wl_keyboard,
 
         lang = langid_from_xkb_layout(layout, layout_len);
         snprintf(buffer, ARRAY_SIZE(buffer), "%.*s:%.*s", layout_len, layout, variant_len, variant);
-        add_xkb_layout(buffer, xkb_keymap, xkb_group, lang);
+        add_xkb_layout(buffer, keyboard->xkb_context, xkb_keymap, xkb_group, lang);
     }
 
     pthread_mutex_unlock(&xkb_layouts_mutex);
