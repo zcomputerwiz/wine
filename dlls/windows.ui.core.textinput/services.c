@@ -29,11 +29,30 @@ struct core_text_services_manager_statics
     LONG ref;
 };
 
+/* The manager of a view, that is of its thread. It stays in the list, which holds a reference. The handle keeps the thread's
+ * number from being given to a new thread, which would find the handlers of the old one and a hook that is gone. */
 struct core_text_services_manager
 {
     ICoreTextServicesManager ICoreTextServicesManager_iface;
     LONG ref;
+
+    struct list entry;
+    DWORD tid;
+    HANDLE thread;
+    struct list handlers;   /* InputLanguageChanged */
+    HHOOK hook;             /* watches the thread's windows while there are handlers */
+    HKL layout;             /* the one the handlers were told of last */
 };
+
+struct language_handler
+{
+    struct list entry;
+    ITypedEventHandler_CoreTextServicesManager_IInspectable *handler;
+    EventRegistrationToken token;
+};
+
+static SRWLOCK managers_lock = SRWLOCK_INIT;   /* the list, and the handlers of each manager */
+static struct list managers = LIST_INIT( managers );
 
 static inline struct core_text_services_manager_statics *impl_from_IActivationFactory( IActivationFactory *iface )
 {
@@ -163,10 +182,6 @@ static ULONG WINAPI core_text_services_manager_Release( ICoreTextServicesManager
     struct core_text_services_manager *impl = impl_from_ICoreTextServicesManager( iface );
     ULONG ref = InterlockedDecrement( &impl->ref );
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
-    if (!impl->ref)
-    {
-        free( impl );
-    }
     return ref;
 }
 
@@ -178,8 +193,9 @@ static HRESULT WINAPI core_text_services_manager_GetIids( ICoreTextServicesManag
 
 static HRESULT WINAPI core_text_services_manager_GetRuntimeClassName( ICoreTextServicesManager *iface, HSTRING *class_name )
 {
-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
-    return E_NOTIMPL;
+    static const WCHAR name[] = L"Windows.UI.Text.Core.CoreTextServicesManager";
+    TRACE( "iface %p, class_name %p.\n", iface, class_name );
+    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
 }
 
 static HRESULT WINAPI core_text_services_manager_GetTrustLevel( ICoreTextServicesManager *iface, TrustLevel *trust_level )
@@ -188,22 +204,128 @@ static HRESULT WINAPI core_text_services_manager_GetTrustLevel( ICoreTextService
     *trust_level = FullTrust;
     return S_OK;
 }
+
 static HRESULT WINAPI core_text_services_manager_get_InputLanguage( ICoreTextServicesManager *iface, ILanguage **value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    static const WCHAR class_name[] = L"Windows.Globalization.Language";
+    struct core_text_services_manager *impl = impl_from_ICoreTextServicesManager( iface );
+    WCHAR name[LOCALE_NAME_MAX_LENGTH];
+    ILanguageFactory *factory;
+    HSTRING str;
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    *value = NULL;
+    if (!LCIDToLocaleName( MAKELCID( LOWORD(GetKeyboardLayout( impl->tid )), SORT_DEFAULT ), name, ARRAY_SIZE(name), 0 ) &&
+        !GetUserDefaultLocaleName( name, ARRAY_SIZE(name) ))
+        return HRESULT_FROM_WIN32( GetLastError() );
+
+    if (FAILED(hr = WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, &str ))) return hr;
+    hr = RoGetActivationFactory( str, &IID_ILanguageFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    if (FAILED(hr)) return hr;
+    if (SUCCEEDED(hr = WindowsCreateString( name, wcslen( name ), &str )))
+    {
+        hr = ILanguageFactory_CreateLanguage( factory, str, value );
+        WindowsDeleteString( str );
+    }
+    ILanguageFactory_Release( factory );
+    return hr;
+}
+
+/* called on the manager's thread, when one of its windows was told of a new keyboard layout; the message goes on to the
+ * window's children, so it comes several times. Wine keeps the user's language when the layout changes (ActivateKeyboardLayout), so
+ * the handlers hear of every other layout: the keys have moved, which is what programs ask for. (Not measured: whether Windows
+ * tells them of a second layout of the same language.) */
+static void input_language_changed(void)
+{
+    ITypedEventHandler_CoreTextServicesManager_IInspectable **handlers = NULL;
+    struct core_text_services_manager *impl, *found = NULL;
+    DWORD tid = GetCurrentThreadId();
+    HKL layout = GetKeyboardLayout( 0 );
+    struct language_handler *entry;
+    UINT i, count = 0;
+
+    AcquireSRWLockExclusive( &managers_lock );
+    LIST_FOR_EACH_ENTRY( impl, &managers, struct core_text_services_manager, entry )
+        if (impl->tid == tid) { found = impl; break; }
+    if (found && found->layout != layout && (handlers = malloc( list_count( &found->handlers ) * sizeof(*handlers) )))
+    {
+        found->layout = layout;
+        LIST_FOR_EACH_ENTRY( entry, &found->handlers, struct language_handler, entry )
+        {
+            handlers[count++] = entry->handler;
+            ITypedEventHandler_CoreTextServicesManager_IInspectable_AddRef( entry->handler );
+        }
+    }
+    ReleaseSRWLockExclusive( &managers_lock );
+
+    for (i = 0; i < count; i++)
+    {
+        ITypedEventHandler_CoreTextServicesManager_IInspectable_Invoke( handlers[i], &found->ICoreTextServicesManager_iface, NULL );
+        ITypedEventHandler_CoreTextServicesManager_IInspectable_Release( handlers[i] );
+    }
+    free( handlers );
+}
+
+static LRESULT CALLBACK language_hook( int code, WPARAM wparam, LPARAM lparam )
+{
+    if (code == HC_ACTION && ((CWPSTRUCT *)lparam)->message == WM_INPUTLANGCHANGE) input_language_changed();
+    return CallNextHookEx( 0, code, wparam, lparam );
 }
 
 static HRESULT WINAPI core_text_services_manager_add_InputLanguageChanged( ICoreTextServicesManager *iface, ITypedEventHandler_CoreTextServicesManager_IInspectable *handler, EventRegistrationToken* cookie )
 {
-    FIXME( "iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie );
-    return E_NOTIMPL;
+    struct core_text_services_manager *impl = impl_from_ICoreTextServicesManager( iface );
+    static INT64 last_token;
+    struct language_handler *entry;
+
+    TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
+
+    if (!handler) return E_INVALIDARG;
+    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
+    ITypedEventHandler_CoreTextServicesManager_IInspectable_AddRef( (entry->handler = handler) );
+
+    AcquireSRWLockExclusive( &managers_lock );
+    *cookie = entry->token = (EventRegistrationToken){ .value = ++last_token };
+    if (list_empty( &impl->handlers )) impl->layout = 0; /* the first message is news: it is sent for a new layout only */
+    if (!impl->hook && !(impl->hook = SetWindowsHookExW( WH_CALLWNDPROC, language_hook, NULL, impl->tid )))
+        WARN( "no hook for thread %04lx, error %lu.\n", impl->tid, GetLastError() );
+    list_add_tail( &impl->handlers, &entry->entry );
+    ReleaseSRWLockExclusive( &managers_lock );
+    return S_OK;
 }
 
 static HRESULT WINAPI core_text_services_manager_remove_InputLanguageChanged( ICoreTextServicesManager *iface, EventRegistrationToken cookie )
 {
-    FIXME( "iface %p stub!\n", iface );
-    return E_NOTIMPL;
+    struct core_text_services_manager *impl = impl_from_ICoreTextServicesManager( iface );
+    struct language_handler *entry, *found = NULL;
+    HHOOK hook = NULL;
+
+    TRACE( "iface %p, cookie %#I64x.\n", iface, cookie.value );
+
+    AcquireSRWLockExclusive( &managers_lock );
+    LIST_FOR_EACH_ENTRY( entry, &impl->handlers, struct language_handler, entry )
+        if (entry->token.value == cookie.value) { found = entry; break; }
+    if (found)
+    {
+        list_remove( &found->entry );
+        if (list_empty( &impl->handlers ))
+        {
+            hook = impl->hook;
+            impl->hook = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive( &managers_lock );
+
+    if (hook) UnhookWindowsHookEx( hook );
+    if (found)
+    {
+        ITypedEventHandler_CoreTextServicesManager_IInspectable_Release( found->handler );
+        free( found );
+    }
+    return S_OK;
 }
 
 static HRESULT WINAPI core_text_services_manager_CreateEditContext( ICoreTextServicesManager *iface, ICoreTextEditContext **value )
@@ -230,20 +352,39 @@ static const struct ICoreTextServicesManagerVtbl core_text_services_manager_vtbl
 
 DEFINE_IINSPECTABLE( core_text_services_manager_statics, ICoreTextServicesManagerStatics, struct core_text_services_manager_statics, IActivationFactory_iface )
 
+static struct core_text_services_manager *manager_create( DWORD tid )
+{
+    struct core_text_services_manager *impl;
+
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
+    if (!(impl->thread = OpenThread( SYNCHRONIZE, FALSE, tid )))
+    {
+        ERR( "failed to open thread %04lx, error %lu.\n", tid, GetLastError() );
+        free( impl );
+        return NULL;
+    }
+    impl->ICoreTextServicesManager_iface.lpVtbl = &core_text_services_manager_vtbl;
+    impl->ref = 1;
+    impl->tid = tid;
+    list_init( &impl->handlers );
+    return impl;
+}
+
 static HRESULT WINAPI core_text_services_manager_statics_GetForCurrentView( ICoreTextServicesManagerStatics *iface, ICoreTextServicesManager **out )
 {
-    struct core_text_services_manager *manager;
+    struct core_text_services_manager *manager, *found = NULL;
+    DWORD tid = GetCurrentThreadId();
 
     TRACE( "iface %p out %p\n", iface, out );
 
-    if (!(manager = calloc( 1, sizeof(*manager) ))) return E_OUTOFMEMORY;
-
-    manager->ICoreTextServicesManager_iface.lpVtbl = &core_text_services_manager_vtbl;
-    manager->ref = 1;
-
-    *out = &manager->ICoreTextServicesManager_iface;
-
-    return S_OK;
+    *out = NULL;
+    AcquireSRWLockExclusive( &managers_lock );
+    LIST_FOR_EACH_ENTRY( manager, &managers, struct core_text_services_manager, entry )
+        if (manager->tid == tid) { found = manager; break; }
+    if (!found && (found = manager_create( tid ))) list_add_tail( &managers, &found->entry );
+    if (found) ICoreTextServicesManager_AddRef( (*out = &found->ICoreTextServicesManager_iface) );
+    ReleaseSRWLockExclusive( &managers_lock );
+    return found ? S_OK : E_OUTOFMEMORY;
 }
 
 static const struct ICoreTextServicesManagerStaticsVtbl core_text_services_manager_statics_vtbl =

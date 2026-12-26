@@ -10,6 +10,7 @@ SOURCES = \
 	filestream.c \
 	folder.c \
 	knownfolders.c \
+	library.c \
 	main.c \
 	pickers.c \
 	query.c \

@@ -205,6 +205,8 @@ extern BOOL X11DRV_StrokePath( PHYSDEV dev );
 extern BOOL X11DRV_UnrealizePalette( HPALETTE hpal );
 
 extern BOOL X11DRV_ActivateKeyboardLayout( HKL hkl, UINT flags );
+extern HKL X11DRV_GetKeyboardLayout(void);
+extern UINT X11DRV_GetKeyboardLayoutList( INT size, HKL *layouts );
 extern void X11DRV_Beep(void);
 extern INT X11DRV_GetKeyNameText( LONG lparam, LPWSTR buffer, INT size );
 extern UINT X11DRV_MapVirtualKeyEx( UINT code, UINT map_type, HKL hkl );
@@ -453,6 +455,8 @@ struct x11drv_thread_data
     struct display_state pending_state;       /* display state tracking the pending / requested state */
     struct display_state current_state;       /* display state tracking the current X11 state */
     unsigned long net_active_window_serial;   /* serial of last pending _NET_ACTIVE_WINDOW request */
+    HKL      wanted_layout;        /* layout the thread set in front, but before its window had the X focus */
+    BOOL     adopting_layout;      /* the thread is about to take the layout that the X server has already */
 };
 
 extern struct x11drv_thread_data *x11drv_init_thread_data(void);
@@ -798,6 +802,9 @@ extern void move_resize_window( HWND hwnd, int dir, POINT pos );
 extern void x11drv_init_keyboard( Display *display );
 extern BOOL X11DRV_ResetKeyboardGroup( void );
 extern BOOL X11DRV_GetKeyboardGroup( struct x11drv_escape_kbd_group *out );
+extern void x11drv_init_thread_keyboard( Display *display );
+extern void x11drv_update_keyboard_layout(void);
+extern int xkb_event_base;
 extern void x11drv_init_mouse( Display *display );
 extern BOOL X11DRV_ProcessEvents( DWORD mask );
 

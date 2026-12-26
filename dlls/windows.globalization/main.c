@@ -726,25 +726,63 @@ static HRESULT STDMETHODCALLTYPE globalization_preferences_GetTrustLevel(
     return E_NOTIMPL;
 }
 
+/* a view of the one string the user's regional settings give */
+static HRESULT single_string_vector(const WCHAR *value, IVectorView_HSTRING **out)
+{
+    HSTRING hstring;
+    HRESULT hr;
+
+    if (FAILED(hr = WindowsCreateString(value, wcslen(value), &hstring))) return hr;
+    if (FAILED(hr = hstring_vector_create(&hstring, 1, out))) WindowsDeleteString(hstring);
+    return hr;
+}
+
 static HRESULT STDMETHODCALLTYPE globalization_preferences_get_Calendars(
         IGlobalizationPreferencesStatics *iface, IVectorView_HSTRING **out)
 {
-    FIXME("iface %p, out %p stub!\n", iface, out);
-    return hstring_vector_create(NULL, 0, out);
+    const WCHAR *name = L"GregorianCalendar";
+    DWORD type;
+
+    TRACE("iface %p, out %p.\n", iface, out);
+
+    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_ICALENDARTYPE | LOCALE_RETURN_NUMBER, (WCHAR *)&type, sizeof(type) / sizeof(WCHAR)))
+    {
+        switch (type)
+        {
+        case CAL_JAPAN: name = L"JapaneseCalendar"; break;
+        case CAL_TAIWAN: name = L"TaiwanCalendar"; break;
+        case CAL_KOREA: name = L"KoreanCalendar"; break;
+        case CAL_HIJRI: name = L"HijriCalendar"; break;
+        case CAL_THAI: name = L"ThaiCalendar"; break;
+        case CAL_HEBREW: name = L"HebrewCalendar"; break;
+        case CAL_PERSIAN: name = L"PersianCalendar"; break;
+        case CAL_UMALQURA: name = L"UmAlQuraCalendar"; break;
+        }
+    }
+    return single_string_vector(name, out);
 }
 
 static HRESULT STDMETHODCALLTYPE globalization_preferences_get_Clocks(
         IGlobalizationPreferencesStatics *iface, IVectorView_HSTRING **out)
 {
-    FIXME("iface %p, out %p stub!\n", iface, out);
-    return hstring_vector_create(NULL, 0, out);
+    WCHAR format[80];
+
+    TRACE("iface %p, out %p.\n", iface, out);
+
+    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_STIMEFORMAT, format, ARRAY_SIZE(format)) && wcschr(format, 'H'))
+        return single_string_vector(L"24HourClock", out);
+    return single_string_vector(L"12HourClock", out);
 }
 
 static HRESULT STDMETHODCALLTYPE globalization_preferences_get_Currencies(
         IGlobalizationPreferencesStatics *iface, IVectorView_HSTRING **out)
 {
-    FIXME("iface %p, out %p stub!\n", iface, out);
-    return hstring_vector_create(NULL, 0, out);
+    WCHAR symbol[16];
+
+    TRACE("iface %p, out %p.\n", iface, out);
+
+    if (!GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SINTLSYMBOL, symbol, ARRAY_SIZE(symbol))) return E_FAIL;
+    return single_string_vector(symbol, out);
 }
 
 static HRESULT STDMETHODCALLTYPE globalization_preferences_get_Languages(
@@ -785,8 +823,15 @@ static HRESULT STDMETHODCALLTYPE globalization_preferences_get_HomeGeographicReg
 static HRESULT STDMETHODCALLTYPE globalization_preferences_get_WeekStartsOn(
         IGlobalizationPreferencesStatics *iface, enum DayOfWeek* out)
 {
-    FIXME("iface %p, out %p stub!\n", iface, out);
-    return E_NOTIMPL;
+    DWORD day;
+
+    TRACE("iface %p, out %p.\n", iface, out);
+
+    if (!GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (WCHAR *)&day, sizeof(day) / sizeof(WCHAR)))
+        return E_FAIL;
+    /* the locale counts from Monday, DayOfWeek from Sunday */
+    *out = (day + 1) % 7;
+    return S_OK;
 }
 
 static const struct IGlobalizationPreferencesStaticsVtbl globalization_preferences_vtbl =
@@ -1246,6 +1291,11 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
     else if (!wcscmp(name, RuntimeClass_Windows_Globalization_ClockIdentifiers))
     {
         *factory = clock_identifiers_factory;
+        IUnknown_AddRef(*factory);
+    }
+    else if (!wcscmp(name, L"Windows.Globalization.Collation.CharacterGroupings"))
+    {
+        *factory = character_groupings_factory;
         IUnknown_AddRef(*factory);
     }
     else if (!wcscmp(name, L"Windows.Globalization.NumberFormatting.DecimalFormatter"))

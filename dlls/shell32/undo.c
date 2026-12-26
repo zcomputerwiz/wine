@@ -149,7 +149,7 @@ static void move_back(const WCHAR *from, const WCHAR *to, HWND hwnd)
 
     lstrcpynW(src, to, MAX_PATH);
     lstrcpynW(dst, from, MAX_PATH);
-    SHFileOperationW(&op);
+    file_operation_on_items(&op);
 }
 
 /* Revert the newest operation.  Windows asks before it deletes the copies of an undone copy. */
@@ -185,7 +185,7 @@ BOOL undo_run(HWND hwnd)
             SHFILEOPSTRUCTW del = { hwnd, FO_DELETE, list, NULL, 0 };
 
             for (i = 0; i < op.count; i++) { wcscpy(p, op.to[i]); p += wcslen(p) + 1; }
-            ret = !SHFileOperationW(&del) && !del.fAnyOperationsAborted;
+            ret = !file_operation_on_items(&del) && !del.fAnyOperationsAborted;
             free(list);
         }
         break;

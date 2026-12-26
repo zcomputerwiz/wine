@@ -224,7 +224,7 @@ struct gdi_dc_funcs
 };
 
 /* increment this when you change the DC function table */
-#define WINE_GDI_DRIVER_VERSION 110
+#define WINE_GDI_DRIVER_VERSION 111
 
 #define GDI_PRIORITY_NULL_DRV        0  /* null driver */
 #define GDI_PRIORITY_FONT_DRV      100  /* any font driver */
@@ -383,6 +383,7 @@ struct user_driver_funcs
     BOOL    (*pActivateKeyboardLayout)(HKL, UINT);
     void    (*pBeep)(void);
     INT     (*pGetKeyNameText)(LONG,LPWSTR,INT);
+    HKL     (*pGetKeyboardLayout)(void);
     UINT    (*pGetKeyboardLayoutList)(INT, HKL *);
     UINT    (*pMapVirtualKeyEx)(UINT,UINT,HKL);
     BOOL    (*pRegisterHotKey)(HWND,UINT,UINT);

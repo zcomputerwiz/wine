@@ -61,7 +61,7 @@ extern gid_t sysrun_group(void);
 extern int sysrun_raise(void);
 extern void sysrun_drop( int raised );
 
-/* does this client run with the system group (SO_PEERCRED at connect time)? */
+/* does this client run with the system group (SO_PEERCRED at connect time; a child has its maker's record)? */
 extern int sysrun_process_privileged( const struct process *process );
 /* the system role's authority: started over the system role connection, SYSTEM's primary token, SeTcbPrivilege */
 extern int sysrun_process_is_tcb_system( struct process *process );
@@ -130,6 +130,8 @@ extern void sysrun_set_base( int ok );
 extern int sysrun_mkdir( const char *path, mode_t mode );
 extern int sysrun_rmdir( const char *path );
 extern int sysrun_open( const char *path, int flags, mode_t mode );
+/* for a program of session 0 that wants to remove a link of a user's: the link itself */
+extern int sysrun_open_link( const char *path );
 extern int sysrun_rename( const char *old, int old_ok, const char *new, int new_ok );
 extern int sysrun_link( const char *old, int old_ok, const char *new, int new_ok );
 extern int sysrun_unlink( const char *path );

@@ -1060,6 +1060,7 @@ SOURCES = \
 	windows.gaming.input.forcefeedback.idl \
 	windows.gaming.input.idl \
 	windows.gaming.ui.idl \
+	windows.globalization.collation.idl \
 	windows.globalization.datetimeformatting.idl \
 	windows.globalization.fonts.idl \
 	windows.globalization.numberformatting.idl \
@@ -1128,6 +1129,7 @@ SOURCES = \
 	windows.ui.composition.interop.idl \
 	windows.ui.core.corewindow.interop.idl \
 	windows.ui.core.idl \
+	windows.ui.core.preview.idl \
 	windows.ui.idl \
 	windows.ui.shell.idl \
 	windows.ui.startscreen.idl \
@@ -1216,6 +1218,7 @@ SOURCES = \
 	wine/winedmo.h \
 	wine/winedxgi.idl \
 	wine/wex_pipe.h \
+	wine/wex_toast.h \
 	wine/wingdi16.h \
 	wine/winhttp_priv.h \
 	wine/winnet16.h \

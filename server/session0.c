@@ -1825,6 +1825,30 @@ int session0_hive_replaceable( void *agent, void *asking )
     return holder->peer_pid == link->peer_pid || link_ended( holder );
 }
 
+/* B360: the volatile keys of a session 0 that was told to stop, for the next one; next to the socket, so in /run */
+const char *session0_volatile_path(void)
+{
+    static char path[sizeof(session0_path) + 16];
+
+    if (!session0_path[0]) return NULL;
+    snprintf( path, sizeof(path), "%s.volatile", session0_path );
+    return path;
+}
+
+int session0_process_runs( pid_t pid, unsigned long long start )
+{
+    return pid > 0 && start && process_start_time( pid ) == start;
+}
+
+int session0_agent_process( void *agent, uid_t *uid, pid_t *pid, unsigned long long *start )
+{
+    const struct session0_socket *link = agent;
+
+    *uid = link->peer_uid;
+    *pid = link->peer_pid;
+    return (*start = process_start_time( link->peer_pid )) != 0;
+}
+
 static void session0_link_event( struct fd *fd, int event )
 {
     struct session0_socket *link = get_fd_user( fd );

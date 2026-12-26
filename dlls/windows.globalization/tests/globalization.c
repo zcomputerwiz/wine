@@ -36,6 +36,8 @@
 #include "windows.globalization.numberformatting.h"
 #define WIDL_using_Windows_Globalization_DateTimeFormatting
 #include "windows.globalization.datetimeformatting.h"
+#define WIDL_using_Windows_Globalization_Collation
+#include "windows.globalization.collation.h"
 #define WIDL_using_Windows_Globalization_Fonts
 #define WIDL_using_Windows_UI_Text
 #include "windows.globalization.fonts.h"
@@ -59,6 +61,18 @@ static void check_interface_( unsigned int line, void *obj, const IID *iid )
     if (SUCCEEDED(hr)) IUnknown_Release( unk );
 }
 
+#define check_first_string( view, expect ) check_first_string_( __LINE__, view, expect )
+static void check_first_string_( unsigned int line, IVectorView_HSTRING *view, const WCHAR *expect )
+{
+    HSTRING str = NULL;
+    HRESULT hr;
+
+    hr = IVectorView_HSTRING_GetAt( view, 0, &str );
+    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+    ok_(__FILE__, line)( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), expect ), "got %s, expected %s.\n", debugstr_hstring( str ), debugstr_w( expect ) );
+    WindowsDeleteString( str );
+}
+
 static void test_GlobalizationPreferences(void)
 {
     static const WCHAR *class_name = L"Windows.System.UserProfile.GlobalizationPreferences";
@@ -68,15 +82,19 @@ static void test_GlobalizationPreferences(void)
     IActivationFactory *factory = NULL;
     IInspectable *inspectable = NULL, *tmp_inspectable = NULL;
     IAgileObject *agile_object = NULL, *tmp_agile_object = NULL;
-    WCHAR locale[LOCALE_NAME_MAX_LENGTH];
+    WCHAR locale[LOCALE_NAME_MAX_LENGTH], format[80] = {0}, currency[16] = {0}, first_day[8] = {0};
     HSTRING str, tmp_str;
+    enum DayOfWeek day;
     const WCHAR *buf;
     BOOLEAN found;
     HRESULT hr;
     UINT32 len;
     UINT32 i, size;
+    int ret;
 
     GetUserDefaultLocaleName(locale, LOCALE_NAME_MAX_LENGTH);
+    GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_STIMEFORMAT, format, ARRAY_SIZE(format));
+    GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SINTLSYMBOL, currency, ARRAY_SIZE(currency));
 
     hr = WindowsCreateString(class_name, wcslen(class_name), &str);
     ok(hr == S_OK, "WindowsCreateString failed, hr %#lx\n", hr);
@@ -205,7 +223,8 @@ static void test_GlobalizationPreferences(void)
     size = 0xdeadbeef;
     hr = IVectorView_HSTRING_get_Size(calendars, &size);
     ok(hr == S_OK, "IVectorView_HSTRING_get_Size failed, hr %#lx\n", hr);
-    todo_wine ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    check_first_string(calendars, L"GregorianCalendar");
 
     IVectorView_HSTRING_Release(calendars);
 
@@ -216,7 +235,8 @@ static void test_GlobalizationPreferences(void)
     size = 0xdeadbeef;
     hr = IVectorView_HSTRING_get_Size(clocks, &size);
     ok(hr == S_OK, "IVectorView_HSTRING_get_Size failed, hr %#lx\n", hr);
-    todo_wine ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    check_first_string(clocks, wcschr(format, 'H') ? L"24HourClock" : L"12HourClock");
 
     IVectorView_HSTRING_Release(clocks);
 
@@ -227,10 +247,18 @@ static void test_GlobalizationPreferences(void)
     size = 0xdeadbeef;
     hr = IVectorView_HSTRING_get_Size(currencies, &size);
     ok(hr == S_OK, "IVectorView_HSTRING_get_Size failed, hr %#lx\n", hr);
-    todo_wine ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    ok(size != 0 && size != 0xdeadbeef, "IVectorView_HSTRING_get_Size returned %u\n", size);
+    check_first_string(currencies, currency);
 
     IVectorView_HSTRING_Release(currencies);
 
+
+    ret = GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK, first_day, ARRAY_SIZE(first_day));
+    ok(ret, "GetLocaleInfoEx failed, error %lu\n", GetLastError());
+    day = 0xdeadbeef;
+    hr = IGlobalizationPreferencesStatics_get_WeekStartsOn(preferences_statics, &day);
+    ok(hr == S_OK, "got hr %#lx\n", hr);
+    ok(day == (first_day[0] - '0' + 1) % 7, "got day %u, the locale's first day is %s\n", day, debugstr_w(first_day));
 
     IGlobalizationPreferencesStatics_Release(preferences_statics);
 
@@ -1551,16 +1579,15 @@ static void check_inspectable( IUnknown *unk, ULONG count, const WCHAR *class_na
     IInspectable_Release( inspectable );
 }
 
-static IDateTimeFormatter *create_date_time_formatter( IDateTimeFormatterFactory *factory, const WCHAR *template,
-                                                       const WCHAR *clock )
+static IDateTimeFormatter *create_language_formatter( IDateTimeFormatterFactory *factory, const WCHAR *template,
+                                                      const WCHAR *clock, const WCHAR *language )
 {
-    static const WCHAR *en_us[] = { L"en-US" };
     struct hstring_iterable languages;
     IDateTimeFormatter *formatter = NULL;
     HSTRING t = hstr( template ), region = hstr( L"US" ), calendar = hstr( L"GregorianCalendar" ), c = hstr( clock );
     HRESULT hr;
 
-    hstring_iterable_init( &languages, en_us, 1 );
+    hstring_iterable_init( &languages, &language, 1 );
     hr = IDateTimeFormatterFactory_CreateDateTimeFormatterContext( factory, t, &languages.IIterable_HSTRING_iface, region,
                                                                    calendar, c, &formatter );
     ok( hr == S_OK, "%s: got hr %#lx.\n", wine_dbgstr_w( template ), hr );
@@ -1569,6 +1596,11 @@ static IDateTimeFormatter *create_date_time_formatter( IDateTimeFormatterFactory
     WindowsDeleteString( calendar );
     WindowsDeleteString( c );
     return formatter;
+}
+
+static IDateTimeFormatter *create_date_time_formatter( IDateTimeFormatterFactory *factory, const WCHAR *template, const WCHAR *clock )
+{
+    return create_language_formatter( factory, template, clock, L"en-US" );
 }
 
 #define check_datetime( formatter, template, expect ) check_datetime_( __LINE__, formatter, template, expect )
@@ -1599,8 +1631,70 @@ static void check_datetime_( int line, IDateTimeFormatterFactory *factory, const
     IDateTimeFormatter_Release( formatter );
 }
 
+#define LRM L"\x200e"
+
 static void test_DateTimeFormatter(void)
 {
+    static const struct
+    {
+        const WCHAR *language, *template, *expect;
+    }
+    languages[] =
+    {
+        { L"es-ES", L"month", L"noviembre" },
+        { L"es-ES", L"day", L"17" },
+        { L"es-ES", L"year", L"2026" },
+        { L"es-ES", L"month day", L"17 de noviembre" },
+        { L"es-ES", L"month year", L"noviembre de 2026" },
+        { L"es-ES", L"year month day", L"17 de noviembre de 2026" },
+        { L"es-ES", L"month day dayofweek", L"martes, 17 de noviembre" },
+        { L"es-ES", L"year.abbreviated month day", L"17/11/26" },
+        { L"de-DE", L"month", L"November" },
+        { L"de-DE", L"month day", L"17. November" },
+        { L"de-DE", L"year month day", L"17. November 2026" },
+        { L"de-DE", L"month day dayofweek", L"Dienstag, 17. November" },
+        { L"de-DE", L"year month.numeric day", L"17.11.2026" },
+        { L"de-DE", L"hour", L"15:00" },
+        { L"ja-JP", L"year", L"2026\x5e74" },
+        { L"ja-JP", L"year.abbreviated", L"26\x5e74" },
+        { L"ja-JP", L"month", L"11\x6708" },
+        { L"ja-JP", L"day", L"17\x65e5" },
+        { L"ja-JP", L"dayofweek day", L"17\x65e5 (\x706b)" },
+        { L"ja-JP", L"month day", L"11\x6708" L"17\x65e5" },
+        { L"ja-JP", L"month.numeric day", L"11\x6708" L"17\x65e5" },
+        { L"ja-JP", L"month year", L"2026\x5e74" L"11\x6708" },
+        { L"ja-JP", L"year month day", L"2026\x5e74" L"11\x6708" L"17\x65e5" },
+        { L"ja-JP", L"year month.numeric day", L"2026\x5e74" L"11\x6708" L"17\x65e5" },
+        { L"ja-JP", L"month day dayofweek", L"11\x6708" L"17\x65e5 (\x706b)" },
+        { L"ja-JP", L"year month day dayofweek", L"2026\x5e74" L"11\x6708" L"17\x65e5 \x706b\x66dc\x65e5" },
+        { L"zh-CN", L"day", L"17\x65e5" },
+        { L"zh-CN", L"dayofweek day", L"17\x65e5 (\x661f\x671f\x4e8c)" },
+        { L"zh-CN", L"month day dayofweek", L"11\x6708" L"17\x65e5, \x661f\x671f\x4e8c" },
+        { L"ko-KR", L"year", L"2026\xb144" },
+        { L"ko-KR", L"day", L"17\xc77c" },
+        { L"ko-KR", L"dayofweek day", L"17\xc77c (\xd654\xc694\xc77c)" },
+        { L"ko-KR", L"month day", L"11\xc6d4 17\xc77c" },
+        { L"ko-KR", L"year month day", L"2026\xb144 11\xc6d4 17\xc77c" },
+        { L"ko-KR", L"month day dayofweek", L"11\xc6d4 17\xc77c \xd654\xc694\xc77c" },
+        { L"ru-RU", L"year", L"2026 \x0433." },
+        { L"ru-RU", L"month day", L"17 \x043d\x043e\x044f\x0431\x0440\x044f" },
+        { L"ru-RU", L"month day dayofweek", L"\x0432\x0442\x043e\x0440\x043d\x0438\x043a, 17 \x043d\x043e\x044f\x0431\x0440\x044f" },
+        { L"ru-RU", L"year month day", L"17 \x043d\x043e\x044f\x0431\x0440\x044f 2026 \x0433." },
+        { L"hu-HU", L"month day", L"november 17." },
+        { L"hu-HU", L"month year", L"2026. november" },
+        { L"hu-HU", L"month day dayofweek", L"november 17., kedd" },
+        { L"hu-HU", L"year month day", L"2026. november 17." },
+        { L"en-GB", L"month day", L"17 November" },
+        { L"en-US", L"year month day", L"November 17, 2026" },
+    };
+    static const WCHAR *const refused[] =
+    {
+        L"nonsense", L"minute", L"second", L"minute second", L"hour second", L"day year",
+        L"dayofweek month", L"dayofweek year", L"year hour", L"day hour minute", L"day day", L"shortdate year",
+        L"ShortDate", L"month.integer", L"day.integer", L"year.numeric", L"shorttime timezone.full", L"{hour}",
+        L"{hour.integer", L"{nonsense}", L"{YEAR.FULL}", L"{hour.integer(0)}", L"{hour.integer(10)}", L"{year.full()}",
+        L"a{b}", L"}", L"text only",
+    };
     static const WCHAR *class_name = L"Windows.Globalization.DateTimeFormatting.DateTimeFormatter";
     IDateTimeFormatterStatics *statics;
     IDateTimeFormatterFactory *creator;
@@ -1608,6 +1702,7 @@ static void test_DateTimeFormatter(void)
     IActivationFactory *factory;
     IInspectable *instance;
     DateTime when;
+    unsigned int i;
     HSTRING str;
     HRESULT hr;
     YearFormat year;
@@ -1625,23 +1720,145 @@ static void test_DateTimeFormatter(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
     /* en-US, 12 hours, UTC */
-    check_datetime( creator, L"shortdate", L"11/17/2026" );
-    check_datetime( creator, L"longdate", L"Tuesday, November 17, 2026" );
-    check_datetime( creator, L"shorttime", L"3:45 PM" );
-    check_datetime( creator, L"longtime", L"3:45:30 PM" );
-    check_datetime( creator, L"year", L"2026" );
-    check_datetime( creator, L"year.abbreviated", L"26" );
-    check_datetime( creator, L"month.full", L"November" );
-    check_datetime( creator, L"month.abbreviated day", L"Nov 17" );
-    check_datetime( creator, L"month.numeric day", L"11/17" );
-    check_datetime( creator, L"day", L"17" );
-    check_datetime( creator, L"dayofweek.full", L"Tuesday" );
-    check_datetime( creator, L"dayofweek.abbreviated", L"Tue" );
-    check_datetime( creator, L"day dayofweek.full month year", L"Tuesday, November 17, 2026" );
-    check_datetime( creator, L"shortdate shorttime", L"11/17/2026 3:45 PM" );
-    check_datetime( creator, L"hour", L"3 PM" );
-    check_datetime( creator, L"minute second", L"45:30" );
-    check_datetime( creator, L"nonsense", L"11/17/2026" );
+    check_datetime( creator, L"shortdate", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"2026" );
+    check_datetime( creator, L"longdate", LRM L"Tuesday" LRM L", " LRM L"November" LRM L" " LRM L"17" LRM L", " LRM L"2026" );
+    check_datetime( creator, L"shorttime", LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"longtime", LRM L"3" LRM L":" LRM L"45" LRM L":" LRM L"30" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"year", LRM L"2026" );
+    check_datetime( creator, L"year.full", LRM L"2026" );
+    check_datetime( creator, L"year.abbreviated", LRM L"26" );
+    check_datetime( creator, L"month", LRM L"November" );
+    check_datetime( creator, L"month.full", LRM L"November" );
+    check_datetime( creator, L"month.numeric", LRM L"11" );
+    check_datetime( creator, L"month.abbreviated day", LRM L"Nov" LRM L" " LRM L"17" );
+    check_datetime( creator, L"month.numeric day", LRM L"11" LRM L"/" LRM L"17" );
+    check_datetime( creator, L"month day", LRM L"November" LRM L" " LRM L"17" );
+    check_datetime( creator, L"month year", LRM L"November" LRM L" " LRM L"2026" );
+    check_datetime( creator, L"month.numeric year", LRM L"November" LRM L" " LRM L"2026" );
+    check_datetime( creator, L"year.abbreviated month day", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"26" );
+    check_datetime( creator, L"day", LRM L"17" );
+    check_datetime( creator, L"dayofweek.full", LRM L"Tuesday" );
+    check_datetime( creator, L"dayofweek.abbreviated", LRM L"Tue" );
+    check_datetime( creator, L"dayofweek day", LRM L"Tue" LRM L" " LRM L"17" );
+    check_datetime( creator, L"day dayofweek.full month year", LRM L"Tuesday" LRM L", " LRM L"November" LRM L" " LRM L"17" LRM L", " LRM L"2026" );
+    check_datetime( creator, L"dayofweek.abbreviated month.abbreviated day", LRM L"Tue" LRM L", " LRM L"Nov" LRM L" " LRM L"17" );
+    check_datetime( creator, L"dayofweek hour minute", LRM L"Tuesday" LRM L" " LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"shortdate shorttime", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"2026" LRM L" " LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"shorttime shortdate", LRM L"11" LRM L"/" LRM L"17" LRM L"/" LRM L"2026" LRM L" " LRM L"3" LRM L":" LRM L"45" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"hour", LRM L"3" LRM L" " LRM L"PM" );
+    check_datetime( creator, L"hour timezone", LRM L"3" LRM L" " LRM L"PM" LRM L" " LRM L"UTC" );
+    check_datetime( creator, L"timezone.full", LRM L"Coordinated Universal Time" );
+    check_datetime( creator, L"{hour.integer}:{minute.integer(2)}", L"3:45" );
+    check_datetime( creator, L"{hour.integer(2)}{period.abbreviated(1)}", L"03P" );
+    check_datetime( creator, L"at {hour.integer} o'clock", L"at 3 o'clock" );
+    check_datetime( creator, L"{second.integer(3)}", L"030" );
+    check_datetime( creator, L"{month.integer(1)}/{day.integer}/{year.abbreviated}", L"11/17/26" );
+    check_datetime( creator, L"{month.solo.abbreviated} {year.full(2)}", L"Nov 2026" );
+    check_datetime( creator, L"{dayofweek.abbreviated(2)} {dayofweek.solo.full}", L"Tu Tuesday" );
+    check_datetime( creator, L"{timezone.abbreviated}", L"UTC" );
+    check_datetime( creator, L"{openbrace}{day.integer}{closebrace}", L"{17}" );
+    check_datetime( creator, L"{day.integer}}", L"17}" );
+
+    /* parts of a date in languages that have words between or behind them */
+    for (i = 0; i < ARRAY_SIZE(languages); i++)
+    {
+        IDateTimeFormatter2 *formatter2;
+
+        winetest_push_context( "%s %s", debugstr_w( languages[i].language ), debugstr_w( languages[i].template ) );
+        formatter = create_language_formatter( creator, languages[i].template, L"24HourClock", languages[i].language );
+        if (formatter)
+        {
+            when.UniversalTime = datetime( 2026, 11, 17, 15, 45, 30, 0 );
+            IDateTimeFormatter_QueryInterface( formatter, &IID_IDateTimeFormatter2, (void **)&formatter2 );
+            hr = IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"utc" ), &str );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            if (SUCCEEDED(hr))
+            {
+                WCHAR plain[128];
+                const WCHAR *p;
+                UINT32 n = 0;
+
+                /* the marks were checked above; the kind of a space is the locale data's */
+                for (p = WindowsGetStringRawBuffer( str, NULL ); *p && n < ARRAY_SIZE(plain) - 1; p++) if (*p != 0x200e) plain[n++] = *p == 0x202f || *p == 0xa0 ? ' ' : *p;
+                plain[n] = 0;
+                ok( !wcscmp( plain, languages[i].expect ), "got %s, expected %s.\n", debugstr_w( plain ), debugstr_w( languages[i].expect ) );
+                WindowsDeleteString( str );
+            }
+            IDateTimeFormatter2_Release( formatter2 );
+            IDateTimeFormatter_Release( formatter );
+        }
+        winetest_pop_context();
+    }
+
+    for (i = 0; i < ARRAY_SIZE(refused); i++)
+    {
+        static const WCHAR *en_us[] = { L"en-US" };
+        struct hstring_iterable languages;
+
+        hstring_iterable_init( &languages, en_us, 1 );
+        formatter = (void *)0xdeadbeef;
+        hr = IDateTimeFormatterFactory_CreateDateTimeFormatterContext( creator, hstr( refused[i] ), &languages.IIterable_HSTRING_iface,
+                                                                       hstr( L"US" ), hstr( L"GregorianCalendar" ), hstr( L"12HourClock" ),
+                                                                       &formatter );
+        ok( hr == E_INVALIDARG, "%s: got hr %#lx.\n", debugstr_w( refused[i] ), hr );
+        if (SUCCEEDED(hr)) IDateTimeFormatter_Release( formatter );
+    }
+
+    /* a pattern has no template; a template's words are sorted */
+    formatter = create_date_time_formatter( creator, L"{hour.integer}", L"24HourClock" );
+    if (formatter)
+    {
+        IVectorView_HSTRING *patterns;
+        IDateTimeFormatter2 *formatter2;
+        HourFormat hour = 9;
+
+        check_str( IDateTimeFormatter_get_Template( formatter, &str ), L"" );
+        hr = IDateTimeFormatter_get_Patterns( formatter, &patterns );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_str( IVectorView_HSTRING_GetAt( patterns, 0, &str ), L"{hour.integer}" );
+        IVectorView_HSTRING_Release( patterns );
+        hr = IDateTimeFormatter_get_IncludeHour( formatter, &hour );
+        ok( hr == S_OK && hour == HourFormat_None, "got hr %#lx, %d.\n", hr, hour );
+
+        /* other time zones, and one that does not exist */
+        IDateTimeFormatter_QueryInterface( formatter, &IID_IDateTimeFormatter2, (void **)&formatter2 );
+        when.UniversalTime = datetime( 2026, 7, 17, 15, 45, 30, 0 );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"America/New_York" ), &str ), L"11" );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"Europe/London" ), &str ), L"16" );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"Asia/Tokyo" ), &str ), L"0" );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"europe/berlin" ), &str ), L"17" );
+        hr = IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"Nowhere/Land" ), &str );
+        ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+        hr = IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, NULL, &str );
+        ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+        hr = IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, hstr( L"Z" ), &str );
+        ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+        IDateTimeFormatter2_Release( formatter2 );
+        IDateTimeFormatter_Release( formatter );
+    }
+    formatter = create_date_time_formatter( creator, L"minute hour", L"24HourClock" );
+    if (formatter)
+    {
+        IVectorView_HSTRING *patterns;
+
+        check_str( IDateTimeFormatter_get_Template( formatter, &str ), L"hour minute" );
+        hr = IDateTimeFormatter_get_Patterns( formatter, &patterns );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_str( IVectorView_HSTRING_GetAt( patterns, 0, &str ), LRM L"{hour.integer}" LRM L":" LRM L"{minute.integer(2)}" );
+        IVectorView_HSTRING_Release( patterns );
+        IDateTimeFormatter_Release( formatter );
+    }
+    formatter = create_date_time_formatter( creator, L"hour", L"24HourClock" );
+    if (formatter)
+    {
+        IVectorView_HSTRING *patterns;
+
+        hr = IDateTimeFormatter_get_Patterns( formatter, &patterns );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_str( IVectorView_HSTRING_GetAt( patterns, 0, &str ), LRM L"{hour.integer}" LRM L":" LRM L"00" );
+        IVectorView_HSTRING_Release( patterns );
+        IDateTimeFormatter_Release( formatter );
+    }
 
     formatter = create_date_time_formatter( creator, L"shorttime", L"24HourClock" );
     if (formatter)
@@ -1651,7 +1868,7 @@ static void test_DateTimeFormatter(void)
 
         IDateTimeFormatter_QueryInterface( formatter, &IID_IDateTimeFormatter2, (void **)&formatter2 );
         when.UniversalTime = datetime( 2026, 11, 17, 15, 45, 30, 0 );
-        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, zone, &str ), L"15:45" );
+        check_str( IDateTimeFormatter2_FormatUsingTimeZone( formatter2, when, zone, &str ), LRM L"15" LRM L":" LRM L"45" );
         check_str( IDateTimeFormatter_get_Clock( formatter, &str ), L"24HourClock" );
         check_str( IDateTimeFormatter_get_Calendar( formatter, &str ), L"GregorianCalendar" );
         check_str( IDateTimeFormatter_get_Template( formatter, &str ), L"shorttime" );
@@ -1684,6 +1901,15 @@ static void test_DateTimeFormatter(void)
         ok( hr == S_OK && month == MonthFormat_Default, "got hr %#lx, %d.\n", hr, month );
         IDateTimeFormatter_Release( formatter );
     }
+
+    /* the enumerations: what is refused as a template is here too */
+    hr = IDateTimeFormatterFactory_CreateDateTimeFormatterTime( creator, HourFormat_None, MinuteFormat_Default, SecondFormat_None, &formatter );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    hr = IDateTimeFormatterFactory_CreateDateTimeFormatterTime( creator, HourFormat_None, MinuteFormat_None, SecondFormat_None, &formatter );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    hr = IDateTimeFormatterFactory_CreateDateTimeFormatterDate( creator, YearFormat_Default, MonthFormat_None, DayFormat_Default,
+                                                                DayOfWeekFormat_None, &formatter );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
 
     hr = IDateTimeFormatterFactory_CreateDateTimeFormatterDate( creator, YearFormat_Full, MonthFormat_Full,
                                                                 DayFormat_Default, DayOfWeekFormat_None,
@@ -1862,6 +2088,165 @@ static void test_CurrencyFormatter(void)
     IActivationFactory_Release( factory );
 }
 
+static void check_groups( ICharacterGroupingsFactory *factory, const WCHAR *language, UINT32 want_count, const WCHAR *want )
+{
+    IVectorView_CharacterGrouping *view;
+    ICharacterGroupings *groupings;
+    ICharacterGrouping *grouping;
+    WCHAR text[512] = L"";
+    HSTRING str, value;
+    UINT32 i, count;
+    HRESULT hr;
+
+    WindowsCreateString( language, wcslen( language ), &str );
+    hr = ICharacterGroupingsFactory_Create( factory, str, &groupings );
+    ok( hr == S_OK, "%s: got hr %#lx.\n", debugstr_w( language ), hr );
+    WindowsDeleteString( str );
+    if (hr != S_OK) return;
+    hr = ICharacterGroupings_QueryInterface( groupings, &IID_IVectorView_CharacterGrouping, (void **)&view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVectorView_CharacterGrouping_get_Size( view, &count );
+    ok( hr == S_OK && count == want_count, "%s: got hr %#lx, %u groups.\n", debugstr_w( language ), hr, count );
+    for (i = 0; i < count; i++)
+    {
+        hr = IVectorView_CharacterGrouping_GetAt( view, i, &grouping );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = ICharacterGrouping_get_Label( grouping, &value );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        wcscat( text, WindowsGetStringRawBuffer( value, NULL ) );
+        wcscat( text, L"|" );
+        WindowsDeleteString( value );
+        ICharacterGrouping_Release( grouping );
+    }
+    ok( !wcscmp( text, want ), "%s: got %s, expected %s.\n", debugstr_w( language ), debugstr_w( text ), debugstr_w( want ) );
+    hr = IVectorView_CharacterGrouping_GetAt( view, count, &grouping );
+    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    IVectorView_CharacterGrouping_Release( view );
+    ICharacterGroupings_Release( groupings );
+}
+
+static void test_CharacterGroupings(void)
+{
+    static const WCHAR *class_name = L"Windows.Globalization.Collation.CharacterGroupings";
+    static const WCHAR latin[] = L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z||";
+    static const struct { const WCHAR *text, *label; } lookups[] =
+    {
+        {L"a", L"A"}, {L"A", L"A"}, {L"Zebra", L"Z"}, {L"\xe4", L"A"}, {L"\xdf", L"S"}, {L"\xc6", L"A"}, {L"\x142", L"L"},
+        {L"5", L"#"}, {L"1a", L"#"}, {L"\x660", L"#"}, {L"#", L"&"}, {L" x", L"&"}, {L"\x20ac", L"&"},
+        {L"\x434", L"\x414"}, {L"\x3c0", L"\x3a0"}, {L"\x3042", L"\x3042"}, {L"\x4e2d", L"\x6f22\x5b57/\x6c49\x5b57"},
+        {L"\xac00", L"\x3131"}, {L"\x5d0", L"\x5d0"}, {L"\x627", L"\x627"}, {L"\xe01", L"\xe01"},
+        {L"'a", L"A"}, {L"-a", L"A"},
+        /* both halves of a character */
+        {L"\xd83d\xde00 party", L"\xd83d\xde00"}, {L"\xd801\xdc28", L"\xd801\xdc00"},
+        /* without marks, and katakana as hiragana */
+        {L"\x30a2\x30a4", L"\x3042"}, {L"\x304c", L"\x304b"}, {L"\x30f4", L"\x3046"}, {L"\x0623", L"\x0627"}, {L"\x1f00", L"\x0391"},
+        {L"\x0438", L"\x0418, \x0419"}, {L"\x0439", L"\x0418, \x0419"}, {L"\x0456", L"\x0418, \x0419"}, {L"\x0451", L"\x0415, \x0401"},
+    };
+    static const WCHAR *invalid[] = {L"a b", L"!!", L"e", L"english", L"en_US"};
+    ICharacterGroupingsFactory *groupings_factory;
+    IIterator_CharacterGrouping *iterator;
+    IIterable_CharacterGrouping *iterable;
+    IVectorView_CharacterGrouping *view;
+    ICharacterGroupings *groupings;
+    ICharacterGrouping *items[4];
+    IActivationFactory *factory;
+    IInspectable *inspectable;
+    HSTRING str, value;
+    UINT32 i, count, index;
+    boolean has, found;
+    HRESULT hr;
+    LONG ref;
+
+    WindowsCreateString( class_name, wcslen( class_name ), &str );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr != S_OK)
+    {
+        win_skip( "%s is not available.\n", debugstr_w( class_name ) );
+        WindowsDeleteString( str );
+        return;
+    }
+    /* the language of the user */
+    hr = RoActivateInstance( str, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    hr = IInspectable_QueryInterface( inspectable, &IID_ICharacterGroupings, (void **)&groupings );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICharacterGroupings_Release( groupings );
+    IInspectable_Release( inspectable );
+
+    hr = IActivationFactory_QueryInterface( factory, &IID_ICharacterGroupingsFactory, (void **)&groupings_factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    for (i = 0; i < ARRAY_SIZE(invalid); i++)
+    {
+        WindowsCreateString( invalid[i], wcslen( invalid[i] ), &str );
+        hr = ICharacterGroupingsFactory_Create( groupings_factory, str, &groupings );
+        ok( hr == E_INVALIDARG, "%s: got hr %#lx.\n", debugstr_w( invalid[i] ), hr );
+        WindowsDeleteString( str );
+    }
+
+    check_groups( groupings_factory, L"en-US", 29, latin );
+    check_groups( groupings_factory, L"de-DE", 29, latin );
+    check_groups( groupings_factory, L"xx-YY", 29, latin );
+    check_groups( groupings_factory, L"es-ES", 30, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|\xd1|O|P|Q|R|S|T|U|V|W|X|Y|Z||" );
+    check_groups( groupings_factory, L"sv-SE", 32, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z|\xc5|\xc4|\xd6||" );
+    check_groups( groupings_factory, L"da", 32, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z|\xc6|\xd8|\xc5||" );
+    check_groups( groupings_factory, L"cs-CZ", 34, L"&|#|A|B|C|\x10c|D|E|F|G|H|Ch|I|J|K|L|M|N|O|P|Q|R|\x158|S|\x160|T|U|V|W|X|Y|Z|\x17d||" );
+    check_groups( groupings_factory, L"tr", 32, L"&|#|A|B|C|\xc7|D|E|F|G|\x11e|H|I|\x130|J|K|L|M|N|O|\xd6|P|R|S|\x15e|T|U|\xdc|V|Y|Z||" );
+    check_groups( groupings_factory, L"pl", 38, L"&|#|A|\x104|B|C|\x106|D|E|\x118|F|G|H|I|J|K|L|\x141|M|N|\x143|O|\xd3|P|Q|R|S|\x15a|T|U|V|W|X|Y|Z|\x179|\x17b||" );
+    check_groups( groupings_factory, L"hr", 33, L"&|#|A|B|C|\x10c|\x106|D|\x1c5|\x110|E|F|G|H|I|J|K|L|\x1c8|M|N|\x1cb|O|P|R|S|\x160|T|U|V|Z|\x17d||" );
+    check_groups( groupings_factory, L"ru-RU", 62, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z||\x410|\x411|\x412|\x413|\x414|\x415, \x401|"
+                  L"\x416|\x417|\x418|\x419|\x41a|\x41b|\x41c|\x41d|\x41e|\x41f|\x420|\x421|\x422|\x423|\x424|\x425|\x426|\x427|\x428|\x429|\x42a|\x42b|\x42c|\x42d|\x42e|\x42f||" );
+    check_groups( groupings_factory, L"uk", 63, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z||\x410|\x411|\x412|\x413|\x490|\x414|\x415|\x404|"
+                  L"\x416|\x417|\x418|\x406|\x407|\x419|\x41a|\x41b|\x41c|\x41d|\x41e|\x41f|\x420|\x421|\x422|\x423|\x424|\x425|\x426|\x427|\x428|\x429|\x42c|\x42e|\x42f||" );
+    check_groups( groupings_factory, L"bg", 60, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z||\x410|\x411|\x412|\x413|\x414|\x415|"
+                  L"\x416|\x417|\x418|\x419|\x41a|\x41b|\x41c|\x41d|\x41e|\x41f|\x420|\x421|\x422|\x423|\x424|\x425|\x426|\x427|\x428|\x429|\x42a|\x42c|\x42e|\x42f||" );
+    check_groups( groupings_factory, L"el-GR", 54, L"&|#|A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z||\x391|\x392|\x393|\x394|\x395|\x396|\x397|\x398|"
+                  L"\x399|\x39a|\x39b|\x39c|\x39d|\x39e|\x39f|\x3a0|\x3a1|\x3a3|\x3a4|\x3a5|\x3a6|\x3a7|\x3a8|\x3a9||" );
+
+    WindowsCreateString( L"en-US", 5, &str );
+    hr = ICharacterGroupingsFactory_Create( groupings_factory, str, &groupings );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    check_interface( groupings, &IID_IAgileObject );
+    for (i = 0; i < ARRAY_SIZE(lookups); i++)
+    {
+        winetest_push_context( "%s", debugstr_w( lookups[i].text ) );
+        WindowsCreateString( lookups[i].text, wcslen( lookups[i].text ), &str );
+        hr = ICharacterGroupings_Lookup( groupings, str, &value );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ok( !wcscmp( WindowsGetStringRawBuffer( value, NULL ), lookups[i].label ), "got %s, expected %s.\n",
+            debugstr_w( WindowsGetStringRawBuffer( value, NULL ) ), debugstr_w( lookups[i].label ) );
+        WindowsDeleteString( value );
+        WindowsDeleteString( str );
+        winetest_pop_context();
+    }
+
+    /* one after the other, and by the vector */
+    hr = ICharacterGroupings_QueryInterface( groupings, &IID_IIterable_CharacterGrouping, (void **)&iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IIterable_CharacterGrouping_First( iterable, &iterator );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    for (count = 0, hr = IIterator_CharacterGrouping_get_HasCurrent( iterator, &has ); hr == S_OK && has && count < 100; count++)
+        hr = IIterator_CharacterGrouping_MoveNext( iterator, &has );
+    ok( hr == S_OK && count == 29, "got hr %#lx, %u groups.\n", hr, count );
+    IIterator_CharacterGrouping_Release( iterator );
+    IIterable_CharacterGrouping_Release( iterable );
+    hr = ICharacterGroupings_QueryInterface( groupings, &IID_IVectorView_CharacterGrouping, (void **)&view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVectorView_CharacterGrouping_GetMany( view, 27, ARRAY_SIZE(items), items, &count );
+    ok( hr == S_OK && count == 2, "got hr %#lx, %u groups.\n", hr, count );
+    hr = IVectorView_CharacterGrouping_IndexOf( view, items[0], &index, &found );
+    ok( hr == S_OK && found && index == 27, "got hr %#lx, found %d, index %u.\n", hr, found, index );
+    for (i = 0; i < count; i++) ICharacterGrouping_Release( items[i] );
+    IVectorView_CharacterGrouping_Release( view );
+    ref = ICharacterGroupings_Release( groupings );
+    ok( !ref, "got ref %ld.\n", ref );
+
+    ICharacterGroupingsFactory_Release( groupings_factory );
+    IActivationFactory_Release( factory );
+}
+
 START_TEST(globalization)
 {
     HMODULE kernel32;
@@ -1879,6 +2264,7 @@ START_TEST(globalization)
     test_ApplicationLanguages();
     test_Calendar();
     test_LanguageFontGroup();
+    test_CharacterGroupings();
     test_LanguageStatics();
     test_DecimalFormatter();
     test_CalendarIdentifiers();

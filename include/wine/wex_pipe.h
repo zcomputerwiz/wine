@@ -193,10 +193,12 @@ static inline BOOL wex_token_is_ordinary_unelevated( HANDLE token )
  * server. Wine's sandboxes are the same Unix user, so this is defence in depth. Any failed query is a refusal.
  * PROCESS_QUERY_LIMITED_INFORMATION opens a process's token for TOKEN_QUERY, as on Windows (measured on Windows 11;
  * the broker grants it to AppContainers, wex_pipe_grant_appcontainers), also under Wine's elevation enforcement since
- * claude/token-read-limited 3dd91565, so Low-integrity clients can run the check. */
-static inline BOOL wex_pipe_server_is( HANDLE pipe, const WCHAR *image_name )
+ * claude/token-read-limited 3dd91565, so Low-integrity clients can run the check.
+ * wex_pipe_server_is_shell is the same for the one server that is not in a system directory: the shell, explorer.exe in the
+ * Windows directory itself or, as Wine starts it, in system32. */
+static inline BOOL wex_pipe_server_check( HANDLE pipe, const WCHAR *image_name, BOOL windows_directory )
 {
-    static const WCHAR *const dirs[] = { L"\\system32\\", L"\\syswow64\\" };
+    static const WCHAR *const dirs[] = { L"\\system32\\", L"\\syswow64\\", L"\\" };
     WCHAR image[MAX_PATH], expected[MAX_PATH];
     DWORD size = WEX_PIPE_COUNT(image);
     ULONG pid = 0;
@@ -216,7 +218,7 @@ static inline BOOL wex_pipe_server_is( HANDLE pipe, const WCHAR *image_name )
     }
     CloseHandle( process );
     if (!(windir = GetWindowsDirectoryW( expected, MAX_PATH )) || windir >= MAX_PATH) return FALSE;
-    for (i = 0; i < WEX_PIPE_COUNT(dirs); i++)
+    for (i = 0; i < WEX_PIPE_COUNT(dirs) - !windows_directory; i++)
     {
         if (windir + wcslen( dirs[i] ) + wcslen( image_name ) >= MAX_PATH) continue;
         wcscpy( expected + windir, dirs[i] );
@@ -224,6 +226,16 @@ static inline BOOL wex_pipe_server_is( HANDLE pipe, const WCHAR *image_name )
         if (!wcsicmp( image, expected )) return TRUE;
     }
     return FALSE;
+}
+
+static inline BOOL wex_pipe_server_is( HANDLE pipe, const WCHAR *image_name )
+{
+    return wex_pipe_server_check( pipe, image_name, FALSE );
+}
+
+static inline BOOL wex_pipe_server_is_shell( HANDLE pipe )
+{
+    return wex_pipe_server_check( pipe, L"explorer.exe", TRUE );
 }
 
 /* For a broker: let every AppContainer (ALL APPLICATION PACKAGES, S-1-15-2-1) query this process with the limited

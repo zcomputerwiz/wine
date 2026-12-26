@@ -433,6 +433,7 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
            !(state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
         {
+            wayland_zone_choose_output(surface);
             xdg_toplevel_set_maximized(surface->xdg_toplevel);
             asked |= WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
         }
@@ -582,12 +583,13 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
      * overlays independently. Explorer's Alt+Tab UI must not become a
      * subsurface clipped by a hosted native frame's client hole. */
     if (process_wayland.wex_manager && (ex_style & WS_EX_TOPMOST)) return TRUE;
-    /* With the shell compositor an owned popup stays a toplevel it places above the owner (unmanaged here only means
+    /* With the shell compositor a popup stays a toplevel it places above the owner (unmanaged here only means
      * no activation). As a subsurface of its owner it would share the owner's stack with the owner's other
      * subsurfaces (WinUI islands, client surfaces), which are all placed directly above the owner on every update,
      * so an update of the popup or of any of them reorders them: the popup lands under an island placed before it
-     * (Notepad's menu under its status bar, BINT-18). */
-    if (process_wayland.wex_manager && (style & WS_POPUP) && NtUserGetWindowRelative(hwnd, GW_OWNER)) return TRUE;
+     * (Notepad's menu under its status bar, BINT-18). One without an owner would become a subsurface of whatever window
+     * lies behind its corner, as soon as it is not active, and go when that window goes. */
+    if (process_wayland.wex_manager && (style & WS_POPUP)) return TRUE;
     /* windows that own popups are managed */
     if (has_owned_popups(hwnd)) return TRUE;
     /* default: not managed */
@@ -666,7 +668,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     struct wayland_surface *owner_surface;
     struct wayland_win_data *data, *owner_data;
     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
-    BOOL dpi_toplevel = FALSE, was_minimized, reapply = FALSE;
+    BOOL dpi_toplevel = FALSE, was_minimized, reapply = FALSE, expose = FALSE;
     struct wayland_surface *retired = NULL;
 
     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
@@ -726,6 +728,10 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
              new_rects->window.top != data->wayland_surface->scale_origin.y))
             NtUserPostMessage(hwnd, WM_WAYLAND_CHOOSE_SCALE, 0, 0);
         dpi_toplevel = data->wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL;
+        /* A new subsurface has no initial configure that would bring what was drawn before (UpdateLayeredWindow of a
+         * window that was not shown yet, or another surface of the window). */
+        expose = data->wayland_surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE && data->window_contents &&
+                 !data->wayland_surface->content_width;
     }
 
     if (owner_data) wayland_win_data_release(owner_data);
@@ -737,6 +743,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
         update_client_surfaces(hwnd);
         wayland_surface_destroy(retired);
     }
+    if (expose) NtUserExposeWindowSurface(hwnd, 0, NULL);
     /* With the switch on, a top-level window's scale is the effective DPI of the window's monitor: set it here, on the
      * same path as the compositor's preferred scale, so the viewport and buffers update as they do today. */
     if (dpi_toplevel && wayland_experimental_dpi())

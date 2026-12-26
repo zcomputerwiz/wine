@@ -28,9 +28,13 @@
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
+#define WIDL_using_Windows_Devices_Enumeration
+#define WIDL_using_Windows_Media_MediaProperties
 #define WIDL_using_Windows_Media
 #define WIDL_using_Windows_Media_Playback
 #include "windows.media.playback.h"
+#include "mferror.h"
+#include "weakreference.h"
 
 #include "wine/test.h"
 
@@ -108,6 +112,1449 @@ static void test_MediaPlayer_Statics(void)
     ok( ref == 1, "got ref %ld.\n", ref );
 }
 
+/* Items: real ones on Windows. Wine has no class for them yet, and its list only holds them, so there it gets these. */
+struct test_item
+{
+    IMediaPlaybackItem IMediaPlaybackItem_iface;
+    LONG ref;
+};
+
+static HRESULT WINAPI test_item_QueryInterface( IMediaPlaybackItem *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IMediaPlaybackItem ))
+    {
+        IMediaPlaybackItem_AddRef( (*out = iface) );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI test_item_AddRef( IMediaPlaybackItem *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct test_item, IMediaPlaybackItem_iface )->ref );
+}
+
+static ULONG WINAPI test_item_Release( IMediaPlaybackItem *iface )
+{
+    return InterlockedDecrement( &CONTAINING_RECORD( iface, struct test_item, IMediaPlaybackItem_iface )->ref );
+}
+
+static const IMediaPlaybackItemVtbl test_item_vtbl = { test_item_QueryInterface, test_item_AddRef, test_item_Release };
+static struct test_item test_items[5] = { {{&test_item_vtbl}}, {{&test_item_vtbl}}, {{&test_item_vtbl}}, {{&test_item_vtbl}}, {{&test_item_vtbl}} };
+
+static HRESULT get_factory( const WCHAR *name, const GUID *iid, void **out )
+{
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( name, wcslen( name ), &str );
+    hr = RoGetActivationFactory( str, iid, out );
+    WindowsDeleteString( str );
+    return hr;
+}
+
+/* returns whether they are the system's */
+static BOOL create_items( IMediaPlaybackItem *items[5] )
+{
+    static const GUID IID_IMediaSourceStatics = {0xf77d6fa4, 0x4652, 0x410e, {0xb1, 0xd8, 0xe9, 0xa5, 0xe2, 0x45, 0xa4, 0x5c}};
+    IMediaPlaybackItemFactory *factory = NULL;
+    IUriRuntimeClassFactory *uris = NULL;
+    IInspectable *sources = NULL, *source;
+    IUriRuntimeClass *uri;
+    WCHAR text[32];
+    HSTRING str;
+    HRESULT hr;
+    UINT32 i;
+
+    if (FAILED(get_factory( L"Windows.Media.Playback.MediaPlaybackItem", &IID_IMediaPlaybackItemFactory, (void **)&factory )) ||
+        FAILED(get_factory( L"Windows.Media.Core.MediaSource", &IID_IMediaSourceStatics, (void **)&sources )))
+    {
+        if (factory) IMediaPlaybackItemFactory_Release( factory );
+        for (i = 0; i < 5; i++) IMediaPlaybackItem_AddRef( (items[i] = &test_items[i].IMediaPlaybackItem_iface) );
+        return FALSE;
+    }
+    hr = get_factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory, (void **)&uris );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    for (i = 0; i < 5; i++)
+    {
+        /* CreateFromUri does not open it */
+        HRESULT (WINAPI **create_from_uri)( void *, IUriRuntimeClass *, IInspectable ** ) = *(void **)sources;
+
+        swprintf( text, ARRAY_SIZE(text), L"file:///C:/none-%u.wav", i );
+        WindowsCreateString( text, wcslen( text ), &str );
+        hr = IUriRuntimeClassFactory_CreateUri( uris, str, &uri );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( str );
+        hr = create_from_uri[13]( sources, uri, &source );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMediaPlaybackItemFactory_Create( factory, source, &items[i] );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IInspectable_Release( source );
+        IUriRuntimeClass_Release( uri );
+    }
+    IUriRuntimeClassFactory_Release( uris );
+    IInspectable_Release( sources );
+    IMediaPlaybackItemFactory_Release( factory );
+    return TRUE;
+}
+
+struct changed_handler
+{
+    IVectorChangedEventHandler_MediaPlaybackItem IVectorChangedEventHandler_MediaPlaybackItem_iface;
+    LONG ref;
+    UINT32 count, change, index;
+};
+
+static struct changed_handler *impl_from_handler( IVectorChangedEventHandler_MediaPlaybackItem *iface )
+{
+    return CONTAINING_RECORD( iface, struct changed_handler, IVectorChangedEventHandler_MediaPlaybackItem_iface );
+}
+
+static HRESULT WINAPI changed_handler_QueryInterface( IVectorChangedEventHandler_MediaPlaybackItem *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IVectorChangedEventHandler_MediaPlaybackItem ))
+    {
+        IVectorChangedEventHandler_MediaPlaybackItem_AddRef( (*out = iface) );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI changed_handler_AddRef( IVectorChangedEventHandler_MediaPlaybackItem *iface )
+{
+    return InterlockedIncrement( &impl_from_handler( iface )->ref );
+}
+
+static ULONG WINAPI changed_handler_Release( IVectorChangedEventHandler_MediaPlaybackItem *iface )
+{
+    return InterlockedDecrement( &impl_from_handler( iface )->ref );
+}
+
+static HRESULT WINAPI changed_handler_Invoke( IVectorChangedEventHandler_MediaPlaybackItem *iface, IObservableVector_MediaPlaybackItem *sender,
+                                              IVectorChangedEventArgs *args )
+{
+    struct changed_handler *impl = impl_from_handler( iface );
+    CollectionChange change;
+    unsigned int index;
+    HRESULT hr;
+
+    hr = IVectorChangedEventArgs_get_CollectionChange( args, &change );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVectorChangedEventArgs_get_Index( args, &index );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    impl->count++;
+    impl->change = change;
+    impl->index = index;
+    return S_OK;
+}
+
+static const IVectorChangedEventHandler_MediaPlaybackItemVtbl changed_handler_vtbl =
+{
+    changed_handler_QueryInterface, changed_handler_AddRef, changed_handler_Release, changed_handler_Invoke,
+};
+
+static struct changed_handler changed_handler = { {&changed_handler_vtbl}, 1 };
+
+#define check_change( a, b, c ) check_change_( __LINE__, a, b, c )
+static void check_change_( unsigned int line, UINT32 count, UINT32 change, UINT32 index )
+{
+    ok_(__FILE__, line)( changed_handler.count == count, "got %u calls.\n", changed_handler.count );
+    if (count) ok_(__FILE__, line)( changed_handler.change == change && changed_handler.index == index, "got change %u at %u.\n",
+                                    changed_handler.change, changed_handler.index );
+    changed_handler.count = 0;
+}
+
+/* the order of the vector as digits */
+#define check_items( a, b, c ) check_items_( __LINE__, a, b, c )
+static void check_items_( unsigned int line, IVector_MediaPlaybackItem *vector, IMediaPlaybackItem *items[5], const char *expect )
+{
+    IMediaPlaybackItem *item;
+    UINT32 i, j, size = 0;
+    char text[16] = {0};
+    HRESULT hr;
+
+    hr = IVector_MediaPlaybackItem_get_Size( vector, &size );
+    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+    for (i = 0; i < size && i < 10; i++)
+    {
+        hr = IVector_MediaPlaybackItem_GetAt( vector, i, &item );
+        ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
+        for (j = 0; j < 5 && items[j] != item; j++) ;
+        text[i] = '0' + j;
+        IMediaPlaybackItem_Release( item );
+    }
+    ok_(__FILE__, line)( !strcmp( text, expect ), "got %s, expected %s.\n", text, expect );
+}
+
+static void test_MediaPlaybackList(void)
+{
+    static const WCHAR *name = L"Windows.Media.Playback.MediaPlaybackList";
+    IVectorChangedEventHandler_MediaPlaybackItem *handler = &changed_handler.IVectorChangedEventHandler_MediaPlaybackItem_iface;
+    IObservableVector_MediaPlaybackItem *observable, *observable2;
+    IMediaPlaybackItem *items[5], *item, *array[5];
+    IVectorView_MediaPlaybackItem *view, *shuffled;
+    IIterable_MediaPlaybackItem *iterable, *other_iterable;
+    IVector_MediaPlaybackItem *vector, *other_vector;
+    IIterator_MediaPlaybackItem *iterator;
+    IPropertyValueStatics *values;
+    IReference_TimeSpan *time_ref;
+    IReference_UINT32 *uint_ref;
+    IMediaPlaybackList2 *list2;
+    IMediaPlaybackList3 *list3;
+    IActivationFactory *factory;
+    EventRegistrationToken token;
+    IMediaPlaybackList *list, *other;
+    IInspectable *inspectable;
+    TimeSpan span = {0};
+    UINT32 i, j, value;
+    BOOLEAN found;
+    boolean flag;
+    HRESULT hr;
+    LONG ref;
+
+    hr = get_factory( name, &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr != S_OK)
+    {
+        win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( name ) );
+        return;
+    }
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMediaPlaybackList, (void **)&list );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    check_interface( list, &IID_IAgileObject, TRUE );
+    check_interface( list, &IID_IMediaPlaybackSource, TRUE );
+    hr = IMediaPlaybackList_QueryInterface( list, &IID_IMediaPlaybackList2, (void **)&list2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList_QueryInterface( list, &IID_IMediaPlaybackList3, (void **)&list3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    /* a new list */
+    flag = 2;
+    hr = IMediaPlaybackList_get_AutoRepeatEnabled( list, &flag );
+    ok( hr == S_OK && !flag, "got hr %#lx, %d.\n", hr, flag );
+    flag = 2;
+    hr = IMediaPlaybackList_get_ShuffleEnabled( list, &flag );
+    ok( hr == S_OK && !flag, "got hr %#lx, %d.\n", hr, flag );
+    item = (void *)0xdeadbeef;
+    hr = IMediaPlaybackList_get_CurrentItem( list, &item );
+    ok( hr == S_OK && !item, "got hr %#lx, %p.\n", hr, item );
+    hr = IMediaPlaybackList_get_CurrentItemIndex( list, &value );
+    ok( hr == S_OK && value == ~0u, "got hr %#lx, %u.\n", hr, value );
+    item = (void *)0xdeadbeef;
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && !item, "got hr %#lx, %p.\n", hr, item );
+    hr = IMediaPlaybackList2_get_ShuffledItems( list2, &shuffled );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+
+    /* values that can be null */
+    hr = get_factory( L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics, (void **)&values );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    time_ref = (void *)0xdeadbeef;
+    hr = IMediaPlaybackList2_get_MaxPrefetchTime( list2, &time_ref );
+    ok( hr == S_OK && !time_ref, "got hr %#lx, %p.\n", hr, time_ref );
+    span.Duration = 50000000;
+    hr = IPropertyValueStatics_CreateTimeSpan( values, span, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IReference_TimeSpan, (void **)&time_ref );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList2_put_MaxPrefetchTime( list2, time_ref );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IReference_TimeSpan_Release( time_ref );
+    IInspectable_Release( inspectable );
+    hr = IMediaPlaybackList2_get_MaxPrefetchTime( list2, &time_ref );
+    ok( hr == S_OK && time_ref, "got hr %#lx, %p.\n", hr, time_ref );
+    span.Duration = 0;
+    hr = IReference_TimeSpan_get_Value( time_ref, &span );
+    ok( hr == S_OK && span.Duration == 50000000, "got hr %#lx, %I64d.\n", hr, span.Duration );
+    IReference_TimeSpan_Release( time_ref );
+    hr = IMediaPlaybackList2_put_MaxPrefetchTime( list2, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList2_get_MaxPrefetchTime( list2, &time_ref );
+    ok( hr == S_OK && !time_ref, "got hr %#lx, %p.\n", hr, time_ref );
+    hr = IPropertyValueStatics_CreateUInt32( values, 3, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IReference_UINT32, (void **)&uint_ref );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList3_put_MaxPlayedItemsToKeepOpen( list3, uint_ref );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IReference_UINT32_Release( uint_ref );
+    IInspectable_Release( inspectable );
+    hr = IMediaPlaybackList3_get_MaxPlayedItemsToKeepOpen( list3, &uint_ref );
+    ok( hr == S_OK && uint_ref, "got hr %#lx, %p.\n", hr, uint_ref );
+    value = 0;
+    hr = IReference_UINT32_get_Value( uint_ref, &value );
+    ok( hr == S_OK && value == 3, "got hr %#lx, %u.\n", hr, value );
+    IReference_UINT32_Release( uint_ref );
+    IPropertyValueStatics_Release( values );
+
+    /* the items */
+    hr = IMediaPlaybackList_get_Items( list, &observable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList_get_Items( list, &observable2 );
+    ok( hr == S_OK && observable == observable2, "got hr %#lx, %p, %p.\n", hr, observable, observable2 );
+    IObservableVector_MediaPlaybackItem_Release( observable2 );
+    hr = IObservableVector_MediaPlaybackItem_QueryInterface( observable, &IID_IVector_MediaPlaybackItem, (void **)&vector );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IObservableVector_MediaPlaybackItem_QueryInterface( observable, &IID_IIterable_MediaPlaybackItem, (void **)&iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IObservableVector_MediaPlaybackItem_add_VectorChanged( observable, handler, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    if (!create_items( items )) trace( "no MediaPlaybackItem here, objects of the test instead\n" );
+    hr = IMediaPlaybackList2_put_StartingItem( list2, items[0] );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    for (i = 0; i < 3; i++)
+    {
+        hr = IVector_MediaPlaybackItem_Append( vector, items[i] );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        check_change( 1, CollectionChange_ItemInserted, i );
+    }
+    hr = IVector_MediaPlaybackItem_Append( vector, items[0] );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    check_change( 0, 0, 0 );
+    check_items( vector, items, "012" );
+
+    /* nobody plays it */
+    hr = IMediaPlaybackList_get_CurrentItem( list, &item );
+    ok( hr == S_OK && !item, "got hr %#lx, %p.\n", hr, item );
+    hr = IMediaPlaybackList_MoveNext( list, &item );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList_MovePrevious( list, &item );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList_MoveTo( list, 1, &item );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList_get_CurrentItemIndex( list, &value );
+    ok( hr == S_OK && value == ~0u, "got hr %#lx, %u.\n", hr, value );
+
+    /* the first one, until another one of the list is chosen, and after that one is gone */
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[0], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    hr = IMediaPlaybackList2_put_StartingItem( list2, items[4] );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList2_put_StartingItem( list2, items[1] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[1], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    hr = IVector_MediaPlaybackItem_RemoveAt( vector, 1 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_ItemRemoved, 1 );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[0], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    check_items( vector, items, "02" );
+
+    hr = IVector_MediaPlaybackItem_InsertAt( vector, 9, items[1] );
+    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    hr = IVector_MediaPlaybackItem_InsertAt( vector, 1, items[1] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_ItemInserted, 1 );
+    hr = IVector_MediaPlaybackItem_InsertAt( vector, 3, items[3] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_ItemInserted, 3 );
+    check_items( vector, items, "0123" );
+    hr = IVector_MediaPlaybackItem_SetAt( vector, 9, items[4] );
+    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    hr = IVector_MediaPlaybackItem_SetAt( vector, 1, items[2] );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    check_change( 0, 0, 0 );
+    hr = IVector_MediaPlaybackItem_SetAt( vector, 1, items[1] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_ItemChanged, 1 );
+    hr = IVector_MediaPlaybackItem_SetAt( vector, 3, items[4] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_ItemChanged, 3 );
+    check_items( vector, items, "0124" );
+    hr = IVector_MediaPlaybackItem_RemoveAtEnd( vector );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_ItemRemoved, 3 );
+    hr = IVector_MediaPlaybackItem_RemoveAt( vector, 9 );
+    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    hr = IVector_MediaPlaybackItem_GetAt( vector, 9, &item );
+    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    hr = IVector_MediaPlaybackItem_IndexOf( vector, items[2], &value, &found );
+    ok( hr == S_OK && found && value == 2, "got hr %#lx, %d, %u.\n", hr, found, value );
+    hr = IVector_MediaPlaybackItem_IndexOf( vector, items[4], &value, &found );
+    ok( hr == S_OK && !found && !value, "got hr %#lx, %d, %u.\n", hr, found, value );
+    changed_handler.count = 0;
+
+    /* a view and an iterator are only good until the next change */
+    hr = IVector_MediaPlaybackItem_GetView( vector, &view );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVectorView_MediaPlaybackItem_get_Size( view, &value );
+    ok( hr == S_OK && value == 3, "got hr %#lx, %u.\n", hr, value );
+    hr = IIterable_MediaPlaybackItem_First( iterable, &iterator );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    for (i = 0, hr = IIterator_MediaPlaybackItem_get_HasCurrent( iterator, &flag ); hr == S_OK && flag && i < 10; i++)
+    {
+        hr = IIterator_MediaPlaybackItem_get_Current( iterator, &item );
+        ok( hr == S_OK && item == items[i], "%u: got hr %#lx, %p.\n", i, hr, item );
+        IMediaPlaybackItem_Release( item );
+        hr = IIterator_MediaPlaybackItem_MoveNext( iterator, &flag );
+    }
+    ok( hr == S_OK && i == 3, "got hr %#lx, %u items.\n", hr, i );
+    IIterator_MediaPlaybackItem_Release( iterator );
+    hr = IIterable_MediaPlaybackItem_First( iterable, &iterator );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVector_MediaPlaybackItem_Append( vector, items[3] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_ItemInserted, 3 );
+    hr = IVectorView_MediaPlaybackItem_get_Size( view, &value );
+    ok( hr == E_CHANGED_STATE, "got hr %#lx.\n", hr );
+    IVectorView_MediaPlaybackItem_Release( view );
+    hr = IIterator_MediaPlaybackItem_get_Current( iterator, &item );
+    ok( hr == E_CHANGED_STATE, "got hr %#lx.\n", hr );
+    IIterator_MediaPlaybackItem_Release( iterator );
+
+    /* shuffled: the same items in an order that stays, or in one that is given */
+    hr = IMediaPlaybackList2_get_ShuffledItems( list2, &shuffled );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList_put_ShuffleEnabled( list, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    for (j = 0; j < 2; j++)
+    {
+        IMediaPlaybackItem *order[5] = {0};
+
+        hr = IMediaPlaybackList2_get_ShuffledItems( list2, &shuffled );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        value = 0;
+        hr = IVectorView_MediaPlaybackItem_GetMany( shuffled, 0, 5, order, &value );
+        ok( hr == S_OK && value == 4, "got hr %#lx, %u.\n", hr, value );
+        for (i = 0; i < value; i++)
+        {
+            hr = IVectorView_MediaPlaybackItem_IndexOf( shuffled, items[i], &value, &found );
+            ok( hr == S_OK && found, "item %u: got hr %#lx, %d.\n", i, hr, found );
+            value = 4;
+            if (!j) array[i] = order[i];
+            else ok( array[i] == order[i], "%u: another order.\n", i );
+            IMediaPlaybackItem_Release( order[i] );
+        }
+        IVectorView_MediaPlaybackItem_Release( shuffled );
+    }
+    /* the items in their own order are a valid one */
+    hr = IMediaPlaybackList2_SetShuffledItems( list2, iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList2_get_ShuffledItems( list2, &shuffled );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    for (i = 0; i < 4; i++)
+    {
+        hr = IVectorView_MediaPlaybackItem_GetAt( shuffled, i, &item );
+        ok( hr == S_OK && item == items[i], "%u: got hr %#lx, %p.\n", i, hr, item );
+        IMediaPlaybackItem_Release( item );
+    }
+    IVectorView_MediaPlaybackItem_Release( shuffled );
+
+    /* an order turns shuffling on, and the first one is that of the order then; it comes from the items of a second list */
+    hr = IMediaPlaybackList_put_ShuffleEnabled( list, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMediaPlaybackList, (void **)&other );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    hr = IMediaPlaybackList_get_Items( other, &observable2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IObservableVector_MediaPlaybackItem_QueryInterface( observable2, &IID_IVector_MediaPlaybackItem, (void **)&other_vector );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IObservableVector_MediaPlaybackItem_QueryInterface( observable2, &IID_IIterable_MediaPlaybackItem, (void **)&other_iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IObservableVector_MediaPlaybackItem_Release( observable2 );
+    for (i = 0; i < 4; i++)
+    {
+        hr = IVector_MediaPlaybackItem_Append( other_vector, items["2031"[i] - '0'] );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+    }
+    hr = IMediaPlaybackList2_SetShuffledItems( list2, other_iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList_get_ShuffleEnabled( list, &flag );
+    ok( hr == S_OK && flag, "got hr %#lx, %d.\n", hr, flag );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[2], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    /* an item put in the place of another one has its place in the order too */
+    hr = IVector_MediaPlaybackItem_SetAt( vector, 2, items[4] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[4], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    hr = IMediaPlaybackList_put_ShuffleEnabled( list, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[0], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+
+    /* all at once: an item that is there twice is taken once, the chosen one stays chosen while it is in the list */
+    hr = IMediaPlaybackList2_put_StartingItem( list2, items[1] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    changed_handler.count = 0;
+    array[0] = array[3] = items[3];
+    array[1] = array[2] = items[1];
+    hr = IVector_MediaPlaybackItem_ReplaceAll( vector, 4, array );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_Reset, 0 );
+    check_items( vector, items, "31" );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[1], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    array[0] = items[4];
+    array[1] = items[2];
+    hr = IVector_MediaPlaybackItem_ReplaceAll( vector, 2, array );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_Reset, 0 );
+    hr = IMediaPlaybackList2_get_StartingItem( list2, &item );
+    ok( hr == S_OK && item == items[4], "got hr %#lx, %p.\n", hr, item );
+    IMediaPlaybackItem_Release( item );
+    array[0] = items[4];
+    array[1] = items[1];
+    hr = IVector_MediaPlaybackItem_ReplaceAll( vector, 2, array );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_Reset, 0 );
+    check_items( vector, items, "41" );
+    hr = IVector_MediaPlaybackItem_Clear( vector );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_Reset, 0 );
+    hr = IVector_MediaPlaybackItem_Clear( vector );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 0, 0, 0 );
+    hr = IVector_MediaPlaybackItem_RemoveAtEnd( vector );
+    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    hr = IVector_MediaPlaybackItem_ReplaceAll( vector, 0, array );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 1, CollectionChange_Reset, 0 );
+
+    hr = IObservableVector_MediaPlaybackItem_remove_VectorChanged( observable, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVector_MediaPlaybackItem_Append( vector, items[0] );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_change( 0, 0, 0 );
+
+    /* an order with other items. The last thing asked of this one: Windows' shuffled order cannot be read after it */
+    hr = IMediaPlaybackList2_SetShuffledItems( list2, other_iterable );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    IIterable_MediaPlaybackItem_Release( other_iterable );
+    IVector_MediaPlaybackItem_Release( other_vector );
+    ref = IMediaPlaybackList_Release( other );
+    ok( !ref || broken( ref > 0 ) /* another thread of Windows still has one, at times */, "got ref %ld.\n", ref );
+    IActivationFactory_Release( factory );
+
+    IIterable_MediaPlaybackItem_Release( iterable );
+    IVector_MediaPlaybackItem_Release( vector );
+    IObservableVector_MediaPlaybackItem_Release( observable );
+    IMediaPlaybackList3_Release( list3 );
+    IMediaPlaybackList2_Release( list2 );
+    ref = IMediaPlaybackList_Release( list );
+    ok( !ref || broken( ref > 0 ) /* another thread of Windows still has one, at times */, "got ref %ld.\n", ref );
+    for (i = 0; i < 5; i++)
+    {
+        ref = IMediaPlaybackItem_Release( items[i] );
+        ok( !ref || broken( ref > 0 ) /* another thread of Windows still has one, at times */, "item %u: got ref %ld.\n", i, ref );
+    }
+}
+
+/* The events come from another thread, one after the other. Each one leaves a letter, and what came with it. */
+struct player_handler
+{
+    ITypedEventHandler_MediaPlayer_IInspectable ITypedEventHandler_MediaPlayer_IInspectable_iface;
+    char letter;
+};
+
+static CRITICAL_SECTION events_cs;
+static HANDLE events_changed;
+static char events[32];
+static unsigned int events_count;
+static DWORD events_test_thread;
+static IMediaPlayer *events_player;
+static void *events_session; /* the sender for small letters */
+static MediaPlayerState events_state;
+static MediaPlayerError events_error;
+static HRESULT events_extended;
+static double events_rate;
+
+static HRESULT WINAPI player_handler_QueryInterface( ITypedEventHandler_MediaPlayer_IInspectable *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_MediaPlayer_IInspectable ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_MediaPlaybackSession_IInspectable ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_MediaPlayer_MediaPlayerFailedEventArgs ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_MediaPlayer_MediaPlayerRateChangedEventArgs ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI player_handler_AddRef( ITypedEventHandler_MediaPlayer_IInspectable *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI player_handler_Release( ITypedEventHandler_MediaPlayer_IInspectable *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI player_handler_Invoke( ITypedEventHandler_MediaPlayer_IInspectable *iface, IMediaPlayer *sender, IInspectable *args )
+{
+    struct player_handler *impl = CONTAINING_RECORD( iface, struct player_handler, ITypedEventHandler_MediaPlayer_IInspectable_iface );
+    IMediaPlayerRateChangedEventArgs *rate;
+    IMediaPlayerFailedEventArgs *failed;
+    HSTRING message;
+    HRESULT hr;
+
+    EnterCriticalSection( &events_cs );
+    ok( GetCurrentThreadId() != events_test_thread, "%c: called on the thread of the change.\n", impl->letter );
+    ok( sender == (impl->letter >= 'a' ? events_session : events_player), "%c: got sender %p.\n", impl->letter, sender );
+    switch (impl->letter)
+    {
+    case 'S':
+        hr = IMediaPlayer_get_CurrentState( sender, &events_state );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        break;
+    case 'R':
+    case 'r':
+        hr = IInspectable_QueryInterface( args, &IID_IMediaPlayerRateChangedEventArgs, (void **)&rate );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMediaPlayerRateChangedEventArgs_get_NewRate( rate, &events_rate );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IMediaPlayerRateChangedEventArgs_Release( rate );
+        break;
+    case 'F':
+        hr = IInspectable_QueryInterface( args, &IID_IMediaPlayerFailedEventArgs, (void **)&failed );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMediaPlayerFailedEventArgs_get_Error( failed, &events_error );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMediaPlayerFailedEventArgs_get_ExtendedErrorCode( failed, &events_extended );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        message = (HSTRING)0xdeadbeef;
+        hr = IMediaPlayerFailedEventArgs_get_ErrorMessage( failed, &message );
+        ok( hr == S_OK && WindowsIsStringEmpty( message ), "got hr %#lx, %s.\n", hr, debugstr_hstring( message ) );
+        WindowsDeleteString( message );
+        IMediaPlayerFailedEventArgs_Release( failed );
+        break;
+    default:
+        ok( !args, "%c: got args %p.\n", impl->letter, args );
+        break;
+    }
+    if (events_count < ARRAY_SIZE(events) - 1) events[events_count++] = impl->letter;
+    LeaveCriticalSection( &events_cs );
+    SetEvent( events_changed );
+    return S_OK;
+}
+
+static const ITypedEventHandler_MediaPlayer_IInspectableVtbl player_handler_vtbl =
+{
+    player_handler_QueryInterface, player_handler_AddRef, player_handler_Release, player_handler_Invoke,
+};
+
+static struct player_handler volume_handler = { {&player_handler_vtbl}, 'V' }, state_handler = { {&player_handler_vtbl}, 'S' },
+                             rate_handler = { {&player_handler_vtbl}, 'R' }, failed_handler = { {&player_handler_vtbl}, 'F' },
+                             muted_handler = { {&player_handler_vtbl}, 'M' }, source_handler = { {&player_handler_vtbl}, 'O' },
+                             session_state_handler = { {&player_handler_vtbl}, 's' }, session_rate_handler = { {&player_handler_vtbl}, 'r' },
+                             session_position_handler = { {&player_handler_vtbl}, 'p' };
+
+/* waits for these events, and for a moment whether there are more */
+#define check_events( a ) check_events_( __LINE__, a )
+static void check_events_( unsigned int line, const char *expect )
+{
+    unsigned int count = 0;
+
+    while (count < strlen( expect ) && !WaitForSingleObject( events_changed, 5000 ))
+    {
+        EnterCriticalSection( &events_cs );
+        count = events_count;
+        LeaveCriticalSection( &events_cs );
+    }
+    Sleep( 50 );
+    EnterCriticalSection( &events_cs );
+    ok_(__FILE__, line)( !strcmp( events, expect ), "got events %s, expected %s.\n", debugstr_a( events ), debugstr_a( expect ) );
+    memset( events, 0, sizeof(events) );
+    events_count = 0;
+    ResetEvent( events_changed );
+    LeaveCriticalSection( &events_cs );
+}
+
+static void test_MediaPlayer_settings(void)
+{
+    static const struct { double value, expect; const char *events; } rates[] =
+    {
+        {1.0, 1.0, ""}, {0.01, 0.125, "R"}, {0.1, 0.125, ""}, {0.25, 0.25, "R"}, {100.0, 8.0, "R"}, {9.0, 8.0, ""},
+        {-2.0, -2.0, "R"}, {-100.0, -8.0, "R"}, {-0.01, -0.125, "R"}, {0.0, 0.0, "R"}, {2.0, 2.0, "R"},
+    };
+    ITypedEventHandler_MediaPlayer_IInspectable *handler = &volume_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface;
+    IIterable_PlaybackMediaMarker *iterable;
+    IIterator_PlaybackMediaMarker *iterator;
+    IPlaybackMediaMarkerSequence *markers;
+    ISystemMediaTransportControls *controls;
+    IWeakReferenceSource *weak_source;
+    MediaPlayerAudioDeviceType device;
+    MediaPlayerAudioCategory category;
+    EventRegistrationToken token;
+    IUriRuntimeClassFactory *uris;
+    IWeakReference *weak_ref;
+    IInspectable *inspectable;
+    IActivationFactory *factory;
+    MediaPlayerState state;
+    IMediaPlayer2 *player2;
+    IUriRuntimeClass *uri;
+    IClosable *closable;
+    IMediaPlayer *player;
+    TimeSpan time;
+    double value;
+    UINT32 size;
+    boolean flag;
+    HSTRING str;
+    HRESULT hr;
+    LONG ref;
+    int i;
+
+    hr = get_factory( L"Windows.Media.Playback.MediaPlayer", &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
+    if (hr != S_OK) return;
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK || broken( hr == E_NOTIMPL ), "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    if (hr != S_OK) return;
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMediaPlayer, (void **)&player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    hr = IMediaPlayer_QueryInterface( player, &IID_IMediaPlayer2, (void **)&player2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_QueryInterface( player, &IID_IClosable, (void **)&closable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_QueryInterface( player, &IID_IWeakReferenceSource, (void **)&weak_source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IWeakReferenceSource_GetWeakReference( weak_source, &weak_ref );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IWeakReferenceSource_Release( weak_source );
+
+    InitializeCriticalSection( &events_cs );
+    events_changed = CreateEventW( NULL, FALSE, FALSE, NULL );
+    events_test_thread = GetCurrentThreadId();
+    events_player = player;
+    hr = IMediaPlayer_add_VolumeChanged( player, handler, &token );
+    ok( hr == S_OK && token.value, "got hr %#lx, %#I64x.\n", hr, token.value );
+    hr = IMediaPlayer_add_CurrentStateChanged( player, &state_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_add_MediaPlayerRateChanged( player, (void *)&rate_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_add_MediaFailed( player, (void *)&failed_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_add_VolumeChanged( player, NULL, &token );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+
+    /* a new one, without a source */
+#define check_flag( name, expect ) \
+    flag = 2; \
+    hr = IMediaPlayer_get_##name( player, &flag ); \
+    ok( hr == S_OK && flag == expect, "got hr %#lx, %d.\n", hr, flag );
+    check_flag( AutoPlay, FALSE );
+    check_flag( CanSeek, TRUE );
+    check_flag( CanPause, TRUE );
+    check_flag( IsLoopingEnabled, FALSE );
+    check_flag( IsMuted, FALSE );
+    hr = IMediaPlayer_get_IsProtected( player, &flag );
+    ok( hr == E_FAIL, "got hr %#lx.\n", hr );
+    time.Duration = -1;
+    hr = IMediaPlayer_get_NaturalDuration( player, &time );
+    ok( hr == S_OK && !time.Duration, "got hr %#lx, %I64d.\n", hr, time.Duration );
+    time.Duration = -1;
+    hr = IMediaPlayer_get_Position( player, &time );
+    ok( hr == S_OK && !time.Duration, "got hr %#lx, %I64d.\n", hr, time.Duration );
+    hr = IMediaPlayer_get_BufferingProgress( player, &value );
+    ok( hr == S_OK && value == 1.0, "got hr %#lx, %f.\n", hr, value );
+    hr = IMediaPlayer_get_PlaybackRate( player, &value );
+    ok( hr == S_OK && value == 1.0, "got hr %#lx, %f.\n", hr, value );
+    hr = IMediaPlayer_get_Volume( player, &value );
+    ok( hr == S_OK && value == 1.0, "got hr %#lx, %f.\n", hr, value );
+    hr = IMediaPlayer_get_CurrentState( player, &state );
+    ok( hr == S_OK && state == MediaPlayerState_Closed, "got hr %#lx, %d.\n", hr, state );
+    hr = IMediaPlayer2_get_AudioCategory( player2, &category );
+    ok( hr == S_OK && category == MediaPlayerAudioCategory_Media, "got hr %#lx, %d.\n", hr, category );
+    hr = IMediaPlayer2_get_AudioDeviceType( player2, &device );
+    ok( hr == S_OK && device == MediaPlayerAudioDeviceType_Multimedia, "got hr %#lx, %d.\n", hr, device );
+    hr = IMediaPlayer_get_PlaybackMediaMarkers( player, &markers );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IPlaybackMediaMarkerSequence_get_Size( markers, &size );
+    ok( hr == S_OK && !size, "got hr %#lx, %u.\n", hr, size );
+    hr = IPlaybackMediaMarkerSequence_QueryInterface( markers, &IID_IIterable_PlaybackMediaMarker, (void **)&iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IIterable_PlaybackMediaMarker_First( iterable, &iterator );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    flag = 2;
+    hr = IIterator_PlaybackMediaMarker_get_HasCurrent( iterator, &flag );
+    ok( hr == S_OK && !flag, "got hr %#lx, %d.\n", hr, flag );
+    hr = IIterator_PlaybackMediaMarker_MoveNext( iterator, &flag );
+    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
+    IIterator_PlaybackMediaMarker_Release( iterator );
+    IIterable_PlaybackMediaMarker_Release( iterable );
+    IPlaybackMediaMarkerSequence_Release( markers );
+    check_events( "" );
+
+    for (i = -1; i < 14; i++)
+    {
+        BOOL valid = !i || (i >= 3 && i <= 11);
+
+        winetest_push_context( "category %d", i );
+        hr = IMediaPlayer2_put_AudioCategory( player2, i );
+        ok( hr == (valid ? S_OK : E_INVALIDARG), "got hr %#lx.\n", hr );
+        hr = IMediaPlayer2_get_AudioCategory( player2, &category );
+        ok( hr == S_OK && (category == i) == valid, "got hr %#lx, %d.\n", hr, category );
+        winetest_pop_context();
+    }
+    hr = IMediaPlayer2_put_AudioDeviceType( player2, 99 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer2_get_AudioDeviceType( player2, &device );
+    ok( hr == S_OK && device == 99, "got hr %#lx, %d.\n", hr, device );
+    hr = IMediaPlayer_put_AutoPlay( player, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_flag( AutoPlay, TRUE );
+    hr = IMediaPlayer_put_IsLoopingEnabled( player, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_flag( IsLoopingEnabled, TRUE );
+
+    /* the volume is there at once, the event only if it is another one */
+    hr = IMediaPlayer_put_Volume( player, 0.5 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_get_Volume( player, &value );
+    ok( hr == S_OK && value == 0.5, "got hr %#lx, %f.\n", hr, value );
+    check_events( "V" );
+    hr = IMediaPlayer_put_Volume( player, 0.5 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "" );
+    hr = IMediaPlayer_put_Volume( player, 1.5 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "F" );
+    ok( events_error == MediaPlayerError_Unknown && events_extended == 0x80700001, "got %d, %#lx.\n", events_error, events_extended );
+    hr = IMediaPlayer_get_Volume( player, &value );
+    ok( hr == S_OK && value == 0.5, "got hr %#lx, %f.\n", hr, value );
+    hr = IMediaPlayer_put_IsMuted( player, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_flag( IsMuted, TRUE );
+    check_events( "V" );
+    hr = IMediaPlayer_put_IsMuted( player, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "" );
+
+    for (i = 0; i < ARRAY_SIZE(rates); i++)
+    {
+        winetest_push_context( "rate %f", rates[i].value );
+        hr = IMediaPlayer_put_PlaybackRate( player, rates[i].value );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMediaPlayer_get_PlaybackRate( player, &value );
+        ok( hr == S_OK && value == rates[i].expect, "got hr %#lx, %f.\n", hr, value );
+        check_events( rates[i].events );
+        if (rates[i].events[0]) ok( events_rate == rates[i].expect, "got %f.\n", events_rate );
+        winetest_pop_context();
+    }
+    time.Duration = 50000000;
+    hr = IMediaPlayer_put_Position( player, time );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    time.Duration = 0;
+    hr = IMediaPlayer_get_Position( player, &time );
+    ok( hr == S_OK && time.Duration == 50000000, "got hr %#lx, %I64d.\n", hr, time.Duration );
+    time.Duration = -10000000;
+    hr = IMediaPlayer_put_Position( player, time );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_get_Position( player, &time );
+    ok( hr == S_OK && !time.Duration, "got hr %#lx, %I64d.\n", hr, time.Duration );
+
+    /* both take the rate back to 1, and there is nothing to pause before Play(), which starts nothing without a source */
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+    hr = IMediaPlayer_put_PlaybackRate( player, 2.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+    ok( events_rate == 1.0, "got %f.\n", events_rate );
+    hr = IMediaPlayer_get_CurrentState( player, &state );
+    ok( hr == S_OK && state == MediaPlayerState_Closed, "got hr %#lx, %d.\n", hr, state );
+    hr = IMediaPlayer_put_PlaybackRate( player, 2.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+
+    /* a source that is not there: the rate again, then opening, closed, failed */
+    hr = get_factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory, (void **)&uris );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsCreateString( L"file:///C:/none-at-all.wav", 26, &str );
+    hr = IUriRuntimeClassFactory_CreateUri( uris, str, &uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    IUriRuntimeClassFactory_Release( uris );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "RSSF" );
+    ok( events_rate == 1.0, "got %f.\n", events_rate );
+    ok( events_state == MediaPlayerState_Closed, "got %d.\n", events_state );
+    ok( events_error == MediaPlayerError_SourceNotSupported, "got %d.\n", events_error );
+    todo_wine
+    ok( events_extended == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got %#lx.\n", events_extended );
+    hr = IMediaPlayer_put_PlaybackRate( player, 2.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+    /* with that one Play() does not even do that */
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "" );
+    hr = IMediaPlayer_get_PlaybackRate( player, &value );
+    ok( hr == S_OK && value == 2.0, "got hr %#lx, %f.\n", hr, value );
+    hr = IMediaPlayer_put_PlaybackRate( player, 1.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+
+    /* another source right after it: one failure, for the second. No handler gets further than its first line until then */
+    EnterCriticalSection( &events_cs );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    LeaveCriticalSection( &events_cs );
+    check_events( "SSF" );
+
+    /* a source forgets the Play() for the one before */
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_put_PlaybackRate( player, 2.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "RSSF" );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "" );
+    hr = IMediaPlayer_get_CurrentState( player, &state );
+    ok( hr == S_OK && state == MediaPlayerState_Closed, "got hr %#lx, %d.\n", hr, state );
+    hr = IMediaPlayer_put_PlaybackRate( player, 2.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+    hr = IMediaPlayer_SetUriSource( player, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_put_PlaybackRate( player, 2.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "R" );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "SR" );
+    ok( events_state == MediaPlayerState_Paused, "got %d.\n", events_state );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "" );
+
+    /* but not the one that came when there was none */
+    hr = IMediaPlayer_SetUriSource( player, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "" );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "SSF" );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "S" );
+    ok( events_state == MediaPlayerState_Paused, "got %d.\n", events_state );
+
+    /* no failure when there is no source any more; whether Opening has been seen depends on the time */
+    EnterCriticalSection( &events_cs );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_SetUriSource( player, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    LeaveCriticalSection( &events_cs );
+    Sleep( 300 );
+    EnterCriticalSection( &events_cs );
+    ok( !events[0] || !strcmp( events, "SS" ) || broken( !strcmp( events, "S" ) ) /* Windows can stay at Opening */, "got events %s.\n", debugstr_a( events ) );
+    memset( events, 0, sizeof(events) );
+    events_count = 0;
+    ResetEvent( events_changed );
+    LeaveCriticalSection( &events_cs );
+    hr = IMediaPlayer_get_CurrentState( player, &state );
+    ok( hr == S_OK && (state == MediaPlayerState_Closed || state == MediaPlayerState_Paused || broken( state == MediaPlayerState_Opening )),
+        "got hr %#lx, %d.\n", hr, state );
+    IUriRuntimeClass_Release( uri );
+
+    /* closed */
+    hr = IClosable_Close( closable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IClosable_Close( closable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_get_Volume( player, &value );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_put_Volume( player, 0.2 );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_put_AutoPlay( player, TRUE );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_get_CanSeek( player, &flag );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer2_put_AudioCategory( player2, MediaPlayerAudioCategory_Media );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    controls = (void *)0xdeadbeef;
+    hr = IMediaPlayer2_get_SystemMediaTransportControls( player2, &controls );
+    ok( hr == S_OK && !controls, "got hr %#lx, %p.\n", hr, controls );
+    check_events( "" );
+
+    IClosable_Release( closable );
+    IMediaPlayer2_Release( player2 );
+    ref = IMediaPlayer_Release( player );
+    ok( !ref, "got ref %ld.\n", ref );
+    inspectable = (void *)0xdeadbeef;
+    hr = IWeakReference_Resolve( weak_ref, &IID_IMediaPlayer, &inspectable );
+    ok( hr == S_OK && !inspectable, "got hr %#lx, %p.\n", hr, inspectable );
+    IWeakReference_Release( weak_ref );
+    CloseHandle( events_changed );
+    DeleteCriticalSection( &events_cs );
+}
+
+static unsigned int enabled_count;
+
+struct enabled_handler
+{
+    ITypedEventHandler_MediaPlaybackCommandManagerCommandBehavior_IInspectable ITypedEventHandler_MediaPlaybackCommandManagerCommandBehavior_IInspectable_iface;
+};
+
+static HRESULT WINAPI enabled_handler_QueryInterface( ITypedEventHandler_MediaPlaybackCommandManagerCommandBehavior_IInspectable *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_MediaPlaybackCommandManagerCommandBehavior_IInspectable ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI enabled_handler_AddRef( ITypedEventHandler_MediaPlaybackCommandManagerCommandBehavior_IInspectable *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI enabled_handler_Release( ITypedEventHandler_MediaPlaybackCommandManagerCommandBehavior_IInspectable *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI enabled_handler_Invoke( ITypedEventHandler_MediaPlaybackCommandManagerCommandBehavior_IInspectable *iface,
+                                              IMediaPlaybackCommandManagerCommandBehavior *sender, IInspectable *args )
+{
+    ok( !!sender && !args, "got %p, %p.\n", sender, args );
+    enabled_count++;
+    return S_OK;
+}
+
+static const ITypedEventHandler_MediaPlaybackCommandManagerCommandBehavior_IInspectableVtbl enabled_handler_vtbl =
+{
+    enabled_handler_QueryInterface, enabled_handler_AddRef, enabled_handler_Release, enabled_handler_Invoke,
+};
+
+static struct enabled_handler enabled_handler = { {&enabled_handler_vtbl} };
+
+static void test_PlaybackSession(void)
+{
+    static HRESULT (WINAPI * const *behavior_getters)( IMediaPlaybackCommandManager *, IMediaPlaybackCommandManagerCommandBehavior ** );
+    IMediaPlaybackSessionOutputDegradationPolicyState *degradation;
+    IMediaPlaybackCommandManagerCommandBehavior *behavior, *behavior2;
+    MediaPlaybackSessionVideoConstrictionReason reason;
+    IMediaPlaybackSphericalVideoProjection *projection;
+    IMediaPlaybackCommandManager *manager, *manager2;
+    IMediaPlaybackSource *source, *source2;
+    IMediaPlaybackSession *session, *session2_same;
+    IVectorView_MediaTimeRange *ranges;
+    IIterable_MediaTimeRange *iterable;
+    IIterator_MediaTimeRange *iterator;
+    StereoscopicVideoRenderMode stereo;
+    IMediaPlaybackSession2 *session2;
+    IMediaPlaybackSession3 *session3;
+    IMediaPlayerSource2 *source_iface;
+    MediaCommandEnablingRule rule;
+    IUriRuntimeClassFactory *uris;
+    EventRegistrationToken token;
+    IInspectable *inspectable;
+    IActivationFactory *factory;
+    MediaPlaybackState state;
+    IDeviceInformation *device;
+    IMediaBreakManager *breaks;
+    MediaRotation rotation;
+    IMediaPlayer *player, *player_same;
+    IMediaPlayer3 *player3;
+    IUriRuntimeClass *uri;
+    IMediaBreak *current;
+    IClosable *closable;
+    TimeSpan time;
+    double value;
+    UINT32 size;
+    boolean flag;
+    Rect rect;
+    HSTRING str;
+    HRESULT hr;
+    LONG ref;
+    int i;
+
+    hr = get_factory( L"Windows.Media.Playback.MediaPlayer", &IID_IActivationFactory, (void **)&factory );
+    if (hr != S_OK) return;
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK || broken( hr == E_NOTIMPL ), "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    if (hr != S_OK) return;
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMediaPlayer, (void **)&player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    hr = IMediaPlayer_QueryInterface( player, &IID_IMediaPlayer3, (void **)&player3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_QueryInterface( player, &IID_IMediaPlayerSource2, (void **)&source_iface );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer_QueryInterface( player, &IID_IClosable, (void **)&closable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_interface( player, &IID_IMediaPlayerSource, TRUE );
+
+    /* one session, and it belongs to the player */
+    hr = IMediaPlayer3_get_PlaybackSession( player3, &session );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer3_get_PlaybackSession( player3, &session2_same );
+    ok( hr == S_OK && session == session2_same, "got hr %#lx, %p, %p.\n", hr, session, session2_same );
+    IMediaPlaybackSession_Release( session2_same );
+    hr = IMediaPlaybackSession_get_MediaPlayer( session, &player_same );
+    ok( hr == S_OK && player == player_same, "got hr %#lx, %p, %p.\n", hr, player, player_same );
+    IMediaPlayer_Release( player_same );
+    hr = IMediaPlaybackSession_QueryInterface( session, &IID_IMediaPlaybackSession2, (void **)&session2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession_QueryInterface( session, &IID_IMediaPlaybackSession3, (void **)&session3 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_interface( session, &IID_IAgileObject, TRUE );
+    check_interface( session, &IID_IWeakReferenceSource, TRUE );
+
+    /* without a source */
+    hr = IMediaPlaybackSession_get_PlaybackState( session, &state );
+    ok( hr == S_OK && state == MediaPlaybackState_None, "got hr %#lx, %d.\n", hr, state );
+    hr = IMediaPlaybackSession_get_DownloadProgress( session, &value );
+    ok( hr == S_OK && value == -1.0, "got hr %#lx, %f.\n", hr, value );
+    hr = IMediaPlaybackSession_get_BufferingProgress( session, &value );
+    ok( hr == S_OK && value == 1.0, "got hr %#lx, %f.\n", hr, value );
+    hr = IMediaPlaybackSession_get_NaturalVideoWidth( session, &size );
+    ok( hr == S_OK && !size, "got hr %#lx, %u.\n", hr, size );
+    hr = IMediaPlaybackSession_get_IsProtected( session, &flag );
+    ok( hr == E_FAIL, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession_get_NormalizedSourceRect( session, &rect );
+    ok( hr == S_OK && !rect.X && !rect.Y && rect.Width == 1.0f && rect.Height == 1.0f, "got hr %#lx, %f %f %f %f.\n",
+        hr, rect.X, rect.Y, rect.Width, rect.Height );
+    rect.Width = 0.5f;
+    hr = IMediaPlaybackSession_put_NormalizedSourceRect( session, rect );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    rect.Width = 2.0f;
+    hr = IMediaPlaybackSession_put_NormalizedSourceRect( session, rect );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession_get_NormalizedSourceRect( session, &rect );
+    ok( hr == S_OK && rect.Width == 0.5f, "got hr %#lx, %f.\n", hr, rect.Width );
+    flag = 2;
+    hr = IMediaPlaybackSession2_IsSupportedPlaybackRateRange( session2, 1.0, 2.0, &flag );
+    ok( hr == S_OK && !flag, "got hr %#lx, %d.\n", hr, flag );
+    hr = IMediaPlaybackSession2_put_IsMirroring( session2, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession2_get_IsMirroring( session2, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, %d.\n", hr, flag );
+    hr = IMediaPlaybackSession2_GetBufferedRanges( session2, &ranges );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVectorView_MediaTimeRange_get_Size( ranges, &size );
+    ok( hr == S_OK && !size, "got hr %#lx, %u.\n", hr, size );
+    hr = IVectorView_MediaTimeRange_QueryInterface( ranges, &IID_IIterable_MediaTimeRange, (void **)&iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IIterable_MediaTimeRange_First( iterable, &iterator );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    flag = 2;
+    hr = IIterator_MediaTimeRange_get_HasCurrent( iterator, &flag );
+    ok( hr == S_OK && !flag, "got hr %#lx, %d.\n", hr, flag );
+    IIterator_MediaTimeRange_Release( iterator );
+    IIterable_MediaTimeRange_Release( iterable );
+    ref = IVectorView_MediaTimeRange_Release( ranges );
+    ok( !ref, "got ref %ld.\n", ref );
+    hr = IMediaPlaybackSession2_get_SphericalVideoProjection( session2, &projection );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSphericalVideoProjection_put_IsEnabled( projection, TRUE );
+    ok( hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr );
+    IMediaPlaybackSphericalVideoProjection_Release( projection );
+    hr = IMediaPlaybackSession3_put_PlaybackRotation( session3, MediaRotation_Clockwise90Degrees );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession3_get_PlaybackRotation( session3, &rotation );
+    ok( hr == S_OK && rotation == MediaRotation_Clockwise90Degrees, "got hr %#lx, %d.\n", hr, rotation );
+    hr = IMediaPlaybackSession3_put_PlaybackRotation( session3, 9 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession3_get_PlaybackRotation( session3, &rotation );
+    ok( hr == S_OK && rotation == MediaRotation_None, "got hr %#lx, %d.\n", hr, rotation );
+    hr = IMediaPlaybackSession3_GetOutputDegradationPolicyState( session3, &degradation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSessionOutputDegradationPolicyState_get_VideoConstrictionReason( degradation, &reason );
+    ok( hr == S_OK && reason == MediaPlaybackSessionVideoConstrictionReason_None, "got hr %#lx, %d.\n", hr, reason );
+    IMediaPlaybackSessionOutputDegradationPolicyState_Release( degradation );
+
+    /* the rest of the player */
+    hr = IMediaPlayer3_get_AudioBalance( player3, &value );
+    ok( hr == S_OK && !value, "got hr %#lx, %f.\n", hr, value );
+    hr = IMediaPlayer3_put_AudioBalance( player3, -1.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer3_put_AudioBalance( player3, 1.5 );
+    ok( hr == 0x80700001, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer3_get_AudioBalance( player3, &value );
+    ok( hr == S_OK && value == -1.0, "got hr %#lx, %f.\n", hr, value );
+    hr = IMediaPlayer3_put_StereoscopicVideoRenderMode( player3, 9 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer3_get_StereoscopicVideoRenderMode( player3, &stereo );
+    ok( hr == S_OK && stereo == 9, "got hr %#lx, %d.\n", hr, stereo );
+    hr = IMediaPlayer3_put_RealTimePlayback( player3, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer3_get_RealTimePlayback( player3, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, %d.\n", hr, flag );
+    device = (void *)0xdeadbeef;
+    hr = IMediaPlayer3_get_AudioDevice( player3, &device );
+    ok( hr == S_OK && !device, "got hr %#lx, %p.\n", hr, device );
+    hr = IMediaPlayer3_put_AudioDevice( player3, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    inspectable = (void *)0xdeadbeef;
+    hr = IMediaPlayer3_get_TimelineController( player3, &inspectable );
+    ok( hr == S_OK && !inspectable, "got hr %#lx, %p.\n", hr, inspectable );
+    hr = IMediaPlayer3_StepForwardOneFrame( player3 );
+    ok( hr == E_FAIL, "got hr %#lx.\n", hr );
+
+    /* the managers */
+    hr = IMediaPlayer3_get_BreakManager( player3, &breaks );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    current = (void *)0xdeadbeef;
+    hr = IMediaBreakManager_get_CurrentBreak( breaks, &current );
+    ok( hr == S_OK && !current, "got hr %#lx, %p.\n", hr, current );
+    hr = IMediaBreakManager_SkipCurrentBreak( breaks );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer3_get_CommandManager( player3, &manager );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer3_get_CommandManager( player3, &manager2 );
+    ok( hr == S_OK && manager == manager2, "got hr %#lx, %p, %p.\n", hr, manager, manager2 );
+    IMediaPlaybackCommandManager_Release( manager2 );
+    hr = IMediaPlaybackCommandManager_get_IsEnabled( manager, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, %d.\n", hr, flag );
+    hr = IMediaPlaybackCommandManager_get_MediaPlayer( manager, &player_same );
+    ok( hr == S_OK && player == player_same, "got hr %#lx, %p, %p.\n", hr, player, player_same );
+    IMediaPlayer_Release( player_same );
+    behavior_getters = (void *)&manager->lpVtbl->get_PlayBehavior;
+    for (i = 0; i < 10; i++)
+    {
+        winetest_push_context( "command %d", i );
+        hr = behavior_getters[i]( manager, &behavior );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = behavior_getters[i]( manager, &behavior2 );
+        ok( hr == S_OK && behavior == behavior2, "got hr %#lx, %p, %p.\n", hr, behavior, behavior2 );
+        IMediaPlaybackCommandManagerCommandBehavior_Release( behavior2 );
+        hr = IMediaPlaybackCommandManagerCommandBehavior_get_EnablingRule( behavior, &rule );
+        ok( hr == S_OK && rule == MediaCommandEnablingRule_Auto, "got hr %#lx, %d.\n", hr, rule );
+        hr = IMediaPlaybackCommandManagerCommandBehavior_put_EnablingRule( behavior, MediaCommandEnablingRule_Always );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMediaPlaybackCommandManagerCommandBehavior_get_IsEnabled( behavior, &flag );
+        ok( hr == S_OK && flag == TRUE, "got hr %#lx, %d.\n", hr, flag );
+        hr = IMediaPlaybackCommandManagerCommandBehavior_put_EnablingRule( behavior, MediaCommandEnablingRule_Auto );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        flag = 2;
+        hr = IMediaPlaybackCommandManagerCommandBehavior_get_IsEnabled( behavior, &flag );
+        /* pause, repeat and position */
+        ok( hr == S_OK && flag == (i == 1 || i == 7 || i == 8), "got hr %#lx, %d.\n", hr, flag );
+        hr = IMediaPlaybackCommandManagerCommandBehavior_get_CommandManager( behavior, &manager2 );
+        ok( hr == S_OK && manager == manager2, "got hr %#lx, %p, %p.\n", hr, manager, manager2 );
+        IMediaPlaybackCommandManager_Release( manager2 );
+        if (i < 9) IMediaPlaybackCommandManagerCommandBehavior_Release( behavior );
+        winetest_pop_context();
+    }
+
+    /* a rule counts from when the manager is on again; the event comes at once */
+    hr = IMediaPlaybackCommandManagerCommandBehavior_add_IsEnabledChanged( behavior, &enabled_handler.ITypedEventHandler_MediaPlaybackCommandManagerCommandBehavior_IInspectable_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackCommandManager_put_IsEnabled( manager, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackCommandManagerCommandBehavior_put_EnablingRule( behavior, MediaCommandEnablingRule_Always );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackCommandManagerCommandBehavior_get_IsEnabled( behavior, &flag );
+    ok( hr == S_OK && !flag, "got hr %#lx, %d.\n", hr, flag );
+    ok( !enabled_count, "got %u events.\n", enabled_count );
+    hr = IMediaPlaybackCommandManager_put_IsEnabled( manager, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( enabled_count == 1, "got %u events.\n", enabled_count );
+    hr = IMediaPlaybackCommandManagerCommandBehavior_get_IsEnabled( behavior, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, %d.\n", hr, flag );
+    hr = IMediaPlaybackCommandManagerCommandBehavior_put_EnablingRule( behavior, MediaCommandEnablingRule_Always );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( enabled_count == 1, "got %u events.\n", enabled_count );
+    hr = IMediaPlaybackCommandManager_put_IsEnabled( manager, FALSE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackCommandManagerCommandBehavior_get_IsEnabled( behavior, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, %d.\n", hr, flag );
+    hr = IMediaPlaybackCommandManager_put_IsEnabled( manager, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+
+    /* the events, small letters for those of the session */
+    InitializeCriticalSection( &events_cs );
+    events_changed = CreateEventW( NULL, FALSE, FALSE, NULL );
+    events_test_thread = GetCurrentThreadId();
+    events_player = player;
+    events_session = session;
+    IMediaPlayer_add_VolumeChanged( player, &volume_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+    IMediaPlayer_add_CurrentStateChanged( player, &state_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+    IMediaPlayer_add_MediaPlayerRateChanged( player, (void *)&rate_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+    IMediaPlayer_add_MediaFailed( player, (void *)&failed_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+    IMediaPlayer3_add_IsMutedChanged( player3, &muted_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+    IMediaPlayer3_add_SourceChanged( player3, &source_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+    IMediaPlaybackSession_add_PlaybackStateChanged( session, (void *)&session_state_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+    IMediaPlaybackSession_add_PlaybackRateChanged( session, (void *)&session_rate_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+    IMediaPlaybackSession_add_PositionChanged( session, (void *)&session_position_handler.ITypedEventHandler_MediaPlayer_IInspectable_iface, &token );
+
+    hr = IMediaPlayer_put_IsMuted( player, TRUE );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "MV" );
+    time.Duration = 50000000;
+    hr = IMediaPlaybackSession_put_Position( session, time );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    time.Duration = 0;
+    hr = IMediaPlayer_get_Position( player, &time );
+    ok( hr == S_OK && time.Duration == 50000000, "got hr %#lx, %I64d.\n", hr, time.Duration );
+    hr = IMediaPlaybackSession_put_PlaybackRate( session, 100.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession_get_PlaybackRate( session, &value );
+    ok( hr == S_OK && value == 8.0, "got hr %#lx, %f.\n", hr, value );
+    check_events( "Rr" );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "Rr" );
+    hr = IMediaPlaybackSession_put_PlaybackRate( session, 2.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "Rr" );
+    hr = IMediaPlayer_Pause( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "pSsRr" );
+    hr = IMediaPlaybackSession_get_PlaybackState( session, &state );
+    ok( hr == S_OK && state == MediaPlaybackState_Paused, "got hr %#lx, %d.\n", hr, state );
+
+    hr = get_factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory, (void **)&uris );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsCreateString( L"file:///C:/none-at-all.wav", 26, &str );
+    hr = IUriRuntimeClassFactory_CreateUri( uris, str, &uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    IUriRuntimeClassFactory_Release( uris );
+    hr = IMediaPlayer_SetUriSource( player, uri );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IUriRuntimeClass_Release( uri );
+    check_events( "OSsSsF" );
+    source = (void *)0xdeadbeef;
+    hr = IMediaPlayerSource2_get_Source( source_iface, &source );
+    ok( hr == S_OK && !source, "got hr %#lx, %p.\n", hr, source );
+    hr = IMediaPlaybackSession_put_PlaybackRate( session, 2.0 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "Rr" );
+    hr = IMediaPlayer_Play( player );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlayerSource2_put_Source( source_iface, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "OpRr" );
+    hr = IMediaPlayer_get_Position( player, &time );
+    ok( hr == S_OK && time.Duration == 50000000, "got hr %#lx, %I64d.\n", hr, time.Duration );
+
+    /* a list without items is opened until there are some */
+    hr = get_factory( L"Windows.Media.Playback.MediaPlaybackList", &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IActivationFactory_Release( factory );
+    hr = IInspectable_QueryInterface( inspectable, &IID_IMediaPlaybackSource, (void **)&source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IInspectable_Release( inspectable );
+    hr = IMediaPlayerSource2_put_Source( source_iface, source );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "OSs" );
+    hr = IMediaPlaybackSession_get_PlaybackState( session, &state );
+    ok( hr == S_OK && state == MediaPlaybackState_Opening, "got hr %#lx, %d.\n", hr, state );
+    hr = IMediaPlayerSource2_get_Source( source_iface, &source2 );
+    ok( hr == S_OK && source == source2, "got hr %#lx, %p, %p.\n", hr, source, source2 );
+    IMediaPlaybackSource_Release( source2 );
+    IMediaPlaybackSource_Release( source );
+    hr = IMediaPlayerSource2_put_Source( source_iface, NULL );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_events( "SsO" );
+
+    /* closed: the managers are still there */
+    hr = IClosable_Close( closable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession_get_PlaybackState( session, &state );
+    ok( hr == S_OK && state == MediaPlaybackState_None, "got hr %#lx, %d.\n", hr, state );
+    hr = IMediaPlaybackSession_get_Position( session, &time );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession_put_PlaybackRate( session, 2.0 );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession_get_NormalizedSourceRect( session, &rect );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession2_GetBufferedRanges( session2, &ranges );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession_get_MediaPlayer( session, &player_same );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer3_get_PlaybackSession( player3, &session2_same );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer3_get_AudioBalance( player3, &value );
+    ok( hr == E_ABORT, "got hr %#lx.\n", hr );
+    hr = IMediaPlayer3_get_CommandManager( player3, &manager2 );
+    ok( hr == S_OK && manager == manager2, "got hr %#lx, %p, %p.\n", hr, manager, manager2 );
+    IMediaPlaybackCommandManager_Release( manager2 );
+    source = (void *)0xdeadbeef;
+    hr = IMediaPlayerSource2_get_Source( source_iface, &source );
+    ok( hr == S_OK && !source, "got hr %#lx, %p.\n", hr, source );
+
+    /* nothing of these keeps the player */
+    IClosable_Release( closable );
+    IMediaPlayerSource2_Release( source_iface );
+    IMediaPlayer3_Release( player3 );
+    ref = IMediaPlayer_Release( player );
+    ok( !ref, "got ref %ld.\n", ref );
+    hr = IMediaPlaybackSession_get_PlaybackState( session, &state );
+    ok( hr == MF_E_SHUTDOWN, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackSession_get_MediaPlayer( session, &player_same );
+    ok( hr == MF_E_SHUTDOWN, "got hr %#lx.\n", hr );
+    hr = IMediaBreakManager_get_CurrentBreak( breaks, &current );
+    ok( hr == MF_E_SHUTDOWN, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackCommandManagerCommandBehavior_put_EnablingRule( behavior, MediaCommandEnablingRule_Never );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackCommandManagerCommandBehavior_get_IsEnabled( behavior, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, %d.\n", hr, flag );
+    hr = IMediaPlaybackCommandManager_get_MediaPlayer( manager, &player_same );
+    ok( hr == MF_E_SHUTDOWN, "got hr %#lx.\n", hr );
+    hr = IMediaPlaybackCommandManager_get_IsEnabled( manager, &flag );
+    ok( hr == S_OK && flag == TRUE, "got hr %#lx, %d.\n", hr, flag );
+    ref = IMediaPlaybackCommandManager_Release( manager );
+    ok( !ref, "got ref %ld.\n", ref );
+    hr = IMediaPlaybackCommandManagerCommandBehavior_get_CommandManager( behavior, &manager2 );
+    ok( hr == MF_E_SHUTDOWN, "got hr %#lx.\n", hr );
+    ref = IMediaPlaybackCommandManagerCommandBehavior_Release( behavior );
+    ok( !ref, "got ref %ld.\n", ref );
+    ref = IMediaBreakManager_Release( breaks );
+    ok( !ref, "got ref %ld.\n", ref );
+    IMediaPlaybackSession3_Release( session3 );
+    IMediaPlaybackSession2_Release( session2 );
+    ref = IMediaPlaybackSession_Release( session );
+    ok( !ref, "got ref %ld.\n", ref );
+    CloseHandle( events_changed );
+    DeleteCriticalSection( &events_cs );
+}
+
 START_TEST(mediaplayer)
 {
     HRESULT hr;
@@ -116,6 +1563,9 @@ START_TEST(mediaplayer)
     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
 
     test_MediaPlayer_Statics();
+    test_MediaPlaybackList();
+    test_MediaPlayer_settings();
+    test_PlaybackSession();
 
     RoUninitialize();
 }

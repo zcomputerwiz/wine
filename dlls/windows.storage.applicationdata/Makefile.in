@@ -7,4 +7,5 @@ SOURCES = \
 	applicationdata.c \
 	classes.idl \
 	main.c \
-	propertyset.c
+	propertyset.c \
+	userdatapaths.c

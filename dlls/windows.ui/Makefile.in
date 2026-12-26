@@ -6,6 +6,7 @@ SOURCES = \
 	accessibilitysettings.c \
 	accountssettings.c \
 	classes.idl \
+	closerequested.c \
 	composition.c \
 	compositioncapabilities.c \
 	compositioneffect.c \
@@ -14,6 +15,7 @@ SOURCES = \
 	corewindow.c \
 	dispatcher.c \
 	fontweights.c \
+	gesturerecognizer.c \
 	haptics.c \
 	inputpane.c \
 	main.c \

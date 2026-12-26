@@ -27,6 +27,56 @@
 #define WIDL_using_Windows_Foundation
 #include "windows.foundation.h"
 
+/* what every Uri object answers, however it was made */
+static void check_uri_object(IUriRuntimeClass *uri)
+{
+    IInspectable *inspectable = NULL, *tmp_inspectable = NULL;
+    IAgileObject *agile_object = NULL;
+    IStringable *stringable = NULL;
+    HSTRING str, absolute;
+    TrustLevel trust_level;
+    HRESULT hr;
+    INT32 cmp;
+
+    str = NULL;
+    hr = IUriRuntimeClass_GetRuntimeClassName(uri, &str);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(WindowsGetStringRawBuffer(str, NULL), L"Windows.Foundation.Uri"), "Got unexpected class name %s.\n",
+       wine_dbgstr_w(WindowsGetStringRawBuffer(str, NULL)));
+    WindowsDeleteString(str);
+    trust_level = PartialTrust;
+    hr = IUriRuntimeClass_GetTrustLevel(uri, &trust_level);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(trust_level == BaseTrust, "Got unexpected trust level %d.\n", trust_level);
+
+    hr = IUriRuntimeClass_QueryInterface(uri, &IID_IAgileObject, (void **)&agile_object);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (agile_object) IAgileObject_Release(agile_object);
+
+    /* IStringable: the absolute address, with the user and the password */
+    hr = IUriRuntimeClass_QueryInterface(uri, &IID_IStringable, (void **)&stringable);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (!stringable) return;
+
+    IStringable_QueryInterface(stringable, &IID_IInspectable, (void **)&inspectable);
+    IUriRuntimeClass_QueryInterface(uri, &IID_IInspectable, (void **)&tmp_inspectable);
+    ok(inspectable == tmp_inspectable, "Got unexpected objects %p, %p.\n", inspectable, tmp_inspectable);
+    IInspectable_Release(inspectable);
+    IInspectable_Release(tmp_inspectable);
+
+    str = absolute = NULL;
+    hr = IStringable_ToString(stringable, &str);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IUriRuntimeClass_get_AbsoluteUri(uri, &absolute);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = WindowsCompareStringOrdinal(str, absolute, &cmp);
+    ok(hr == S_OK && !cmp, "Got unexpected string %s, the absolute uri is %s.\n",
+       wine_dbgstr_w(WindowsGetStringRawBuffer(str, NULL)), wine_dbgstr_w(WindowsGetStringRawBuffer(absolute, NULL)));
+    WindowsDeleteString(absolute);
+    WindowsDeleteString(str);
+    IStringable_Release(stringable);
+}
+
 static void test_IUriRuntimeClassFactory(void)
 {
     static const WCHAR *class_name = L"Windows.Foundation.Uri";
@@ -34,8 +84,8 @@ static void test_IUriRuntimeClassFactory(void)
     IInspectable *inspectable = NULL, *tmp_inspectable = NULL;
     IUriRuntimeClassFactory *uri_factory = NULL;
     IActivationFactory *factory = NULL;
-    IUriRuntimeClass *uri_class = NULL;
-    HSTRING str, uri;
+    IUriRuntimeClass *uri_class = NULL, *combined;
+    HSTRING str, uri, relative;
     HRESULT hr;
 
     hr = RoInitialize(RO_INIT_MULTITHREADED);
@@ -85,8 +135,40 @@ static void test_IUriRuntimeClassFactory(void)
 
     hr = IUriRuntimeClassFactory_CreateUri(uri_factory, uri, &uri_class);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    check_uri_object(uri_class);
     IUriRuntimeClass_Release(uri_class);
 
+    WindowsDeleteString(uri);
+
+    /* the objects of the three ways to make one */
+    hr = WindowsCreateString(L"https://user:word@www.winehq.org:443/a%20b?c=d#e", wcslen(L"https://user:word@www.winehq.org:443/a%20b?c=d#e"), &uri);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = WindowsCreateString(L"f?g#h", wcslen(L"f?g#h"), &relative);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IUriRuntimeClassFactory_CreateUri(uri_factory, uri, &uri_class);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    winetest_push_context("CreateUri");
+    check_uri_object(uri_class);
+    winetest_pop_context();
+
+    combined = NULL;
+    hr = IUriRuntimeClass_CombineUri(uri_class, relative, &combined);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    winetest_push_context("CombineUri");
+    if (combined) check_uri_object(combined);
+    winetest_pop_context();
+    if (combined) IUriRuntimeClass_Release(combined);
+    IUriRuntimeClass_Release(uri_class);
+
+    combined = NULL;
+    hr = IUriRuntimeClassFactory_CreateWithRelativeUri(uri_factory, uri, relative, &combined);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    winetest_push_context("CreateWithRelativeUri");
+    if (combined) check_uri_object(combined);
+    winetest_pop_context();
+    if (combined) IUriRuntimeClass_Release(combined);
+    WindowsDeleteString(relative);
     WindowsDeleteString(uri);
 
     IUriRuntimeClassFactory_Release(uri_factory);
@@ -496,7 +578,7 @@ static void test_CombineUri(void)
 
     test_combined_uris(uri_factory);
 
-    /* A NULL relative URI returns E_POINTER and no object on Windows 11 (26300); a NULL base or instance is unmeasured. */
+    /* A NULL relative or base URI returns E_POINTER and no object on Windows 11 (26300). */
     res = (void *)0xdeadbeef;
     hr = IUriRuntimeClass_CombineUri(base_uri, NULL, &res);
     ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
@@ -504,8 +586,7 @@ static void test_CombineUri(void)
 
     hr = WindowsCreateString(L"sibling", wcslen(L"sibling"), &hrel);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    hr = IUriRuntimeClass_CombineUri(base_uri, hrel, NULL);
-    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+    /* a NULL instance crashes on Windows */
 
     res = (void *)0xdeadbeef;
     hr = IUriRuntimeClassFactory_CreateWithRelativeUri(uri_factory, NULL, hrel, &res);
@@ -517,10 +598,9 @@ static void test_CombineUri(void)
     ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
     ok(!res, "Expected NULL instance, got %p.\n", res);
 
-    hr = IUriRuntimeClassFactory_CreateWithRelativeUri(uri_factory, hbase, hrel, NULL);
-    ok(hr == E_POINTER, "Got unexpected hr %#lx.\n", hr);
+    /* a NULL instance crashes on Windows */
 
-    /* Unmeasured on Windows: invalid base URI returns E_INVALIDARG and zero *instance. */
+    /* An invalid base URI returns E_INVALIDARG and no object. */
     hr = WindowsCreateString(L"not-a-uri", wcslen(L"not-a-uri"), &str);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     res = (void *)0xdeadbeef;
@@ -537,7 +617,7 @@ static void test_CombineUri(void)
         hr = WindowsCreateString(tests[i].rel, wcslen(tests[i].rel), &hrel);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
-        /* Test IUriRuntimeClass::CombineUri (unmeasured on Windows). */
+        /* Test IUriRuntimeClass::CombineUri. */
         res = (void *)0xdeadbeef;
         hr = IUriRuntimeClass_CombineUri(base_uri, hrel, &res);
         ok(hr == tests[i].hr, "CombineUri got unexpected hr %#lx, expected %#lx.\n", hr, tests[i].hr);
@@ -557,7 +637,7 @@ static void test_CombineUri(void)
             ok(!res, "Expected NULL instance on failure, got %p.\n", res);
         }
 
-        /* Test IUriRuntimeClassFactory::CreateWithRelativeUri (unmeasured on Windows). */
+        /* Test IUriRuntimeClassFactory::CreateWithRelativeUri. */
         res = (void *)0xdeadbeef;
         hr = IUriRuntimeClassFactory_CreateWithRelativeUri(uri_factory, hbase, hrel, &res);
         ok(hr == tests[i].hr, "CreateWithRelativeUri got unexpected hr %#lx, expected %#lx.\n", hr, tests[i].hr);

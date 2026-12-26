@@ -43,6 +43,7 @@
 #include "ddk/mountmgr.h"
 
 #include "shlobj.h"
+#include "appmodel.h"
 #include "shtypes.h"
 #include "shresdef.h"
 #include "shell32_main.h"
@@ -3714,6 +3715,29 @@ HRESULT WINAPI SHGetSpecialFolderLocation(
     return hr;
 }
 
+/* The folder in which the calling application of a package keeps its state, in place of the user's application data
+ * (KF_FLAG_FORCE_APP_DATA_REDIRECTION): Packages, the family, LocalState or RoamingState. FALSE without a package or for
+ * another folder. */
+static BOOL get_package_data_path( REFKNOWNFOLDERID rfid, HANDLE token, WCHAR path[MAX_PATH] )
+{
+    const WCHAR *state;
+    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    UINT32 len = ARRAY_SIZE(family);
+
+    if (IsEqualGUID( rfid, &FOLDERID_LocalAppData )) state = L"LocalState";
+    else if (IsEqualGUID( rfid, &FOLDERID_RoamingAppData )) state = L"RoamingState";
+    else return FALSE;
+    if (GetCurrentPackageFamilyName( &len, family )) return FALSE;
+    /* both are below the local one */
+    if (FAILED(SHGetFolderPathW( NULL, CSIDL_LOCAL_APPDATA, token, SHGFP_TYPE_CURRENT, path ))) return FALSE;
+    if (lstrlenW( path ) + ARRAY_SIZE(L"\\Packages\\\\RoamingState") + lstrlenW( family ) > MAX_PATH) return FALSE;
+    lstrcatW( path, L"\\Packages\\" );
+    lstrcatW( path, family );
+    lstrcatW( path, L"\\" );
+    lstrcatW( path, state );
+    return TRUE;
+}
+
 /*************************************************************************
  * SHGetKnownFolderPath           [SHELL32.@]
  */
@@ -3729,6 +3753,18 @@ HRESULT WINAPI SHGetKnownFolderPath(REFKNOWNFOLDERID rfid, DWORD flags, HANDLE t
 
     if (folder < 0)
         return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
+
+    if ((flags & KF_FLAG_NO_PACKAGE_REDIRECTION) && (flags & (KF_FLAG_FORCE_PACKAGE_REDIRECTION | KF_FLAG_FORCE_APP_DATA_REDIRECTION)))
+        return E_INVALIDARG;
+    if ((flags & KF_FLAG_FORCE_APP_DATA_REDIRECTION) && !(flags & KF_FLAG_DEFAULT_PATH) && get_package_data_path( rfid, token, pathW ))
+    {
+        if (!(*ret_path = CoTaskMemAlloc( (lstrlenW( pathW ) + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+        lstrcpyW( *ret_path, pathW );
+        return S_OK;
+    }
+    /* a package's programs see the folders of the user here, so there is nothing else to redirect */
+    flags &= ~(KF_FLAG_NO_PACKAGE_REDIRECTION | KF_FLAG_FORCE_PACKAGE_REDIRECTION | KF_FLAG_RETURN_FILTER_REDIRECTION_TARGET |
+               KF_FLAG_FORCE_APP_DATA_REDIRECTION);
 
     if (flags & ~(KF_FLAG_CREATE|KF_FLAG_SIMPLE_IDLIST|KF_FLAG_DONT_UNEXPAND|
         KF_FLAG_DONT_VERIFY|KF_FLAG_NO_ALIAS|KF_FLAG_INIT|KF_FLAG_DEFAULT_PATH|KF_FLAG_NOT_PARENT_RELATIVE))

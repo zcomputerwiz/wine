@@ -1238,6 +1238,67 @@ static void test_safe_mode(void)
     CloseServiceHandle(service);
 }
 
+/* a service's security descriptor is the value Security of the subkey Security of its key */
+static void test_security_key(void)
+{
+    static const char sddl[] = "D:(A;;CCLCSWRPLOCRRC;;;AU)(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)";
+    char name[64], path[MAX_PATH], subkey[MAX_PATH], stored[1024], queried[1024];
+    DWORD type, size, needed;
+    BOOL present, defaulted, res;
+    PSECURITY_DESCRIPTOR sd;
+    ACL *acl, *acl2;
+    SC_HANDLE service;
+    LSTATUS status;
+
+    sprintf(name, "WineTestSecurity%lu", GetTickCount());
+    sprintf(path, "System\\CurrentControlSet\\Services\\%s", name);
+    sprintf(subkey, "%s\\Security", path);
+
+    service = CreateServiceA(scm_handle, name, name, GENERIC_ALL, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
+                             SERVICE_ERROR_IGNORE, "c:\\windows\\winetest.exe", NULL, NULL, NULL, NULL, NULL);
+    if (!service && GetLastError() == ERROR_ACCESS_DENIED)
+    {
+        skip("Not enough access right to create service\n");
+        return;
+    }
+    ok(service != NULL, "CreateService failed: %lu\n", GetLastError());
+    if (!service) return;
+
+    res = ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1, &sd, NULL);
+    ok(res, "got error %lu\n", GetLastError());
+    res = SetServiceObjectSecurity(service, DACL_SECURITY_INFORMATION, sd);
+    ok(res, "SetServiceObjectSecurity failed: %lu\n", GetLastError());
+    LocalFree(sd);
+
+    status = RegGetValueA(HKEY_LOCAL_MACHINE, path, "Security", RRF_RT_ANY, NULL, NULL, NULL);
+    ok(status == ERROR_FILE_NOT_FOUND, "got %ld for the value of the service key\n", status);
+    size = sizeof(stored);
+    status = RegGetValueA(HKEY_LOCAL_MACHINE, subkey, "Security", RRF_RT_ANY, &type, stored, &size);
+    ok(!status, "got %ld for the value of the subkey\n", status);
+    if (!status)
+    {
+        ok(type == REG_BINARY, "got type %lu\n", type);
+        ok(IsValidSecurityDescriptor(stored), "invalid descriptor\n");
+        ok(GetSecurityDescriptorLength(stored) == size, "got size %lu, descriptor %lu\n", size,
+           GetSecurityDescriptorLength(stored));
+        res = QueryServiceObjectSecurity(service, DACL_SECURITY_INFORMATION, queried, sizeof(queried), &needed);
+        ok(res, "QueryServiceObjectSecurity failed: %lu\n", GetLastError());
+        acl = acl2 = NULL;
+        GetSecurityDescriptorDacl(stored, &present, &acl, &defaulted);
+        GetSecurityDescriptorDacl(queried, &present, &acl2, &defaulted);
+        ok(acl && acl2, "got DACLs %p, %p\n", acl, acl2);
+        if (acl && acl2)
+        {
+            ok(acl->AceCount == 3, "got %u ACEs\n", acl->AceCount);
+            ok(acl->AclSize == acl2->AclSize && !memcmp(acl, acl2, acl->AclSize), "the DACLs differ\n");
+        }
+    }
+
+    res = DeleteService(service);
+    ok(res, "DeleteService failed: %lu\n", GetLastError());
+    CloseServiceHandle(service);
+}
+
 static void test_runner(void (*p_run_test)(void))
 {
     HANDLE thread;
@@ -1419,6 +1480,7 @@ START_TEST(service)
             return;
         }
 
+        test_security_key();
         test_runner(test_service);
         test_runner(test_no_stop);
         test_runner(test_kill_service_process);

@@ -30,21 +30,147 @@ import "windows.system.idl";
 import "windows.ui.core.idl";
 
 namespace Windows.UI.Input {
+    typedef enum CrossSlidingState CrossSlidingState;
+    typedef enum DraggingState DraggingState;
+    typedef enum GestureSettings GestureSettings;
+    typedef enum HoldingState HoldingState;
     typedef enum PointerUpdateKind PointerUpdateKind;
 
+    typedef struct CrossSlideThresholds CrossSlideThresholds;
+    typedef struct ManipulationDelta ManipulationDelta;
+    typedef struct ManipulationVelocities ManipulationVelocities;
+
+    interface ICrossSlidingEventArgs;
+    interface ICrossSlidingEventArgs2;
+    interface IDraggingEventArgs;
+    interface IDraggingEventArgs2;
+    interface IGestureRecognizer;
+    interface IGestureRecognizer2;
+    interface IHoldingEventArgs;
+    interface IHoldingEventArgs2;
+    interface IManipulationCompletedEventArgs;
+    interface IManipulationCompletedEventArgs2;
+    interface IManipulationInertiaStartingEventArgs;
+    interface IManipulationInertiaStartingEventArgs2;
+    interface IManipulationStartedEventArgs;
+    interface IManipulationStartedEventArgs2;
+    interface IManipulationUpdatedEventArgs;
+    interface IManipulationUpdatedEventArgs2;
+    interface IMouseWheelParameters;
+    interface IRightTappedEventArgs;
+    interface IRightTappedEventArgs2;
+    interface ITappedEventArgs;
+    interface ITappedEventArgs2;
     interface IPointerPoint;
     interface IPointerPointProperties;
     interface IPointerPointProperties2;
     interface IPointerPointStatics;
     interface IPointerPointTransform;
 
+    runtimeclass CrossSlidingEventArgs;
+    runtimeclass DraggingEventArgs;
+    runtimeclass GestureRecognizer;
+    runtimeclass HoldingEventArgs;
+    runtimeclass ManipulationCompletedEventArgs;
+    runtimeclass ManipulationInertiaStartingEventArgs;
+    runtimeclass ManipulationStartedEventArgs;
+    runtimeclass ManipulationUpdatedEventArgs;
+    runtimeclass MouseWheelParameters;
+    runtimeclass RightTappedEventArgs;
+    runtimeclass TappedEventArgs;
     runtimeclass PointerPoint;
     runtimeclass PointerPointProperties;
 
     declare {
         interface Windows.Foundation.Collections.IVectorView<Windows.UI.Input.PointerPoint *>;
         interface Windows.Foundation.Collections.IVector<Windows.UI.Input.PointerPoint *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.CrossSlidingEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.DraggingEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.HoldingEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.ManipulationCompletedEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.ManipulationInertiaStartingEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.ManipulationStartedEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.ManipulationUpdatedEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.RightTappedEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.TappedEventArgs *>;
     }
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum CrossSlidingState
+    {
+        Started            = 0,
+        Dragging           = 1,
+        Selecting          = 2,
+        SelectSpeedBumping = 3,
+        SpeedBumping       = 4,
+        Rearranging        = 5,
+        Completed          = 6,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum DraggingState
+    {
+        Started    = 0,
+        Continuing = 1,
+        Completed  = 2,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0), flags]
+    enum GestureSettings
+    {
+        None                              = 0,
+        Tap                               = 1,
+        DoubleTap                         = 2,
+        Hold                              = 4,
+        HoldWithMouse                     = 8,
+        RightTap                          = 16,
+        Drag                              = 32,
+        ManipulationTranslateX            = 64,
+        ManipulationTranslateY            = 128,
+        ManipulationTranslateRailsX       = 256,
+        ManipulationTranslateRailsY       = 512,
+        ManipulationRotate                = 1024,
+        ManipulationScale                 = 2048,
+        ManipulationTranslateInertia      = 4096,
+        ManipulationRotateInertia         = 8192,
+        ManipulationScaleInertia          = 16384,
+        CrossSlide                        = 32768,
+        ManipulationMultipleFingerPanning = 65536,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum HoldingState
+    {
+        Started   = 0,
+        Completed = 1,
+        Canceled  = 2,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    struct CrossSlideThresholds
+    {
+        FLOAT SelectionStart;
+        FLOAT SpeedBumpStart;
+        FLOAT SpeedBumpEnd;
+        FLOAT RearrangeStart;
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    struct ManipulationDelta
+    {
+        Windows.Foundation.Point Translation;
+        FLOAT Scale;
+        FLOAT Rotation;
+        FLOAT Expansion;
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    struct ManipulationVelocities
+    {
+        Windows.Foundation.Point Linear;
+        FLOAT Angular;
+        FLOAT Expansion;
+    };
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0)
@@ -63,6 +189,320 @@ namespace Windows.UI.Input {
         XButton2Pressed      = 9,
         XButton2Released     = 10
     };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.CrossSlidingEventArgs),
+        uuid(e9374738-6f88-41d9-8720-78e08e398349)
+    ]
+    interface ICrossSlidingEventArgs : IInspectable
+    {
+        [propget] HRESULT PointerDeviceType([out, retval] Windows.Devices.Input.PointerDeviceType *value);
+        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
+        [propget] HRESULT CrossSlidingState([out, retval] Windows.UI.Input.CrossSlidingState *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0),
+        exclusiveto(Windows.UI.Input.CrossSlidingEventArgs),
+        uuid(eefb7d48-c070-59f3-8dab-bcaf621d8687)
+    ]
+    interface ICrossSlidingEventArgs2 : IInspectable
+    {
+        [propget] HRESULT ContactCount([out, retval] UINT32 *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.DraggingEventArgs),
+        uuid(1c905384-083c-4bd3-b559-179cddeb33ec)
+    ]
+    interface IDraggingEventArgs : IInspectable
+    {
+        [propget] HRESULT PointerDeviceType([out, retval] Windows.Devices.Input.PointerDeviceType *value);
+        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
+        [propget] HRESULT DraggingState([out, retval] Windows.UI.Input.DraggingState *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0),
+        exclusiveto(Windows.UI.Input.DraggingEventArgs),
+        uuid(71efdbf9-382a-55ca-b4b9-008123c1bf1a)
+    ]
+    interface IDraggingEventArgs2 : IInspectable
+    {
+        [propget] HRESULT ContactCount([out, retval] UINT32 *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.GestureRecognizer),
+        uuid(b47a37bf-3d6b-4f88-83e8-6dcb4012ffb0)
+    ]
+    interface IGestureRecognizer : IInspectable
+    {
+        [propget] HRESULT GestureSettings([out, retval] Windows.UI.Input.GestureSettings *value);
+        [propput] HRESULT GestureSettings([in] Windows.UI.Input.GestureSettings value);
+        [propget] HRESULT IsInertial([out, retval] boolean *value);
+        [propget] HRESULT IsActive([out, retval] boolean *value);
+        [propget] HRESULT ShowGestureFeedback([out, retval] boolean *value);
+        [propput] HRESULT ShowGestureFeedback([in] boolean value);
+        [propget] HRESULT PivotCenter([out, retval] Windows.Foundation.Point *value);
+        [propput] HRESULT PivotCenter([in] Windows.Foundation.Point value);
+        [propget] HRESULT PivotRadius([out, retval] FLOAT *value);
+        [propput] HRESULT PivotRadius([in] FLOAT value);
+        [propget] HRESULT InertiaTranslationDeceleration([out, retval] FLOAT *value);
+        [propput] HRESULT InertiaTranslationDeceleration([in] FLOAT value);
+        [propget] HRESULT InertiaRotationDeceleration([out, retval] FLOAT *value);
+        [propput] HRESULT InertiaRotationDeceleration([in] FLOAT value);
+        [propget] HRESULT InertiaExpansionDeceleration([out, retval] FLOAT *value);
+        [propput] HRESULT InertiaExpansionDeceleration([in] FLOAT value);
+        [propget] HRESULT InertiaTranslationDisplacement([out, retval] FLOAT *value);
+        [propput] HRESULT InertiaTranslationDisplacement([in] FLOAT value);
+        [propget] HRESULT InertiaRotationAngle([out, retval] FLOAT *value);
+        [propput] HRESULT InertiaRotationAngle([in] FLOAT value);
+        [propget] HRESULT InertiaExpansion([out, retval] FLOAT *value);
+        [propput] HRESULT InertiaExpansion([in] FLOAT value);
+        [propget] HRESULT ManipulationExact([out, retval] boolean *value);
+        [propput] HRESULT ManipulationExact([in] boolean value);
+        [propget] HRESULT CrossSlideThresholds([out, retval] Windows.UI.Input.CrossSlideThresholds *value);
+        [propput] HRESULT CrossSlideThresholds([in] Windows.UI.Input.CrossSlideThresholds value);
+        [propget] HRESULT CrossSlideHorizontally([out, retval] boolean *value);
+        [propput] HRESULT CrossSlideHorizontally([in] boolean value);
+        [propget] HRESULT CrossSlideExact([out, retval] boolean *value);
+        [propput] HRESULT CrossSlideExact([in] boolean value);
+        [propget] HRESULT AutoProcessInertia([out, retval] boolean *value);
+        [propput] HRESULT AutoProcessInertia([in] boolean value);
+        [propget] HRESULT MouseWheelParameters([out, retval] Windows.UI.Input.MouseWheelParameters **value);
+        HRESULT CanBeDoubleTap([in] Windows.UI.Input.PointerPoint *value, [out, retval] boolean *result);
+        HRESULT ProcessDownEvent([in] Windows.UI.Input.PointerPoint *value);
+        HRESULT ProcessMoveEvents([in] Windows.Foundation.Collections.IVector<Windows.UI.Input.PointerPoint *> *value);
+        HRESULT ProcessUpEvent([in] Windows.UI.Input.PointerPoint *value);
+        HRESULT ProcessMouseWheelEvent([in] Windows.UI.Input.PointerPoint *value, [in] boolean is_shift_key_down, [in] boolean is_control_key_down);
+        HRESULT ProcessInertia();
+        HRESULT CompleteGesture();
+        [eventadd] HRESULT Tapped([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.TappedEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT Tapped([in] EventRegistrationToken token);
+        [eventadd] HRESULT RightTapped([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.RightTappedEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT RightTapped([in] EventRegistrationToken token);
+        [eventadd] HRESULT Holding([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.HoldingEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT Holding([in] EventRegistrationToken token);
+        [eventadd] HRESULT Dragging([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.DraggingEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT Dragging([in] EventRegistrationToken token);
+        [eventadd] HRESULT ManipulationStarted([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.ManipulationStartedEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT ManipulationStarted([in] EventRegistrationToken token);
+        [eventadd] HRESULT ManipulationUpdated([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.ManipulationUpdatedEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT ManipulationUpdated([in] EventRegistrationToken token);
+        [eventadd] HRESULT ManipulationInertiaStarting([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.ManipulationInertiaStartingEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT ManipulationInertiaStarting([in] EventRegistrationToken token);
+        [eventadd] HRESULT ManipulationCompleted([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.ManipulationCompletedEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT ManipulationCompleted([in] EventRegistrationToken token);
+        [eventadd] HRESULT CrossSliding([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.GestureRecognizer *, Windows.UI.Input.CrossSlidingEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT CrossSliding([in] EventRegistrationToken token);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0),
+        exclusiveto(Windows.UI.Input.GestureRecognizer),
+        uuid(d646097f-6ef7-5746-8ba8-8ff2206e6f3b)
+    ]
+    interface IGestureRecognizer2 : IInspectable
+    {
+        [propget] HRESULT TapMinContactCount([out, retval] UINT32 *value);
+        [propput] HRESULT TapMinContactCount([in] UINT32 value);
+        [propget] HRESULT TapMaxContactCount([out, retval] UINT32 *value);
+        [propput] HRESULT TapMaxContactCount([in] UINT32 value);
+        [propget] HRESULT HoldMinContactCount([out, retval] UINT32 *value);
+        [propput] HRESULT HoldMinContactCount([in] UINT32 value);
+        [propget] HRESULT HoldMaxContactCount([out, retval] UINT32 *value);
+        [propput] HRESULT HoldMaxContactCount([in] UINT32 value);
+        [propget] HRESULT HoldRadius([out, retval] FLOAT *value);
+        [propput] HRESULT HoldRadius([in] FLOAT value);
+        [propget] HRESULT HoldStartDelay([out, retval] Windows.Foundation.TimeSpan *value);
+        [propput] HRESULT HoldStartDelay([in] Windows.Foundation.TimeSpan value);
+        [propget] HRESULT TranslationMinContactCount([out, retval] UINT32 *value);
+        [propput] HRESULT TranslationMinContactCount([in] UINT32 value);
+        [propget] HRESULT TranslationMaxContactCount([out, retval] UINT32 *value);
+        [propput] HRESULT TranslationMaxContactCount([in] UINT32 value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.HoldingEventArgs),
+        uuid(2bf755c5-e799-41b4-bb40-242f40959b71)
+    ]
+    interface IHoldingEventArgs : IInspectable
+    {
+        [propget] HRESULT PointerDeviceType([out, retval] Windows.Devices.Input.PointerDeviceType *value);
+        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
+        [propget] HRESULT HoldingState([out, retval] Windows.UI.Input.HoldingState *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0),
+        exclusiveto(Windows.UI.Input.HoldingEventArgs),
+        uuid(141da9ea-4c79-5674-afea-493fdeb91f19)
+    ]
+    interface IHoldingEventArgs2 : IInspectable
+    {
+        [propget] HRESULT ContactCount([out, retval] UINT32 *value);
+        [propget] HRESULT CurrentContactCount([out, retval] UINT32 *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.ManipulationCompletedEventArgs),
+        uuid(b34ab22b-d19b-46ff-9f38-dec7754bb9e7)
+    ]
+    interface IManipulationCompletedEventArgs : IInspectable
+    {
+        [propget] HRESULT PointerDeviceType([out, retval] Windows.Devices.Input.PointerDeviceType *value);
+        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
+        [propget] HRESULT Cumulative([out, retval] Windows.UI.Input.ManipulationDelta *value);
+        [propget] HRESULT Velocities([out, retval] Windows.UI.Input.ManipulationVelocities *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0),
+        exclusiveto(Windows.UI.Input.ManipulationCompletedEventArgs),
+        uuid(f0c0dce7-30a9-5b96-886f-6560a85e4757)
+    ]
+    interface IManipulationCompletedEventArgs2 : IInspectable
+    {
+        [propget] HRESULT ContactCount([out, retval] UINT32 *value);
+        [propget] HRESULT CurrentContactCount([out, retval] UINT32 *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.ManipulationInertiaStartingEventArgs),
+        uuid(dd37a898-26bf-467a-9ce5-ccf3fb11371e)
+    ]
+    interface IManipulationInertiaStartingEventArgs : IInspectable
+    {
+        [propget] HRESULT PointerDeviceType([out, retval] Windows.Devices.Input.PointerDeviceType *value);
+        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
+        [propget] HRESULT Delta([out, retval] Windows.UI.Input.ManipulationDelta *value);
+        [propget] HRESULT Cumulative([out, retval] Windows.UI.Input.ManipulationDelta *value);
+        [propget] HRESULT Velocities([out, retval] Windows.UI.Input.ManipulationVelocities *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0),
+        exclusiveto(Windows.UI.Input.ManipulationInertiaStartingEventArgs),
+        uuid(c25409b8-f9fa-5a45-bd97-dcbbb2201860)
+    ]
+    interface IManipulationInertiaStartingEventArgs2 : IInspectable
+    {
+        [propget] HRESULT ContactCount([out, retval] UINT32 *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.ManipulationStartedEventArgs),
+        uuid(ddec873e-cfce-4932-8c1d-3c3d011a34c0)
+    ]
+    interface IManipulationStartedEventArgs : IInspectable
+    {
+        [propget] HRESULT PointerDeviceType([out, retval] Windows.Devices.Input.PointerDeviceType *value);
+        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
+        [propget] HRESULT Cumulative([out, retval] Windows.UI.Input.ManipulationDelta *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0),
+        exclusiveto(Windows.UI.Input.ManipulationStartedEventArgs),
+        uuid(2da3db4e-e583-5055-afaa-16fd986531a6)
+    ]
+    interface IManipulationStartedEventArgs2 : IInspectable
+    {
+        [propget] HRESULT ContactCount([out, retval] UINT32 *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.ManipulationUpdatedEventArgs),
+        uuid(cb354ce5-abb8-4f9f-b3ce-8181aa61ad82)
+    ]
+    interface IManipulationUpdatedEventArgs : IInspectable
+    {
+        [propget] HRESULT PointerDeviceType([out, retval] Windows.Devices.Input.PointerDeviceType *value);
+        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
+        [propget] HRESULT Delta([out, retval] Windows.UI.Input.ManipulationDelta *value);
+        [propget] HRESULT Cumulative([out, retval] Windows.UI.Input.ManipulationDelta *value);
+        [propget] HRESULT Velocities([out, retval] Windows.UI.Input.ManipulationVelocities *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0),
+        exclusiveto(Windows.UI.Input.ManipulationUpdatedEventArgs),
+        uuid(f3dfb96a-3306-5903-a1c5-ff9757a8689e)
+    ]
+    interface IManipulationUpdatedEventArgs2 : IInspectable
+    {
+        [propget] HRESULT ContactCount([out, retval] UINT32 *value);
+        [propget] HRESULT CurrentContactCount([out, retval] UINT32 *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.MouseWheelParameters),
+        uuid(ead0ca44-9ded-4037-8149-5e4cc2564468)
+    ]
+    interface IMouseWheelParameters : IInspectable
+    {
+        [propget] HRESULT CharTranslation([out, retval] Windows.Foundation.Point *value);
+        [propput] HRESULT CharTranslation([in] Windows.Foundation.Point value);
+        [propget] HRESULT DeltaScale([out, retval] FLOAT *value);
+        [propput] HRESULT DeltaScale([in] FLOAT value);
+        [propget] HRESULT DeltaRotationAngle([out, retval] FLOAT *value);
+        [propput] HRESULT DeltaRotationAngle([in] FLOAT value);
+        [propget] HRESULT PageTranslation([out, retval] Windows.Foundation.Point *value);
+        [propput] HRESULT PageTranslation([in] Windows.Foundation.Point value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.RightTappedEventArgs),
+        uuid(4cbf40bd-af7a-4a36-9476-b1dce141709a)
+    ]
+    interface IRightTappedEventArgs : IInspectable
+    {
+        [propget] HRESULT PointerDeviceType([out, retval] Windows.Devices.Input.PointerDeviceType *value);
+        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0),
+        exclusiveto(Windows.UI.Input.RightTappedEventArgs),
+        uuid(61c7b7bb-9f57-5857-a33c-c58c3dfa959e)
+    ]
+    interface IRightTappedEventArgs2 : IInspectable
+    {
+        [propget] HRESULT ContactCount([out, retval] UINT32 *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.UI.Input.TappedEventArgs),
+        uuid(cfa126e4-253a-4c3c-953b-395c37aed309)
+    ]
+    interface ITappedEventArgs : IInspectable
+    {
+        [propget] HRESULT PointerDeviceType([out, retval] Windows.Devices.Input.PointerDeviceType *value);
+        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
+        [propget] HRESULT TapCount([out, retval] UINT32 *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 10.0),
+        exclusiveto(Windows.UI.Input.TappedEventArgs),
+        uuid(294388f2-177e-51d5-be56-ee0866fa968c)
+    ]
+    interface ITappedEventArgs2 : IInspectable
+    {
+        [propget] HRESULT ContactCount([out, retval] UINT32 *value);
+    }
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
@@ -146,6 +586,116 @@ namespace Windows.UI.Input {
         [propget] HRESULT Inverse([out, retval] Windows.UI.Input.IPointerPointTransform **value);
         HRESULT TryTransform([in] Windows.Foundation.Point in_point, [out] Windows.Foundation.Point *out_point, [out, retval] boolean *value);
         HRESULT TransformBounds([in] Windows.Foundation.Rect rect, [out, retval] Windows.Foundation.Rect *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(none)
+    ]
+    runtimeclass CrossSlidingEventArgs
+    {
+        [default] interface Windows.UI.Input.ICrossSlidingEventArgs;
+        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.ICrossSlidingEventArgs2;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(none)
+    ]
+    runtimeclass DraggingEventArgs
+    {
+        [default] interface Windows.UI.Input.IDraggingEventArgs;
+        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.IDraggingEventArgs2;
+    }
+
+    [
+        activatable(Windows.Foundation.UniversalApiContract, 1.0),
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(none)
+    ]
+    runtimeclass GestureRecognizer
+    {
+        [default] interface Windows.UI.Input.IGestureRecognizer;
+        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.IGestureRecognizer2;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(none)
+    ]
+    runtimeclass HoldingEventArgs
+    {
+        [default] interface Windows.UI.Input.IHoldingEventArgs;
+        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.IHoldingEventArgs2;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(none)
+    ]
+    runtimeclass ManipulationCompletedEventArgs
+    {
+        [default] interface Windows.UI.Input.IManipulationCompletedEventArgs;
+        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.IManipulationCompletedEventArgs2;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(none)
+    ]
+    runtimeclass ManipulationInertiaStartingEventArgs
+    {
+        [default] interface Windows.UI.Input.IManipulationInertiaStartingEventArgs;
+        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.IManipulationInertiaStartingEventArgs2;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(none)
+    ]
+    runtimeclass ManipulationStartedEventArgs
+    {
+        [default] interface Windows.UI.Input.IManipulationStartedEventArgs;
+        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.IManipulationStartedEventArgs2;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(none)
+    ]
+    runtimeclass ManipulationUpdatedEventArgs
+    {
+        [default] interface Windows.UI.Input.IManipulationUpdatedEventArgs;
+        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.IManipulationUpdatedEventArgs2;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(none)
+    ]
+    runtimeclass MouseWheelParameters
+    {
+        [default] interface Windows.UI.Input.IMouseWheelParameters;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(none)
+    ]
+    runtimeclass RightTappedEventArgs
+    {
+        [default] interface Windows.UI.Input.IRightTappedEventArgs;
+        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.IRightTappedEventArgs2;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(none)
+    ]
+    runtimeclass TappedEventArgs
+    {
+        [default] interface Windows.UI.Input.ITappedEventArgs;
+        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.ITappedEventArgs2;
     }
 
     [

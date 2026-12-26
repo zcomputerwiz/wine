@@ -32,6 +32,7 @@ import "windows.ui.idl";
 import "windows.ui.composition.idl";
 import "windows.devices.input.idl";
 import "windows.ui.core.idl";
+import "windows.ui.core.preview.idl";
 import "windows.ui.input.idl";
 import "windows.ui.windowmanagement.idl";
 import "windows.ui.viewmanagement.idl";
@@ -74,7 +75,12 @@ namespace Windows.UI.Core {
     runtimeclass SystemNavigationManager;
 }
 
+namespace Windows.UI.Core.Preview {
+    runtimeclass SystemNavigationManagerPreview;
+}
+
 namespace Windows.UI.Input {
+    runtimeclass GestureRecognizer;
     runtimeclass PointerPoint;
 }
 

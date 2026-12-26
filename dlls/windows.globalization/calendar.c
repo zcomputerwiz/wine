@@ -239,14 +239,14 @@ static BOOL time_zone_from_id( struct time_zone *tz, const WCHAR *id )
     unsigned int i;
     DWORD index;
 
-    if (!wcscmp( id, L"UTC" ) || !wcscmp( id, L"Etc/UTC" ) || !wcscmp( id, L"Etc/GMT" ) || !wcscmp( id, L"GMT" ) ||
-        !wcscmp( id, L"Etc/Universal" ) || !wcscmp( id, L"Etc/Zulu" ))
+    if (!wcsicmp( id, L"UTC" ) || !wcsicmp( id, L"Etc/UTC" ) || !wcsicmp( id, L"Etc/GMT" ) || !wcsicmp( id, L"GMT" ) ||
+        !wcsicmp( id, L"Etc/Universal" ) || !wcsicmp( id, L"Etc/Zulu" ))
     {
         time_zone_utc( tz );
         return TRUE;
     }
     for (i = 0; i < ARRAY_SIZE(zone_names); i++)
-        if (!wcscmp( zone_names[i].iana, id )) names = &zone_names[i];
+        if (!wcsicmp( zone_names[i].iana, id )) names = &zone_names[i];
     if (!names) return FALSE;
     for (index = 0; !EnumDynamicTimeZoneInformation( index, &info ); index++)
     {
@@ -1321,24 +1321,49 @@ static HRESULT WINAPI time_zone_on_calendar_ChangeTimeZone( ITimeZoneOnCalendar 
     return S_OK;
 }
 
-static HRESULT time_zone_string( struct calendar *impl, BOOL full, HSTRING *result )
+/* the name of a time zone at an instant, for the user */
+static void time_zone_text( const struct time_zone *tz, INT64 utc, BOOL full, WCHAR *buffer, UINT32 size )
 {
-    const struct time_zone *tz = &impl->tz;
-    BOOL daylight = time_zone_daylight( tz, impl->datetime );
-    WCHAR buffer[64];
+    BOOL daylight = time_zone_daylight( tz, utc );
     INT64 minutes;
 
-    if (tz->utc) return create_string( full ? L"Coordinated Universal Time" : L"UTC", result );
-    if (full) return create_string( daylight ? tz->info.DaylightName : tz->info.StandardName, result );
-    if (tz->names && tz->names->standard_abbrev)
-        return create_string( daylight ? tz->names->daylight_abbrev : tz->names->standard_abbrev, result );
-    /* GMT and the offset, as ICU writes zones without an abbreviation */
-    minutes = time_zone_offset( tz, impl->datetime ) / (60 * TICKS_PER_SECOND);
-    if (minutes % 60)
-        swprintf( buffer, ARRAY_SIZE(buffer), L"GMT%c%I64d:%02I64d", minutes < 0 ? '-' : '+', llabs( minutes ) / 60, llabs( minutes ) % 60 );
+    if (tz->utc) lstrcpynW( buffer, full ? L"Coordinated Universal Time" : L"UTC", size );
+    else if (full) lstrcpynW( buffer, daylight ? tz->info.DaylightName : tz->info.StandardName, size );
+    else if (tz->names && tz->names->standard_abbrev)
+        lstrcpynW( buffer, daylight ? tz->names->daylight_abbrev : tz->names->standard_abbrev, size );
     else
-        swprintf( buffer, ARRAY_SIZE(buffer), L"GMT%c%I64d", minutes < 0 ? '-' : '+', llabs( minutes ) / 60 );
-    return create_string( minutes ? buffer : L"GMT", result );
+    {
+        /* GMT and the offset, as ICU writes zones without an abbreviation */
+        minutes = time_zone_offset( tz, utc ) / (60 * TICKS_PER_SECOND);
+        if (minutes % 60)
+            swprintf( buffer, size, L"GMT%c%I64d:%02I64d", minutes < 0 ? '-' : '+', llabs( minutes ) / 60, llabs( minutes ) % 60 );
+        else if (minutes)
+            swprintf( buffer, size, L"GMT%c%I64d", minutes < 0 ? '-' : '+', llabs( minutes ) / 60 );
+        else
+            lstrcpynW( buffer, L"GMT", size );
+    }
+}
+
+/* for DateTimeFormatter: the local time of an instant in the time zone id (NULL: the user's), and the zone's names then;
+ * FALSE when the time zone is not known */
+BOOL time_zone_convert( const WCHAR *id, INT64 utc, INT64 *local, WCHAR full[ZONE_NAME_LENGTH], WCHAR abbreviated[ZONE_NAME_LENGTH] )
+{
+    struct time_zone tz;
+
+    if (!id) time_zone_local( &tz );
+    else if (!time_zone_from_id( &tz, id )) return FALSE;
+    *local = local_from_utc( &tz, utc );
+    time_zone_text( &tz, utc, TRUE, full, ZONE_NAME_LENGTH );
+    time_zone_text( &tz, utc, FALSE, abbreviated, ZONE_NAME_LENGTH );
+    return TRUE;
+}
+
+static HRESULT time_zone_string( struct calendar *impl, BOOL full, HSTRING *result )
+{
+    WCHAR buffer[ZONE_NAME_LENGTH];
+
+    time_zone_text( &impl->tz, impl->datetime, full, buffer, ARRAY_SIZE(buffer) );
+    return create_string( buffer, result );
 }
 
 static HRESULT WINAPI time_zone_on_calendar_TimeZoneAsFullString( ITimeZoneOnCalendar *iface, HSTRING *result )

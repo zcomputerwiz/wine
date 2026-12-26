@@ -89,7 +89,13 @@ struct layout
 static const unsigned int ControlMask = 1 << 2;
 
 static int min_keycode, max_keycode, keysyms_per_keycode;
-static WORD keyc2vkey[256], default_keyc2scan[0x100];
+static WORD default_keyc2scan[0x100];
+/* the layouts of the X server's keyboard map are its groups; each has its own virtual keys and, if there are several, its HKL */
+static WORD group_keyc2vkey[XkbNumKbdGroups][256];
+static HKL group_hkl[XkbNumKbdGroups];
+static int nb_groups = 1, active_group;
+static BYTE pressed_group[256];  /* group + 1 with which a key went down */
+int xkb_event_base = 0;
 static BOOL use_xkb;
 
 static void init_default_keyc2scan( Display *display )
@@ -293,7 +299,7 @@ done:
     return layout_id;
 }
 
-static void create_layout_from_xkb( int xkb_group, const char *xkb_layout, LANGID lang, DWORD klid )
+static struct layout *create_layout_from_xkb( int xkb_group, const char *xkb_layout, LANGID lang, DWORD klid )
 {
     struct layout *layout;
     WORD index = 0;
@@ -307,7 +313,7 @@ static void create_layout_from_xkb( int xkb_group, const char *xkb_layout, LANGI
             TRACE( "Found existing layout entry %p, lang %04x, klid %08x, layout_id %04x\n",
                    layout, layout->lang, layout->klid, layout->layout_id );
             if (layout->xkb_group == -1) layout->xkb_group = xkb_group;
-            return;
+            return layout;
         }
         if (lang == layout->lang && HIWORD(layout->klid) >= 0x20) index++;
     }
@@ -315,7 +321,7 @@ static void create_layout_from_xkb( int xkb_group, const char *xkb_layout, LANGI
     if (!(layout = calloc( 1, sizeof(*layout) + strlen( xkb_layout ) + 1 )))
     {
         WARN( "Failed to allocate memory for Xkb layout entry\n" );
-        return;
+        return NULL;
     }
     list_add_tail( &xkb_layouts, &layout->entry );
 
@@ -327,6 +333,7 @@ static void create_layout_from_xkb( int xkb_group, const char *xkb_layout, LANGI
     layout->layout_id = get_layout_id_from_klid( klid );
 
     TRACE( "Created layout entry %p, lang %04x, klid %08x, layout_id %04x\n", layout, layout->lang, layout->klid, layout->layout_id );
+    return layout;
 }
 
 /* Keyboard translation tables */
@@ -1148,7 +1155,47 @@ static const struct {
 
  {0, NULL, NULL, NULL} /* sentinel */
 };
-static unsigned kbd_layout=0; /* index into above table of layouts */
+
+/* group of the X server's keyboard map in the state of an event; with a single one the state does not matter */
+static int event_group( unsigned int state )
+{
+    return nb_groups > 1 ? XkbGroupForCoreState( state ) % nb_groups : 0;
+}
+
+static unsigned int set_event_group( unsigned int state, int group )
+{
+    return nb_groups > 1 ? XkbBuildCoreState( state & 0x1fff, group ) : state;
+}
+
+/* group of a layout, -1 if the X server has none for it. kbd_mutex must be held */
+static int find_hkl_group( HKL hkl )
+{
+    int group;
+
+    for (group = 0; hkl && group < nb_groups; group++) if (group_hkl[group] == hkl) return group;
+    return -1;
+}
+
+/* the group that translates for a layout: a layout the X server does not have is taken for the active one. kbd_mutex must be held */
+static int translation_group( HKL hkl )
+{
+    int group = find_hkl_group( hkl );
+    return group == -1 ? active_group : group;
+}
+
+static KeySym group_keysym( Display *display, int keyc, int group, int level )
+{
+    /* a key with one group has it in every layout */
+    if (group && !XkbKeycodeToKeysym( display, keyc, group, 0 )) group = 0;
+    return XkbKeycodeToKeysym( display, keyc, group, level );
+}
+
+/* column of a key in the core protocol's table; that has the groups one after the other, so with several it does not do */
+static KeySym lookup_group_keysym( XKeyEvent *event, int group, int column )
+{
+    if (nb_groups == 1) return XLookupKeysym( event, column );
+    return column < 4 ? group_keysym( event->display, event->keycode, group, column ) : NoSymbol;
+}
 #ifdef SONAME_LIBXKBREGISTRY
 static struct rxkb_context *rxkb_context;
 
@@ -1298,7 +1345,7 @@ static WORD EVENT_event_to_vkey( XIC xic, XKeyEvent *e)
 
     TRACE_(key)("e->keycode = %u\n", e->keycode);
 
-    return keyc2vkey[e->keycode];
+    return group_keyc2vkey[event_group( e->state )][e->keycode];
 }
 
 
@@ -1393,7 +1440,7 @@ BOOL X11DRV_KeymapNotify( HWND hwnd, XEvent *event )
         for (j = 0; j < 8; j++)
         {
             keycode = (i * 8) + j;
-            vkey = keyc2vkey[keycode];
+            vkey = group_keyc2vkey[active_group][keycode];
 
             /* If multiple keys map to the same vkey, we want to report it as
              * pressed iff any of them are pressed. */
@@ -1572,6 +1619,15 @@ BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *xev )
 
     /* Save also all possible modifier states. */
     AltGrMask = event->state & (0x6000 | Mod1Mask | Mod2Mask | Mod3Mask | Mod4Mask | Mod5Mask);
+    active_group = event_group( event->state );
+
+    /* a key goes up as the virtual key that went down, though the layout may be another by then */
+    if (event->type == KeyPress) pressed_group[event->keycode & 0xff] = active_group + 1;
+    else if (pressed_group[event->keycode & 0xff])
+    {
+        event->state = set_event_group( event->state, pressed_group[event->keycode & 0xff] - 1 );
+        pressed_group[event->keycode & 0xff] = 0;
+    }
 
     if (TRACE_ON(key)){
 	const char *ksname;
@@ -1899,9 +1955,35 @@ static unsigned int detect_keyboard_layout( Display *display, XModifierKeymap *m
 }
 
 
-/* initialize keyc2vkey */
-static void init_keycode_mappings( Display *display )
+/* The virtual key of a key by its place, as on Windows' US layout. Layouts without Latin letters have it on Windows too, so
+ * that Ctrl+C is the same key in all of them */
+static WORD scan_to_qwerty_vkey( WORD scan )
 {
+    if (scan == 0x29) return main_key_vkey_qwerty[0];
+    if (scan >= 0x02 && scan <= 0x0d) return main_key_vkey_qwerty[scan - 0x02 + 1];
+    if (scan >= 0x10 && scan <= 0x1b) return main_key_vkey_qwerty[scan - 0x10 + 13];
+    if (scan >= 0x1e && scan <= 0x28) return main_key_vkey_qwerty[scan - 0x1e + 25];
+    if (scan == 0x2b) return main_key_vkey_qwerty[36];
+    if (scan >= 0x2c && scan <= 0x35) return main_key_vkey_qwerty[scan - 0x2c + 37];
+    if (scan == 0x56) return main_key_vkey_qwerty[47];
+    return 0;
+}
+
+static BOOL group_has_latin_letters( Display *display, int group )
+{
+    KeySym keysym;
+    int keyc;
+
+    for (keyc = min_keycode; keyc <= max_keycode; keyc++)
+        if ((keysym = group_keysym( display, keyc, group, 0 )) >= XK_a && keysym <= XK_z) return TRUE;
+    return FALSE;
+}
+
+/* initialize the virtual keys of a group; kbd_layout is its index in main_key_tab */
+static void init_keycode_mappings( Display *display, int group, unsigned int kbd_layout )
+{
+    WORD *keyc2vkey = group_keyc2vkey[group];
+    BOOL by_place = nb_groups > 1 && !group_has_latin_letters( display, group );
     KeySym keysym;
     XKeyEvent e2;
     WORD vkey;
@@ -1937,10 +2019,10 @@ static void init_keycode_mappings( Display *display )
      * vkey + extended -> keycode */
 
     e2.display = display;
-    e2.state = 0;
+    e2.state = set_event_group( 0, group );
     e2.type = KeyPress;
 
-    memset(keyc2vkey, 0, sizeof(keyc2vkey));
+    memset(keyc2vkey, 0, sizeof(group_keyc2vkey[group]));
     for (keyc = min_keycode; keyc <= max_keycode; keyc++)
     {
         char buf[30];
@@ -1961,11 +2043,13 @@ static void init_keycode_mappings( Display *display )
 		vkey |= 0x100;
             } else if (keysym == 0x20) {                 /* Spacebar */
 	        vkey = VK_SPACE;
+            } else if (by_place && (vkey = scan_to_qwerty_vkey( keyc2scan( keyc, 0 ) ))) {
+                /* found */
 	    } else if (have_chars) {
 	      /* we seem to need to search the layout-dependent scancodes */
 	      int maxlen=0,maxval=-1,ok;
 	      for (i=0; i<syms; i++) {
-		keysym = XkbKeycodeToKeysym( display, keyc, 0, i );
+		keysym = group_keysym( display, keyc, group, i );
 		if ((keysym<0x8000) && (keysym!=' '))
                 {
                     if (!XkbTranslateKeySym(display, &keysym, 0, &ckey[i], 1, NULL))
@@ -2012,7 +2096,7 @@ static void init_keycode_mappings( Display *display )
             continue;
 
         e2.keycode = (KeyCode)keyc;
-        keysym = XLookupKeysym(&e2, 0);
+        keysym = lookup_group_keysym(&e2, group, 0);
         if (!keysym)
            continue;
 
@@ -2020,7 +2104,7 @@ static void init_keycode_mappings( Display *display )
         /* (most Winelib apps ought to be able to work without layout tables!) */
         for (i = 0; (i < keysyms_per_keycode) && (!vkey); i++)
         {
-            keysym = XLookupKeysym(&e2, i);
+            keysym = lookup_group_keysym(&e2, group, i);
             if ((keysym >= XK_0 && keysym <= XK_9)
                 || (keysym >= XK_A && keysym <= XK_Z)) {
                 vkey = VKEY_IF_NOT_USED(keysym);
@@ -2029,7 +2113,7 @@ static void init_keycode_mappings( Display *display )
 
         for (i = 0; (i < keysyms_per_keycode) && (!vkey); i++)
         {
-            keysym = XLookupKeysym(&e2, i);
+            keysym = lookup_group_keysym(&e2, group, i);
             switch (keysym)
             {
             case ';':             vkey = VKEY_IF_NOT_USED(VK_OEM_1); break;
@@ -2063,7 +2147,7 @@ static void init_keycode_mappings( Display *display )
             continue;
 
         e2.keycode = (KeyCode)keyc;
-        keysym = XLookupKeysym(&e2, 0);
+        keysym = lookup_group_keysym(&e2, group, 0);
         if (!keysym)
            continue;
 
@@ -2093,7 +2177,7 @@ static void init_keycode_mappings( Display *display )
             {
                 const char *ksname;
 
-                keysym = XLookupKeysym(&e2, i);
+                keysym = lookup_group_keysym(&e2, group, i);
                 ksname = XKeysymToString(keysym);
                 if (!ksname)
                     ksname = "NoSymbol";
@@ -2143,9 +2227,50 @@ static void find_xkb_layout_variant( Display *display, XModifierKeymap *mmp, int
     if (strstr( main_key_tab[index].comment, "dvorak" )) *variant = "dvorak";
 }
 
+/* The HKLs of the groups, if there is more than one layout. The low word is the language of the layout (the user's, if it
+ * only differs in the country), the high word the layout: its language or, as on Windows, 0xf000 and the layout id. A
+ * variant that Windows does not have stands for the plain layout, unless that is there too. kbd_mutex must be held */
+static void init_group_hkls( struct layout **layouts )
+{
+    HKL hkls[XkbNumKbdGroups] = {0};
+    BOOL several = FALSE;
+    LCID locale;
+    int i, j;
+
+    NtQueryDefaultLocale( TRUE, &locale );
+    for (int variants = 0; variants < 2; variants++)
+    {
+        for (i = 0; i < nb_groups; i++)
+        {
+            struct layout *layout = layouts[i];
+            LANGID lang = LOWORD(locale), layout_lang = LOWORD(locale);
+
+            if (!layout || variants != (HIWORD(layout->klid) >= 0x20)) continue;
+            if (PRIMARYLANGID(layout->lang) != LANG_NEUTRAL) layout_lang = layout->lang;
+            if (PRIMARYLANGID(layout_lang) != PRIMARYLANGID(lang)) lang = layout_lang;
+            if (layout->layout_id && !variants) hkls[i] = ULongToHandle( MAKELONG( lang, 0xf000 | layout->layout_id ) );
+            else hkls[i] = ULongToHandle( MAKELONG( lang, layout_lang ) );
+
+            for (j = 0; j < nb_groups; j++)
+            {
+                if (j == i || hkls[j] != hkls[i] || layouts[j] == layout) continue;
+                hkls[i] = ULongToHandle( MAKELONG( lang, 0xf000 | (layout->layout_id ? layout->layout_id : 0xff0 + i) ) );
+                break;
+            }
+        }
+    }
+    for (i = 1; i < nb_groups; i++) if (hkls[i] && hkls[i] != hkls[0]) several = TRUE;
+    for (i = 0; i < XkbNumKbdGroups; i++)
+    {
+        group_hkl[i] = several ? hkls[i] : 0;
+        if (group_hkl[i]) TRACE( "group %u is layout %p\n", i, group_hkl[i] );
+    }
+}
+
 /* initialize or update keyboard layouts */
 void init_keyboard_layouts( Display *display )
 {
+    struct layout *layouts[XkbNumKbdGroups] = { NULL };
     char *names[4] = { NULL };
     unsigned int xkb_group;
     XkbStateRec xkb_state;
@@ -2204,6 +2329,8 @@ void init_keyboard_layouts( Display *display )
         XkbFreeKeyboard( xkb_desc, 0, True );
     }
     else count = status ? 1 : 4;
+    nb_groups = use_xkb && xkb_desc && count > 1 ? min( count, XkbNumKbdGroups ) : 1;
+    active_group = nb_groups > 1 ? xkb_group % nb_groups : 0;
 
     for (int i = 0; i < count; i++)
     {
@@ -2221,29 +2348,194 @@ void init_keyboard_layouts( Display *display )
                debugstr_a(layout), debugstr_a(variant), lang, klid );
 
         snprintf( buffer, ARRAY_SIZE(buffer), "%s:%s", layout, variant );
-        create_layout_from_xkb( i, buffer, lang, klid );
+        layouts[i] = create_layout_from_xkb( i, buffer, lang, klid );
 
         if (names[i]) XFree( names[i] );
     }
 
-    kbd_layout = detect_keyboard_layout( display, mmp, xkb_group );
+    for (int i = 0; i < nb_groups; i++)
+    {
+        int group = nb_groups > 1 ? i : xkb_group;
+        unsigned int kbd_layout = detect_keyboard_layout( display, mmp, group );
+
+        if (group == xkb_group && xkb_lang && xkb_lang != main_key_tab[kbd_layout].lcid)
+            WARN( "Xkb langid %04x differs from detected langid %04x\n",
+                  xkb_lang, main_key_tab[kbd_layout].lcid );
+        init_keycode_mappings( display, i, kbd_layout );
+    }
     XFreeModifiermap( mmp );
-
-    if (xkb_lang && xkb_lang != main_key_tab[kbd_layout].lcid)
-        WARN( "Xkb langid %04x differs from detected langid %04x\n",
-              xkb_lang, main_key_tab[kbd_layout].lcid );
-
-    init_keycode_mappings( display );
+    init_group_hkls( layouts );
 
     pthread_mutex_unlock( &kbd_mutex );
 }
 
+
+/* makes a layout the one of the session, for the programs of X too */
+static void lock_keyboard_group( Display *display, int group )
+{
+    TRACE( "group %d\n", group );
+
+    XkbLockGroup( display, XkbUseCoreKbd, group );
+    XSync( display, False );  /* threads ask for it through other connections */
+    pthread_mutex_lock( &kbd_mutex );
+    if (group < nb_groups) active_group = group;
+    pthread_mutex_unlock( &kbd_mutex );
+}
+
+/* the layout that the X server has active, 0 if it has only one */
+static HKL get_active_layout( Display *display )
+{
+    XkbStateRec state;
+    HKL layout = 0;
+
+    if (nb_groups == 1 || XkbGetState( display, XkbUseCoreKbd, &state )) return 0;
+    pthread_mutex_lock( &kbd_mutex );
+    if (nb_groups > 1) layout = group_hkl[active_group = state.group % nb_groups];
+    pthread_mutex_unlock( &kbd_mutex );
+    return layout;
+}
+
+/* the thread has the window in front, or the focus with it */
+static BOOL is_thread_in_front(void)
+{
+    HWND focus, foreground = NtUserGetForegroundWindow();
+
+    if (!foreground) return FALSE;
+    if (NtUserGetWindowThread( foreground, NULL ) == GetCurrentThreadId()) return TRUE;
+    return get_active_window() == foreground && (focus = get_focus()) &&
+           NtUserGetWindowThread( focus, NULL ) == GetCurrentThreadId();
+}
+
+/***********************************************************************
+ *           x11drv_update_keyboard_layout
+ *
+ * The program in front has the layout of the session. Called when a thread comes to the front and when the layout changes,
+ * which is mostly the X server's doing (its keys, a panel); others hear of it when they come to the front. win32u sends
+ * WM_INPUTLANGCHANGE if there is a window with the focus. It is not a posted message, which would wait for a program that
+ * only asks for keys.
+ */
+void x11drv_update_keyboard_layout(void)
+{
+    struct x11drv_thread_data *data = x11drv_thread_data();
+    HKL layout, current, wanted;
+    LCID locale;
+    int group;
+
+    if (!data || !is_thread_in_front()) return;
+    current = NtUserGetKeyboardLayout( 0 );
+
+    if ((wanted = data->wanted_layout))
+    {
+        if (!is_current_process_focused()) return;
+        data->wanted_layout = 0;
+        pthread_mutex_lock( &kbd_mutex );
+        group = find_hkl_group( wanted );
+        pthread_mutex_unlock( &kbd_mutex );
+        if (group != -1 && wanted == current)
+        {
+            lock_keyboard_group( data->display, group );
+            return;
+        }
+    }
+
+    if (!(layout = get_active_layout( data->display )))
+    {
+        /* a single layout has the user's language; the thread can still have one of several */
+        if (NtQueryDefaultLocale( TRUE, &locale ) || LOWORD(current) == LOWORD(locale)) return;
+        layout = ULongToHandle( MAKELONG( locale, locale ) );
+    }
+    if (layout == current) return;
+    /* the input method has put its own on top of this one */
+    if ((HIWORD(current) & 0xf000) == 0xe000 && LOWORD(current) == LOWORD(layout)) return;
+
+    data->adopting_layout = TRUE;
+    NtUserActivateKeyboardLayout( layout, 0 );
+    data->adopting_layout = FALSE;
+}
+
+static BOOL X11DRV_XkbEvent( HWND hwnd, XEvent *xev )
+{
+    XkbEvent *event = (XkbEvent *)xev;
+
+    if (event->any.xkb_type != XkbStateNotify) return FALSE;
+    TRACE( "group %d\n", event->state.group );
+    x11drv_update_keyboard_layout();
+    return TRUE;
+}
+
+/***********************************************************************
+ *           x11drv_init_thread_keyboard
+ */
+void x11drv_init_thread_keyboard( Display *display )
+{
+    if (xkb_event_base) XkbSelectEventDetails( display, XkbUseCoreKbd, XkbStateNotify, XkbGroupStateMask, XkbGroupStateMask );
+}
+
+/***********************************************************************
+ *		GetKeyboardLayout (X11DRV.@)
+ */
+HKL X11DRV_GetKeyboardLayout(void)
+{
+    return get_active_layout( gdi_display );
+}
+
+/***********************************************************************
+ *		GetKeyboardLayoutList (X11DRV.@)
+ */
+UINT X11DRV_GetKeyboardLayoutList( INT size, HKL *layouts )
+{
+    UINT count = 0;
+    int i, j;
+
+    pthread_mutex_lock( &kbd_mutex );
+    for (i = 0; i < nb_groups; i++)
+    {
+        for (j = 0; j < i; j++) if (group_hkl[j] == group_hkl[i]) break;
+        if (j < i || !group_hkl[i]) continue;
+        if (size && layouts && count < size) layouts[count] = group_hkl[i];
+        count++;
+    }
+    pthread_mutex_unlock( &kbd_mutex );
+
+    if (!count) return ~0u;  /* a single layout: the registry has the list */
+    return size && layouts ? min( count, size ) : count;
+}
 
 /***********************************************************************
  *		ActivateKeyboardLayout (X11DRV.@)
  */
 BOOL X11DRV_ActivateKeyboardLayout(HKL hkl, UINT flags)
 {
+    struct x11drv_thread_data *data = x11drv_thread_data();
+    HWND foreground;
+    DWORD pid = 0;
+    int group;
+
+    if (data && data->adopting_layout)
+    {
+        data->adopting_layout = FALSE;
+        return TRUE;
+    }
+
+    pthread_mutex_lock( &kbd_mutex );
+    group = find_hkl_group( hkl );
+    pthread_mutex_unlock( &kbd_mutex );
+
+    if (group != -1)
+    {
+        data = x11drv_init_thread_data();
+        data->wanted_layout = 0;
+
+        /* as on Windows, only a program in front changes the layout of the session, others that of their thread */
+        if ((foreground = NtUserGetForegroundWindow())) NtUserGetWindowThread( foreground, &pid );
+        if (pid != GetCurrentProcessId()) return TRUE;
+        /* In front among the windows it knows; another user's program can have the keyboard. A window that is being activated
+         * gets the X focus after its messages: x11drv_update_keyboard_layout does the rest then. */
+        if (is_current_process_focused()) lock_keyboard_group( data->display, group );
+        else data->wanted_layout = hkl;
+        return TRUE;
+    }
+
     WARN("%p, %04x: semi-stub!\n", hkl, flags);
 
     if (flags & KLF_SETFORPROCESS)
@@ -2326,11 +2618,13 @@ static BOOL X11DRV_KeyboardMappingNotify( HWND dummy, XEvent *event )
 
     XRefreshKeyboardMapping(&event->xmapping);
     init_keyboard_layouts( event->xmapping.display );
+    x11drv_update_keyboard_layout();
 
     hwnd = get_focus();
     if (!hwnd) hwnd = get_active_window();
-    /* every thread with a display comes here; without a window it would be a thread message, which not every loop takes */
-    if (hwnd) NtUserPostMessage( hwnd, WM_INPUTLANGCHANGEREQUEST,
+    /* every thread with a display comes here; without a window it would be a thread message, which not every loop takes.
+     * With several layouts the thread has been told above, and a request that is read late would undo the user's next change */
+    if (hwnd && nb_groups < 2) NtUserPostMessage( hwnd, WM_INPUTLANGCHANGEREQUEST,
                                  0 /*FIXME*/, (LPARAM)NtUserGetKeyboardLayout(0) );
     return TRUE;
 }
@@ -2357,6 +2651,8 @@ void x11drv_init_keyboard( Display *display )
 {
     use_xkb = XkbUseExtension( display, NULL, NULL );
     TRACE( "XkbUseExtension returned %#x\n", use_xkb );
+    if (use_xkb && XkbQueryExtension( display, NULL, &xkb_event_base, NULL, NULL, NULL ))
+        X11DRV_register_event_handler( xkb_event_base, X11DRV_XkbEvent, "XkbEvent" );
 
 #ifdef SONAME_LIBXKBREGISTRY
     if (!(xkbregistry_handle = dlopen( SONAME_LIBXKBREGISTRY, RTLD_NOW )))
@@ -2397,8 +2693,9 @@ xkbregistry_init_done:
  * is Shift+VK_OEM_COMMA, though the extra key has it unshifted). XKeysymToKeycode's first key can be one without a
  * virtual key (the keypad parentheses of evdev, so '(' and ')' had no key). Called with kbd_mutex held; returns 0 if no
  * key has it. */
-static KeyCode find_keysym_key( Display *display, KeySym keysym, int *level )
+static KeyCode find_keysym_key( Display *display, int group, KeySym keysym, int *level )
 {
+    const WORD *keyc2vkey = group_keyc2vkey[group];
     KeyCode best = 0;
     int best_level = 4, keyc, index;
     BOOL best_extra = FALSE, extra;
@@ -2407,7 +2704,7 @@ static KeyCode find_keysym_key( Display *display, KeySym keysym, int *level )
     {
         if (!keyc2vkey[keyc]) continue;
         for (index = 0; index < 4; index++)
-            if (XkbKeycodeToKeysym( display, keyc, 0, index ) == keysym) break;
+            if (group_keysym( display, keyc, group, index ) == keysym) break;
         if (index == 4) continue;
         extra = (keyc2vkey[keyc] & 0xff) == VK_OEM_102;
         if (best && (extra > best_extra || (extra == best_extra && index >= best_level))) continue;
@@ -2419,17 +2716,51 @@ static KeyCode find_keysym_key( Display *display, KeySym keysym, int *level )
     return best;
 }
 
+/* A character outside ASCII in one of several layouts; 0 if this is not one. Such a character has a virtual key in
+ * its own layout only. */
+static SHORT find_national_char( Display *display, WCHAR ch, HKL hkl )
+{
+    static const WORD states[] = { 0, 0x100, 0x600, 0x700 };
+    SHORT ret = 0;
+    int keyc, level, best = ARRAY_SIZE(states), group, len;
+    KeySym keysym;
+    WCHAR wch;
+    char buf[8];
+
+    if (ch < 0x80 || nb_groups == 1) return 0;
+
+    pthread_mutex_lock( &kbd_mutex );
+    group = translation_group( hkl );
+    for (keyc = min_keycode; keyc <= max_keycode; keyc++)
+    {
+        if (!group_keyc2vkey[group][keyc]) continue;
+        for (level = 0; level < best; level++)
+        {
+            if ((keysym = group_keysym( display, keyc, group, level )) < 0x80) continue;
+            if (keysym < 0x100 || (keysym & 0xff000000) == 0x01000000) wch = keysym;
+            else if ((len = XkbTranslateKeySym( display, &keysym, 0, buf, sizeof(buf), NULL )) <= 0 || len > sizeof(buf) ||
+                     ntdll_umbstowcs( buf, len, &wch, 1 ) != 1) continue;
+            if (wch != ch) continue;
+            best = level;
+            ret = (group_keyc2vkey[group][keyc] & 0xff) | states[level];
+            break;
+        }
+    }
+    pthread_mutex_unlock( &kbd_mutex );
+    return ret;
+}
+
 /***********************************************************************
  *		VkKeyScanEx (X11DRV.@)
  *
- * Note: Windows ignores HKL parameter and uses current active layout instead
+ * The layout is one of the X server's, else the active one
  */
 SHORT X11DRV_VkKeyScanEx( WCHAR wChar, HKL hkl )
 {
     Display *display = thread_init_display();
     KeyCode keycode;
     KeySym keysym;
-    int index;
+    int index, group;
     CHAR cChar;
     SHORT ret;
 
@@ -2437,6 +2768,8 @@ SHORT X11DRV_VkKeyScanEx( WCHAR wChar, HKL hkl )
      * 0x0a Ctrl+Return, 0x13 Ctrl+S, 0x1c Ctrl+VK_OEM_5, 0x00 Ctrl+Shift+2, 0x7f Ctrl+Backspace; X gave Pause, Scroll Lock
      * and no key for some): let win32u answer them from the layout tables. */
     if (wChar < 0x20 || wChar == 0x7f) return -256;
+
+    if ((ret = find_national_char( display, wChar, hkl ))) return ret;
 
     /* FIXME: what happens if wChar is not a Latin1 character and CP_UNIXCP
      * is UTF-8 (multibyte encoding)?
@@ -2453,11 +2786,12 @@ SHORT X11DRV_VkKeyScanEx( WCHAR wChar, HKL hkl )
     keysym = (unsigned char)cChar; /* (!) cChar is signed */
 
     pthread_mutex_lock( &kbd_mutex );
-    if (!(keycode = find_keysym_key( display, keysym, &index )))
+    group = translation_group( hkl );
+    if (!(keycode = find_keysym_key( display, group, keysym, &index )))
     {
         /* It didn't work ... let's try with deadchar code. */
         TRACE("retrying with | 0xFE00\n");
-        keycode = find_keysym_key( display, keysym | 0xFE00, &index );
+        keycode = find_keysym_key( display, group, keysym | 0xFE00, &index );
         keysym |= 0xFE00;
     }
     TRACE("'%c'(%lx): got keycode %u\n", cChar, keysym, keycode);
@@ -2468,7 +2802,7 @@ SHORT X11DRV_VkKeyScanEx( WCHAR wChar, HKL hkl )
         return -1;
     }
     /* keycode -> (keyc2vkey) vkey */
-    ret = keyc2vkey[keycode];
+    ret = group_keyc2vkey[group][keycode];
     pthread_mutex_unlock( &kbd_mutex );
 
     switch (index)
@@ -2499,12 +2833,15 @@ SHORT X11DRV_VkKeyScanEx( WCHAR wChar, HKL hkl )
 UINT X11DRV_MapVirtualKeyEx( UINT wCode, UINT wMapType, HKL hkl )
 {
     UINT ret = 0;
-    int keyc;
+    int keyc, group;
+    const WORD *keyc2vkey;
     Display *display = thread_init_display();
 
     TRACE("wCode=0x%x, wMapType=%d, hkl %p\n", wCode, wMapType, hkl);
 
     pthread_mutex_lock( &kbd_mutex );
+    group = translation_group( hkl );
+    keyc2vkey = group_keyc2vkey[group];
 
     switch(wMapType)
     {
@@ -2579,7 +2916,7 @@ UINT X11DRV_MapVirtualKeyEx( UINT wCode, UINT wMapType, HKL hkl )
             }
 
             e.display = display;
-            e.state = 0;
+            e.state = set_event_group( 0, group );
             e.keycode = 0;
             e.type = KeyPress;
 
@@ -2857,7 +3194,8 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
     XKeyEvent e;
     KeySym keysym = 0;
     INT ret;
-    int keyc;
+    int keyc, group;
+    const WORD *keyc2vkey;
     char buf[10];
     char *lpChar = buf;
     HWND focus;
@@ -2917,6 +3255,9 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
     /* Restore saved AltGr state */
     TRACE_(key)("AltGrMask = %04x\n", AltGrMask);
     e.state |= AltGrMask;
+    group = translation_group( hkl );
+    e.state = set_event_group( e.state, group );
+    keyc2vkey = group_keyc2vkey[group];
 
     TRACE_(key)("(%04X, %04X) : faked state = 0x%04x\n",
 		virtKey, scanCode, e.state);
@@ -2952,7 +3293,7 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
     }
 
     /* Ctrl-Space generates space on Windows */
-    if (e.state == ControlMask && virtKey == VK_SPACE)
+    if ((nb_groups > 1 ? e.state & 0x1fff : e.state) == ControlMask && virtKey == VK_SPACE)
     {
         bufW[0] = ' ';
         ret = 1;

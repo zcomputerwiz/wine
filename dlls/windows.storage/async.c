@@ -897,6 +897,28 @@ DEFINE_IASYNCOPERATION( IAsyncOperation_KnownFoldersAccessStatus, IAsyncOperatio
         "Windows.Storage.KnownFoldersAccessStatus", async_access_status, KnownFoldersAccessStatus, VT_I4, lVal,
         async_operation_access_status_create )
 
+struct async_storage_library
+{
+    IAsyncOperation_StorageLibrary IAsyncOperation_StorageLibrary_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_StorageLibrary, IAsyncOperationCompletedHandler_StorageLibrary,
+        "Windows.Storage.StorageLibrary", async_storage_library, IStorageLibrary *, VT_UNKNOWN, punkVal,
+        async_operation_storage_library_create )
+
+struct async_change_view
+{
+    IAsyncOperation_IVectorView_StorageLibraryChange IAsyncOperation_IVectorView_StorageLibraryChange_iface;
+    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    LONG ref;
+};
+
+DEFINE_IASYNCOPERATION( IAsyncOperation_IVectorView_StorageLibraryChange, IAsyncOperationCompletedHandler_IVectorView_StorageLibraryChange,
+        "Windows.Foundation.Collections.IVectorView`1<Windows.Storage.StorageLibraryChange>", async_change_view,
+        IVectorView_StorageLibraryChange *, VT_UNKNOWN, punkVal, async_operation_change_view_create )
+
 /* IAsyncAction over the same machinery (the result of the callback is not used) */
 struct async_action
 {
