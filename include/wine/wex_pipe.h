@@ -221,26 +221,51 @@ static inline HANDLE wex_pipe_opener_token( HANDLE pipe )
     return ret && done == sizeof(handle) ? (HANDLE)(ULONG_PTR)handle : NULL;
 }
 
-/* An ordinary user's token: not an AppContainer, not restricted, integrity medium or above. */
-static inline BOOL wex_token_is_ordinary( HANDLE token )
+/* the integrity level of a token; FALSE when it cannot be read */
+static inline BOOL wex_token_integrity( HANDLE token, DWORD *rid )
 {
     BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
     TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)buffer;
-    TOKEN_GROUPS groups;
-    DWORD container = 1, len;
+    DWORD len;
     PSID sid;
 
-    if (!GetTokenInformation( token, TokenIsAppContainer, &container, sizeof(container), &len ) || container)
-        return FALSE;
-    /* Restricted means it has restricting SIDs, as IsTokenRestricted reads them (TokenIsRestricted is refused to a
-     * 32-bit process under WoW64, BNPAD-2). A buffer with room for one group is too small for any restricted token,
-     * so a failure refuses. */
-    if (!GetTokenInformation( token, TokenRestrictedSids, &groups, sizeof(groups), &len ) || groups.GroupCount)
-        return FALSE;
     if (!GetTokenInformation( token, TokenIntegrityLevel, buffer, sizeof(buffer), &len )) return FALSE;
     sid = label->Label.Sid;
     if (!IsValidSid( sid ) || !*GetSidSubAuthorityCount( sid )) return FALSE;
-    return *GetSidSubAuthority( sid, *GetSidSubAuthorityCount( sid ) - 1 ) >= SECURITY_MANDATORY_MEDIUM_RID;
+    *rid = *GetSidSubAuthority( sid, *GetSidSubAuthorityCount( sid ) - 1 );
+    return TRUE;
+}
+
+/* what narrows a token; a container's is of low integrity too and counts as a container's */
+enum wex_token_kind
+{
+    WEX_KIND_ORDINARY,      /* nothing: an ordinary user's token, elevated or not */
+    WEX_KIND_CONTAINER,     /* an AppContainer's */
+    WEX_KIND_RESTRICTED,    /* it has restricting SIDs */
+    WEX_KIND_LOW,           /* integrity below medium */
+    WEX_KIND_UNREADABLE,    /* a query failed: to be refused */
+};
+
+static inline enum wex_token_kind wex_token_kind( HANDLE token )
+{
+    TOKEN_GROUPS groups;
+    DWORD container = 1, len, rid;
+
+    if (!GetTokenInformation( token, TokenIsAppContainer, &container, sizeof(container), &len )) return WEX_KIND_UNREADABLE;
+    if (container) return WEX_KIND_CONTAINER;
+    /* Restricted means it has restricting SIDs, as IsTokenRestricted reads them (TokenIsRestricted is refused to a
+     * 32-bit process under WoW64, BNPAD-2). A buffer with room for one group is too small for any restricted token. */
+    if (!GetTokenInformation( token, TokenRestrictedSids, &groups, sizeof(groups), &len ))
+        return GetLastError() == ERROR_INSUFFICIENT_BUFFER ? WEX_KIND_RESTRICTED : WEX_KIND_UNREADABLE;
+    if (groups.GroupCount) return WEX_KIND_RESTRICTED;
+    if (!wex_token_integrity( token, &rid )) return WEX_KIND_UNREADABLE;
+    return rid < SECURITY_MANDATORY_MEDIUM_RID ? WEX_KIND_LOW : WEX_KIND_ORDINARY;
+}
+
+/* An ordinary user's token: not an AppContainer, not restricted, integrity medium or above. */
+static inline BOOL wex_token_is_ordinary( HANDLE token )
+{
+    return wex_token_kind( token ) == WEX_KIND_ORDINARY;
 }
 
 /* wex_token_is_ordinary, and not elevated: the token a per-user broker runs with (the app-service broker checks its
