@@ -43,6 +43,8 @@
 #include "config.h"
 
 #include <errno.h>
+#include <grp.h>
+#include <pwd.h>
 #include <limits.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -74,6 +76,7 @@
 #include "request.h"
 #include "security.h"
 #include "session0.h"
+#include "sysrun.h"
 
 #define STORED_SD_XATTR     "user.WINESD"
 #define STORED_SD_KEY_FILE  "wexsd.key"
@@ -393,7 +396,80 @@ static int has_stored_sd( int unix_fd )
 
 static struct security_descriptor *last_read;  /* the descriptor returned by the last stored_sd_get */
 
-static const struct security_descriptor *read_stored_sd( int unix_fd, struct stat *st );
+static const struct security_descriptor *read_stored_sd( int unix_fd, struct stat *st, int check_mac );
+
+/* step 3: the POSIX ACL of a file lets nobody write but its owner and the system group: no named user, others without
+ * write, the owning group and named groups with write only when that group is the system group. 1 with no ACL */
+static int acl_writers_trusted( int unix_fd, const struct stat *st, gid_t system )
+{
+    struct { uint16_t tag, perm; uint32_t id; } entry;
+    unsigned char buf[1024];
+    int len, i;
+
+    len = xattr_fget( unix_fd, "system.posix_acl_access", buf, sizeof(buf) );
+    if (len < 0) return errno == ENODATA || errno == ENOTSUP;
+    if (len < 4 || (len - 4) % sizeof(entry)) return 0;
+    for (i = 4; i < len; i += sizeof(entry))
+    {
+        memcpy( &entry, buf + i, sizeof(entry) );
+        switch (entry.tag)
+        {
+        case 0x01: break;                                              /* the owner */
+        case 0x02: return 0;                                           /* a named user */
+        case 0x04: if ((entry.perm & 2) && st->st_gid != system) return 0; break;  /* the owning group */
+        case 0x08: if ((entry.perm & 2) && entry.id != system) return 0; break;   /* a named group */
+        case 0x10: break;                                              /* the mask grants nothing by itself */
+        case 0x20: if (entry.perm & 2) return 0; break;                /* others */
+        default: return 0;
+        }
+    }
+    return 1;
+}
+
+/* step 3, trust by ownership (docs/STORED_FILE_DESCRIPTORS.md): a user's server takes the stored descriptor of a file of
+ * session 0's account without the MAC, which it cannot check, when the user cannot have written it. Linux lets a process
+ * set a user. attribute only with write permission on the inode, as its owner or with CAP_FOWNER. So: the file is session
+ * 0's account's; this server's user is not root and the user's ACCOUNT is not in the system group (the group database:
+ * the launcher starts this server with the system group as its saved group, which says nothing about the user's
+ * programs); only the owner and the system group may write it (mode, or the POSIX ACL). Members of the system group are
+ * elevated programs and session 0. */
+static int trusted_by_ownership( int unix_fd, const struct stat *st )
+{
+    static int account_state;  /* 0 unknown, 1 not a member, -1 a member or unknown */
+    uid_t machine = session0_hive_owner();
+    gid_t system = sysrun_group();
+
+    if (session0_server || !sysrun_active || machine == (uid_t)-1 || st->st_uid != machine || !getuid()) return 0;
+    if (!S_ISREG( st->st_mode ) && !S_ISDIR( st->st_mode )) return 0;
+    if (!account_state)
+    {
+        struct passwd *pw = getpwuid( getuid() );
+        gid_t groups[256];
+        int count = ARRAY_SIZE(groups), i;
+
+        account_state = -1;
+        if (pw && pw->pw_gid != system && getgrouplist( pw->pw_name, pw->pw_gid, groups, &count ) != -1)
+        {
+            account_state = 1;
+            for (i = 0; i < count; i++) if (groups[i] == system) account_state = -1;
+        }
+        if (account_state < 0)
+            stored_sd_warn( "the user is in the system group: machine files are not trusted by ownership", NULL );
+    }
+    if (account_state < 0) return 0;
+    if (st->st_mode & S_IWOTH) return 0;
+    if ((st->st_mode & S_IWGRP) && st->st_gid != system) return 0;
+    return acl_writers_trusted( unix_fd, st, system );
+}
+
+/* the stored descriptor of a machine file trusted by ownership: no MAC, the binding exact, version 1 or 2 */
+static const struct security_descriptor *stored_sd_get_trusted( int unix_fd, struct stat *st )
+{
+    free( last_read );
+    last_read = NULL;
+    if (unix_fd == -1 || !trusted_by_ownership( unix_fd, st )) return NULL;
+    return read_stored_sd( unix_fd, st, 0 );
+}
 
 /* the stored descriptor of an open file, if there is a valid one; valid until the next call. st gets the file's mode
  * when an interrupted change is finished here (interrupted_mode). */
@@ -405,7 +481,8 @@ const struct security_descriptor *stored_sd_get( int unix_fd, struct stat *st )
 
     free( last_read );
     last_read = NULL;
-    if (unix_fd == -1 || !stored_sd_applies( st )) return NULL;
+    if (unix_fd == -1) return NULL;
+    if (!stored_sd_applies( st )) return stored_sd_get_trusted( unix_fd, st );  /* step 3: machine files */
 
     /* B292: Linux lets even the owner read a user attribute only with the owner's read bit. A file of session 0 that
      * has a stored descriptor and not that bit (an empty DACL) gets it for the read. */
@@ -414,7 +491,7 @@ const struct security_descriptor *stored_sd_get( int unix_fd, struct stat *st )
         if (!has_stored_sd( unix_fd )) return NULL;
         lent = !sysrun_fchmod( unix_fd, mode | S_IRUSR );
     }
-    ret = read_stored_sd( unix_fd, st );
+    ret = read_stored_sd( unix_fd, st, 1 );
     if ((lent || (st->st_mode & 07777) != mode) && sysrun_fchmod( unix_fd, st->st_mode & 07777 ) == -1)
     {
         stored_sd_warn( "the mode cannot be set back", st );
@@ -436,7 +513,7 @@ static int interrupted_mode( const struct stored_sd_header *hdr, const struct st
     return extra == S_IRUSR || (extra == S_IWUSR && !(hdr->perm & S_IRUSR));
 }
 
-static const struct security_descriptor *read_stored_sd( int unix_fd, struct stat *st )
+static const struct security_descriptor *read_stored_sd( int unix_fd, struct stat *st, int check_mac )
 {
     struct stored_sd_header hdr, expect;
     unsigned char mac[32], *blob;
@@ -464,15 +541,22 @@ static const struct security_descriptor *read_stored_sd( int unix_fd, struct sta
     expect.perm = hdr.perm;  /* compared below, once the descriptor is known to be the server's own */
     if (memcmp( &hdr, &expect, sizeof(hdr) )) { stored_sd_warn( "the file changed since it was written", st ); goto ignored; }
 
-    memset( expect.mac, 0, sizeof(expect.mac) );
-    hmac_sha256( &expect, sizeof(expect), blob + sizeof(hdr), hdr.sd_len, mac );
-    if (!mac_equal( mac, hdr.mac )) goto invalid;
+    if (check_mac)
+    {
+        memset( expect.mac, 0, sizeof(expect.mac) );
+        hmac_sha256( &expect, sizeof(expect), blob + sizeof(hdr), hdr.sd_len, mac );
+        if (!mac_equal( mac, hdr.mac )) goto invalid;
+    }
 
     sd = (struct security_descriptor *)(blob + sizeof(hdr));
     if (!sd_is_valid( sd, hdr.sd_len )) goto invalid;
     if (hdr.perm != (st->st_mode & 07777))
     {
-        if (!interrupted_mode( &hdr, st )) { stored_sd_warn( "the file changed since it was written", st ); goto ignored; }
+        if (!check_mac || !interrupted_mode( &hdr, st ))
+        {
+            stored_sd_warn( "the file changed since it was written", st );
+            goto ignored;
+        }
         stored_sd_warn( "an interrupted change is finished", st );
         st->st_mode = (st->st_mode & ~07777) | hdr.perm;  /* set by the caller */
     }
@@ -884,7 +968,8 @@ const struct security_descriptor *stored_sd_inherited( int unix_fd, const struct
     last_inherited = NULL;
     if (unix_fd == -1 || (!S_ISREG( st->st_mode ) && !S_ISDIR( st->st_mode ))) return NULL;
     if (!S_ISDIR( st->st_mode ) && st->st_nlink > 1) return NULL;
-    if (st->st_uid != getuid() || !load_key() || has_stored_sd( unix_fd )) return NULL;
+    if (!(st->st_uid == getuid() && load_key()) && !trusted_by_ownership( unix_fd, st )) return NULL;
+    if (has_stored_sd( unix_fd )) return NULL;
 
     snprintf( link, sizeof(link), "/proc/self/fd/%d", unix_fd );
     if ((len = readlink( link, path, sizeof(path) - 1 )) <= 0) return NULL;
@@ -896,8 +981,9 @@ const struct security_descriptor *stored_sd_inherited( int unix_fd, const struct
         if (slash == path) slash[1] = 0;
         else *slash = 0;
         if ((dir = open( path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC )) == -1) return NULL;
-        if (fstat( dir, &st_dir ) || st_dir.st_dev != st->st_dev || st_dir.st_uid != getuid() ||
-            (st_dir.st_mode & (S_IWGRP | S_IWOTH)) || xattr_fget( dir, "system.posix_acl_access", NULL, 0 ) >= 0)
+        if (fstat( dir, &st_dir ) || st_dir.st_dev != st->st_dev ||
+            ((st_dir.st_uid != getuid() || (st_dir.st_mode & (S_IWGRP | S_IWOTH)) ||
+              xattr_fget( dir, "system.posix_acl_access", NULL, 0 ) >= 0) && !trusted_by_ownership( dir, &st_dir )))
         {
             close( dir );
             return NULL;
