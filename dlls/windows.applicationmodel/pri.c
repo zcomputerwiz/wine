@@ -477,6 +477,8 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
             else FIXME( "candidate in another resource file not supported\n" );
             if (!found) continue;
             if (!(candidate->value = decode_value( r, type, offset, length, &candidate->kind ))) continue;
+            candidate->offset = offset;
+            candidate->length = length;
             /* the qualifiers of the set, kept as indexes into pri->qualifiers */
             if (set >= d->set_count) q_first = q_count = 0;
             else
@@ -498,13 +500,54 @@ static HRESULT read_map( const struct reader *r, const struct section *sections,
     return S_OK;
 }
 
+static HANDLE open_pri( const WCHAR *root )
+{
+    WCHAR *path;
+    HANDLE file;
+
+    if (!(path = malloc( (wcslen( root ) + 16) * sizeof(WCHAR) )))
+    {
+        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+        return INVALID_HANDLE_VALUE;
+    }
+    swprintf( path, wcslen( root ) + 16, L"%s\\resources.pri", root );
+    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
+    free( path );
+    return file;
+}
+
+/* The bytes of an embedded candidate (candidate->length of them), read again from the file: a package may have megabytes of
+ * them, which nobody asks for. */
+HRESULT pri_read_embedded( const struct pri *pri, const struct pri_candidate *candidate, BYTE **data )
+{
+    HANDLE file = open_pri( pri->root );
+    LARGE_INTEGER offset;
+    HRESULT hr = S_OK;
+    DWORD got;
+
+    *data = NULL;
+    if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
+    offset.QuadPart = candidate->offset;
+    if (!(*data = malloc( candidate->length ? candidate->length : 1 ))) hr = E_OUTOFMEMORY;
+    else if (!SetFilePointerEx( file, offset, NULL, FILE_BEGIN ) || !ReadFile( file, *data, candidate->length, &got, NULL ))
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+    else if (got != candidate->length) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    CloseHandle( file );
+    if (FAILED(hr))
+    {
+        free( *data );
+        *data = NULL;
+    }
+    return hr;
+}
+
 HRESULT pri_load( const WCHAR *root, struct pri **out )
 {
     struct section *sections = NULL;
     struct decisions decisions = {0};
     UINT64 decoded = 0;
     struct reader r = { .decoded = &decoded };
-    WCHAR **names = NULL, *path;
+    WCHAR **names = NULL;
     UINT32 name_count = 0, count, first, toc, i;
     struct pri *pri;
     LARGE_INTEGER size;
@@ -514,11 +557,7 @@ HRESULT pri_load( const WCHAR *root, struct pri **out )
     int index;
 
     *out = NULL;
-    if (!(path = malloc( (wcslen( root ) + 16) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
-    swprintf( path, wcslen( root ) + 16, L"%s\\resources.pri", root );
-    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
-    free( path );
-    if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
+    if ((file = open_pri( root )) == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
     if (!GetFileSizeEx( file, &size ) || size.QuadPart > MAX_FILE_SIZE || size.QuadPart < 32 ||
         !(r.data = malloc( size.QuadPart )) || !ReadFile( file, (BYTE *)r.data, size.QuadPart, &got, NULL ) || got != size.QuadPart)
     {

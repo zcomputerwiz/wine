@@ -31,12 +31,18 @@
 #include "winnls.h"
 #include "winreg.h"
 #include "appmodel.h"
+#include "shlwapi.h"
+#include "shcore.h"
 
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(model);
 
+#define WINRT_ASYNC_VALUE
+#include "wine/winrt_async.h"
+
 #define ERROR_MRM_MAP_NOT_FOUND_HR ((HRESULT)0x80073b1f)
+#define ERROR_MRM_RESOURCE_TYPE_MISMATCH_HR ((HRESULT)0x80073b0d)
 
 /* ---- the resource file of the process --------------------------------------------------------------------- */
 
@@ -1362,12 +1368,60 @@ static const struct IResourceCandidateVtbl resource_candidate_vtbl =
 
 DEFINE_IINSPECTABLE( resource_candidate2, IResourceCandidate2, struct resource_candidate, IResourceCandidate_iface )
 
+/* the value as a stream: embedded data, or the contents of the file that the candidate names */
+static HRESULT open_candidate_stream( struct resource_candidate *candidate, IRandomAccessStream **out )
+{
+    IStream *stream = NULL;
+    HRESULT hr;
+
+    *out = NULL;
+    switch (candidate->candidate->kind)
+    {
+    case PRI_KIND_EMBEDDED:
+    {
+        BYTE *data;
+
+        if (FAILED(hr = pri_read_embedded( candidate->pri, candidate->candidate, &data ))) return hr;
+        if (!(stream = SHCreateMemStream( data, candidate->candidate->length ))) hr = E_OUTOFMEMORY;
+        free( data );
+        break;
+    }
+    case PRI_KIND_FILE:
+    {
+        HSTRING path;
+
+        if (FAILED(hr = candidate_text( candidate, &path ))) return hr;
+        hr = SHCreateStreamOnFileEx( WindowsGetStringRawBuffer( path, NULL ), STGM_READ | STGM_SHARE_DENY_WRITE,
+                                     FILE_ATTRIBUTE_NORMAL, FALSE, NULL, &stream );
+        WindowsDeleteString( path );
+        break;
+    }
+    default:
+        return ERROR_MRM_RESOURCE_TYPE_MISMATCH_HR;
+    }
+    if (FAILED(hr)) return hr;
+    hr = CreateRandomAccessStreamOverStream( stream, BSOS_DEFAULT, &IID_IRandomAccessStream, (void **)out );
+    IStream_Release( stream );
+    return hr;
+}
+
 static HRESULT WINAPI resource_candidate2_GetValueAsStreamAsync( IResourceCandidate2 *iface, IAsyncOperation_IRandomAccessStream **operation )
 {
-    FIXME( "iface %p, operation %p stub!\n", iface, operation );
+    struct resource_candidate *impl = impl_from_IResourceCandidate2( iface );
+    IRandomAccessStream *stream;
+    HRESULT hr, status;
+
+    TRACE( "iface %p, operation %p.\n", iface, operation );
     if (!operation) return E_POINTER;
     *operation = NULL;
-    return E_NOTIMPL;
+    if (impl->candidate->kind == PRI_KIND_STRING) return ERROR_MRM_RESOURCE_TYPE_MISMATCH_HR; /* from the call itself, as on Windows 11 */
+    status = open_candidate_stream( impl, &stream );
+    if (FAILED(status)) WARN( "no stream of %s, hr %#lx.\n", debugstr_w( impl->candidate->value ), status );
+    hr = winrt_completed_op_value_create( &IID_IAsyncOperation_IRandomAccessStream,
+                                          L"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>", FALSE, NULL,
+                                          (IUnknown *)stream, status, (void **)operation );
+    if (stream) IRandomAccessStream_Release( stream );
+    return hr;
 }
 
 static const struct IResourceCandidate2Vtbl resource_candidate2_vtbl =
