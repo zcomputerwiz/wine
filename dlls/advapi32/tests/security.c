@@ -10234,6 +10234,55 @@ static void test_lua_token(void)
     CloseHandle(token);
 }
 
+/* only a package SID is a package and only a capability SID a capability: any other would match the entries of a group */
+static void test_lowbox_sids(void)
+{
+    static const struct { const char *package, *capability; NTSTATUS status; } tests[] =
+    {
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-3-1",   STATUS_SUCCESS },
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-5-32-544", STATUS_INVALID_PARAMETER },
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-5-18",     STATUS_INVALID_PARAMETER },
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-1-0",      STATUS_INVALID_PARAMETER },
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-2-1",   STATUS_INVALID_PARAMETER },
+        { "S-1-5-32-544",           NULL,           STATUS_INVALID_PARAMETER },
+        { "S-1-5-18",               NULL,           STATUS_INVALID_PARAMETER },
+        { "S-1-15-3-1",             NULL,           STATUS_INVALID_PARAMETER },
+    };
+    SID_AND_ATTRIBUTES caps[2] = { { 0 } };
+    HANDLE token, lowbox;
+    PSID package;
+    NTSTATUS status;
+    unsigned int i;
+    BOOL ret;
+
+    if (!pNtCreateLowBoxToken)
+    {
+        win_skip( "NtCreateLowBoxToken not available\n" );
+        return;
+    }
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token );
+    ok( ret, "OpenProcessToken failed with error %lu\n", GetLastError() );
+    ConvertStringSidToSidA( "S-1-15-3-1", &caps[0].Sid );
+    caps[0].Attributes = caps[1].Attributes = SE_GROUP_ENABLED;
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s, %s", tests[i].package, tests[i].capability ? tests[i].capability : "no capability" );
+        ConvertStringSidToSidA( tests[i].package, &package );
+        caps[1].Sid = NULL;
+        if (tests[i].capability) ConvertStringSidToSidA( tests[i].capability, &caps[1].Sid );
+        lowbox = NULL;
+        /* the one in question after one that is good */
+        status = pNtCreateLowBoxToken( &lowbox, token, TOKEN_ALL_ACCESS, NULL, package, tests[i].capability ? 2 : 0, caps, 0, NULL );
+        ok( status == tests[i].status, "got %#lx\n", status );
+        if (!status) CloseHandle( lowbox );
+        LocalFree( caps[1].Sid );
+        LocalFree( package );
+        winetest_pop_context();
+    }
+    LocalFree( caps[0].Sid );
+    CloseHandle( token );
+}
+
 static void test_lowbox_token(void)
 {
     HANDLE process_token, lowbox;
@@ -12107,6 +12156,7 @@ START_TEST(security)
     test_restricted_token_sids();
     test_lua_token();
     test_lowbox_token();
+    test_lowbox_sids();
     test_mandatory_integrity_access_check();
     test_restricted_token_access_check();
     test_restricted_sid_intersection();
