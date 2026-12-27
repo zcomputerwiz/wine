@@ -2072,8 +2072,17 @@ DWORD service_start(struct service_entry *service, DWORD service_argc, LPCWSTR *
         if (told && service->process && process_has_ended(service->process)) service_process_ended(service);
         else if (err)
         {
+            /* (a driver that failed has reported it) */
+            BOOL reported = service->status.dwCurrentState == SERVICE_STOPPED;
+
             service->status.dwCurrentState = SERVICE_STOPPED;
+            service->status.dwControlsAccepted = 0;
             service_leave_process(service);
+            if (!reported)
+            {
+                SetEvent(service->status_changed_event);
+                notify_service_state(service);
+            }
         }
     }
     db->starting--;
