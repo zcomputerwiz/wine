@@ -2565,6 +2565,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     int is_confined = current_is_confined();  /* B369: the only cost for everybody else */
     const int startup_open = is_confined && confined_startup_open( access, disposition );
     unsigned int open_disp = disposition;
+    const unsigned int asked = access;  /* every round of the checks starts from it (MAXIMUM_ALLOWED is replaced) */
     char *path;
 
     if ((options & FILE_DELETE_ON_CLOSE) && !(access & DELETE))
@@ -2607,7 +2608,10 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
 retry:
     if (is_confined)
     {
-        int ready = confined_open_prepare( &confined, name, &access, disposition, options, &open_disp );
+        int ready;
+
+        access = asked;
+        ready = confined_open_prepare( &confined, name, &access, disposition, options, &open_disp );
 
         if (ready == -1)  /* replaced under the checks: as below, at most four rounds */
         {
