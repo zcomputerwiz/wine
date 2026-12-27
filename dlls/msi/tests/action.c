@@ -1970,6 +1970,142 @@ static const char rep_install_exec_seq_dat[] =
     "UnpublishFeatures\t\t5300\n"
     "InstallFinalize\t\t6000\n";
 
+/* three products with one upgrade code: the first two end their own removal unless the new one upgrades them, the third knows nothing of that */
+static const char upg_old1_property_dat[] =
+    "Property\tValue\n"
+    "s72\tl0\n"
+    "Property\tProperty\n"
+    "HASUIRUN\t0\n"
+    "INSTALLLEVEL\t3\n"
+    "InstallMode\tTypical\n"
+    "Manufacturer\tWine\n"
+    "PIDTemplate\t###-#######\n"
+    "ProductCode\t{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E01}\n"
+    "ProductLanguage\t1033\n"
+    "ProductName\tMSITEST\n"
+    "ProductVersion\t1.0.1\n"
+    "UpgradeCode\t{5D0E2B1C-6C0B-4B7B-9B0E-0C5D3E7A9F11}\n"
+    "MSIFASTINSTALL\t1\n";
+
+static const char upg_old2_property_dat[] =
+    "Property\tValue\n"
+    "s72\tl0\n"
+    "Property\tProperty\n"
+    "HASUIRUN\t0\n"
+    "INSTALLLEVEL\t3\n"
+    "InstallMode\tTypical\n"
+    "Manufacturer\tWine\n"
+    "PIDTemplate\t###-#######\n"
+    "ProductCode\t{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E02}\n"
+    "ProductLanguage\t1033\n"
+    "ProductName\tMSITEST\n"
+    "ProductVersion\t1.0.2\n"
+    "UpgradeCode\t{5D0E2B1C-6C0B-4B7B-9B0E-0C5D3E7A9F11}\n"
+    "MSIFASTINSTALL\t1\n";
+
+static const char upg_old3_property_dat[] =
+    "Property\tValue\n"
+    "s72\tl0\n"
+    "Property\tProperty\n"
+    "HASUIRUN\t0\n"
+    "INSTALLLEVEL\t3\n"
+    "InstallMode\tTypical\n"
+    "Manufacturer\tWine\n"
+    "PIDTemplate\t###-#######\n"
+    "ProductCode\t{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E04}\n"
+    "ProductLanguage\t1033\n"
+    "ProductName\tMSITEST\n"
+    "ProductVersion\t1.0.3\n"
+    "UpgradeCode\t{5D0E2B1C-6C0B-4B7B-9B0E-0C5D3E7A9F11}\n"
+    "MSIFASTINSTALL\t1\n";
+
+static const char upg_new_property_dat[] =
+    "Property\tValue\n"
+    "s72\tl0\n"
+    "Property\tProperty\n"
+    "HASUIRUN\t0\n"
+    "INSTALLLEVEL\t3\n"
+    "InstallMode\tTypical\n"
+    "Manufacturer\tWine\n"
+    "PIDTemplate\t###-#######\n"
+    "ProductCode\t{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E03}\n"
+    "ProductLanguage\t1033\n"
+    "ProductName\tMSITEST\n"
+    "ProductVersion\t2.0.0\n"
+    "UpgradeCode\t{5D0E2B1C-6C0B-4B7B-9B0E-0C5D3E7A9F11}\n"
+    "MSIFASTINSTALL\t1\n";
+
+static const char upg_old_install_exec_seq_dat[] =
+    "Action\tCondition\tSequence\n"
+    "s72\tS255\tI2\n"
+    "InstallExecuteSequence\tAction\n"
+    "FindRelatedProducts\t\t100\n"
+    "CostInitialize\t\t800\n"
+    "FileCost\t\t900\n"
+    "CostFinalize\t\t1000\n"
+    "InstallValidate\t\t1400\n"
+    "refuse_removal\tREMOVE AND UPGRADINGPRODUCTCODE <> \"{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E03}\"\t1450\n"
+    "InstallInitialize\t\t1500\n"
+    "ProcessComponents\t\t1600\n"
+    "RemoveFiles\t\t1700\n"
+    "InstallFiles\t\t2000\n"
+    "RegisterProduct\t\t5000\n"
+    "PublishFeatures\t\t5100\n"
+    "PublishProduct\t\t5200\n"
+    "UnpublishFeatures\t\t5300\n"
+    "InstallFinalize\t\t6000\n";
+
+static const char upg_old3_install_exec_seq_dat[] =
+    "Action\tCondition\tSequence\n"
+    "s72\tS255\tI2\n"
+    "InstallExecuteSequence\tAction\n"
+    "FindRelatedProducts\t\t100\n"
+    "CostInitialize\t\t800\n"
+    "FileCost\t\t900\n"
+    "CostFinalize\t\t1000\n"
+    "InstallValidate\t\t1400\n"
+    "InstallInitialize\t\t1500\n"
+    "ProcessComponents\t\t1600\n"
+    "RemoveFiles\t\t1700\n"
+    "InstallFiles\t\t2000\n"
+    "RegisterProduct\t\t5000\n"
+    "PublishFeatures\t\t5100\n"
+    "PublishProduct\t\t5200\n"
+    "UnpublishFeatures\t\t5300\n"
+    "InstallFinalize\t\t6000\n";
+
+static const char upg_new_install_exec_seq_dat[] =
+    "Action\tCondition\tSequence\n"
+    "s72\tS255\tI2\n"
+    "InstallExecuteSequence\tAction\n"
+    "FindRelatedProducts\t\t100\n"
+    "CostInitialize\t\t800\n"
+    "FileCost\t\t900\n"
+    "CostFinalize\t\t1000\n"
+    "InstallValidate\t\t1400\n"
+    "RemoveExistingProducts\t\t1450\n"
+    "InstallInitialize\t\t1500\n"
+    "ProcessComponents\t\t1600\n"
+    "RemoveFiles\t\t1700\n"
+    "InstallFiles\t\t2000\n"
+    "RegisterProduct\t\t5000\n"
+    "PublishFeatures\t\t5100\n"
+    "PublishProduct\t\t5200\n"
+    "UnpublishFeatures\t\t5300\n"
+    "InstallFinalize\t\t6000\n";
+
+static const char upg_old_custom_action_dat[] =
+    "Action\tType\tSource\tTarget\n"
+    "s72\ti2\tS64\tS0\n"
+    "CustomAction\tAction\n"
+    "refuse_removal\t19\t\tnot removed by an upgrade\n";
+
+static const char upg_new_upgrade_dat[] =
+    "UpgradeCode\tVersionMin\tVersionMax\tLanguage\tAttributes\tRemove\tActionProperty\n"
+    "s38\tS20\tS20\tS255\ti4\tS255\ts72\n"
+    "Upgrade\tUpgradeCode\tVersionMin\tVersionMax\tLanguage\tAttributes\n"
+    "{5D0E2B1C-6C0B-4B7B-9B0E-0C5D3E7A9F11}\t\t2.0.0\t\t0\t\tOLDPRODUCTS\n";
+
 static const char exception_install_exec_seq_dat[] =
     "Action\tCondition\tSequence\n"
     "s72\tS255\tI2\n"
@@ -2387,6 +2523,57 @@ static const msi_table rep_tables[] =
     ADD_TABLE(rep_property),
     ADD_TABLE(rep_install_exec_seq),
     ADD_TABLE(media)
+};
+
+static const msi_table upg_old1_tables[] =
+{
+    ADD_TABLE(directory),
+    ADD_TABLE(rep_component),
+    ADD_TABLE(rep_feature),
+    ADD_TABLE(rep_feature_comp),
+    ADD_TABLE(rep_file),
+    ADD_TABLE(media),
+    ADD_TABLE(upg_old1_property),
+    ADD_TABLE(upg_old_install_exec_seq),
+    ADD_TABLE(upg_old_custom_action)
+};
+
+static const msi_table upg_old2_tables[] =
+{
+    ADD_TABLE(directory),
+    ADD_TABLE(rep_component),
+    ADD_TABLE(rep_feature),
+    ADD_TABLE(rep_feature_comp),
+    ADD_TABLE(rep_file),
+    ADD_TABLE(media),
+    ADD_TABLE(upg_old2_property),
+    ADD_TABLE(upg_old_install_exec_seq),
+    ADD_TABLE(upg_old_custom_action)
+};
+
+static const msi_table upg_old3_tables[] =
+{
+    ADD_TABLE(directory),
+    ADD_TABLE(rep_component),
+    ADD_TABLE(rep_feature),
+    ADD_TABLE(rep_feature_comp),
+    ADD_TABLE(rep_file),
+    ADD_TABLE(media),
+    ADD_TABLE(upg_old3_property),
+    ADD_TABLE(upg_old3_install_exec_seq)
+};
+
+static const msi_table upg_new_tables[] =
+{
+    ADD_TABLE(directory),
+    ADD_TABLE(rep_component),
+    ADD_TABLE(rep_feature),
+    ADD_TABLE(rep_feature_comp),
+    ADD_TABLE(rep_file),
+    ADD_TABLE(media),
+    ADD_TABLE(upg_new_property),
+    ADD_TABLE(upg_new_install_exec_seq),
+    ADD_TABLE(upg_new_upgrade)
 };
 
 static const msi_table exception_tables[] =
@@ -6572,6 +6759,81 @@ error:
     DeleteFileA(msifile);
 }
 
+/* the product's state, whatever user or machine context it was installed in */
+static BOOL product_installed(const char *code)
+{
+    INSTALLSTATE state = MsiQueryProductStateA(code);
+    return state == INSTALLSTATE_DEFAULT || state == INSTALLSTATE_LOCAL;
+}
+
+static void test_upgrade_products(void)
+{
+    static const char old1[] = "{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E01}", old2[] = "{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E02}", old3[] = "{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E04}",
+                      new[] = "{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E03}";
+    static const char force[] = "REMOVE=ALL UPGRADINGPRODUCTCODE={7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E03}";
+    UINT r;
+
+    if (!is_process_elevated())
+    {
+        skip("process is limited\n");
+        return;
+    }
+
+    create_test_files();
+    create_file("msitest\\rep.txt", 1000);
+    create_database("upgold1.msi", upg_old1_tables, ARRAY_SIZE(upg_old1_tables));
+    create_database("upgold2.msi", upg_old2_tables, ARRAY_SIZE(upg_old2_tables));
+    create_database("upgold3.msi", upg_old3_tables, ARRAY_SIZE(upg_old3_tables));
+    create_database("upgnew.msi", upg_new_tables, ARRAY_SIZE(upg_new_tables));
+
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+
+    r = MsiInstallProductA("upgold1.msi", NULL);
+    if (r == ERROR_INSTALL_PACKAGE_REJECTED)
+    {
+        skip("Not enough rights to perform tests\n");
+        goto error;
+    }
+    ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %u\n", r);
+    r = MsiInstallProductA("upgold2.msi", NULL);
+    ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %u\n", r);
+    r = MsiInstallProductA("upgold3.msi", NULL);
+    ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %u\n", r);
+    ok(product_installed(old1), "the first product is not installed\n");
+    ok(product_installed(old2), "the second product is not installed\n");
+    ok(product_installed(old3), "the third product is not installed\n");
+
+    /* not removed by a user */
+    r = MsiInstallProductA("upgold1.msi", "REMOVE=ALL");
+    ok(r == ERROR_INSTALL_FAILURE, "Expected ERROR_INSTALL_FAILURE, got %u\n", r);
+    ok(product_installed(old1), "the first product was removed\n");
+
+    /* all are removed by the upgrade */
+    r = MsiInstallProductA("upgnew.msi", NULL);
+    ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %u\n", r);
+    ok(!product_installed(old1), "the first product is still installed\n");
+    ok(!product_installed(old2), "the second product is still installed\n");
+    ok(!product_installed(old3), "the third product is still installed\n");
+    ok(product_installed(new), "the new product is not installed\n");
+
+    r = MsiInstallProductA("upgnew.msi", "REMOVE=ALL");
+    ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %u\n", r);
+    if (product_installed(old1)) MsiInstallProductA("upgold1.msi", force);
+    if (product_installed(old2)) MsiInstallProductA("upgold2.msi", force);
+    if (product_installed(old3)) MsiInstallProductA("upgold3.msi", "REMOVE=ALL");
+
+    ok(!delete_pf("msitest\\rep.txt", TRUE), "file not removed\n");
+    ok(!delete_pf("msitest", FALSE), "directory not removed\n");
+
+error:
+    DeleteFileA("msitest\\rep.txt");
+    delete_test_files();
+    DeleteFileA("upgold1.msi");
+    DeleteFileA("upgold2.msi");
+    DeleteFileA("upgold3.msi");
+    DeleteFileA("upgnew.msi");
+}
+
 static void test_custom_action_exception(void)
 {
     UINT r;
@@ -6713,6 +6975,7 @@ START_TEST(action)
     test_register_mime_info();
     test_publish_assemblies();
     test_remove_existing_products();
+    test_upgrade_products();
     test_custom_action_exception();
 
     DeleteFileA(log_file);
