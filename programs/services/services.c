@@ -1464,6 +1464,7 @@ static DWORD add_winedevice_service(const struct service_entry *service, WCHAR *
                                     struct service_entry **entry)
 {
     static WCHAR name[ARRAY_SIZE(L"Winedevice") + 10]; /* lstrlenW("4294967295") */
+    WCHAR display[ARRAY_SIZE(L"Wine Driver Host ") + 10];
     static DWORD current = 0;
     struct scmdatabase *db = service->db;
     DWORD err;
@@ -1487,7 +1488,10 @@ static DWORD add_winedevice_service(const struct service_entry *service, WCHAR *
         goto error;
     if (!((*entry)->config.lpServiceStartName = wcsdup(L"LocalSystem")))
         goto error;
-    if (!((*entry)->config.lpDisplayName = wcsdup(name)))
+    swprintf(display, ARRAY_SIZE(display), L"Wine Driver Host %u", current);
+    if (!((*entry)->config.lpDisplayName = wcsdup(display)))
+        goto error;
+    if (!((*entry)->description = wcsdup(L"Runs the device drivers of Wine and of Windows programs. Wine starts it when a driver is needed.")))
         goto error;
     if (service->config.lpLoadOrderGroup &&
         !((*entry)->config.lpLoadOrderGroup = wcsdup(service->config.lpLoadOrderGroup)))
