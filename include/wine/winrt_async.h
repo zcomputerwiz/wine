@@ -28,7 +28,8 @@
  * and after wine/debug.h with a default debug channel.
  * Define WINRT_ASYNC_ACTION (IAsyncAction) and/or WINRT_ASYNC_VALUE (IAsyncOperation<T> for a string,
  * an object, a number of 32 bits or an enumeration, or a boolean) before including to emit only the
- * helpers used by this translation unit.
+ * helpers used by this translation unit. WINRT_ASYNC_PROGRESS adds IAsyncOperationWithProgress<T, P> to
+ * WINRT_ASYNC_VALUE, for the same T; it needs windows.storage.streams.h.
  *
  * Behaviour:
  *   - The operation is already in Completed (SUCCEEDED(hr)) or Error (FAILED(hr)) when created.
@@ -41,6 +42,8 @@
  *     get_Completed returns no handler.
  *     After Close, Close and Cancel still return S_OK and everything else E_ILLEGAL_METHOD_CALL;
  *     get_Id stores the id all the same.
+ *     put_Progress can be called once, and not after put_Completed; the handler is not kept, as a finished
+ *     operation has nothing to report. get_Progress returns no handler.
  */
 
 static inline HRESULT winrt_async_create_name( const WCHAR *text, HSTRING *name )
@@ -305,6 +308,7 @@ struct winrt_completed_op_value
     HSTRING string;
     IUnknown *object;
     UINT32 number;
+    LONG progress_set;
     LONG handler_set;
     LONG closed;
     UINT32 id;
@@ -582,6 +586,64 @@ static inline HRESULT winrt_completed_op_boolean_create( BOOL value, HRESULT hr,
     return winrt_completed_op_number_create( &IID_IAsyncOperation_boolean, L"Windows.Foundation.IAsyncOperation`1<Boolean>",
                                              WINRT_ASYNC_BOOLEAN, value, hr, (void **)out );
 }
+
+#if defined(WINRT_ASYNC_PROGRESS)
+
+/* IAsyncOperationWithProgress has two methods more in front of those of IAsyncOperation, whose arguments differ only
+ * in the types of the pointers */
+
+static HRESULT WINAPI winrt_completed_op_progress_put_Progress( IAsyncOperationWithProgress_IBuffer_UINT32 *iface,
+                                                                IAsyncOperationProgressHandler_IBuffer_UINT32 *handler )
+{
+    struct winrt_completed_op_value *impl = winrt_completed_op_value_from_iface( (IAsyncOperation_IInspectable *)iface );
+
+    TRACE( "iface %p, handler %p.\n", iface, handler );
+    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
+    if (impl->handler_set || InterlockedExchange( &impl->progress_set, 1 )) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
+    return S_OK;
+}
+
+static HRESULT WINAPI winrt_completed_op_progress_get_Progress( IAsyncOperationWithProgress_IBuffer_UINT32 *iface,
+                                                                IAsyncOperationProgressHandler_IBuffer_UINT32 **handler )
+{
+    struct winrt_completed_op_value *impl = winrt_completed_op_value_from_iface( (IAsyncOperation_IInspectable *)iface );
+
+    TRACE( "iface %p, handler %p.\n", iface, handler );
+    *handler = NULL;
+    return impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
+}
+
+static const IAsyncOperationWithProgress_IBuffer_UINT32Vtbl winrt_completed_op_progress_vtbl =
+{
+    (void *)winrt_completed_op_value_QueryInterface,
+    (void *)winrt_completed_op_value_AddRef,
+    (void *)winrt_completed_op_value_Release,
+    (void *)winrt_completed_op_value_GetIids,
+    (void *)winrt_completed_op_value_GetRuntimeClassName,
+    (void *)winrt_completed_op_value_GetTrustLevel,
+    winrt_completed_op_progress_put_Progress,
+    winrt_completed_op_progress_get_Progress,
+    (void *)winrt_completed_op_value_put_Completed,
+    (void *)winrt_completed_op_value_get_Completed,
+    (void *)winrt_completed_op_value_GetResults,
+};
+
+/* the result is object, or number when object is NULL */
+static inline HRESULT winrt_completed_op_progress_create( const GUID *iid, const WCHAR *class_name, IUnknown *object,
+                                                          UINT32 number, HRESULT hr, void **out )
+{
+    struct winrt_completed_op_value *impl;
+    HRESULT ret;
+
+    if (FAILED(ret = winrt_completed_op_value_create( iid, class_name, FALSE, NULL, object, hr, out ))) return ret;
+    impl = winrt_completed_op_value_from_iface( *out );
+    impl->IAsyncOperation_iface.lpVtbl = (const IAsyncOperation_IInspectableVtbl *)&winrt_completed_op_progress_vtbl;
+    if (!object) impl->result = WINRT_ASYNC_UINT32;
+    impl->number = number;
+    return S_OK;
+}
+
+#endif /* WINRT_ASYNC_PROGRESS */
 
 #endif /* WINRT_ASYNC_VALUE */
 
