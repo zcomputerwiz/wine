@@ -130,7 +130,7 @@ static void call_timeout( void *private )
 static void call_poll_event( struct fd *fd, int event )
 {
     struct accounts_call *call = get_fd_user( fd );
-    struct wex_accounts_reply hdr;
+    struct wexa_reply hdr;
     char *buf;
     ssize_t n;
 
@@ -139,12 +139,12 @@ static void call_poll_event( struct fd *fd, int event )
         call_end( call, STATUS_PIPE_DISCONNECTED );
         return;
     }
-    if (!(buf = malloc( WEX_ACCOUNTS_MAX_FRAME + 1 )))
+    if (!(buf = malloc( WEXA_MAX_FRAME + 1 )))
     {
         call_end( call, STATUS_NO_MEMORY );
         return;
     }
-    n = recv( get_unix_fd( fd ), buf, WEX_ACCOUNTS_MAX_FRAME + 1, MSG_DONTWAIT );
+    n = recv( get_unix_fd( fd ), buf, WEXA_MAX_FRAME + 1, MSG_DONTWAIT );
     if (n < 0 && (errno == EAGAIN || errno == EINTR))
     {
         free( buf );
@@ -152,14 +152,14 @@ static void call_poll_event( struct fd *fd, int event )
     }
     /* one reply of the helper's: its magic, version, our request id, a body of the size it says; anything else is a
      * helper that cannot be talked to */
-    if (n < (ssize_t)sizeof(hdr) || n > WEX_ACCOUNTS_MAX_FRAME)
+    if (n < (ssize_t)sizeof(hdr) || n > WEXA_MAX_FRAME)
     {
         free( buf );
         call_end( call, STATUS_PIPE_DISCONNECTED );
         return;
     }
     memcpy( &hdr, buf, sizeof(hdr) );
-    if (hdr.magic != WEX_ACCOUNTS_MAGIC || hdr.version != WEX_ACCOUNTS_VERSION || hdr.request_id != call->request_id ||
+    if (hdr.magic != WEXA_MAGIC || hdr.version != WEXA_VERSION || hdr.request_id != call->request_id ||
         hdr.body_len != n - sizeof(hdr))
     {
         free( buf );
@@ -210,7 +210,7 @@ static uid_t helper_uid(void)
     unsigned long val;
     FILE *f;
 
-    if (!(f = fopen( WEX_ACCOUNTS_CONFIG, "re" ))) return uid;
+    if (!(f = fopen( WEXA_CONFIG, "re" ))) return uid;
     while (fgets( line, sizeof(line), f ))
     {
         if (strncmp( line, "helper_user=", 12 )) continue;
@@ -238,7 +238,7 @@ static int connect_helper(void)
     if (uid == (uid_t)-1) return -1;
     memset( &addr, 0, sizeof(addr) );
     addr.sun_family = AF_UNIX;
-    strcpy( addr.sun_path, WEX_ACCOUNTS_SOCKET );
+    strcpy( addr.sun_path, WEXA_SOCKET );
     if ((sock = socket( AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0 )) == -1) return -1;
     if (connect( sock, (struct sockaddr *)&addr, sizeof(addr) ) == -1 ||
         getsockopt( sock, SOL_SOCKET, SO_PEERCRED, &cred, &len ) || (cred.uid && cred.uid != uid))
@@ -254,12 +254,12 @@ static int connect_helper(void)
 struct object *accounts_call_start( unsigned int op, unsigned int verdict, unsigned int caller_uid,
                                     const void *body, data_size_t size )
 {
-    struct wex_accounts_request hdr;
+    struct wexa_request hdr;
     struct accounts_call *call;
     char *frame;
     int sock;
 
-    if (op > 0xffff || size > WEX_ACCOUNTS_MAX_FRAME - sizeof(hdr))
+    if (op > 0xffff || size > WEXA_MAX_FRAME - sizeof(hdr))
     {
         set_error( STATUS_INVALID_PARAMETER );
         return NULL;
@@ -278,8 +278,8 @@ struct object *accounts_call_start( unsigned int op, unsigned int verdict, unsig
         release_object( call );
         return NULL;
     }
-    hdr.magic = WEX_ACCOUNTS_MAGIC;
-    hdr.version = WEX_ACCOUNTS_VERSION;
+    hdr.magic = WEXA_MAGIC;
+    hdr.version = WEXA_VERSION;
     hdr.op = op;
     hdr.request_id = call->request_id;
     hdr.flags = 0;

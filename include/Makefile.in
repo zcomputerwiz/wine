@@ -1202,6 +1202,9 @@ SOURCES = \
 	wine/vulkan_driver.h \
 	wine/weakref.h \
 	wine/wex_accounts.h \
+	wine/wex_accounts_map.h \
+	wine/wex_accounts_status.h \
+	wine/wex_accounts_wire.h \
 	wine/wex_appx_record.h \
 	wine/wex_caller.h \
 	wine/wex_eventlog.h \
@@ -1209,6 +1212,7 @@ SOURCES = \
 	wine/wex_journal.h \
 	wine/wex_msisys.h \
 	wine/wex_session0.h \
+	wine/wex_session0_use.h \
 	wine/wex_sysrun_conf.h \
 	wine/wex_sysrun_peer.h \
 	wine/wex_token.h \

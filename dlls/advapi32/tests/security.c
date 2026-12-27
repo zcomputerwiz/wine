@@ -5543,8 +5543,29 @@ static void test_GetSidSubAuthority(void)
 
 static void test_CheckTokenMembership(void)
 {
+    static const struct
+    {
+        const char *name;
+        DWORD flags;
+        BOOL disable_user, restrict_user, restrict_everyone;
+        BOOL user, everyone;
+    }
+    tests[] =
+    {
+        { "as it is",                     0, FALSE, FALSE, FALSE, TRUE,  TRUE },
+        { "user for denial only",         0, TRUE,  FALSE, FALSE, FALSE, TRUE },
+        { "restricted to the user",       0, FALSE, TRUE,  FALSE, TRUE,  FALSE },
+        { "restricted to Everyone",       0, FALSE, FALSE, TRUE,  FALSE, TRUE },
+        { "write-restricted to Everyone", WRITE_RESTRICTED, FALSE, FALSE, TRUE, TRUE, TRUE },
+    };
+    char user_buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE], everyone[SECURITY_MAX_SID_SIZE];
+    char owner_rights[SECURITY_MAX_SID_SIZE];
     PTOKEN_GROUPS token_groups;
-    DWORD size;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa) };
+    HANDLE restricted;
+    NTSTATUS status;
+    PSID user;
+    DWORD size, error;
     HANDLE process_token, token;
     BOOL is_member;
     BOOL ret;
@@ -5596,6 +5617,116 @@ static void test_CheckTokenMembership(void)
         "CheckTokenMembership with process token %s with error %ld\n",
         ret ? "succeeded" : "failed", GetLastError());
     ok(!is_member, "CheckTokenMembership should have cleared is_member\n");
+    CloseHandle(token);
+
+    /* it is an access check: the user counts too, a SID for denial only does not, and restricting SIDs count as well */
+    ret = GetTokenInformation(process_token, TokenUser, user_buffer, sizeof(user_buffer), &size);
+    ok(ret, "GetTokenInformation(TokenUser) failed with error %ld\n", GetLastError());
+    user = ((TOKEN_USER *)user_buffer)->User.Sid;
+    size = sizeof(everyone);
+    CreateWellKnownSid(WinWorldSid, NULL, everyone, &size);
+    size = sizeof(owner_rights);
+    CreateWellKnownSid(WinCreatorOwnerRightsSid, NULL, owner_rights, &size);
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        SID_AND_ATTRIBUTES disable = { user }, restrict_sid = { tests[i].restrict_user ? user : everyone };
+
+        winetest_push_context("%s", tests[i].name);
+        ret = CreateRestrictedToken(process_token, tests[i].flags, tests[i].disable_user, &disable, 0, NULL,
+                                    tests[i].restrict_user || tests[i].restrict_everyone, &restrict_sid, &restricted);
+        ok(ret, "CreateRestrictedToken failed with error %ld\n", GetLastError());
+        ret = DuplicateTokenEx(restricted, TOKEN_QUERY, NULL, SecurityIdentification, TokenImpersonation, &token);
+        ok(ret, "DuplicateTokenEx failed with error %ld\n", GetLastError());
+        CloseHandle(restricted);
+
+        is_member = 0xdead;
+        ret = CheckTokenMembership(token, user, &is_member);
+        ok(ret, "CheckTokenMembership failed with error %ld\n", GetLastError());
+        ok(is_member == tests[i].user, "user: got %d\n", is_member);
+        is_member = 0xdead;
+        ret = CheckTokenMembership(token, everyone, &is_member);
+        ok(ret, "CheckTokenMembership failed with error %ld\n", GetLastError());
+        ok(is_member == tests[i].everyone, "Everyone: got %d\n", is_member);
+        is_member = 0xdead;
+        ret = CheckTokenMembership(token, owner_rights, &is_member);
+        ok(ret, "CheckTokenMembership failed with error %ld\n", GetLastError());
+        ok(!is_member, "owner rights: got %d\n", is_member);
+        CloseHandle(token);
+        winetest_pop_context();
+    }
+
+    ret = DuplicateToken(process_token, SecurityAnonymous, &token);
+    ok(ret, "DuplicateToken failed with error %ld\n", GetLastError());
+    is_member = TRUE;
+    SetLastError(0xdeadbeef);
+    ret = CheckTokenMembership(token, everyone, &is_member);
+    ok(!ret && GetLastError() == ERROR_BAD_IMPERSONATION_LEVEL, "got %d, error %ld\n", ret, GetLastError());
+    ok(!is_member, "CheckTokenMembership should have cleared is_member\n");
+    CloseHandle(token);
+
+    /* without a token it is the thread's that counts, and the process's only when the thread has none */
+    is_member = 0xdead;
+    ret = CheckTokenMembership(NULL, user, &is_member);
+    ok(ret, "CheckTokenMembership failed with error %ld\n", GetLastError());
+    ok(is_member == TRUE, "got %d\n", is_member);
+
+    ret = ImpersonateAnonymousToken(GetCurrentThread());
+    ok(ret, "ImpersonateAnonymousToken failed with error %ld\n", GetLastError());
+    is_member = 0xdead;
+    ret = CheckTokenMembership(NULL, user, &is_member);
+    error = GetLastError();
+    RevertToSelf();
+    ok(ret, "CheckTokenMembership failed with error %ld\n", error);
+    ok(!is_member, "got %d\n", is_member);
+
+    ret = ImpersonateSelf(SecurityAnonymous);
+    ok(ret, "ImpersonateSelf failed with error %ld\n", GetLastError());
+    is_member = 0xdead;
+    ret = CheckTokenMembership(NULL, user, &is_member);
+    error = GetLastError();
+    RevertToSelf();
+    ok(!ret && error == ERROR_CANT_OPEN_ANONYMOUS, "got %d, error %ld\n", ret, error);
+    ok(!is_member, "got %d\n", is_member);
+
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(D;;GA;;;WD)", SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL);
+    ret = DuplicateTokenEx(process_token, TOKEN_IMPERSONATE, &sa, SecurityImpersonation, TokenImpersonation, &token);
+    ok(ret, "DuplicateTokenEx failed with error %ld\n", GetLastError());
+    LocalFree(sa.lpSecurityDescriptor);
+    ret = SetThreadToken(NULL, token);
+    ok(ret, "SetThreadToken failed with error %ld\n", GetLastError());
+    is_member = 0xdead;
+    ret = CheckTokenMembership(NULL, user, &is_member);
+    error = GetLastError();
+    RevertToSelf();
+    ok(!ret && error == ERROR_ACCESS_DENIED, "got %d, error %ld\n", ret, error);
+    ok(!is_member, "got %d\n", is_member);
+
+    /* the token of an AppContainer is a member of nothing */
+    if (pNtCreateLowBoxToken)
+    {
+        SID_AND_ATTRIBUTES capability = { NULL, SE_GROUP_ENABLED };
+        PSID sids[4];
+
+        CloseHandle(token);
+        ConvertStringSidToSidA("S-1-15-2-1-2-3-4-5-6-7", &sids[0]);
+        ConvertStringSidToSidA("S-1-15-3-1", &sids[1]);
+        ConvertStringSidToSidA("S-1-15-2-1", &sids[2]);
+        sids[3] = user;
+        capability.Sid = sids[1];
+        status = pNtCreateLowBoxToken(&restricted, process_token, TOKEN_ALL_ACCESS, NULL, sids[0], 1, &capability, 0, NULL);
+        ok(!status, "NtCreateLowBoxToken failed with status %#lx\n", status);
+        ret = DuplicateTokenEx(restricted, TOKEN_QUERY, NULL, SecurityIdentification, TokenImpersonation, &token);
+        ok(ret, "DuplicateTokenEx failed with error %ld\n", GetLastError());
+        CloseHandle(restricted);
+        for (i = 0; i < ARRAY_SIZE(sids); i++)
+        {
+            is_member = 0xdead;
+            ret = CheckTokenMembership(token, sids[i], &is_member);
+            ok(ret, "%lu: CheckTokenMembership failed with error %ld\n", i, GetLastError());
+            ok(!is_member, "%lu: got %d\n", i, is_member);
+        }
+        for (i = 0; i < 3; i++) LocalFree(sids[i]);
+    }
 
     free(token_groups);
     CloseHandle(token);
@@ -10414,13 +10545,14 @@ static void test_lowbox_sids(void)
 {
     static const struct { const char *package, *capability; NTSTATUS status; } tests[] =
     {
-        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-3-1",   STATUS_SUCCESS },
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-3-2",   STATUS_SUCCESS },
         { "S-1-15-2-1-2-3-4-5-6-7", "S-1-5-32-544", STATUS_INVALID_PARAMETER },
         { "S-1-15-2-1-2-3-4-5-6-7", "S-1-5-18",     STATUS_INVALID_PARAMETER },
         { "S-1-15-2-1-2-3-4-5-6-7", "S-1-1-0",      STATUS_INVALID_PARAMETER },
         { "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-2-1",   STATUS_INVALID_PARAMETER },
         { "S-1-5-32-544",           NULL,           STATUS_INVALID_PARAMETER },
         { "S-1-5-18",               NULL,           STATUS_INVALID_PARAMETER },
+        { "S-1-1-0",                "S-1-5-32-544", STATUS_INVALID_PARAMETER },
         { "S-1-15-3-1",             NULL,           STATUS_INVALID_PARAMETER },
     };
     SID_AND_ATTRIBUTES caps[2] = { { 0 } };
@@ -10447,7 +10579,8 @@ static void test_lowbox_sids(void)
         if (tests[i].capability) ConvertStringSidToSidA( tests[i].capability, &caps[1].Sid );
         lowbox = NULL;
         /* the one in question after one that is good */
-        status = pNtCreateLowBoxToken( &lowbox, token, TOKEN_ALL_ACCESS, NULL, package, tests[i].capability ? 2 : 0, caps, 0, NULL );
+        status = pNtCreateLowBoxToken( &lowbox, token, TOKEN_ALL_ACCESS, NULL, package,
+                                       tests[i].capability ? 2 : 0, tests[i].capability ? caps : NULL, 0, NULL );
         ok( status == tests[i].status, "got %#lx\n", status );
         if (!status) CloseHandle( lowbox );
         LocalFree( caps[1].Sid );
@@ -10456,6 +10589,87 @@ static void test_lowbox_sids(void)
     }
     LocalFree( caps[0].Sid );
     CloseHandle( token );
+}
+
+/* what an AppContainer token opens: the user has to be let in, and the package (or a capability, or all packages) as well */
+static void test_lowbox_access(void)
+{
+#define PACKAGE "S-1-15-2-1-2-3-4-5-6-7"
+#define CAPABILITY "S-1-15-3-1"
+    static const struct { const char *dacl; LSTATUS err; BOOL todo; } tests[] =
+    {
+        { "(A;;KA;;;" PACKAGE ")",                 ERROR_ACCESS_DENIED },
+        { "(A;;KA;;;" CAPABILITY ")",              ERROR_ACCESS_DENIED },
+        { "(A;;KA;;;AC)",                          ERROR_ACCESS_DENIED },
+        { "(A;;KA;;;WD)",                          ERROR_ACCESS_DENIED, TRUE },
+        { "(A;;KA;;;WD)(A;;KA;;;" PACKAGE ")",     ERROR_SUCCESS },
+        { "(A;;KA;;;WD)(A;;KA;;;" CAPABILITY ")",  ERROR_SUCCESS },
+        { "(A;;KA;;;WD)(A;;KA;;;AC)",              ERROR_SUCCESS },
+        { "(A;;KA;;;WD)(A;;KR;;;AC)",              ERROR_ACCESS_DENIED, TRUE },
+        { "(A;;KR;;;WD)(A;;KA;;;AC)",              ERROR_ACCESS_DENIED },
+    };
+    SECURITY_ATTRIBUTES sa = { sizeof(sa) };
+    SID_AND_ATTRIBUTES cap = { 0 };
+    PSECURITY_DESCRIPTOR everybody;
+    HANDLE token, lowbox = NULL, imp = NULL;
+    PSID package;
+    HKEY root, key, key2;
+    NTSTATUS status;
+    LSTATUS err;
+    unsigned int i;
+    char sddl[300];
+    BOOL ret;
+
+    if (!pNtCreateLowBoxToken)
+    {
+        win_skip( "NtCreateLowBoxToken not available\n" );
+        return;
+    }
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token );
+    ok( ret, "OpenProcessToken failed with error %lu\n", GetLastError() );
+    ConvertStringSidToSidA( PACKAGE, &package );
+    ConvertStringSidToSidA( CAPABILITY, &cap.Sid );
+    cap.Attributes = SE_GROUP_ENABLED;
+    status = pNtCreateLowBoxToken( &lowbox, token, TOKEN_ALL_ACCESS, NULL, package, 1, &cap, 0, NULL );
+    ok( !status, "NtCreateLowBoxToken failed with status %#lx\n", status );
+    ret = DuplicateTokenEx( lowbox, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp );
+    ok( ret, "DuplicateTokenEx failed with error %lu\n", GetLastError() );
+    ConvertStringSecurityDescriptorToSecurityDescriptorA( "D:P(A;;KA;;;WD)", SDDL_REVISION_1, &everybody, NULL );
+    err = RegCreateKeyExA( HKEY_CURRENT_USER, "Software\\WineLowboxTest", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &root, NULL );
+    ok( !err, "got %ld\n", err );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s", tests[i].dacl );
+        snprintf( sddl, sizeof(sddl), "D:P%sS:(ML;;NW;;;LW)", tests[i].dacl );
+        ret = ConvertStringSecurityDescriptorToSecurityDescriptorA( sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL );
+        ok( ret, "got error %lu\n", GetLastError() );
+        err = RegCreateKeyExA( root, "key", 0, NULL, REG_OPTION_VOLATILE, WRITE_DAC, &sa, &key, NULL );
+        ok( !err, "got %ld\n", err );
+        LocalFree( sa.lpSecurityDescriptor );
+        ret = SetThreadToken( NULL, imp );
+        ok( ret, "SetThreadToken failed with error %lu\n", GetLastError() );
+        err = RegOpenKeyExA( root, "key", 0, KEY_SET_VALUE, &key2 );
+        RevertToSelf();
+        if (!err) RegCloseKey( key2 );
+        todo_wine_if( tests[i].todo ) ok( err == tests[i].err, "got %ld\n", err );
+        err = RegSetKeySecurity( key, DACL_SECURITY_INFORMATION, everybody );
+        ok( !err, "got %ld\n", err );
+        RegCloseKey( key );
+        RegDeleteKeyA( root, "key" );
+        winetest_pop_context();
+    }
+
+    RegCloseKey( root );
+    RegDeleteKeyA( HKEY_CURRENT_USER, "Software\\WineLowboxTest" );
+    LocalFree( everybody );
+    LocalFree( cap.Sid );
+    LocalFree( package );
+    CloseHandle( imp );
+    CloseHandle( lowbox );
+    CloseHandle( token );
+#undef PACKAGE
+#undef CAPABILITY
 }
 
 static void test_lowbox_token(void)
@@ -12507,6 +12721,7 @@ START_TEST(security)
     test_lua_token();
     test_lowbox_token();
     test_lowbox_sids();
+    test_lowbox_access();
     test_mandatory_integrity_access_check();
     test_restricted_token_access_check();
     test_restricted_sid_intersection();

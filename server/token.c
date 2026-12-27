@@ -1964,7 +1964,10 @@ static int is_app_sid( const struct sid *sid, unsigned int base_rid )
            !memcmp( sid->id_auth, authority, sizeof(authority) );
 }
 
-int token_sid_present( struct token *token, const struct sid *sid, int deny )
+/* The token's user and groups, not its AppContainer and capabilities: who is let in is asked with this one (token_access_check).
+ * token_sid_present asks for the container's SIDs as well: for entries that deny, and for what a program's own files look like in
+ * Unix (sd_to_mode in file.c), where nobody is let in by the answer */
+static int token_user_sid_present( struct token *token, const struct sid *sid, int deny )
 {
     struct group *group;
 
@@ -1982,6 +1985,15 @@ int token_sid_present( struct token *token, const struct sid *sid, int deny )
         else if (!(group->attrs & SE_GROUP_ENABLED)) continue;
         if (equal_sid( &group->sid, sid )) return TRUE;
     }
+
+    return FALSE;
+}
+
+int token_sid_present( struct token *token, const struct sid *sid, int deny )
+{
+    struct group *group;
+
+    if (token_user_sid_present( token, sid, deny )) return TRUE;
 
     /* (the token of another server, from its description, may hold what create_lowbox_token refuses) */
     if (token->app_container && is_app_sid( token->app_container, SECURITY_APP_PACKAGE_BASE_RID ))
@@ -2153,7 +2165,7 @@ static unsigned int token_access_check( struct token *token,
     /* NOTE: SeTakeOwnershipPrivilege is not checked for here - it is instead
      * checked when a "set owner" call is made, overriding the access rights
      * determined here. */
-    is_owner = token_sid_present( token, owner, FALSE );
+    is_owner = token_user_sid_present( token, owner, FALSE );  /* (a package that owns something owns it for nobody) */
     restricted = token->is_restricted || !list_empty( &token->restricted_sids );
     if (is_owner && !restricted)
     {
@@ -2195,7 +2207,10 @@ static unsigned int token_access_check( struct token *token,
             }
             break;
         case ACCESS_ALLOWED_ACE_TYPE:
-            if (owner_ace ? is_owner && !restricted : token_sid_present( token, sid, FALSE ))
+            /* An entry for a package or a capability lets nobody in by itself: Windows wants the user to be let in as well, by an entry of
+             * his own (measured on Windows 11). Anybody can name any package in a token, so such an entry would open one user's
+             * objects to another's programs. The container's own half, which narrows what the user has, is not checked here yet. */
+            if (owner_ace ? is_owner && !restricted : token_user_sid_present( token, sid, FALSE ))
             {
                 unsigned int access = map_access( ace->mask, mapping );
                 if (desired_access & MAXIMUM_ALLOWED)

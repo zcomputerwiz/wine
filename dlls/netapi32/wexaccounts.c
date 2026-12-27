@@ -39,51 +39,11 @@
 #include "lm.h"
 #include "lmerr.h"
 #include "wine/debug.h"
+#include "wine/wex_accounts_wire.h"
+#include "wine/wex_session0_use.h"
 #include "wexaccounts.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(netapi32);
-
-/* the wire: a copy of what the client needs of src/include/wexaccounts_proto.h */
-#define WEXA_MAGIC       0x41584557u
-#define WEXA_VERSION     1
-#define WEXA_MAX_FRAME   65536
-#define WEXA_MAX_STR     255
-
-enum
-{
-    WEXA_LIST_USERS = 1, WEXA_GET_USER, WEXA_ADMIN_MEMBERS, WEXA_CREATE_USER, WEXA_DELETE_USER, WEXA_RENAME_USER,
-    WEXA_SET_FULLNAME, WEXA_SET_LOCKED, WEXA_SET_TYPE, WEXA_SET_PASSWORD, WEXA_START_SYNC
-};
-
-enum
-{
-    WEXA_OK = 0, WEXA_DENIED, WEXA_NOT_FOUND, WEXA_EXISTS, WEXA_BAD_ARGUMENT, WEXA_LOGGED_IN, WEXA_BUSY,
-    WEXA_UNAVAILABLE, WEXA_LAST_ADMIN, WEXA_BAD_REQUEST, WEXA_SYNC_PENDING,
-    WEXA_BLANK_REFUSED, WEXA_DELETE_PENDING
-};
-
-#pragma pack(push,1)
-struct wexa_request
-{
-    UINT32 magic;
-    UINT16 version;
-    UINT16 op;
-    UINT32 request_id;
-    UINT32 flags;
-    UINT32 verdict;
-    UINT32 caller_uid;
-    UINT32 body_len;
-};
-
-struct wexa_reply
-{
-    UINT32 magic;
-    UINT16 version;
-    UINT16 status;
-    UINT32 request_id;
-    UINT32 body_len;
-};
-#pragma pack(pop)
 
 #ifndef FILTER_NORMAL_ACCOUNT
 #define FILTER_NORMAL_ACCOUNT  0x0002
@@ -96,7 +56,6 @@ struct wexa_reply
 #define TYPE_STANDARD  0
 #define TYPE_ADMIN     1
 
-static const WCHAR session0_svcctl[] = L"\\\\.\\pipe\\WexSession0\\svcctl";
 static const WCHAR default_pipe[] = L"\\\\.\\pipe\\WexSession0\\accounts";
 
 static const WCHAR group_admins[] = L"Administrators";
@@ -135,8 +94,6 @@ static void test_hooks( BOOL *stock )
 
 static BOOL WINAPI detect_active( INIT_ONCE *once, void *param, void **context )
 {
-    HANDLE pipe;
-    DWORD err;
     BOOL stock;
 
     active = FALSE;
@@ -144,19 +101,9 @@ static BOOL WINAPI detect_active( INIT_ONCE *once, void *param, void **context )
     if (stock) return TRUE;                                   /* tests of the stock code */
     if (test_pipe[0]) { active = TRUE; return TRUE; }
 
-    /* like the service manager (services' forward_available): a machine has session 0 when its pipe name is found there,
-     * and then the accounts are session 0's, reachable or not (U5): an unreachable service is an error, never the
-     * list of this process */
-    pipe = CreateFileW( session0_svcctl, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL );
-    if (pipe != INVALID_HANDLE_VALUE)
-    {
-        CloseHandle( pipe );
-        active = TRUE;
-        return TRUE;
-    }
-    err = GetLastError();
-    active = err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+    /* on a machine with session 0 the accounts are session 0's, reachable or not (U5): an unreachable service is an
+     * error, never the list of this process */
+    active = wex_uses_session0();
     return TRUE;
 }
 
