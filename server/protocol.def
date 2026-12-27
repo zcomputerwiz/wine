@@ -1195,7 +1195,7 @@ typedef volatile struct
     obj_handle_t info;           /* new process info handle */
     process_id_t pid;            /* process id */
     obj_handle_t handle;         /* process handle; with STATUS_PENDING (B216 step 2) the launch: x_launch_result */
-    int          keep_group;     /* its token keeps the system group, if the creator has it (token_keeps_system_group) */
+    int          keep_group;     /* what its Unix process keeps of the system group, if the creator has it: 1 all, 2 the saved group, 0 none (token_system_group_mode) */
     VARARG(wex_env,bytes);       /* B216 step 2, WEX_LAUNCH_SESSION_CHILD: the child's Unix environment (VAR=value\0) */
 @END
 
@@ -4328,7 +4328,7 @@ struct handle_info
     unsigned int   integrity_rid; /* token integrity level RID */
     int            is_app_container; /* is token LowBox/AppContainer */
     int            is_restricted; /* has restricted SIDs */
-    int            keep_group;    /* would a process with this token keep the system group (WineExplorer)? */
+    int            keep_group;    /* what a process with this token keeps of the system group: 1 all, 2 the saved group, 0 none (WineExplorer) */
 @END
 
 

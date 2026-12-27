@@ -187,9 +187,11 @@ void sysrun_early_init(void)
     {
         /* B416: a per-session service's SYSTEM process keeps the system group as its saved group only. It had it as its
          * effective group as well through its exec, so the user could not attach to it at any moment; it gives that up now,
-         * before anything of the prefix is loaded */
+         * before anything of the prefix is loaded. Without the group as its effective group (an exec that did not keep it,
+         * under no_new_privs for one) it would run on as an ordinary process of the user, open to the user's programs: it
+         * ends instead */
         unsetenv( "WINESYSRUNSAVED" );
-        if (!sysrun_lower_to_saved()) _exit( 1 );
+        if (getegid() == getgid() || !sysrun_lower_to_saved()) _exit( 1 );
     }
     if (!getenv( "WINESERVICENODUMP" )) return;
     prctl( PR_SET_DUMPABLE, 0, 0, 0, 0 );
