@@ -948,6 +948,26 @@ static BOOL get_user_domain( WCHAR *domain, DWORD len )
     return LookupAccountSidW( NULL, sid, name, &name_len, domain, &len, &use ) && domain[0];
 }
 
+/* WineExplorer: a DPI chosen in Display Properties waits for the next logon (BINT-143). Every process reads LogPixels when it
+ * starts; it changes here, before the first program of the session, so that all of them have the same. */
+static void apply_new_dpi(void)
+{
+    static const WCHAR shellW[] = L"Software\\WineExplorer\\Shell";
+    DWORD dpi, size = sizeof(dpi);
+    HKEY hkey;
+
+    /* the volatile key belongs to one logon: with it there, the user is logged on already */
+    if (!RegOpenKeyExW( HKEY_CURRENT_USER, L"Volatile Environment", 0, KEY_READ, &hkey ))
+    {
+        RegCloseKey( hkey );
+        return;
+    }
+    if (RegGetValueW( HKEY_CURRENT_USER, shellW, L"NewLogPixels", RRF_RT_REG_DWORD, NULL, &dpi, &size )) return;
+    if (dpi >= 96 && dpi <= 480)
+        RegSetKeyValueW( HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"LogPixels", REG_DWORD, &dpi, sizeof(dpi) );
+    RegDeleteKeyValueW( HKEY_CURRENT_USER, shellW, L"NewLogPixels" );
+}
+
 static void create_volatile_environment_registry_key(void)
 {
     WCHAR path[MAX_PATH];
@@ -2125,6 +2145,7 @@ int __cdecl main( int argc, char *argv[] )
         start_services_process();
     }
     if (init || update) update_wineprefix( update );
+    if (init) apply_new_dpi();
 
     create_volatile_environment_registry_key();
     create_known_dlls();
