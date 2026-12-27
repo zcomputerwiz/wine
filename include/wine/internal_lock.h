@@ -94,6 +94,23 @@ static inline HANDLE wine_create_internal_semaphore( LONG initial, LONG max, con
     return wine_internal_lock_result( status, handle );
 }
 
+static inline HANDLE wine_create_internal_event( BOOL manual_reset, BOOL initial_state, const WCHAR *name )
+{
+    WCHAR buffer[MAX_PATH + 64];
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING str;
+    HANDLE handle = NULL;
+    NTSTATUS status;
+
+    if (!wine_internal_lock_path( name, buffer, ARRAY_SIZE(buffer) )) return NULL;
+    RtlInitUnicodeString( &str, buffer );
+    InitializeObjectAttributes( &attr, &str, OBJ_OPENIF, NULL, NULL );
+    status = NtCreateEvent( &handle, EVENT_ALL_ACCESS, &attr,
+                            manual_reset ? NotificationEvent : SynchronizationEvent,
+                            initial_state );
+    return wine_internal_lock_result( status, handle );
+}
+
 #endif /* WINE_UNIX_LIB */
 
 #endif /* __WINE_WINE_INTERNAL_LOCK_H */

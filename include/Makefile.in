@@ -1157,6 +1157,7 @@ SOURCES = \
 	wine/asm.h \
 	wine/atsvc.idl \
 	wine/condrv.h \
+	wine/cups_printer.h \
 	wine/dcetypes.idl \
 	wine/d3d11_update_rect.h \
 	wine/d3dkmt_desc.h \
