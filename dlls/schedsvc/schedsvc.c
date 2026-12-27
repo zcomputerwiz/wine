@@ -60,6 +60,8 @@ static BOOL task_path_ok(const WCHAR *path)
     {
         const WCHAR *end = p + wcscspn(p, L"\\/");
         if ((end - p == 1 && p[0] == '.') || (end - p == 2 && p[0] == '.' && p[1] == '.')) return FALSE;
+        /* nor a part that ends in a dot or a space: Windows has no such names */
+        if (end > p && (end[-1] == '.' || end[-1] == ' ')) return FALSE;
         p = *end ? end + 1 : end;
     }
     return TRUE;

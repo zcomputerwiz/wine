@@ -233,6 +233,16 @@ START_TEST(rpcapi)
     DeleteFileW(L"C:\\WineTaskOutside");
     MIDL_user_free(path);
 
+    /* a part that ends in a dot or a space: refused */
+    path = NULL;
+    hr = SchRpcRegisterTask(L"Wine\\Task1.", xml1, TASK_CREATE, NULL, TASK_LOGON_NONE, 0, NULL, &path, &info);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    MIDL_user_free(path);
+    path = NULL;
+    hr = SchRpcRegisterTask(L"Wine \\Task1", xml1, TASK_CREATE, NULL, TASK_LOGON_NONE, 0, NULL, &path, &info);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    MIDL_user_free(path);
+
     /* a link in the tasks folder that leads out of it: refused (WineExplorer; not measured on Windows) */
     {
         WCHAR link[MAX_PATH], target[MAX_PATH], task[MAX_PATH];

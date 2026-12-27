@@ -45,15 +45,17 @@ static BOOL is_per_session_instance(void)
 {
     SID_IDENTIFIER_AUTHORITY authority = { { 0, 0, 0, 0, 0, WEX_SESSION_SERVICE_AUTHORITY } };
     DWORD session = 0;
-    BOOL member = FALSE;
+    BOOL member = FALSE, asked;
     PSID sid;
 
-    if (!AllocateAndInitializeSid( &authority, 1, WEX_SESSION_SERVICE_RID, 0, 0, 0, 0, 0, 0, 0, &sid )) return FALSE;
-    if (!CheckTokenMembership( NULL, sid, &member )) member = FALSE;
+    /* session 0's runs the jobs; outside it only an instance known to have no marker does (a plain prefix): every
+     * question that cannot be answered makes it a user session's */
+    if (!ProcessIdToSessionId( GetCurrentProcessId(), &session )) return TRUE;
+    if (!session) return FALSE;
+    if (!AllocateAndInitializeSid( &authority, 1, WEX_SESSION_SERVICE_RID, 0, 0, 0, 0, 0, 0, 0, &sid )) return TRUE;
+    asked = CheckTokenMembership( NULL, sid, &member );
     FreeSid( sid );
-    if (!member) return FALSE;
-    /* a session that cannot be told counts as a user's */
-    return !ProcessIdToSessionId( GetCurrentProcessId(), &session ) || session;
+    return !asked || member;
 }
 static HANDLE done_event, hjob_queue;
 

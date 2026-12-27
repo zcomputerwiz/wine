@@ -1207,6 +1207,9 @@ DWORD __cdecl NetrJobEnum(ATSVC_HANDLE server_name, AT_ENUM_CONTAINER *container
 
     TRACE("%s,%p,%lu,%p,%p\n", debugstr_w(server_name), container, max_length, total, resume);
 
+    /* the jobs' command lines are an administrator's, as on Windows */
+    if (!wex_rpc_caller_is_administrator()) return ERROR_ACCESS_DENIED;
+
     *total = 0;
     *resume = 0;
     container->EntriesRead = 0;
@@ -1258,6 +1261,8 @@ DWORD __cdecl NetrJobGetInfo(ATSVC_HANDLE server_name, DWORD jobid, AT_INFO **in
     DWORD ret = APE_AT_ID_NOT_FOUND;
 
     TRACE("%s,%lu,%p\n", debugstr_w(server_name), jobid, info);
+
+    if (!wex_rpc_caller_is_administrator()) return ERROR_ACCESS_DENIED;
 
     EnterCriticalSection(&at_job_list_section);
 
