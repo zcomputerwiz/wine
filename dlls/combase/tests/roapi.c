@@ -957,6 +957,32 @@ static void test_RoTransformError(void)
     WindowsDeleteString(message);
 }
 
+static void test_free_threaded_marshaler(void)
+{
+    static const GUID *const iids[] = { &IID_IMarshal, &IID_IMarshal2, &IID_IAgileObject };
+    IUnknown *marshaler, *unk, *first = NULL;
+    unsigned int i;
+    HRESULT hr;
+
+    hr = CoCreateFreeThreadedMarshaler(NULL, &marshaler);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    for (i = 0; i < ARRAY_SIZE(iids); ++i)
+    {
+        winetest_push_context("%s", debugstr_guid(iids[i]));
+        unk = NULL;
+        hr = IUnknown_QueryInterface(marshaler, iids[i], (void **)&unk);
+        ok(hr == S_OK && unk, "Got hr %#lx, %p.\n", hr, unk);
+        if (!first) first = unk;
+        ok(unk == first, "Got %p, expected %p.\n", unk, first);
+        if (unk) IUnknown_Release(unk);
+        winetest_pop_context();
+    }
+    unk = (void *)0xdeadbeef;
+    hr = IUnknown_QueryInterface(marshaler, &IID_INoMarshal, (void **)&unk);
+    ok(hr == E_NOINTERFACE && !unk, "Got hr %#lx, %p.\n", hr, unk);
+    ok(!IUnknown_Release(marshaler), "The object is not gone.\n");
+}
+
 START_TEST(roapi)
 {
     BOOL ret;
@@ -968,6 +994,7 @@ START_TEST(roapi)
     test_RoGetAgileReference();
     test_RoGetErrorReportingFlags();
     test_RoTransformError();
+    test_free_threaded_marshaler();
 
     SetLastError(0xdeadbeef);
     ret = DeleteFileW(L"wine.combase.test.dll");
