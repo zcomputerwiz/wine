@@ -261,7 +261,14 @@ extern BOOL sysrun_launcher_usable(void);
 extern int sysrun_spawn( const char *mode, pid_t *pid );
 extern void sysrun_warn_refused( const char *mode );
 extern BOOL sysrun_server_ok( int fd );
-extern BOOL sysrun_prepare_child( BOOL drop_group );
+/* what a child keeps of the system group (sysrun_child_group, sysrun_prepare_child) */
+#define SYSRUN_CHILD_PLAIN 0  /* this process holds none */
+#define SYSRUN_CHILD_KEEP  1  /* all of it */
+#define SYSRUN_CHILD_SAVED 2  /* the saved group alone */
+#define SYSRUN_CHILD_DROP  3  /* none */
+extern int sysrun_child_group( int keep );
+extern BOOL sysrun_lower_to_saved(void);
+extern BOOL sysrun_prepare_child( int mode );
 extern void sysrun_early_init(void);
 extern void sysrun_safe_shell_gate(void);
 extern void sysrun_drop_group_if_lowered(void);

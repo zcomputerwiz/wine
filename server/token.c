@@ -1704,6 +1704,19 @@ int token_keeps_system_group( struct token *token )
     return token_is_elevated( token );
 }
 
+/* What the Unix process of a new process with this token keeps of the system group (new_process, get_token_info): all of it
+ * (1, token_keeps_system_group); the saved group alone (2); or nothing (0). The saved group alone is for the SYSTEM token of a
+ * per-session service that does not keep the group: such a process has the user's access to files, and the user still cannot
+ * attach to it, since the kernel lets a user attach only to a process whose real, effective and saved groups are the user's
+ * (B416, the review's C1). The server's own record (peer_gid) never has the group for it: the raised file access stays gone */
+int token_system_group_mode( struct token *token )
+{
+    if (token_keeps_system_group( token )) return 1;
+    if (token_service_account( token ) == SERVICE_ACCOUNT_SYSTEM && token_is_unrestricted_primary( token ) &&
+        token_is_session_service( token )) return 2;
+    return 0;
+}
+
 /* create the primary token of a service account; only the system role may (SeTcbPrivilege, enabled) */
 DECL_HANDLER(create_service_token)
 {
@@ -3529,7 +3542,7 @@ DECL_HANDLER(get_token_info)
         reply->is_app_container = (token->app_container != NULL);
         reply->is_restricted = token->is_restricted || !list_empty( &token->restricted_sids );
         /* for a Unix program, which runs with the token's group but without the token */
-        reply->keep_group = token_keeps_system_group( token );
+        reply->keep_group = token_system_group_mode( token );
         release_object( token );
     }
 }

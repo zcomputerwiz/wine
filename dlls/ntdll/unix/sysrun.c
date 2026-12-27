@@ -177,11 +177,20 @@ BOOL sysrun_server_ok( int fd )
 /* A process of the system role is not dumpable (it has the system group), so the user cannot ptrace it. A service
  * of another account has no system group, so it would be an ordinary dumpable process of the user: it marks itself
  * not dumpable first thing instead, and so do the processes it starts.
- * shortcut: the flag is set after the exec, so a process that attaches in that short window wins; upgrade by
- * starting the launcher's service-child mode instead of the plain loader. */
+ * shortcut: the flag is set after the exec, so a process that attaches in that short window wins (LocalService and
+ * NetworkService; a SYSTEM process keeps the saved group instead, below). There is no service-child mode in the
+ * launcher. */
 void sysrun_early_init(void)
 {
 #if defined(__linux__) && defined(HAVE_SYS_PRCTL_H)
+    if (getenv( "WINESYSRUNSAVED" ))
+    {
+        /* B416: a per-session service's SYSTEM process keeps the system group as its saved group only. It had it as its
+         * effective group as well through its exec, so the user could not attach to it at any moment; it gives that up now,
+         * before anything of the prefix is loaded */
+        unsetenv( "WINESYSRUNSAVED" );
+        if (!sysrun_lower_to_saved()) _exit( 1 );
+    }
     if (!getenv( "WINESERVICENODUMP" )) return;
     prctl( PR_SET_DUMPABLE, 0, 0, 0, 0 );
     unsetenv( "WINESERVICENODUMP" );
@@ -199,22 +208,62 @@ void sysrun_safe_shell_gate(void)
     sysrun_drop_group_if_lowered();
 }
 
-/* In the forked child, before the exec of the loader. Returns FALSE if the child must not run. */
-BOOL sysrun_prepare_child( BOOL drop_group )
+/* Gives up the system group as the effective group and keeps it as the saved group: the process has the user's access to
+ * files, and the saved group alone keeps every program of the user from attaching to it (the kernel lets a user attach only
+ * to a process whose real, effective and saved groups are all the user's). Not dumpable afterwards. FALSE when it fails: the
+ * caller ends the process */
+BOOL sysrun_lower_to_saved(void)
 {
 #if defined(__linux__) && defined(HAVE_SYS_PRCTL_H)
-    if (drop_group)
-    {
-        gid_t gid = getgid();
+    gid_t gid = getgid(), sys = getegid(), r, e, s;
 
+    if (sys == gid) return TRUE;
+    return !prctl( PR_SET_DUMPABLE, 0, 0, 0, 0 ) && !setresgid( gid, gid, sys ) && !prctl( PR_SET_DUMPABLE, 0, 0, 0, 0 ) &&
+           !getresgid( &r, &e, &s ) && r == gid && e == gid && s == sys;
+#else
+    return FALSE;
+#endif
+}
+
+/* What a Windows child of this process keeps of the system group: the server's answer for the child's token (keep: 1 all of it,
+ * 2 the saved group alone, 0 none; token_system_group_mode), never more than this process has itself. In the parent, before
+ * the fork: the system group's id is looked up here, not in the child */
+int sysrun_child_group( int keep )
+{
+    if (!sysrun_client_holds_system()) return SYSRUN_CHILD_PLAIN;
+    if (!keep) return SYSRUN_CHILD_DROP;
+    if (keep == 1 && sysrun_client_is_system()) return SYSRUN_CHILD_KEEP;
+    return SYSRUN_CHILD_SAVED;
+}
+
+/* In the forked child, before the exec (mode: SYSRUN_CHILD_*). Returns FALSE if the child must not run. */
+BOOL sysrun_prepare_child( int mode )
+{
+#if defined(__linux__) && defined(HAVE_SYS_PRCTL_H)
+    gid_t gid = getgid(), e, s, sys;
+
+    switch (mode)
+    {
+    case SYSRUN_CHILD_DROP:
         /* effective and saved group both become the real group: the child cannot get the system group back */
         if (setresgid( gid, gid, gid )) return FALSE;
         putenv( (char *)"WINESERVICENODUMP=1" );
+        break;
+    case SYSRUN_CHILD_SAVED:
+        /* the system group as effective and saved group through the exec, so that the user cannot attach to the new
+         * process at any moment; it gives up the effective one at its start (sysrun_early_init) */
+        if (getresgid( &gid, &e, &s )) return FALSE;
+        sys = e != gid ? e : s;
+        if (sys == gid || setresgid( gid, sys, sys )) return FALSE;
+        putenv( (char *)"WINESYSRUNSAVED=1" );
+        break;
+    default:
+        if (prctl( PR_GET_DUMPABLE, 0, 0, 0, 0 ) == 0 && getuid() == geteuid() && getegid() == getgid())
+            putenv( (char *)"WINESERVICENODUMP=1" );
+        break;
     }
-    else if (prctl( PR_GET_DUMPABLE, 0, 0, 0, 0 ) == 0 && getuid() == geteuid() && getegid() == getgid())
-        putenv( (char *)"WINESERVICENODUMP=1" );
 #else
-    if (drop_group) return FALSE;
+    if (mode == SYSRUN_CHILD_DROP || mode == SYSRUN_CHILD_SAVED) return FALSE;
 #endif
     return TRUE;
 }
