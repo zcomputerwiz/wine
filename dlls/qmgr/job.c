@@ -41,6 +41,13 @@ BOOL transitionJobState(BackgroundCopyJobImpl *job, BG_JOB_STATE from, BG_JOB_ST
     return ret;
 }
 
+static void set_job_state(BackgroundCopyJobImpl *job, BG_JOB_STATE state)
+{
+    EnterCriticalSection(&globalMgr.cs);
+    job->state = state;
+    LeaveCriticalSection(&globalMgr.cs);
+}
+
 struct copy_error
 {
     IBackgroundCopyError  IBackgroundCopyError_iface;
@@ -391,9 +398,9 @@ static HRESULT WINAPI BackgroundCopyJob_Cancel(IBackgroundCopyJob4 *iface)
     {
         BackgroundCopyFileImpl *file;
 
-        if (job->state == BG_JOB_STATE_CONNECTING || job->state == BG_JOB_STATE_TRANSFERRING)
+        if (transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_CANCELLED) ||
+            transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_CANCELLED))
         {
-            job->state = BG_JOB_STATE_CANCELLED;
             SetEvent(job->cancel);
 
             LeaveCriticalSection(&job->cs);
@@ -410,7 +417,7 @@ static HRESULT WINAPI BackgroundCopyJob_Cancel(IBackgroundCopyJob4 *iface)
                 hr = BG_S_UNABLE_TO_DELETE_FILES;
             }
         }
-        job->state = BG_JOB_STATE_CANCELLED;
+        set_job_state(job, BG_JOB_STATE_CANCELLED);
     }
 
     LeaveCriticalSection(&job->cs);
@@ -451,7 +458,7 @@ static HRESULT WINAPI BackgroundCopyJob_Complete(IBackgroundCopyJob4 *iface)
             else
                 hr = BG_S_PARTIAL_COMPLETE;
         }
-        job->state = BG_JOB_STATE_ACKNOWLEDGED;
+        set_job_state(job, BG_JOB_STATE_ACKNOWLEDGED);
     }
 
     LeaveCriticalSection(&job->cs);
@@ -522,12 +529,15 @@ static HRESULT WINAPI BackgroundCopyJob_GetState(IBackgroundCopyJob4 *iface, BG_
 static HRESULT WINAPI BackgroundCopyJob_GetError(IBackgroundCopyJob4 *iface, IBackgroundCopyError **ppError)
 {
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+    HRESULT hr;
 
     TRACE("%p, %p.\n", iface, ppError);
 
-    if (!job->error.context) return BG_E_ERROR_INFORMATION_UNAVAILABLE;
-
-    return create_copy_error(job->error.context, job->error.code, job->error.file, ppError);
+    EnterCriticalSection(&globalMgr.cs);
+    if (!job->error.context) hr = BG_E_ERROR_INFORMATION_UNAVAILABLE;
+    else hr = create_copy_error(job->error.context, job->error.code, job->error.file, ppError);
+    LeaveCriticalSection(&globalMgr.cs);
+    return hr;
 }
 
 static HRESULT WINAPI BackgroundCopyJob_GetOwner(IBackgroundCopyJob4 *iface, LPWSTR *owner)
@@ -638,27 +648,32 @@ static HRESULT WINAPI BackgroundCopyJob_GetNotifyFlags(IBackgroundCopyJob4 *ifac
 static HRESULT WINAPI BackgroundCopyJob_SetNotifyInterface(IBackgroundCopyJob4 *iface, IUnknown *callback)
 {
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+    IBackgroundCopyCallback2 *new = NULL, *old;
+    BOOL callback2 = FALSE;
     HRESULT hr = S_OK;
 
     TRACE("%p, %p.\n", iface, callback);
 
     if (is_job_done(job)) return BG_E_INVALID_STATE;
 
-    if (job->callback)
-    {
-        IBackgroundCopyCallback2_Release(job->callback);
-        job->callback = NULL;
-        job->callback2 = FALSE;
-    }
-
     if (callback)
     {
-        hr = IUnknown_QueryInterface(callback, &IID_IBackgroundCopyCallback2, (void **)&job->callback);
+        hr = IUnknown_QueryInterface(callback, &IID_IBackgroundCopyCallback2, (void **)&new);
         if (FAILED(hr))
-            hr = IUnknown_QueryInterface(callback, &IID_IBackgroundCopyCallback, (void**)&job->callback);
+            hr = IUnknown_QueryInterface(callback, &IID_IBackgroundCopyCallback, (void**)&new);
         else
-            job->callback2 = TRUE;
+            callback2 = TRUE;
+        if (FAILED(hr)) new = NULL;
     }
+
+    EnterCriticalSection(&job->cs);
+    old = job->callback;
+    job->callback = new;
+    job->callback2 = callback2;
+    LeaveCriticalSection(&job->cs);
+
+    /* a call to the client, like the queries above: not with the lock */
+    if (old) IBackgroundCopyCallback2_Release(old);
 
     return hr;
 }
@@ -671,9 +686,11 @@ static HRESULT WINAPI BackgroundCopyJob_GetNotifyInterface(IBackgroundCopyJob4 *
 
     if (!callback) return E_INVALIDARG;
 
+    EnterCriticalSection(&job->cs);
     *callback = (IUnknown *)job->callback;
     if (*callback)
         IUnknown_AddRef(*callback);
+    LeaveCriticalSection(&job->cs);
 
     return S_OK;
 }
@@ -1196,6 +1213,53 @@ HRESULT BackgroundCopyJobConstructor(LPCWSTR displayName, BG_JOB_TYPE type, GUID
     return S_OK;
 }
 
+/* The callback, with a reference, when the client wants to hear of the event and the job is still in that state. The client may
+ * set another callback at any time. */
+static IBackgroundCopyCallback2 *get_callback(BackgroundCopyJobImpl *job, ULONG event, BG_JOB_STATE state)
+{
+    IBackgroundCopyCallback2 *callback = NULL;
+
+    EnterCriticalSection(&job->cs);
+    if (job->callback && job->state == state && (job->notify_flags & event) && !(job->notify_flags & BG_NOTIFY_DISABLE))
+    {
+        callback = job->callback;
+        IBackgroundCopyCallback2_AddRef(callback);
+    }
+    LeaveCriticalSection(&job->cs);
+    return callback;
+}
+
+/* These are called without a lock: the client may do anything with the job, also from inside the callback. */
+static void notify_transferred(BackgroundCopyJobImpl *job)
+{
+    IBackgroundCopyCallback2 *callback;
+
+    if (!(callback = get_callback(job, BG_NOTIFY_JOB_TRANSFERRED, BG_JOB_STATE_TRANSFERRED))) return;
+
+    TRACE("Calling JobTransferred -->\n");
+    IBackgroundCopyCallback2_JobTransferred(callback, (IBackgroundCopyJob *)&job->IBackgroundCopyJob4_iface);
+    TRACE("Called JobTransferred <--\n");
+    IBackgroundCopyCallback2_Release(callback);
+}
+
+static void notify_error(BackgroundCopyJobImpl *job)
+{
+    IBackgroundCopyCallback2 *callback;
+    IBackgroundCopyError *error;
+
+    if (!(callback = get_callback(job, BG_NOTIFY_JOB_ERROR, BG_JOB_STATE_ERROR))) return;
+
+    /* no error when the client has resumed the job meanwhile: then there is nothing to tell any more */
+    if (SUCCEEDED(IBackgroundCopyJob4_GetError(&job->IBackgroundCopyJob4_iface, &error)))
+    {
+        TRACE("Calling JobError -->\n");
+        IBackgroundCopyCallback2_JobError(callback, (IBackgroundCopyJob *)&job->IBackgroundCopyJob4_iface, error);
+        TRACE("Called JobError <--\n");
+        IBackgroundCopyError_Release(error);
+    }
+    IBackgroundCopyCallback2_Release(callback);
+}
+
 void processJob(BackgroundCopyJobImpl *job)
 {
     for (;;)
@@ -1213,17 +1277,19 @@ void processJob(BackgroundCopyJobImpl *job)
         LeaveCriticalSection(&job->cs);
         if (done)
         {
-            transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_TRANSFERRED);
-            if (job->callback && (job->notify_flags & BG_NOTIFY_JOB_TRANSFERRED))
-            {
-                TRACE("Calling JobTransferred -->\n");
-                IBackgroundCopyCallback2_JobTransferred(job->callback, (IBackgroundCopyJob*)&job->IBackgroundCopyJob4_iface);
-                TRACE("Called JobTransferred <--\n");
-            }
+            /* not when the job was cancelled or completed meanwhile */
+            if (transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_TRANSFERRED)) notify_transferred(job);
             return;
         }
 
         if (!processFile(file, job))
-          return;
+        {
+            /* not when the job was cancelled or completed meanwhile */
+            if (transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_ERROR) ||
+                transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR) ||
+                transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_ERROR))
+                notify_error(job);
+            return;
+        }
     }
 }

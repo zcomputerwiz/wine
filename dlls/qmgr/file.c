@@ -196,8 +196,37 @@ HRESULT BackgroundCopyFileConstructor(BackgroundCopyJobImpl *owner,
     return S_OK;
 }
 
+/* What went wrong with the file. The worker sets it before the job goes to BG_JOB_STATE_ERROR, so that whoever sees the state
+ * finds the error. */
+static void set_error(BackgroundCopyFileImpl *file, BG_ERROR_CONTEXT context, HRESULT code)
+{
+    BackgroundCopyJobImpl *job = file->owner;
+    IBackgroundCopyFile2 *old;
+
+    WARN("file %s, context %u, code %#lx\n", debugstr_w(file->info.RemoteName), context, code);
+
+    IBackgroundCopyFile2_AddRef(&file->IBackgroundCopyFile2_iface);
+    EnterCriticalSection(&globalMgr.cs);
+    old = job->error.file;
+    job->error.context = context;
+    job->error.code = code;
+    job->error.file = &file->IBackgroundCopyFile2_iface;
+    LeaveCriticalSection(&globalMgr.cs);
+    if (old) IBackgroundCopyFile2_Release(old);
+}
+
+static void set_last_error(BackgroundCopyFileImpl *file, BG_ERROR_CONTEXT context)
+{
+    DWORD error = GetLastError();
+    BG_JOB_STATE state = file->owner->state;
+
+    /* the end of a job that the client has finished is no error */
+    if (state == BG_JOB_STATE_CANCELLED || state == BG_JOB_STATE_ACKNOWLEDGED) return;
+    set_error(file, context, error ? HRESULT_FROM_WIN32(error) : E_FAIL);
+}
+
 /* An answer with a part of a file is good only when the part is the whole file: no range was asked for. */
-static HRESULT check_partial_content(HINTERNET req)
+static HRESULT check_partial_content(HINTERNET req, UINT64 *size_ret)
 {
     UINT64 first, last, total;
     WCHAR range[80];
@@ -207,15 +236,17 @@ static HRESULT check_partial_content(HINTERNET req)
         return BG_E_INSUFFICIENT_RANGE_SUPPORT;
     if (swscanf(range, L"bytes %I64u-%I64u/%I64u", &first, &last, &total) != 3 || first || last + 1 != total)
         return BG_E_INVALID_SERVER_RESPONSE;
+    *size_ret = total;
     return S_OK;
 }
 
-static HRESULT hresult_from_http_response(HINTERNET req, DWORD code)
+/* The size is set only when a range tells it. */
+static HRESULT hresult_from_http_response(HINTERNET req, DWORD code, UINT64 *size)
 {
     switch (code)
     {
     case 200: return S_OK;
-    case 206: return check_partial_content(req);
+    case 206: return check_partial_content(req, size);
     case 400: return BG_E_HTTP_ERROR_400;
     case 401: return BG_E_HTTP_ERROR_401;
     case 404: return BG_E_HTTP_ERROR_404;
@@ -244,41 +275,20 @@ static void CALLBACK progress_callback_http(HINTERNET handle, DWORD_PTR context,
     {
     case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
     {
-        DWORD code, size;
-        UINT64 len;
+        DWORD code, size = sizeof(code);
+        UINT64 len = BG_SIZE_UNKNOWN;
+        HRESULT hr;
 
-        size = sizeof(code);
-        if (WinHttpQueryHeaders(handle, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
-                                NULL, &code, &size, NULL))
-        {
-            if ((job->error.code = hresult_from_http_response(handle, code)))
-            {
-                EnterCriticalSection(&job->cs);
+        if (!WinHttpQueryHeaders(handle, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &code, &size, NULL))
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        else
+            hr = hresult_from_http_response(handle, code, &len);
+        if (FAILED(hr)) set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, hr);
 
-                job->error.context = BG_ERROR_CONTEXT_REMOTE_FILE;
-                if (job->error.file) IBackgroundCopyFile2_Release(job->error.file);
-                job->error.file = &file->IBackgroundCopyFile2_iface;
-                IBackgroundCopyFile2_AddRef(job->error.file);
-
-                LeaveCriticalSection(&job->cs);
-                transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR);
-            }
-            else
-            {
-                EnterCriticalSection(&job->cs);
-
-                job->error.context = 0;
-                if (job->error.file)
-                {
-                    IBackgroundCopyFile2_Release(job->error.file);
-                    job->error.file = NULL;
-                }
-
-                LeaveCriticalSection(&job->cs);
-            }
-        }
         size = sizeof(len);
-        if (WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64,
+        if (len != BG_SIZE_UNKNOWN ||
+            WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64,
                                 NULL, &len, &size, NULL))
         {
             file->fileProgress.BytesTotal = len;
@@ -293,8 +303,7 @@ static void CALLBACK progress_callback_http(HINTERNET handle, DWORD_PTR context,
     case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
     {
         WINHTTP_ASYNC_RESULT *result = (WINHTTP_ASYNC_RESULT *)buf;
-        job->error.code = HRESULT_FROM_WIN32(result->dwError);
-        transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR);
+        set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, HRESULT_FROM_WIN32(result->dwError));
         break;
     }
     default: break;
@@ -320,7 +329,6 @@ static DWORD wait_for_completion(BackgroundCopyJobImpl *job)
 
     default:
         error = GetLastError();
-        transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR);
         break;
     }
 
@@ -389,7 +397,7 @@ static BOOL transfer_file_http(BackgroundCopyFileImpl *file, URL_COMPONENTSW *uc
 
     transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_CONNECTING);
 
-    if (!(ses = WinHttpOpen(NULL, 0, NULL, NULL, WINHTTP_FLAG_ASYNC))) return FALSE;
+    if (!(ses = WinHttpOpen(NULL, 0, NULL, NULL, WINHTTP_FLAG_ASYNC))) goto done;
     WinHttpSetStatusCallback(ses, progress_callback_http, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0);
     if (!WinHttpSetOption(ses, WINHTTP_OPTION_CONTEXT_VALUE, &file, sizeof(file))) goto done;
 
@@ -406,7 +414,11 @@ static BOOL transfer_file_http(BackgroundCopyFileImpl *file, URL_COMPONENTSW *uc
     transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_TRANSFERRING);
 
     handle = CreateFileW(tmpfile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (handle == INVALID_HANDLE_VALUE) goto done;
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        set_last_error(file, BG_ERROR_CONTEXT_LOCAL_FILE);
+        goto done;
+    }
 
     for (;;)
     {
@@ -418,7 +430,11 @@ static BOOL transfer_file_http(BackgroundCopyFileImpl *file, URL_COMPONENTSW *uc
             break;
         }
         if (!file->read_size) break;
-        if (!(ret = WriteFile(handle, buf, file->read_size, &written, NULL))) break;
+        if (!(ret = WriteFile(handle, buf, file->read_size, &written, NULL)))
+        {
+            set_last_error(file, BG_ERROR_CONTEXT_LOCAL_FILE);
+            break;
+        }
 
         EnterCriticalSection(&job->cs);
         file->fileProgress.BytesTransferred += file->read_size;
@@ -433,23 +449,15 @@ static BOOL transfer_file_http(BackgroundCopyFileImpl *file, URL_COMPONENTSW *uc
     {
         WARN("connection closed after %I64u of %I64u bytes\n", file->fileProgress.BytesTransferred,
              file->fileProgress.BytesTotal);
-
-        EnterCriticalSection(&job->cs);
-        job->error.code = BG_E_CONNECTION_CLOSED;
-        job->error.context = BG_ERROR_CONTEXT_REMOTE_FILE;
-        if (job->error.file) IBackgroundCopyFile2_Release(job->error.file);
-        job->error.file = &file->IBackgroundCopyFile2_iface;
-        IBackgroundCopyFile2_AddRef(job->error.file);
-        LeaveCriticalSection(&job->cs);
+        set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, BG_E_CONNECTION_CLOSED);
         ret = FALSE;
     }
 
 done:
+    if (!ret && SUCCEEDED(job->error.code)) set_last_error(file, BG_ERROR_CONTEXT_GENERAL_TRANSPORT);
     WinHttpCloseHandle(req);
     WinHttpCloseHandle(con);
     WinHttpCloseHandle(ses);
-    if (!ret && !transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_ERROR))
-        transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR);
 
     SetEvent(job->done);
     return ret;
@@ -493,14 +501,14 @@ static BOOL transfer_file_local(BackgroundCopyFileImpl *file, const WCHAR *tmpna
 
     if (!(ret = CopyFileExW(ptr, tmpname, progress_callback_local, file, NULL, 0)))
     {
-        WARN("Local file copy failed: error %lu\n", GetLastError());
-        transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR);
+        set_last_error(file, BG_ERROR_CONTEXT_LOCAL_FILE);
     }
 
     SetEvent(job->done);
     return ret;
 }
 
+/* Returns FALSE when the file did not arrive: the error is set then, and the state is the caller's to change. */
 BOOL processFile(BackgroundCopyFileImpl *file, BackgroundCopyJobImpl *job)
 {
     WCHAR tmpDir[MAX_PATH], tmpName[MAX_PATH];
@@ -508,19 +516,10 @@ BOOL processFile(BackgroundCopyFileImpl *file, BackgroundCopyJobImpl *job)
     URL_COMPONENTSW uc;
     BOOL ret;
 
-    if (!GetTempPathW(MAX_PATH, tmpDir))
-    {
-        ERR("Couldn't create temp file name: %ld\n", GetLastError());
-        /* Guessing on what state this should give us */
-        transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_TRANSIENT_ERROR);
-        return FALSE;
-    }
-
-    if (!GetTempFileNameW(tmpDir, L"BIT", 0, tmpName))
+    if (!GetTempPathW(MAX_PATH, tmpDir) || !GetTempFileNameW(tmpDir, L"BIT", 0, tmpName))
     {
         ERR("Couldn't create temp file: %ld\n", GetLastError());
-        /* Guessing on what state this should give us */
-        transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_TRANSIENT_ERROR);
+        set_last_error(file, BG_ERROR_CONTEXT_LOCAL_FILE);
         return FALSE;
     }
 
@@ -555,12 +554,12 @@ BOOL processFile(BackgroundCopyFileImpl *file, BackgroundCopyJobImpl *job)
     if (!ret)
     {
         TRACE("WinHttpCrackUrl failed, trying local file copy\n");
-        if (!transfer_file_local(file, tmpName)) WARN("local transfer failed\n");
+        ret = transfer_file_local(file, tmpName);
     }
-    else if (!transfer_file_http(file, &uc, tmpName)) WARN("HTTP transfer failed\n");
+    else ret = transfer_file_http(file, &uc, tmpName);
 
-    if (transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_QUEUED) ||
-        transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_QUEUED))
+    if (ret && (transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_QUEUED) ||
+                transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_QUEUED)))
     {
         lstrcpyW(file->tempFileName, tmpName);
 

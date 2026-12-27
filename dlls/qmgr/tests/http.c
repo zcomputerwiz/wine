@@ -24,6 +24,7 @@
 #define COBJMACROS
 
 #include "wine/test.h"
+#include "winhttp.h"
 #include "bits.h"
 #include "bits5_0.h"
 
@@ -34,6 +35,7 @@ static IBackgroundCopyManager *manager;
 static WCHAR target[MAX_PATH];
 static unsigned short port;
 static HANDLE slow_started, slow_release;
+static LONG asked;
 
 static void send_answer( SOCKET s, const char *request )
 {
@@ -43,12 +45,13 @@ static void send_answer( SOCKET s, const char *request )
     ULONGLONG length;
     const char *extra = "";
     int status = 200;
+    BOOL cut = !strncmp( path ? path : "", "/whole-", 7 );
 
     if (!path) return;
-    if (!strncmp( path, "/whole ", 7 ) || !strncmp( path, "/part", 5 ))
+    if (!strncmp( path, "/whole", 6 ) || !strncmp( path, "/part", 5 ))
     {
         if (body) status = 206;
-        if (!strncmp( path, "/whole ", 7 )) extra = "Content-Range: bytes 0-21/22\r\n";
+        if (!strncmp( path, "/whole", 6 )) extra = "Content-Range: bytes 0-21/22\r\n";
         if (!strncmp( path, "/part ", 6 )) extra = "Content-Range: bytes 0-21/40\r\n";
     }
     if (!strncmp( path, "/chunked ", 9 ))
@@ -61,6 +64,26 @@ static void send_answer( SOCKET s, const char *request )
         send( s, head, strlen( head ), 0 );
         return;
     }
+    if (!strncmp( path, "/both", 5 ))
+    {
+        /* both ways to tell the size, which agree or do not */
+        sprintf( head, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n", path[5] == ' ' ? (int)strlen( content ) : 1000 );
+        send( s, head, strlen( head ), 0 );
+        if (!body) return;
+        sprintf( head, "%x\r\n%s\r\n0\r\n\r\n", (int)strlen( content ), content );
+        send( s, head, strlen( head ), 0 );
+        return;
+    }
+    if (body && cut)
+    {
+        /* the range is the whole file, the content is not */
+        sprintf( head, "HTTP/1.1 206 Partial\r\nConnection: close\r\n%s%s\r\n%.10s", extra,
+                 strncmp( path, "/whole-short ", 13 ) ? "" : "Content-Length: 10\r\n", content );
+        send( s, head, strlen( head ), 0 );
+        return;
+    }
+    if (!strncmp( path, "/once ", 6 ) && !InterlockedExchange( &asked, 1 )) status = 404;
     if (!strncmp( path, "/status/", 8 ))
     {
         status = atoi( path + 8 );
@@ -165,13 +188,12 @@ static void check_target_( int line, const char *content )
     CloseHandle( file );
 }
 
-/* a job for one file of the server, whose target exists already */
-static IBackgroundCopyJob *start_job( const char *path )
+/* a job for one file, whose target exists already */
+static IBackgroundCopyJob *create_job_url( const WCHAR *url )
 {
     BITS_JOB_PROPERTY_VALUE value;
     IBackgroundCopyJob5 *job5;
     IBackgroundCopyJob *job;
-    WCHAR url[128];
     HRESULT hr;
     GUID id;
 
@@ -190,12 +212,33 @@ static IBackgroundCopyJob *start_job( const char *path )
     /* foreground: the job does not wait for others */
     IBackgroundCopyJob_SetPriority( job, BG_JOB_PRIORITY_FOREGROUND );
 
-    swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%u%S", port, path );
     hr = IBackgroundCopyJob_AddFile( job, url, target );
     ok( hr == S_OK, "got %#lx\n", hr );
+    return job;
+}
+
+/* the same for a file of the server */
+static IBackgroundCopyJob *create_job( const char *path )
+{
+    WCHAR url[128];
+
+    swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%u%S", port, path );
+    return create_job_url( url );
+}
+
+static IBackgroundCopyJob *resume_job( IBackgroundCopyJob *job )
+{
+    HRESULT hr;
+
+    if (!job) return NULL;
     hr = IBackgroundCopyJob_Resume( job );
     ok( hr == S_OK, "got %#lx\n", hr );
     return job;
+}
+
+static IBackgroundCopyJob *start_job( const char *path )
+{
+    return resume_job( create_job( path ) );
 }
 
 static BG_JOB_STATE wait_job( IBackgroundCopyJob *job )
@@ -213,7 +256,7 @@ static BG_JOB_STATE wait_job( IBackgroundCopyJob *job )
     return state;
 }
 
-static void check_error( IBackgroundCopyJob *job, HRESULT expect )
+static void check_error_context( IBackgroundCopyJob *job, BG_ERROR_CONTEXT expect_context, HRESULT expect )
 {
     BG_ERROR_CONTEXT context = 0;
     IBackgroundCopyError *error;
@@ -224,9 +267,14 @@ static void check_error( IBackgroundCopyJob *job, HRESULT expect )
     if (hr != S_OK) return;
     hr = IBackgroundCopyError_GetError( error, &context, &code );
     ok( hr == S_OK, "got %#lx\n", hr );
-    ok( context == BG_ERROR_CONTEXT_REMOTE_FILE, "got context %d\n", context );
+    ok( context == expect_context, "got context %d\n", context );
     ok( code == expect, "got code %#lx, expected %#lx\n", code, expect );
     IBackgroundCopyError_Release( error );
+}
+
+static void check_error( IBackgroundCopyJob *job, HRESULT expect )
+{
+    check_error_context( job, BG_ERROR_CONTEXT_REMOTE_FILE, expect );
 }
 
 static void test_success( const char *path )
@@ -286,7 +334,7 @@ static void test_status(void)
 }
 
 /* a part of the file that nobody asked for is not the file */
-static void test_partial( const char *path, HRESULT expect )
+static void test_partial( const char *path, HRESULT expect, BOOL transient )
 {
     IBackgroundCopyJob *job;
     BG_JOB_STATE state;
@@ -296,7 +344,8 @@ static void test_partial( const char *path, HRESULT expect )
     if ((job = start_job( path )))
     {
         state = wait_job( job );
-        ok( state == BG_JOB_STATE_ERROR, "got state %d\n", state );
+        todo_wine_if( transient )
+        ok( state == (transient ? BG_JOB_STATE_TRANSIENT_ERROR : BG_JOB_STATE_ERROR), "got state %d\n", state );
         check_error( job, expect );
         hr = IBackgroundCopyJob_Complete( job );
         ok( hr == BG_S_PARTIAL_COMPLETE, "got %#lx\n", hr );
@@ -399,6 +448,255 @@ static void test_cancel(void)
     IBackgroundCopyJob_Release( job );
 }
 
+/* every failure can be asked for: a source that is not there, and a server that is not there */
+static void test_other_errors(void)
+{
+    struct sockaddr_in addr = { AF_INET };
+    int len = sizeof(addr);
+    IBackgroundCopyJob *job;
+    unsigned short old = port;
+    WCHAR source[MAX_PATH];
+    BG_JOB_STATE state;
+    SOCKET s;
+
+    lstrcpyW( source, target );
+    lstrcatW( source, L".missing" );
+    if ((job = resume_job( create_job_url( source ) )))
+    {
+        state = wait_job( job );
+        todo_wine ok( state == BG_JOB_STATE_TRANSIENT_ERROR, "got state %d\n", state );
+        check_error_context( job, BG_ERROR_CONTEXT_LOCAL_FILE, HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) );
+        IBackgroundCopyJob_Cancel( job );
+        check_target( old_content );
+        IBackgroundCopyJob_Release( job );
+    }
+
+    /* bound and not listening: nobody else has the port */
+    s = socket( AF_INET, SOCK_STREAM, 0 );
+    addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    ok( !bind( s, (struct sockaddr *)&addr, sizeof(addr) ), "bind failed %d\n", WSAGetLastError() );
+    getsockname( s, (struct sockaddr *)&addr, &len );
+    port = ntohs( addr.sin_port );
+    if ((job = start_job( "/file" )))
+    {
+        state = wait_job( job );
+        todo_wine ok( state == BG_JOB_STATE_TRANSIENT_ERROR, "got state %d\n", state );
+        check_error( job, HRESULT_FROM_WIN32( ERROR_WINHTTP_CANNOT_CONNECT ) );
+        IBackgroundCopyJob_Cancel( job );
+        check_target( old_content );
+        IBackgroundCopyJob_Release( job );
+    }
+    port = old;
+    closesocket( s );
+}
+
+enum action { ACTION_NONE, ACTION_CANCEL, ACTION_COMPLETE, ACTION_RESUME };
+
+struct callback
+{
+    IBackgroundCopyCallback IBackgroundCopyCallback_iface;
+    LONG ref;
+    enum action action;
+    HANDLE done;
+    LONG errors, transferred;
+    HRESULT hr, code;
+    BG_ERROR_CONTEXT context;
+    BG_JOB_STATE state;
+    GUID id;
+};
+
+static struct callback *impl_from_IBackgroundCopyCallback( IBackgroundCopyCallback *iface )
+{
+    return CONTAINING_RECORD( iface, struct callback, IBackgroundCopyCallback_iface );
+}
+
+static HRESULT WINAPI callback_QueryInterface( IBackgroundCopyCallback *iface, REFIID iid, void **obj )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IBackgroundCopyCallback ))
+    {
+        IBackgroundCopyCallback_AddRef( iface );
+        *obj = iface;
+        return S_OK;
+    }
+    *obj = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI callback_AddRef( IBackgroundCopyCallback *iface )
+{
+    return InterlockedIncrement( &impl_from_IBackgroundCopyCallback( iface )->ref );
+}
+
+static ULONG WINAPI callback_Release( IBackgroundCopyCallback *iface )
+{
+    struct callback *callback = impl_from_IBackgroundCopyCallback( iface );
+    ULONG ref = InterlockedDecrement( &callback->ref );
+
+    if (!ref)
+    {
+        CloseHandle( callback->done );
+        free( callback );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI callback_JobTransferred( IBackgroundCopyCallback *iface, IBackgroundCopyJob *job )
+{
+    struct callback *callback = impl_from_IBackgroundCopyCallback( iface );
+
+    InterlockedIncrement( &callback->transferred );
+    SetEvent( callback->done );
+    return S_OK;
+}
+
+static HRESULT WINAPI callback_JobError( IBackgroundCopyCallback *iface, IBackgroundCopyJob *job,
+                                         IBackgroundCopyError *error )
+{
+    struct callback *callback = impl_from_IBackgroundCopyCallback( iface );
+
+    IBackgroundCopyJob_GetId( job, &callback->id );
+    IBackgroundCopyJob_GetState( job, &callback->state );
+    IBackgroundCopyError_GetError( error, &callback->context, &callback->code );
+    if (callback->action == ACTION_CANCEL) callback->hr = IBackgroundCopyJob_Cancel( job );
+    if (callback->action == ACTION_COMPLETE) callback->hr = IBackgroundCopyJob_Complete( job );
+    if (callback->action == ACTION_RESUME) callback->hr = IBackgroundCopyJob_Resume( job );
+    InterlockedIncrement( &callback->errors );
+    SetEvent( callback->done );
+    return S_OK;
+}
+
+static HRESULT WINAPI callback_JobModification( IBackgroundCopyCallback *iface, IBackgroundCopyJob *job, DWORD reserved )
+{
+    return S_OK;
+}
+
+static const IBackgroundCopyCallbackVtbl callback_vtbl =
+{
+    callback_QueryInterface,
+    callback_AddRef,
+    callback_Release,
+    callback_JobTransferred,
+    callback_JobError,
+    callback_JobModification
+};
+
+/* the service may keep its reference for a while after the job */
+static struct callback *create_callback( enum action action )
+{
+    struct callback *callback = calloc( 1, sizeof(*callback) );
+
+    callback->IBackgroundCopyCallback_iface.lpVtbl = &callback_vtbl;
+    callback->ref = 1;
+    callback->action = action;
+    callback->done = CreateEventW( NULL, FALSE, FALSE, NULL );
+    return callback;
+}
+
+static void test_callback( const char *path, ULONG flags, enum action action, LONG errors, LONG transferred )
+{
+    struct callback *callback = create_callback( action );
+    IBackgroundCopyJob *job;
+    BG_JOB_STATE state;
+    HRESULT hr;
+    DWORD ret;
+    GUID id;
+
+    winetest_push_context( "%s flags %lx action %d", path, flags, action );
+    if ((job = create_job( path )))
+    {
+        hr = IBackgroundCopyJob_GetId( job, &id );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        hr = IBackgroundCopyJob_SetNotifyFlags( job, flags );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        hr = IBackgroundCopyJob_SetNotifyInterface( job, (IUnknown *)&callback->IBackgroundCopyCallback_iface );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        hr = IBackgroundCopyJob_Resume( job );
+        ok( hr == S_OK, "got %#lx\n", hr );
+
+        if (errors || transferred)
+        {
+            ret = WaitForSingleObject( callback->done, 30000 );
+            ok( !ret, "the callback was not called\n" );
+        }
+        if (errors && transferred)
+        {
+            ret = WaitForSingleObject( callback->done, 30000 );
+            ok( !ret, "the callback was not called again\n" );
+        }
+        if (!errors && !transferred)
+        {
+            state = wait_job( job );
+            ok( state == BG_JOB_STATE_ERROR || state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
+        }
+        Sleep( 300 ); /* for a call too many */
+        ok( callback->errors == errors, "got %ld calls of JobError\n", callback->errors );
+        ok( callback->transferred == transferred, "got %ld calls of JobTransferred\n", callback->transferred );
+
+        if (callback->errors)
+        {
+            ok( IsEqualGUID( &callback->id, &id ), "got another job\n" );
+            ok( callback->state == BG_JOB_STATE_ERROR, "got state %d\n", callback->state );
+            ok( callback->context == BG_ERROR_CONTEXT_REMOTE_FILE, "got context %d\n", callback->context );
+            ok( callback->code == BG_E_HTTP_ERROR_404, "got code %#lx\n", callback->code );
+
+            hr = IBackgroundCopyJob_GetState( job, &state );
+            ok( hr == S_OK, "got %#lx\n", hr );
+            switch (action)
+            {
+            case ACTION_NONE:
+                ok( state == BG_JOB_STATE_ERROR, "got state %d\n", state );
+                break;
+            case ACTION_CANCEL:
+                ok( callback->hr == S_OK, "got %#lx\n", callback->hr );
+                ok( state == BG_JOB_STATE_CANCELLED, "got state %d\n", state );
+                break;
+            case ACTION_COMPLETE:
+                ok( callback->hr == BG_S_PARTIAL_COMPLETE, "got %#lx\n", callback->hr );
+                ok( state == BG_JOB_STATE_ACKNOWLEDGED, "got state %d\n", state );
+                break;
+            case ACTION_RESUME:
+                ok( callback->hr == S_OK, "got %#lx\n", callback->hr );
+                ok( state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
+                break;
+            }
+        }
+        IBackgroundCopyJob_Cancel( job );
+        check_target( old_content );
+        IBackgroundCopyJob_Release( job );
+    }
+    IBackgroundCopyCallback_Release( &callback->IBackgroundCopyCallback_iface );
+    winetest_pop_context();
+}
+
+/* a job that is cancelled in the middle calls nobody */
+static void test_callback_cancelled(void)
+{
+    struct callback *callback = create_callback( ACTION_NONE );
+    IBackgroundCopyJob *job;
+    HRESULT hr;
+    DWORD ret;
+
+    if (!(job = create_job( "/slow" )))
+    {
+        IBackgroundCopyCallback_Release( &callback->IBackgroundCopyCallback_iface );
+        return;
+    }
+    hr = IBackgroundCopyJob_SetNotifyInterface( job, (IUnknown *)&callback->IBackgroundCopyCallback_iface );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    resume_job( job );
+    ret = WaitForSingleObject( slow_started, 30000 );
+    ok( !ret, "the transfer did not start\n" );
+    hr = IBackgroundCopyJob_Cancel( job );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    SetEvent( slow_release );
+    ret = WaitForSingleObject( callback->done, 500 );
+    ok( ret == WAIT_TIMEOUT, "got %lu\n", ret );
+    ok( !callback->errors, "got %ld calls of JobError\n", callback->errors );
+    ok( !callback->transferred, "got %ld calls of JobTransferred\n", callback->transferred );
+    IBackgroundCopyJob_Release( job );
+    IBackgroundCopyCallback_Release( &callback->IBackgroundCopyCallback_iface );
+}
+
 START_TEST(http)
 {
     WCHAR dir[MAX_PATH];
@@ -425,13 +723,30 @@ START_TEST(http)
 
     test_success( "/file" );
     test_success( "/whole" );
+    test_success( "/both" );
     test_cancel();
     test_status();
-    test_partial( "/part", BG_E_INVALID_SERVER_RESPONSE );
-    test_partial( "/part-unnamed", BG_E_INSUFFICIENT_RANGE_SUPPORT );
+    test_partial( "/part", BG_E_INVALID_SERVER_RESPONSE, FALSE );
+    test_partial( "/part-unnamed", BG_E_INSUFFICIENT_RANGE_SUPPORT, FALSE );
+    test_partial( "/whole-cut", BG_E_CONNECTION_CLOSED, TRUE );
+    test_partial( "/whole-short", BG_E_CONNECTION_CLOSED, TRUE );
+    test_partial( "/both-wrong", BG_E_CONNECTION_CLOSED, TRUE );
     test_short( "/short", 1000 );
     test_short( "/huge", 5 * (ULONGLONG)0x40000000 );
     test_chunked();
+    test_other_errors();
+
+    test_callback( "/status/404", BG_NOTIFY_JOB_ERROR | BG_NOTIFY_JOB_TRANSFERRED, ACTION_NONE, 1, 0 );
+    test_callback( "/status/404", BG_NOTIFY_JOB_ERROR, ACTION_CANCEL, 1, 0 );
+    test_callback( "/status/404", BG_NOTIFY_JOB_ERROR, ACTION_COMPLETE, 1, 0 );
+    test_callback( "/once", BG_NOTIFY_JOB_ERROR | BG_NOTIFY_JOB_TRANSFERRED, ACTION_RESUME, 1, 1 );
+    test_callback_cancelled();
+    test_callback( "/status/404", BG_NOTIFY_JOB_TRANSFERRED, ACTION_NONE, 0, 0 );
+    test_callback( "/status/404", BG_NOTIFY_JOB_ERROR | BG_NOTIFY_DISABLE, ACTION_NONE, 0, 0 );
+    /* the service still works, and calls for a success what was asked for */
+    test_callback( "/file", BG_NOTIFY_JOB_ERROR | BG_NOTIFY_JOB_TRANSFERRED, ACTION_NONE, 0, 1 );
+    test_callback( "/file", BG_NOTIFY_JOB_ERROR, ACTION_NONE, 0, 0 );
+    test_callback( "/file", BG_NOTIFY_JOB_TRANSFERRED | BG_NOTIFY_DISABLE, ACTION_NONE, 0, 0 );
 
     closesocket( server );
     WaitForSingleObject( thread, 30000 );
