@@ -18,7 +18,7 @@
 @ stub SLpTriggerServiceWorker
 @ stub SLpVLActivateProduct
 @ stdcall SLClose(ptr)
-@ stub SLConsumeRight
+@ stdcall SLConsumeRight(ptr ptr ptr wstr ptr)
 @ stub SLDepositMigrationBlob
 @ stub SLDepositOfflineConfirmationId
 @ stub SLDepositOfflineConfirmationIdEx
@@ -44,24 +44,24 @@
 @ stub SLGetPolicyInformation
 @ stub SLGetPolicyInformationDWORD
 @ stub SLGetProductSkuInformation
-@ stub SLGetSLIDList
+@ stdcall SLGetSLIDList(ptr long ptr long ptr ptr)
 @ stub SLGetServiceInformation
-@ stub SLInstallLicense
+@ stdcall SLInstallLicense(ptr long ptr ptr)
 @ stub SLInstallProofOfPurchase
 @ stub SLInstallProofOfPurchaseEx
 @ stub SLIsGenuineLocalEx
-@ stub SLLoadApplicationPolicies
+@ stdcall SLLoadApplicationPolicies(ptr ptr long ptr)
 @ stdcall SLOpen(ptr)
 @ stdcall SLPersistApplicationPolicies(ptr ptr long)
 @ stub SLPersistRTSPayloadOverride
 @ stub SLReArm
 @ stdcall SLRegisterEvent(ptr wstr ptr ptr)
 @ stub SLRegisterPlugin
-@ stub SLSetAuthenticationData
+@ stdcall SLSetAuthenticationData(ptr long ptr)
 @ stub SLSetCurrentProductKey
 @ stub SLSetGenuineInformation
-@ stub SLUninstallLicense
+@ stdcall SLUninstallLicense(ptr ptr)
 @ stub SLUninstallProofOfPurchase
-@ stub SLUnloadApplicationPolicies
+@ stdcall SLUnloadApplicationPolicies(ptr long)
 @ stdcall SLUnregisterEvent(ptr wstr ptr ptr)
 @ stub SLUnregisterPlugin

@@ -24,6 +24,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winternl.h"
+#include "rpc.h"
 #include "wine/debug.h"
 #include "wine/list.h"
 
@@ -165,4 +166,88 @@ HRESULT WINAPI SLPersistApplicationPolicies(const SLID *app, const SLID *product
         return E_INVALIDARG;
 
     return S_OK;
+}
+
+/* Wine has no store for licenses and no licensing service. SLInstallLicense accepts a license file and discards
+ * it: nothing is checked, kept or written anywhere, and the returned id names nothing. It succeeds only so that
+ * setup programs that install license files can finish. The product is not licensed by it: no function of this
+ * dll reports a license, a right, a policy or a product key as present, before or after the call. */
+HRESULT WINAPI SLInstallLicense(HSLC handle, UINT size, const BYTE *blob, SLID *file_id)
+{
+    static int once;
+
+    /* the contents never go to a log */
+    if (!once++) FIXME("(%p %u %p %p) license files are accepted and discarded\n", handle, size, blob, file_id);
+    else TRACE("(%p %u %p %p)\n", handle, size, blob, file_id);
+
+    if (!size || !blob || !file_id)
+        return E_INVALIDARG;
+
+    if (UuidCreate( file_id ) != RPC_S_OK)
+        return E_FAIL;
+
+    return S_OK;
+}
+
+HRESULT WINAPI SLUninstallLicense(HSLC handle, const SLID *file_id)
+{
+    TRACE("(%p %s)\n", handle, debugstr_guid(file_id));
+
+    if (!file_id)
+        return E_INVALIDARG;
+
+    /* SLInstallLicense keeps nothing */
+    return SL_E_LICENSE_FILE_NOT_INSTALLED;
+}
+
+HRESULT WINAPI SLGetSLIDList(HSLC handle, SLIDTYPE query_type, const SLID *query_id, SLIDTYPE return_type,
+                             UINT *count, SLID **ids)
+{
+    static int once;
+
+    if (!once++) FIXME("(%p %u %s %u %p %p) stub\n", handle, query_type, debugstr_guid(query_id), return_type, count, ids);
+    else TRACE("(%p %u %s %u %p %p)\n", handle, query_type, debugstr_guid(query_id), return_type, count, ids);
+
+    if (!count || !ids)
+        return E_INVALIDARG;
+
+    return E_NOTIMPL;
+}
+
+HRESULT WINAPI SLConsumeRight(HSLC handle, const SLID *app, const SLID *product, PCWSTR name, void *reserved)
+{
+    FIXME("(%p %s %s %s %p) stub\n", handle, debugstr_guid(app), debugstr_guid(product), debugstr_w(name), reserved);
+
+    if (!app)
+        return E_INVALIDARG;
+
+    return E_NOTIMPL;
+}
+
+HRESULT WINAPI SLSetAuthenticationData(HSLC handle, UINT size, const BYTE *data)
+{
+    FIXME("(%p %u %p) stub\n", handle, size, data);
+
+    return E_NOTIMPL;
+}
+
+HRESULT WINAPI SLLoadApplicationPolicies(const SLID *app, const SLID *product, DWORD flags, HSLP *context)
+{
+    FIXME("(%s %s %lx %p) stub\n", debugstr_guid(app), debugstr_guid(product), flags, context);
+
+    if (!app || !context)
+        return E_INVALIDARG;
+
+    return E_NOTIMPL;
+}
+
+HRESULT WINAPI SLUnloadApplicationPolicies(HSLP context, DWORD flags)
+{
+    TRACE("(%p %lx)\n", context, flags);
+
+    if (!context)
+        return E_INVALIDARG;
+
+    /* SLLoadApplicationPolicies never returns a context */
+    return SL_E_APPLICATION_POLICIES_NOT_LOADED;
 }
