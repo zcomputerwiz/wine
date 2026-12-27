@@ -306,7 +306,7 @@ static HRESULT WINAPI BackgroundCopyJob_AddFileSet(IBackgroundCopyJob4 *iface, U
         if (hr != S_OK) break;
 
         /* Add a reference to the file to file list */
-        list_add_head(&job->files, &file->entryFromJob);
+        list_add_tail(&job->files, &file->entryFromJob);
         job->jobProgress.BytesTotal = BG_SIZE_UNKNOWN;
         ++job->jobProgress.FilesTotal;
     }
