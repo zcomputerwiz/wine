@@ -34,6 +34,7 @@
 #include "wine/debug.h"
 #include "wine/wex_eventlog.h"
 #include "wine/wex_pipe.h"
+#include "wine/wex_session0_use.h"
 
 #include "advapi32_misc.h"
 
@@ -65,7 +66,7 @@ struct evtlog_client_handle
     HANDLE           event;       /* manual-reset event for overlapped wex_pipe_io */
     unsigned int     svc_handle;
     unsigned int     flags;       /* WEX_EVTLOG_OPEN_LOG or WEX_EVTLOG_OPEN_SOURCE */
-    BOOL             stub;        /* TRUE: no EventLog service pipe reachable */
+    BOOL             stub;        /* TRUE: a plain prefix, which has no EventLog service */
     BOOL             backup;      /* TRUE: OpenBackupEventLog fallback handle */
     BYTE            *pending_w;   /* cached unread UTF-16 records for ReadEventLogA retries */
     DWORD            pending_w_size;
@@ -1116,11 +1117,16 @@ HANDLE WINAPI OpenEventLogW( LPCWSTR uncname, LPCWSTR source )
 
     if (!err) return h;
 
-    /* No session 0 / EventLog service pipe listening: keep the old stub behaviour. */
     if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
     {
-        h->stub = TRUE;
-        return h;
+        /* A plain prefix has no EventLog service: keep the old stub behaviour. Elsewhere the service is only not there
+         * yet, and a stub would then say for the handle's whole life that a log was cleared or backed up. */
+        if (!wex_machine_has_session0())
+        {
+            h->stub = TRUE;
+            return h;
+        }
+        err = RPC_S_SERVER_UNAVAILABLE;
     }
 
     EnterCriticalSection( &h->cs );
