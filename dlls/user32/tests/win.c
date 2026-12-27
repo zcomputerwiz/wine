@@ -12470,8 +12470,6 @@ static void test_topmost_owner(void)
     DestroyWindow(owner);
 }
 
-/* what a topmost window does to its popups and its owner: O owns P and Q, P owns G; T and U are others. A step names a
- * window and its place: ^ HWND_TOPMOST, _ HWND_NOTOPMOST, t HWND_TOP, or > and the window to be behind. Then come the topmost ones. */
 struct topmost_owner
 {
     HANDLE ready, stop;
@@ -12543,6 +12541,8 @@ static void test_topmost_children(void)
     DestroyWindow(parent);
 }
 
+/* what a topmost window does to its popups and its owner: O owns P and Q, P owns G; T and U are others. A step names a
+ * window and its place: ^ HWND_TOPMOST, _ HWND_NOTOPMOST, t HWND_TOP, or > and the window to be behind. Then come the topmost ones. */
 static void test_topmost_popups(void)
 {
     static const char names[] = "GPQOTU";
