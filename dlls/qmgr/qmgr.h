@@ -61,7 +61,7 @@ typedef struct
     {
         BG_ERROR_CONTEXT      context;
         HRESULT               code;
-        IBackgroundCopyFile2 *file;
+        IBackgroundCopyFile2 *file;     /* one of the job's, without a reference */
     } error;
     HANDLE cancel;
     BOOL active;    /* the worker has a file of this job; it takes one only with the lock */

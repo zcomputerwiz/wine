@@ -265,6 +265,10 @@ static ULONG WINAPI BackgroundCopyJob_Release(IBackgroundCopyJob4 *iface)
 
     if (!ref)
     {
+        BackgroundCopyFileImpl *file, *next;
+
+        LIST_FOR_EACH_ENTRY_SAFE(file, next, &job->files, BackgroundCopyFileImpl, entryFromJob)
+            IBackgroundCopyFile2_Release(&file->IBackgroundCopyFile2_iface);
         job->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection(&job->cs);
         if (job->callback)
@@ -383,11 +387,7 @@ static HRESULT WINAPI BackgroundCopyJob_Resume(IBackgroundCopyJob4 *iface)
         job->state = BG_JOB_STATE_QUEUED;
         job->error.context = 0;
         job->error.code = S_OK;
-        if (job->error.file)
-        {
-            IBackgroundCopyFile2_Release(job->error.file);
-            job->error.file = NULL;
-        }
+        job->error.file = NULL;
         SetEvent(globalMgr.jobEvent);
     }
     LeaveCriticalSection(&globalMgr.cs);

@@ -88,6 +88,8 @@ static ULONG WINAPI BackgroundCopyFile_AddRef(
     BackgroundCopyFileImpl *file = impl_from_IBackgroundCopyFile2(iface);
     ULONG ref = InterlockedIncrement(&file->ref);
     TRACE("(%p)->(%ld)\n", file, ref);
+    /* The first reference is the job's own. A client that has a file keeps the job. */
+    if (ref == 2) IBackgroundCopyJob4_AddRef(&file->owner->IBackgroundCopyJob4_iface);
     return ref;
 }
 
@@ -99,9 +101,9 @@ static ULONG WINAPI BackgroundCopyFile_Release(
 
     TRACE("(%p)->(%ld)\n", file, ref);
 
+    if (ref == 1) IBackgroundCopyJob4_Release(&file->owner->IBackgroundCopyJob4_iface);
     if (ref == 0)
     {
-        IBackgroundCopyJob4_Release(&file->owner->IBackgroundCopyJob4_iface);
         free(file->info.LocalName);
         free(file->info.RemoteName);
         free(file->target);
@@ -212,7 +214,6 @@ HRESULT BackgroundCopyFileConstructor(BackgroundCopyJobImpl *owner,
     This->ref = 1;
     This->fileProgress.BytesTotal = BG_SIZE_UNKNOWN;
     This->owner = owner;
-    IBackgroundCopyJob4_AddRef(&owner->IBackgroundCopyJob4_iface);
 
     *file = This;
     return S_OK;
@@ -223,21 +224,17 @@ HRESULT BackgroundCopyFileConstructor(BackgroundCopyJobImpl *owner,
 static void set_error(BackgroundCopyFileImpl *file, BG_ERROR_CONTEXT context, HRESULT code)
 {
     BackgroundCopyJobImpl *job = file->owner;
-    IBackgroundCopyFile2 *old = &file->IBackgroundCopyFile2_iface;
 
     WARN("file %s, context %u, code %#lx\n", debugstr_w(file->info.RemoteName), context, code);
 
-    IBackgroundCopyFile2_AddRef(&file->IBackgroundCopyFile2_iface);
     EnterCriticalSection(&globalMgr.cs);
     if (job->state == BG_JOB_STATE_CONNECTING || job->state == BG_JOB_STATE_TRANSFERRING)
     {
-        old = job->error.file;
         job->error.context = context;
         job->error.code = code;
         job->error.file = &file->IBackgroundCopyFile2_iface;
     }
     LeaveCriticalSection(&globalMgr.cs);
-    if (old) IBackgroundCopyFile2_Release(old);
 }
 
 static void set_last_error(BackgroundCopyFileImpl *file, BG_ERROR_CONTEXT context)

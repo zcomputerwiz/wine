@@ -155,7 +155,8 @@ DWORD WINAPI fileTransfer(void *param)
 
     for (;;)
     {
-        BackgroundCopyJobImpl *job, *jobCur;
+        BackgroundCopyJobImpl *job, *jobCur, *next;
+        struct list finished = LIST_INIT(finished);
         BOOL haveJob = FALSE;
 
         /* Check if it's the stop_event */
@@ -181,7 +182,7 @@ DWORD WINAPI fileTransfer(void *param)
             if (job->state == BG_JOB_STATE_ACKNOWLEDGED || job->state == BG_JOB_STATE_CANCELLED)
             {
                 list_remove(&job->entryFromQmgr);
-                IBackgroundCopyJob4_Release(&job->IBackgroundCopyJob4_iface);
+                list_add_tail(&finished, &job->entryFromQmgr);
             }
             else if (job->state == BG_JOB_STATE_QUEUED)
             {
@@ -199,6 +200,13 @@ DWORD WINAPI fileTransfer(void *param)
             ResetEvent(qmgr->jobEvent);
 
         LeaveCriticalSection(&qmgr->cs);
+
+        /* without the lock: the last reference takes that of the client's callback along, which is a call to the client */
+        LIST_FOR_EACH_ENTRY_SAFE(jobCur, next, &finished, BackgroundCopyJobImpl, entryFromQmgr)
+        {
+            list_remove(&jobCur->entryFromQmgr);
+            IBackgroundCopyJob4_Release(&jobCur->IBackgroundCopyJob4_iface);
+        }
 
         if (haveJob)
             processJob(job);
