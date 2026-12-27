@@ -1237,36 +1237,49 @@ static void test_accesscheck_inherit_only_label(void)
 }
 
 /* what a label lets through to a token below it (Windows 11, measured): its type's read rights unless "no read up", those
- * execute rights that are no read right (SYNCHRONIZE counts as execute) unless "no execute up"; nothing else, writing never,
- * whether "no write up" is set or not */
+ * execute rights that are no read right and SYNCHRONIZE (also where the execute rights lack it) unless "no execute up";
+ * nothing else: rights only in write never, whether "no write up" is set or not (a right in read and write counts as read) */
 static DWORD label_allows(DWORD bits, const GENERIC_MAPPING *mapping)
 {
     DWORD allowed = 0;
 
     if (!(bits & SYSTEM_MANDATORY_LABEL_NO_READ_UP)) allowed |= mapping->GenericRead;
     if (!(bits & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP))
-        allowed |= mapping->GenericExecute & ~(mapping->GenericRead & ~SYNCHRONIZE);
+        allowed |= (mapping->GenericExecute | SYNCHRONIZE) & ~(mapping->GenericRead & ~SYNCHRONIZE);
     return allowed;
 }
 
 /* each bit of a label's policy, in AccessCheck and on an open */
 static void test_label_policy(void)
 {
+    /* the types' mappings as NtQueryObject reports them on Windows 11, and one with a right (4) in read and in write */
+    static GENERIC_MAPPING maps[] =
+    {
+        {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS},
+        {STANDARD_RIGHTS_READ | EVENT_QUERY_STATE, STANDARD_RIGHTS_WRITE | EVENT_MODIFY_STATE,
+         STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE, EVENT_ALL_ACCESS},
+        {0x020410, 0x020bea, 0x121001, 0x1fffff},
+        {0x020048, 0x020437, 0x121800, 0x1fffff},
+        {0x020019, 0x020006, 0x020039, 0x0f003f},
+        {0x020005, 0x020006, 0x120000, 0x1f0007},
+    };
+    static const char *map_names[] = {"file", "event", "process", "thread", "key", "custom"};
     static const struct
     {
         const WCHAR *policy;
         DWORD bits;
-        DWORD file_max, event_max;  /* AccessCheck's MAXIMUM_ALLOWED on Windows 11 */
+        DWORD max[6];  /* AccessCheck's MAXIMUM_ALLOWED on Windows 11 under a DACL granting 0x1fffff, per mapping */
     }
     policies[] =
     {
-        {L"NW", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, 0x1200a9, 0x120001},
-        {L"NR", SYSTEM_MANDATORY_LABEL_NO_READ_UP, 0x100020, 0x100000},
-        {L"NX", SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, 0x120089, 0x020001},
-        {L"NWNR", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP | SYSTEM_MANDATORY_LABEL_NO_READ_UP, 0x100020, 0x100000},
-        {L"NRNX", SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, 0, 0},
+        {L"NW", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, {0x1200a9, 0x120001, 0x121411, 0x121848, 0x120039, 0x120005}},
+        {L"NR", SYSTEM_MANDATORY_LABEL_NO_READ_UP, {0x100020, 0x100000, 0x101001, 0x101800, 0x100020, 0x100000}},
+        {L"NX", SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, {0x120089, 0x020001, 0x020410, 0x020048, 0x020019, 0x020005}},
+        {L"NWNR", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP | SYSTEM_MANDATORY_LABEL_NO_READ_UP,
+         {0x100020, 0x100000, 0x101001, 0x101800, 0x100020, 0x100000}},
+        {L"NRNX", SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, {0}},
         {L"NWNRNX", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP | SYSTEM_MANDATORY_LABEL_NO_READ_UP |
-                    SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, 0, 0},
+                    SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, {0}},
     };
     static const DWORD file_rights[] =
     {
@@ -1314,8 +1327,8 @@ static void test_label_policy(void)
         DWORD granted, size;
         BOOL allowed, res;
 
-        /* AccessCheck maps no generic right in an ACE: FA, not GA */
-        swprintf(sddl, ARRAY_SIZE(sddl), L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;%s;;;ME)", policies[i].policy);
+        /* AccessCheck maps no generic right in an ACE: every standard and specific right, not GA */
+        swprintf(sddl, ARRAY_SIZE(sddl), L"O:BAG:BAD:(A;;0x1fffff;;;WD)S:(ML;;%s;;;ME)", policies[i].policy);
         res = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL);
         ok(res, "%s: failed to create security descriptor, error %lu.\n", debugstr_w(policies[i].policy), GetLastError());
         if (!res) continue;
@@ -1333,23 +1346,19 @@ static void test_label_policy(void)
             ok(res && allowed == expect, "%s %#lx: AccessCheck allowed %d, expected %d.\n",
                debugstr_w(policies[i].policy), file_rights[j], allowed, expect);
         }
-        size = sizeof(privileges);
-        granted = 0xdeadbeef;
-        res = AccessCheck(sa.lpSecurityDescriptor, token, MAXIMUM_ALLOWED, &mapping, &privileges, &size, &granted, &allowed);
-        ok(res && granted == (allowed ? policies[i].file_max : 0) && allowed == !!policies[i].file_max,
-           "%s: file maximum %#lx (allowed %d), expected %#lx.\n", debugstr_w(policies[i].policy), granted, allowed,
-           policies[i].file_max);
-        size = sizeof(privileges);
-        granted = 0xdeadbeef;
-        res = AccessCheck(sa.lpSecurityDescriptor, token, MAXIMUM_ALLOWED, &event_mapping, &privileges, &size, &granted,
-                          &allowed);
-        ok(res && (granted & event_mapping.GenericAll) == policies[i].event_max,
-           "%s: event maximum %#lx, expected %#lx.\n", debugstr_w(policies[i].policy), granted, policies[i].event_max);
-        /* Windows limits MAXIMUM_ALLOWED to the mapping's GenericAll, also without a label; Wine gives what the DACL grants */
-        todo_wine
-        ok(res && granted == (allowed ? policies[i].event_max : 0) && allowed == !!policies[i].event_max,
-           "%s: event maximum %#lx (allowed %d), expected %#lx.\n", debugstr_w(policies[i].policy), granted, allowed,
-           policies[i].event_max);
+        /* the maximum per type: the label refuses also what the DACL grants beyond the type's all */
+        for (j = 0; j < ARRAY_SIZE(maps); ++j)
+        {
+            size = sizeof(privileges);
+            granted = 0xdeadbeef;
+            res = AccessCheck(sa.lpSecurityDescriptor, token, MAXIMUM_ALLOWED, &maps[j], &privileges, &size, &granted,
+                              &allowed);
+            ok(res && granted == (allowed ? policies[i].max[j] : 0) && allowed == !!policies[i].max[j],
+               "%s: %s maximum %#lx (allowed %d), expected %#lx.\n", debugstr_w(policies[i].policy), map_names[j],
+               granted, allowed, policies[i].max[j]);
+            ok(policies[i].max[j] == label_allows(policies[i].bits, &maps[j]), "%s: %s: the rule gives %#lx.\n",
+               debugstr_w(policies[i].policy), map_names[j], label_allows(policies[i].bits, &maps[j]));
+        }
 
         /* the open of an object, by the thread's (Low) impersonation token; the creator's own owner (an unelevated one may
          * not set BA) */
@@ -1380,6 +1389,28 @@ static void test_label_policy(void)
         }
         if (event) CloseHandle(event);
         LocalFree(sa.lpSecurityDescriptor);
+    }
+    /* a label at the token's own level refuses nothing: the maximum is what the DACL grants, also beyond the mapping's
+     * GenericAll (so the event maxima above are the label's own doing) */
+    if (ret)
+    {
+        PRIVILEGE_SET privileges;
+        PSECURITY_DESCRIPTOR sd;
+        DWORD granted, size = sizeof(privileges);
+        BOOL allowed, res;
+
+        res = ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;LW)", SDDL_REVISION_1,
+                                                                   &sd, NULL);
+        ok(res, "failed to create security descriptor, error %lu.\n", GetLastError());
+        if (res)
+        {
+            res = AccessCheck(sd, token, MAXIMUM_ALLOWED, &event_mapping, &privileges, &size, &granted, &allowed);
+            ok(res && allowed && granted == FILE_ALL_ACCESS, "own level: event maximum %#lx, allowed %d.\n", granted, allowed);
+            size = sizeof(privileges);
+            res = AccessCheck(sd, token, MAXIMUM_ALLOWED, &mapping, &privileges, &size, &granted, &allowed);
+            ok(res && allowed && granted == FILE_ALL_ACCESS, "own level: file maximum %#lx, allowed %d.\n", granted, allowed);
+            LocalFree(sd);
+        }
     }
     FreeSid(low);
     CloseHandle(imp);

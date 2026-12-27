@@ -766,10 +766,13 @@ unsigned int stored_sd_label_denied( const struct security_descriptor *sd, unsig
     if (integrity >= SECURITY_MANDATORY_MEDIUM_RID) return 0;
     sd_get_label( sd, &rid, &policy, NULL );
     if (integrity >= rid) return 0;
-    /* the rule of every object (label_policy_denied); measured on Windows 11: no write up refuses FILE_DELETE_CHILD too,
-     * also on a file, and the generic rights that contain writing (this check may see them unmapped) */
+    /* the rule of every object (label_policy_denied), and the generic rights that contain a refused one: this check may see
+     * them unmapped */
     denied = label_policy_denied( policy, &file_type.mapping );
-    if (denied & WRITE_DAC) denied |= FILE_DELETE_CHILD | GENERIC_WRITE | GENERIC_ALL;
+    if (file_type.mapping.read & denied) denied |= GENERIC_READ;
+    if (file_type.mapping.write & denied) denied |= GENERIC_WRITE;
+    if (file_type.mapping.exec & denied) denied |= GENERIC_EXECUTE;
+    if (file_type.mapping.all & denied) denied |= GENERIC_ALL;
     return denied;
 }
 

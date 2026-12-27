@@ -2067,19 +2067,20 @@ int sd_get_label( const struct security_descriptor *sd, unsigned int *rid, unsig
 /* the rights a label of policy refuses a token below its level (B94), from the type's own generic rights (label_mapping), as
  * Windows does; an object's mapped rights can add more (a process's and a thread's add the limited query right, which
  * Windows 11 grants a Low process on a Medium one). The one rule, for objects and for files (stored_sd_label_denied).
- * Measured on Windows 11 (AccessCheck's maximum for a Low token, a Medium label, file and event mappings): the label lets
- * through only its type's read rights unless "no read up", and those execute rights that are no read right (SYNCHRONIZE
- * counts as execute) unless "no execute up"; everything else of the type is refused, writing always, whether "no write up"
- * is set or not */
+ * Measured on Windows 11 (AccessCheck's maximum for a Low token, a Medium label; file, event, process, thread and key
+ * mappings and one with a right in read and write): the label lets through only its type's read rights unless "no read
+ * up", and those execute rights that are no read right, and SYNCHRONIZE also where the type's execute rights lack it
+ * (a key), unless "no execute up". Every other standard or specific right is refused: those only in write always, whether
+ * "no write up" is set or not (a right in read and write counts as read), and also rights outside the type's all that a
+ * DACL grants (an event under FILE_ALL_ACCESS keeps only its read and execute rights) */
 unsigned int label_policy_denied( unsigned int policy, const struct generic_map *label_mapping )
 {
-    const unsigned int type_rights = label_mapping->read | label_mapping->write | label_mapping->exec | label_mapping->all |
-                                     WRITE_DAC | WRITE_OWNER | DELETE;
     unsigned int allowed = 0;
 
     if (!(policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP)) allowed |= label_mapping->read;
-    if (!(policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP)) allowed |= label_mapping->exec & ~(label_mapping->read & ~SYNCHRONIZE);
-    return type_rights & ~allowed;
+    if (!(policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP))
+        allowed |= (label_mapping->exec | SYNCHRONIZE) & ~(label_mapping->read & ~SYNCHRONIZE);
+    return (STANDARD_RIGHTS_ALL | SPECIFIC_RIGHTS_ALL) & ~allowed;
 }
 
 /* Checks access to a security descriptor. 'sd' must have been validated by
