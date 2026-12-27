@@ -6571,7 +6571,6 @@ static void check_sar_rate_support(IMFMediaSink *sink)
     float rate;
 
     hr = IMFMediaSink_QueryInterface(sink, &IID_IMFRateSupport, (void **)&rate_support);
-    todo_wine
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     if (FAILED(hr)) return;
 
@@ -6753,7 +6752,7 @@ static void test_sar(void)
     check_interface(sink, &IID_IMFClockStateSink, TRUE);
     check_interface(sink, &IID_IMFGetService, TRUE);
     check_interface(sink, &IID_IMFPresentationTimeSource, TRUE);
-    todo_wine check_service_interface(sink, &MF_RATE_CONTROL_SERVICE, &IID_IMFRateSupport, TRUE);
+    check_service_interface(sink, &MF_RATE_CONTROL_SERVICE, &IID_IMFRateSupport, TRUE);
     check_service_interface(sink, &MF_RATE_CONTROL_SERVICE, &IID_IMFRateControl, FALSE);
     check_service_interface(sink, &MR_POLICY_VOLUME_SERVICE, &IID_IMFSimpleAudioVolume, TRUE);
     check_service_interface(sink, &MR_STREAM_VOLUME_SERVICE, &IID_IMFAudioStreamVolume, TRUE);
@@ -7303,11 +7302,9 @@ static void test_sar_time_source(void)
 
     /* Test rate support */
     hr = IMFMediaSink_QueryInterface(sink, &IID_IMFRateSupport, (void**)&rate_support1);
-    todo_wine
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 
     hr = MFGetService((IUnknown*)sink, &MF_RATE_CONTROL_SERVICE, &IID_IMFRateSupport, (void**)&rate_support2);
-    todo_wine
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ok(rate_support1 == rate_support2, "rate support interfaces don't match %p vs %p\n", rate_support1, rate_support2);
 
@@ -12165,6 +12162,88 @@ static void test_async_transform(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 }
 
+static void test_media_session_clear_started(void)
+{
+    struct test_media_sink *media_sink;
+    struct test_callback *test_callback;
+    struct test_handler *handler;
+    IMFAsyncCallback *callback;
+    IMFMediaSession *session;
+    IMFMediaSource *source;
+    IMFTopology *topology;
+    PROPVARIANT propvar;
+    UINT64 duration;
+    UINT32 status;
+    HRESULT hr;
+
+    hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    ok(hr == S_OK, "Failed to start up, hr %#lx.\n", hr);
+
+    callback = create_test_callback(TRUE);
+    test_callback = impl_from_IMFAsyncCallback(callback);
+    source = create_test_source_stream_count(FALSE, 1);
+    handler = create_test_handler();
+    media_sink = create_test_media_sink(&handler->IMFMediaTypeHandler_iface);
+    media_sink->characteristics = MEDIASINK_FIXED_STREAMS;
+    topology = create_test_topology_unk_noshutdown_sd(source, (IUnknown *)media_sink->stream, NULL, &duration, UINT_MAX, 0);
+
+    hr = MFCreateMediaSession(NULL, &session);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    PropVariantInit(&propvar);
+
+    SET_EXPECT(test_media_sink_SetPresentationClock);
+    SET_EXPECT(test_media_sink_GetPresentationClock);
+    SET_EXPECT(test_media_sink_GetStreamSinkCount);
+    SET_EXPECT(test_stream_sink_Flush);
+
+    hr = IMFMediaSession_SetTopology(session, 0, topology);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFMediaSession_Start(session, &GUID_NULL, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event_until_blocking(session, callback, MESessionStarted, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    PropVariantClear(&propvar);
+
+    /* no presentation is no presentation that ends */
+    hr = IMFMediaSession_SetTopology(session, MFSESSION_SETTOPOLOGY_CLEAR_CURRENT, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event_until_blocking(session, callback, MEEndOfPresentation, 200, &propvar);
+    ok(hr == WAIT_TIMEOUT, "Unexpected hr %#lx.\n", hr);
+
+    /* and the session goes on with its commands */
+    hr = IMFMediaSession_SetTopology(session, 0, topology);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event_until_blocking(session, callback, MESessionTopologyStatus, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    if (hr == S_OK)
+    {
+        hr = IMFMediaEvent_GetUINT32(test_callback->media_event, &MF_EVENT_TOPOLOGY_STATUS, &status);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(status == MF_TOPOSTATUS_READY, "Unexpected status %d.\n", status);
+        PropVariantClear(&propvar);
+    }
+
+    hr = IMFMediaSession_Shutdown(session);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFMediaSource_Shutdown(source);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    CLEAR_CALLED(test_media_sink_SetPresentationClock);
+    CLEAR_CALLED(test_media_sink_GetPresentationClock);
+    CLEAR_CALLED(test_media_sink_GetStreamSinkCount);
+    CLEAR_CALLED(test_stream_sink_Flush);
+
+    IMFTopology_Release(topology);
+    IMFAsyncCallback_Release(callback);
+    IMFMediaSession_Release(session);
+    IMFMediaSink_Release(&media_sink->IMFMediaSink_iface);
+    IMFMediaTypeHandler_Release(&handler->IMFMediaTypeHandler_iface);
+    IMFMediaSource_Release(source);
+
+    hr = MFShutdown();
+    ok(hr == S_OK, "Shutdown failure, hr %#lx.\n", hr);
+}
+
 static void test_media_session_unused_stream_selection(void)
 {
     const DWORD active_stream_index = 0;
@@ -12290,12 +12369,19 @@ static void test_media_session_unused_stream_selection(void)
     ok(hr == WAIT_OBJECT_0, "Unexpected hr %#lx.\n", hr);
 
     media_stream->eos = TRUE;
-    media_stream->eop = TRUE;
     SET_EXPECT(test_stream_sink_ProcessSample);
     SET_EXPECT(test_stream_sink_PlaceMarker);
+    SET_EXPECT(test_stream_sink_Flush);
     IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, &propvar);
 
-    SET_EXPECT(test_stream_sink_Flush);
+    /* The source ends the presentation after the sink has answered the marker of its only stream. */
+    for (i = 0; i < 100 && !called_test_stream_sink_PlaceMarker; i++)
+        Sleep(10);
+    ok(called_test_stream_sink_PlaceMarker, "The marker was not placed.\n");
+    Sleep(50);
+    propvar.vt = VT_EMPTY;
+    IMFMediaSource_QueueEvent(source, MEEndOfPresentation, &GUID_NULL, S_OK, &propvar);
+
     hr = gen_wait_media_event_until_blocking((IMFMediaEventGenerator *)session, callback, MEEndOfPresentation, 2000, &propvar);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     PropVariantClear(&propvar);
@@ -12852,6 +12938,7 @@ START_TEST(mf)
     test_media_session_invalid_topology();
     test_media_session_sink_shutdown();
     test_async_transform();
+    test_media_session_clear_started();
     test_media_session_unused_stream_selection();
     test_topology_reuse();
     test_network_bytestream();

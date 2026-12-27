@@ -454,7 +454,7 @@ static BOOL grab_clipping_window( const RECT *clip )
     if (!is_current_process_focused()) return TRUE;
 
     if (!data) return FALSE;
-    if (!(clip_window = init_clip_window())) return TRUE;
+    if (!(clip_window = init_clip_window())) return FALSE;  /* forget a grab that went with the window */
 
     if (keyboard_grabbed)
     {
@@ -523,10 +523,11 @@ void ungrab_clipping_window(void)
     struct x11drv_thread_data *data = x11drv_init_thread_data();
     Window clip_window = init_clip_window();
 
-    if (!clip_window) return;
+    /* without a window the grab is gone too, but not what we know about it */
+    if (!clip_window && !clipping_cursor && !data->clipping_cursor) return;
 
     TRACE( "no longer clipping\n" );
-    XUnmapWindow( data->display, clip_window );
+    if (clip_window) XUnmapWindow( data->display, clip_window );
     if (clipping_cursor) XUngrabPointer( data->display, CurrentTime );
     clipping_cursor = FALSE;
     data->clipping_cursor = FALSE;
@@ -1420,6 +1421,7 @@ void X11DRV_DestroyCursorIcon( HCURSOR handle )
 void X11DRV_SetCursor( HWND hwnd, HCURSOR handle )
 {
     struct x11drv_win_data *data;
+    Window clip_window;
 
     if ((data = get_win_data( hwnd )))
     {
@@ -1427,7 +1429,7 @@ void X11DRV_SetCursor( HWND hwnd, HCURSOR handle )
         release_win_data( data );
     }
 
-    if (clipping_cursor) set_window_cursor( x11drv_thread_data()->clip_window, handle );
+    if (clipping_cursor && (clip_window = init_clip_window())) set_window_cursor( clip_window, handle );
 }
 
 /***********************************************************************
@@ -1592,6 +1594,7 @@ BOOL X11DRV_ButtonPress( HWND hwnd, XEvent *xev )
     }
 
     pt = map_event_coords( hwnd, event->window, event->root, root, pt );
+    x11drv_sticky_button_event( hwnd, button, TRUE, event );
     send_mouse_input( hwnd, pt, MOUSEEVENTF_ABSOLUTE | flags, button_down_data[button], time, NULL );
     return TRUE;
 }
@@ -1612,6 +1615,7 @@ BOOL X11DRV_ButtonRelease( HWND hwnd, XEvent *xev )
 
     pt = map_event_coords( hwnd, event->window, event->root, root, pt );
     send_mouse_input( hwnd, pt, MOUSEEVENTF_ABSOLUTE | flags, button_up_data[button], time, NULL );
+    x11drv_sticky_button_event( hwnd, button, FALSE, event );
     return TRUE;
 }
 
@@ -1922,6 +1926,20 @@ void x11drv_xinput2_load(void)
 /***********************************************************************
  *           X11DRV_GenericEvent
  */
+void x11drv_select_accessx_raw_key( BOOL enable )
+{
+#ifdef HAVE_X11_EXTENSIONS_XINPUT2_H
+    struct x11drv_thread_data *data = x11drv_thread_data();
+    unsigned char bits[XIMaskLen(XI_RawKeyPress)] = {0};
+    XIEventMask mask = { XIAllDevices, sizeof(bits), bits };
+
+    if (!xinput2_available || !data || !data->root_events.mask) return;
+    if (enable) XISetMask( bits, XI_RawKeyPress );
+    pXISelectEvents( data->display, DefaultRootWindow( data->display ), &mask, 1 );
+    XFlush( data->display );
+#endif
+}
+
 BOOL X11DRV_GenericEvent( HWND hwnd, XEvent *xev )
 {
     BOOL ret = FALSE;
@@ -1933,6 +1951,14 @@ BOOL X11DRV_GenericEvent( HWND hwnd, XEvent *xev )
 
     switch (event->evtype)
     {
+    case XI_RawKeyPress:
+    {
+        const XIRawEvent *raw = event->data;
+        /* The XIAllDevices selection also receives the attached slave's event. */
+        if (!(raw->flags & XIKeyRepeat) && raw->deviceid != raw->sourceid)
+            ret = x11drv_accessx_raw_key( event->display, raw->detail );
+        break;
+    }
     case XI_DeviceChanged:
         ret = X11DRV_DeviceChanged( event );
         break;

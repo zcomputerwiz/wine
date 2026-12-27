@@ -18,6 +18,7 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "weakreference.h"
 #include "pathcch.h"
 #include "appmodel.h"
 
@@ -444,6 +445,49 @@ static const struct IActivationFactoryVtbl property_value_statics_factory_vtbl =
     property_value_statics_factory_ActivateInstance,
 };
 
+/* Windows.Foundation.IReferenceArray<T>: the same methods for each T, whose identifiers are in reference_array_iids */
+struct reference_array
+{
+    const struct reference_array_vtbl *lpVtbl;
+};
+
+struct reference_array_vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(struct reference_array *iface, REFIID riid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(struct reference_array *iface);
+    ULONG (STDMETHODCALLTYPE *Release)(struct reference_array *iface);
+    HRESULT (STDMETHODCALLTYPE *GetIids)(struct reference_array *iface, ULONG *iid_count, IID **iids);
+    HRESULT (STDMETHODCALLTYPE *GetRuntimeClassName)(struct reference_array *iface, HSTRING *class_name);
+    HRESULT (STDMETHODCALLTYPE *GetTrustLevel)(struct reference_array *iface, TrustLevel *trust_level);
+    HRESULT (STDMETHODCALLTYPE *get_Value)(struct reference_array *iface, UINT32 *value_size, void **value);
+};
+
+static const struct reference_array_vtbl reference_array_vtbl;
+
+/* by the type of the array: the identifiers follow from the rule for parameterized interfaces */
+static const GUID reference_array_iids[] =
+{
+    [PropertyType_UInt8Array - PropertyType_UInt8Array] = { 0x2af22683, 0x3734, 0x56d0, { 0xa6, 0x0e, 0x68, 0x8c, 0xc8, 0x5d, 0x16, 0x19 } },
+    [PropertyType_Int16Array - PropertyType_UInt8Array] = { 0x912f8fd7, 0xadc0, 0x5d60, { 0xa8, 0x96, 0x7e, 0xd7, 0x60, 0x89, 0xcc, 0x5b } },
+    [PropertyType_UInt16Array - PropertyType_UInt8Array] = { 0x6624a2dd, 0x83f7, 0x519c, { 0x9d, 0x55, 0xbb, 0x1f, 0x65, 0x60, 0x45, 0x6b } },
+    [PropertyType_Int32Array - PropertyType_UInt8Array] = { 0xa6d080a5, 0xb087, 0x5bc2, { 0x9a, 0x9f, 0x5c, 0xd6, 0x87, 0xb4, 0xd1, 0xf7 } },
+    [PropertyType_UInt32Array - PropertyType_UInt8Array] = { 0x97374b68, 0xeb87, 0x56cc, { 0xb1, 0x8e, 0x27, 0xef, 0x0f, 0x9c, 0xfc, 0x0c } },
+    [PropertyType_Int64Array - PropertyType_UInt8Array] = { 0x6e333271, 0x2e2a, 0x5955, { 0x87, 0x90, 0x83, 0x6c, 0x76, 0xee, 0x53, 0xb6 } },
+    [PropertyType_UInt64Array - PropertyType_UInt8Array] = { 0x38b60434, 0xd67c, 0x523e, { 0x9d, 0x0e, 0x24, 0xd6, 0x43, 0x41, 0x10, 0x73 } },
+    [PropertyType_SingleArray - PropertyType_UInt8Array] = { 0x6ab1ea83, 0xcb41, 0x5f99, { 0x92, 0xcc, 0x23, 0xbd, 0x43, 0x36, 0xa1, 0xfb } },
+    [PropertyType_DoubleArray - PropertyType_UInt8Array] = { 0xd301f253, 0xe0a3, 0x5d2b, { 0x9a, 0x41, 0xa4, 0xd6, 0x2b, 0xec, 0x46, 0x23 } },
+    [PropertyType_Char16Array - PropertyType_UInt8Array] = { 0xa4095aab, 0xeb7d, 0x5782, { 0x8f, 0xad, 0x16, 0x09, 0xde, 0xa2, 0x49, 0xad } },
+    [PropertyType_BooleanArray - PropertyType_UInt8Array] = { 0xe8e72666, 0x48cc, 0x593f, { 0xba, 0x85, 0x26, 0x63, 0x49, 0x69, 0x56, 0xe3 } },
+    [PropertyType_StringArray - PropertyType_UInt8Array] = { 0x0385688e, 0xe3c7, 0x5c5e, { 0xa3, 0x89, 0x55, 0x24, 0xed, 0xe3, 0x49, 0xf1 } },
+    [PropertyType_InspectableArray - PropertyType_UInt8Array] = { 0x9cd7a84f, 0x0c80, 0x59c5, { 0xb4, 0x4e, 0x97, 0x78, 0x41, 0xbb, 0x43, 0xd9 } },
+    [PropertyType_DateTimeArray - PropertyType_UInt8Array] = { 0x1b8e9594, 0x588e, 0x5a07, { 0x9e, 0x65, 0x07, 0x31, 0xa4, 0xc9, 0xa2, 0xdb } },
+    [PropertyType_TimeSpanArray - PropertyType_UInt8Array] = { 0xad73197d, 0x2cfa, 0x57a6, { 0x89, 0x93, 0x9f, 0xac, 0x40, 0xfe, 0xb7, 0x91 } },
+    [PropertyType_GuidArray - PropertyType_UInt8Array] = { 0xeecf9838, 0xc1c2, 0x5b4a, { 0x97, 0x6f, 0xce, 0xc2, 0x61, 0xae, 0x1d, 0x55 } },
+    [PropertyType_PointArray - PropertyType_UInt8Array] = { 0x39313214, 0x5c7d, 0x599d, { 0xae, 0x5a, 0x17, 0xd9, 0xd6, 0x49, 0x22, 0x58 } },
+    [PropertyType_SizeArray - PropertyType_UInt8Array] = { 0x3b40e9d4, 0xe0c3, 0x56f6, { 0xb8, 0x8b, 0xe5, 0x05, 0xeb, 0x73, 0x75, 0x7b } },
+    [PropertyType_RectArray - PropertyType_UInt8Array] = { 0x8a444256, 0xd661, 0x5e9a, { 0xa7, 0x2b, 0xd8, 0xf1, 0xd7, 0x96, 0x2d, 0x0c } },
+};
+
 struct property_value
 {
     IPropertyValue IPropertyValue_iface;
@@ -465,6 +509,7 @@ struct property_value
         IReference_Size size_iface;
         IReference_Rect rect_iface;
         IReference_HSTRING hstring_iface;
+        struct reference_array array_iface;
     } irefs;
     PropertyType type;
     unsigned int value_size;
@@ -628,6 +673,15 @@ static HRESULT STDMETHODCALLTYPE property_value_QueryInterface(IPropertyValue *i
     {
         IReference_HSTRING_AddRef(&impl->irefs.hstring_iface);
         *out = &impl->irefs.hstring_iface;
+        return S_OK;
+    }
+    else if (impl->type >= PropertyType_UInt8Array &&
+             impl->type - PropertyType_UInt8Array < ARRAY_SIZE(reference_array_iids) &&
+             IsEqualIID(riid, &reference_array_iids[impl->type - PropertyType_UInt8Array]))
+    {
+        impl->irefs.array_iface.lpVtbl = &reference_array_vtbl;
+        IPropertyValue_AddRef(iface);
+        *out = &impl->irefs.array_iface;
         return S_OK;
     }
 
@@ -1032,6 +1086,88 @@ static const struct IPropertyValueVtbl property_value_vtbl =
     property_value_GetPointArray,
     property_value_GetSizeArray,
     property_value_GetRectArray,
+};
+
+static inline struct property_value *impl_from_reference_array(struct reference_array *iface)
+{
+    return CONTAINING_RECORD(iface, struct property_value, irefs.array_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE reference_array_QueryInterface(struct reference_array *iface, REFIID riid, void **out)
+{
+    return IPropertyValue_QueryInterface(&impl_from_reference_array(iface)->IPropertyValue_iface, riid, out);
+}
+
+static ULONG STDMETHODCALLTYPE reference_array_AddRef(struct reference_array *iface)
+{
+    return IPropertyValue_AddRef(&impl_from_reference_array(iface)->IPropertyValue_iface);
+}
+
+static ULONG STDMETHODCALLTYPE reference_array_Release(struct reference_array *iface)
+{
+    return IPropertyValue_Release(&impl_from_reference_array(iface)->IPropertyValue_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE reference_array_GetIids(struct reference_array *iface, ULONG *iid_count, IID **iids)
+{
+    return IPropertyValue_GetIids(&impl_from_reference_array(iface)->IPropertyValue_iface, iid_count, iids);
+}
+
+static HRESULT STDMETHODCALLTYPE reference_array_GetRuntimeClassName(struct reference_array *iface, HSTRING *class_name)
+{
+    return IPropertyValue_GetRuntimeClassName(&impl_from_reference_array(iface)->IPropertyValue_iface, class_name);
+}
+
+static HRESULT STDMETHODCALLTYPE reference_array_GetTrustLevel(struct reference_array *iface, TrustLevel *trust_level)
+{
+    return IPropertyValue_GetTrustLevel(&impl_from_reference_array(iface)->IPropertyValue_iface, trust_level);
+}
+
+static HRESULT STDMETHODCALLTYPE reference_array_get_Value(struct reference_array *iface, UINT32 *value_size, void **value)
+{
+    struct property_value *impl = impl_from_reference_array(iface);
+    IPropertyValue *property_value = &impl->IPropertyValue_iface;
+
+    TRACE("iface %p, value_size %p, value %p.\n", iface, value_size, value);
+
+    switch (impl->type)
+    {
+#define X(name, type) case PropertyType_##name##Array: return IPropertyValue_Get##name##Array(property_value, value_size, (type **)value)
+    X(UInt8, BYTE);
+    X(Int16, INT16);
+    X(UInt16, UINT16);
+    X(Int32, INT32);
+    X(UInt32, UINT32);
+    X(Int64, INT64);
+    X(UInt64, UINT64);
+    X(Single, FLOAT);
+    X(Double, DOUBLE);
+    X(Char16, WCHAR);
+    X(Boolean, boolean);
+    X(String, HSTRING);
+    X(Inspectable, IInspectable *);
+    X(DateTime, DateTime);
+    X(TimeSpan, TimeSpan);
+    X(Guid, GUID);
+    X(Point, Point);
+    X(Size, Size);
+    X(Rect, Rect);
+#undef X
+    default: return E_UNEXPECTED;
+    }
+}
+
+static const struct reference_array_vtbl reference_array_vtbl =
+{
+    reference_array_QueryInterface,
+    reference_array_AddRef,
+    reference_array_Release,
+    /* IInspectable methods */
+    reference_array_GetIids,
+    reference_array_GetRuntimeClassName,
+    reference_array_GetTrustLevel,
+    /* IReferenceArray methods */
+    reference_array_get_Value,
 };
 
 #define create_primitive_property_value(type) _create_primitive_property_value(type, &value, 1, sizeof(value), property_value)

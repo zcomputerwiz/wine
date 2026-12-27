@@ -20,6 +20,7 @@
  */
 
 #include "private.h"
+#include "weakref.h"
 
 #include "wine/debug.h"
 
@@ -460,7 +461,7 @@ struct dispatcher
 {
     ICoreDispatcher ICoreDispatcher_iface;
     ICoreAcceleratorKeys ICoreAcceleratorKeys_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 
     DWORD thread_id;
     CRITICAL_SECTION cs;
@@ -492,6 +493,8 @@ static HRESULT WINAPI dispatcher_QueryInterface( ICoreDispatcher *iface, REFIID 
         *out = &impl->ICoreDispatcher_iface;
     else if (IsEqualGUID( iid, &IID_ICoreAcceleratorKeys ))
         *out = &impl->ICoreAcceleratorKeys_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
     else
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
@@ -504,7 +507,7 @@ static HRESULT WINAPI dispatcher_QueryInterface( ICoreDispatcher *iface, REFIID 
 
 static ULONG WINAPI dispatcher_AddRef( ICoreDispatcher *iface )
 {
-    return InterlockedIncrement( &impl_from_ICoreDispatcher( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_ICoreDispatcher( iface )->weak_reference_source );
 }
 
 static void item_free( struct item *item )
@@ -518,7 +521,7 @@ static void item_free( struct item *item )
 static ULONG WINAPI dispatcher_Release( ICoreDispatcher *iface )
 {
     struct dispatcher *impl = impl_from_ICoreDispatcher( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     if (!ref)
     {
@@ -941,19 +944,27 @@ IUnknown **ui_dispatcher_accelerator_handlers( ICoreDispatcher *iface, unsigned 
 HRESULT ui_dispatcher_create( ICoreDispatcher **out )
 {
     struct dispatcher *impl;
+    HRESULT hr;
 
+    *out = NULL;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->ICoreDispatcher_iface.lpVtbl = &dispatcher_vtbl;
     impl->ICoreAcceleratorKeys_iface.lpVtbl = &accel_vtbl;
-    impl->ref = 1;
     impl->thread_id = GetCurrentThreadId();
     if (!(impl->wake = CreateEventW( NULL, FALSE, FALSE, NULL )))
     {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
         free( impl );
-        return HRESULT_FROM_WIN32( GetLastError() );
+        return hr;
     }
     list_init( &impl->items );
     list_init( &impl->accelerator_handlers );
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->ICoreDispatcher_iface )))
+    {
+        CloseHandle( impl->wake );
+        free( impl );
+        return hr;
+    }
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": dispatcher.cs");
     *out = &impl->ICoreDispatcher_iface;

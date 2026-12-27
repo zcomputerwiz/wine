@@ -214,6 +214,7 @@
 @ stdcall NetUserAdd(wstr long ptr ptr)
 @ stdcall NetUserChangePassword(wstr wstr wstr wstr)
 @ stdcall NetUserDel(wstr wstr)
+@ stdcall -private WexNetUserDel(wstr wstr long)
 @ stdcall NetUserEnum(wstr long long ptr long ptr ptr ptr)
 @ stdcall NetUserGetGroups(wstr wstr long ptr long ptr ptr)
 @ stdcall NetUserGetInfo(wstr wstr long ptr)

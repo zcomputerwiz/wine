@@ -301,6 +301,33 @@ NTSTATUS CDECL winedmo_demuxer_stream_name( struct winedmo_demuxer demuxer, UINT
     return STATUS_SUCCESS;
 }
 
+void CDECL winedmo_free( void *data )
+{
+    free( data );
+}
+
+void * CDECL winedmo_demuxer_file_tag( struct winedmo_demuxer demuxer, const char *name, UINT32 *size )
+{
+    struct demuxer_file_tag_params params = {.demuxer = demuxer};
+    NTSTATUS status;
+    void *data;
+
+    TRACE( "demuxer %#I64x, name %s\n", demuxer.handle, debugstr_a(name) );
+
+    lstrcpynA( params.name, name, ARRAY_SIZE(params.name) );
+    if ((status = UNIX_CALL( demuxer_file_tag, &params )) != STATUS_BUFFER_TOO_SMALL) return NULL;
+    if (!(data = malloc( params.size ))) return NULL;
+    params.data = (UINT_PTR)data;
+    if ((status = UNIX_CALL( demuxer_file_tag, &params )))
+    {
+        WARN( "Failed to get tag %s, status %#lx\n", debugstr_a(name), status );
+        free( data );
+        return NULL;
+    }
+    *size = params.size;
+    return data;
+}
+
 
 static HRESULT get_media_type( UINT code, void *params, struct media_type *media_type,
                                GUID *major, union winedmo_format **format )

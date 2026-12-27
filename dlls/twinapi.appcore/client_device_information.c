@@ -23,7 +23,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 struct client_device_information
 {
     IEasClientDeviceInformation IEasClientDeviceInformation_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 };
 
 static inline struct client_device_information *impl_from_IEasClientDeviceInformation( IEasClientDeviceInformation *iface )
@@ -45,6 +45,12 @@ static HRESULT WINAPI client_device_information_QueryInterface( IEasClientDevice
         IEasClientDeviceInformation_AddRef( (*out = &impl->IEasClientDeviceInformation_iface) );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IEasClientDeviceInformation_AddRef( iface );
+        return S_OK;
+    }
 
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
@@ -54,7 +60,7 @@ static HRESULT WINAPI client_device_information_QueryInterface( IEasClientDevice
 static ULONG WINAPI client_device_information_AddRef( IEasClientDeviceInformation *iface )
 {
     struct client_device_information *impl = impl_from_IEasClientDeviceInformation( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -62,7 +68,7 @@ static ULONG WINAPI client_device_information_AddRef( IEasClientDeviceInformatio
 static ULONG WINAPI client_device_information_Release( IEasClientDeviceInformation *iface )
 {
     struct client_device_information *impl = impl_from_IEasClientDeviceInformation( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
     if (!ref) free( impl );
     return ref;
@@ -209,12 +215,18 @@ static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLev
 static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
 {
     struct client_device_information *impl;
+    HRESULT hr;
 
     TRACE( "iface %p, instance %p\n", iface, instance );
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IEasClientDeviceInformation_iface.lpVtbl = &client_device_information_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->IEasClientDeviceInformation_iface )))
+    {
+        free( impl );
+        return hr;
+    }
 
     *instance = (IInspectable *)&impl->IEasClientDeviceInformation_iface;
     return S_OK;

@@ -24,6 +24,7 @@
 #include "mmdeviceapi.h"
 
 #include "wine/debug.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(speech);
 
@@ -36,7 +37,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(speech);
 struct compilation_result
 {
     ISpeechRecognitionCompilationResult ISpeechRecognitionCompilationResult_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     SpeechRecognitionResultStatus status;
 };
@@ -61,6 +62,12 @@ static HRESULT WINAPI compilation_result_QueryInterface( ISpeechRecognitionCompi
         return S_OK;
     }
 
+    if (IsEqualGUID(iid, &IID_IWeakReferenceSource))
+    {
+        IWeakReferenceSource_AddRef((*out = &impl->weak_source.IWeakReferenceSource_iface));
+        return S_OK;
+    }
+
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
     *out = NULL;
     return E_NOINTERFACE;
@@ -69,7 +76,7 @@ static HRESULT WINAPI compilation_result_QueryInterface( ISpeechRecognitionCompi
 static ULONG WINAPI compilation_result_AddRef( ISpeechRecognitionCompilationResult *iface )
 {
     struct compilation_result *impl = impl_from_ISpeechRecognitionCompilationResult(iface);
-    ULONG ref = InterlockedIncrement(&impl->ref);
+    ULONG ref = weak_reference_strong_add_ref(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
     return ref;
 }
@@ -78,7 +85,7 @@ static ULONG WINAPI compilation_result_Release( ISpeechRecognitionCompilationRes
 {
     struct compilation_result *impl = impl_from_ISpeechRecognitionCompilationResult(iface);
 
-    ULONG ref = InterlockedDecrement(&impl->ref);
+    ULONG ref = weak_reference_strong_release(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
 
     if (!ref)
@@ -131,17 +138,19 @@ static const struct ISpeechRecognitionCompilationResultVtbl compilation_result_v
 static HRESULT compilation_result_create( SpeechRecognitionResultStatus status, ISpeechRecognitionCompilationResult **out )
 {
     struct compilation_result *impl;
+    HRESULT hr;
 
     TRACE("out %p.\n", out);
 
-    if (!(impl = calloc(1, sizeof(*impl))))
-    {
-        *out = NULL;
-        return E_OUTOFMEMORY;
-    }
+    *out = NULL;
+    if (!(impl = calloc(1, sizeof(*impl)))) return E_OUTOFMEMORY;
 
     impl->ISpeechRecognitionCompilationResult_iface.lpVtbl = &compilation_result_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init(&impl->weak_source, (IUnknown *)&impl->ISpeechRecognitionCompilationResult_iface)))
+    {
+        free(impl);
+        return hr;
+    }
     impl->status = status;
 
     *out = &impl->ISpeechRecognitionCompilationResult_iface;
@@ -158,7 +167,7 @@ static HRESULT compilation_result_create( SpeechRecognitionResultStatus status, 
 struct session
 {
     ISpeechContinuousRecognitionSession ISpeechContinuousRecognitionSession_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     IVector_ISpeechRecognitionConstraint *constraints;
 
@@ -303,6 +312,12 @@ static HRESULT WINAPI session_QueryInterface( ISpeechContinuousRecognitionSessio
         return S_OK;
     }
 
+    if (IsEqualGUID(iid, &IID_IWeakReferenceSource))
+    {
+        IWeakReferenceSource_AddRef((*out = &impl->weak_source.IWeakReferenceSource_iface));
+        return S_OK;
+    }
+
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
     *out = NULL;
     return E_NOINTERFACE;
@@ -311,7 +326,7 @@ static HRESULT WINAPI session_QueryInterface( ISpeechContinuousRecognitionSessio
 static ULONG WINAPI session_AddRef( ISpeechContinuousRecognitionSession *iface )
 {
     struct session *impl = impl_from_ISpeechContinuousRecognitionSession(iface);
-    ULONG ref = InterlockedIncrement(&impl->ref);
+    ULONG ref = weak_reference_strong_add_ref(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
     return ref;
 }
@@ -319,7 +334,7 @@ static ULONG WINAPI session_AddRef( ISpeechContinuousRecognitionSession *iface )
 static ULONG WINAPI session_Release( ISpeechContinuousRecognitionSession *iface )
 {
     struct session *impl = impl_from_ISpeechContinuousRecognitionSession(iface);
-    ULONG ref = InterlockedDecrement(&impl->ref);
+    ULONG ref = weak_reference_strong_release(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
 
     if (!ref)
@@ -610,7 +625,7 @@ struct recognizer
     ISpeechRecognizer ISpeechRecognizer_iface;
     IClosable IClosable_iface;
     ISpeechRecognizer2 ISpeechRecognizer2_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     ISpeechContinuousRecognitionSession *session;
 };
@@ -653,6 +668,12 @@ static HRESULT WINAPI recognizer_QueryInterface( ISpeechRecognizer *iface, REFII
         return S_OK;
     }
 
+    if (IsEqualGUID(iid, &IID_IWeakReferenceSource))
+    {
+        IWeakReferenceSource_AddRef((*out = &impl->weak_source.IWeakReferenceSource_iface));
+        return S_OK;
+    }
+
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
     *out = NULL;
     return E_NOINTERFACE;
@@ -661,7 +682,7 @@ static HRESULT WINAPI recognizer_QueryInterface( ISpeechRecognizer *iface, REFII
 static ULONG WINAPI recognizer_AddRef( ISpeechRecognizer *iface )
 {
     struct recognizer *impl = impl_from_ISpeechRecognizer(iface);
-    ULONG ref = InterlockedIncrement(&impl->ref);
+    ULONG ref = weak_reference_strong_add_ref(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
     return ref;
 }
@@ -670,7 +691,7 @@ static ULONG WINAPI recognizer_Release( ISpeechRecognizer *iface )
 {
     struct recognizer *impl = impl_from_ISpeechRecognizer(iface);
 
-    ULONG ref = InterlockedDecrement(&impl->ref);
+    ULONG ref = weak_reference_strong_release(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
 
     if (!ref)
@@ -1124,7 +1145,6 @@ static HRESULT WINAPI recognizer_factory_Create( ISpeechRecognizerFactory *iface
 
     /* Init ISpeechContinuousRecognitionSession */
     session->ISpeechContinuousRecognitionSession_iface.lpVtbl = &session_vtbl;
-    session->ref = 1;
 
     list_init(&session->completed_handlers);
     list_init(&session->result_handlers);
@@ -1141,15 +1161,21 @@ static HRESULT WINAPI recognizer_factory_Create( ISpeechRecognizerFactory *iface
     if (FAILED(hr = recognizer_factory_create_audio_capture(session)))
         goto error;
 
-    InitializeCriticalSectionEx(&session->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
-    session->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": recognition_session.cs");
-
     /* Init ISpeechRecognizer */
     impl->ISpeechRecognizer_iface.lpVtbl = &speech_recognizer_vtbl;
     impl->IClosable_iface.lpVtbl = &closable_vtbl;
     impl->ISpeechRecognizer2_iface.lpVtbl = &speech_recognizer2_vtbl;
     impl->session = &session->ISpeechContinuousRecognitionSession_iface;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init(&impl->weak_source, (IUnknown *)&impl->ISpeechRecognizer_iface)))
+        goto error;
+    if (FAILED(hr = weak_reference_source_init(&session->weak_source, (IUnknown *)impl->session)))
+    {
+        weak_reference_strong_release(&impl->weak_source);
+        goto error;
+    }
+
+    InitializeCriticalSectionEx(&session->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+    session->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": recognition_session.cs");
 
     *speechrecognizer = &impl->ISpeechRecognizer_iface;
     TRACE("created SpeechRecognizer %p.\n", *speechrecognizer);

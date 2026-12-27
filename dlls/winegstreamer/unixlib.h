@@ -320,6 +320,18 @@ enum wg_parser_tag
 {
     WG_PARSER_TAG_LANGUAGE,
     WG_PARSER_TAG_NAME,
+    /* what the file says about itself, in the order of enum mf_file_tag (wine/mfprops.h); UTF-8, a tag with several
+     * values has them separated by newlines */
+    WG_PARSER_TAG_TITLE,
+    WG_PARSER_TAG_ARTIST,
+    WG_PARSER_TAG_ALBUM,
+    WG_PARSER_TAG_ALBUM_ARTIST,
+    WG_PARSER_TAG_GENRE,
+    WG_PARSER_TAG_COMPOSER,
+    WG_PARSER_TAG_TRACK,     /* decimal */
+    WG_PARSER_TAG_YEAR,      /* decimal */
+    WG_PARSER_TAG_BITRATE,   /* decimal, bits per second */
+    WG_PARSER_TAG_PICTURE,   /* the bytes of the picture file, not a string */
     WG_PARSER_TAG_COUNT
 };
 

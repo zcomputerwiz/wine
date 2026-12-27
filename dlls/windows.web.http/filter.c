@@ -23,6 +23,7 @@
 #include "async.h"
 #include "wincrypt.h"
 #include "wine/winhttp_priv.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(http);
 
@@ -112,7 +113,7 @@ struct http_filter
     IHttpBaseProtocolFilter5 IHttpBaseProtocolFilter5_iface;
     IHttpFilter IHttpFilter_iface;
     IClosable IClosable_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     CRITICAL_SECTION cs;
     BOOL closed;
@@ -157,20 +158,22 @@ static HRESULT WINAPI filter_QI( IHttpBaseProtocolFilter *iface, REFIID iid, voi
         *out = &f->IHttpFilter_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &f->IClosable_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &f->weak_source.IWeakReferenceSource_iface;
     else
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
         return E_NOINTERFACE;
     }
-    IInspectable_AddRef( (IInspectable *)*out );
+    IHttpBaseProtocolFilter_AddRef( iface );
     return S_OK;
 }
 static ULONG WINAPI filter_AddRef( IHttpBaseProtocolFilter *iface )
-{ return InterlockedIncrement( &filter_from_iface( iface )->ref ); }
+{ return weak_reference_strong_add_ref( &filter_from_iface( iface )->weak_source ); }
 static ULONG WINAPI filter_Release( IHttpBaseProtocolFilter *iface )
 {
     struct http_filter *f = filter_from_iface( iface );
-    ULONG ref = InterlockedDecrement( &f->ref );
+    ULONG ref = weak_reference_strong_release( &f->weak_source );
     if (!ref)
     {
         struct cert_val_handler *h, *next;
@@ -1910,8 +1913,10 @@ HRESULT http_base_filter_create( IHttpBaseProtocolFilter **out )
 
     if (!(f = calloc( 1, sizeof(*f) ))) { free( cache ); return E_OUTOFMEMORY; }
     if (FAILED(hr = cookie_manager_create( &f->cookie_manager )) ||
-        FAILED(hr = cert_error_vector_create( &f->ignorable_errors )))
+        FAILED(hr = cert_error_vector_create( &f->ignorable_errors )) ||
+        FAILED(hr = weak_reference_source_init( &f->weak_source, (IUnknown *)&f->IHttpBaseProtocolFilter_iface )))
     {
+        if (f->ignorable_errors) IVector_ChainValidationResult_Release( f->ignorable_errors );
         if (f->cookie_manager) IHttpCookieManager_Release( f->cookie_manager );
         free( f );
         free( cache );
@@ -1925,7 +1930,6 @@ HRESULT http_base_filter_create( IHttpBaseProtocolFilter **out )
     f->IHttpBaseProtocolFilter5_iface.lpVtbl = &filter5_vtbl;
     f->IHttpFilter_iface.lpVtbl = &http_filter_vtbl;
     f->IClosable_iface.lpVtbl = &filter_closable_vtbl;
-    f->ref = 1;
     f->allow_auto_redirect = f->allow_ui = f->automatic_decompression = f->use_proxy = TRUE;
     f->max_connections = 6;
     f->max_version = HttpVersion_Http20;

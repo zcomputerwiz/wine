@@ -51,6 +51,7 @@ extern NTSTATUS demuxer_seek( void * );
 extern NTSTATUS demuxer_stream_lang( void * );
 extern NTSTATUS demuxer_stream_name( void * );
 extern NTSTATUS demuxer_stream_type( void * );
+extern NTSTATUS demuxer_file_tag( void * );
 
 /* unix_media_type.c */
 extern NTSTATUS media_type_from_codec_params( const AVCodecParameters *params, const AVRational *sar, const AVRational *fps,

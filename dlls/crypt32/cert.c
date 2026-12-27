@@ -982,7 +982,9 @@ static BOOL CRYPT_AcquirePrivateKeyFromProvInfo(PCCERT_CONTEXT pCert, DWORD dwFl
     if (ret)
     {
         ret = CryptAcquireContextW(phCryptProv, info->pwszContainerName, info->pwszProvName, info->dwProvType, flags);
-        if (!ret)
+        /* WineExplorer (BXSRV-12): the user has this key set, but it cannot be opened now: the machine's of the same name has another
+         * key */
+        if (!ret && GetLastError() != NTE_BAD_KEY_STATE)
         {
             flags |= CRYPT_MACHINE_KEYSET;
             ret = CryptAcquireContextW(phCryptProv, info->pwszContainerName, info->pwszProvName, info->dwProvType, flags);

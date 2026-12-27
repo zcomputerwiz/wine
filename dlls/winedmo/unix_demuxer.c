@@ -396,4 +396,66 @@ NTSTATUS demuxer_stream_type( void *arg )
     return media_type_from_codec_params( par, &sar, &stream->avg_frame_rate, 0, &params->media_type );
 }
 
+/* a larger attached picture is left out */
+#define MAX_PICTURE_SIZE (32 * 1024 * 1024)
+
+NTSTATUS demuxer_file_tag( void *arg )
+{
+    struct demuxer_file_tag_params *params = arg;
+    struct demuxer *demuxer = get_demuxer( params->demuxer );
+    AVFormatContext *ctx = demuxer->ctx;
+    const void *data = NULL;
+    AVDictionaryEntry *tag;
+    UINT32 size = 0;
+    char buffer[32];
+    unsigned int i;
+
+    TRACE( "demuxer %p, name %s\n", demuxer, debugstr_a(params->name) );
+
+    if (!strcmp( params->name, "picture" ))
+    {
+        for (i = 0; i < ctx->nb_streams && !data; i++)
+        {
+            AVStream *stream = ctx->streams[i];
+            if (!(stream->disposition & AV_DISPOSITION_ATTACHED_PIC)) continue;
+            if (stream->attached_pic.size <= 0 || stream->attached_pic.size > MAX_PICTURE_SIZE) continue;
+            data = stream->attached_pic.data;
+            size = stream->attached_pic.size;
+        }
+    }
+    else if (!strcmp( params->name, "bitrate" ))
+    {
+        for (i = 0; i < ctx->nb_streams && !data; i++)
+        {
+            AVCodecParameters *par = ctx->streams[i]->codecpar;
+            if (par->codec_type != AVMEDIA_TYPE_AUDIO || par->bit_rate <= 0 || par->bit_rate > UINT_MAX) continue;
+            size = snprintf( buffer, sizeof(buffer), "%u", (unsigned int)par->bit_rate ) + 1;
+            data = buffer;
+        }
+    }
+    else
+    {
+        tag = av_dict_get( ctx->metadata, params->name, NULL, 0 );
+        /* some formats (Ogg) have the tags at the stream */
+        for (i = 0; i < ctx->nb_streams && !tag; i++)
+            if (ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+                tag = av_dict_get( ctx->streams[i]->metadata, params->name, NULL, 0 );
+        if (tag && *tag->value)
+        {
+            data = tag->value;
+            size = strlen( tag->value ) + 1;
+        }
+    }
+
+    if (!data) return STATUS_NOT_FOUND;
+    if (params->size < size)
+    {
+        params->size = size;
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    memcpy( (void *)(UINT_PTR)params->data, data, size );
+    params->size = size;
+    return STATUS_SUCCESS;
+}
+
 #endif /* HAVE_FFMPEG */

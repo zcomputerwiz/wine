@@ -48,7 +48,7 @@
 #include "windows.graphics.directx.direct3d11.interop.h"
 
 #include "wine/list.h"
-#include "weakref.h"
+#include "wine/weakref.h"
 
 typedef __x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess IDxgiAccess;
 #define IID_IDxgiAccess IID___x_Windows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDxgiInterfaceAccess

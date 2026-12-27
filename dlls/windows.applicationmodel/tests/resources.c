@@ -80,10 +80,20 @@ static void put32( struct buffer *b, UINT32 value ) { put_bytes( b, &value, 4 );
 static void put_text( struct buffer *b, const WCHAR *text ) { put_bytes( b, text, (wcslen( text ) + 1) * sizeof(WCHAR) ); }
 static void align8( struct buffer *b ) { while (b->size % 8) put8( b, 0 ); }
 
-/* the names: Resources/T0 to Resources/T7 */
+/* the names: Resources/T0 to Resources/T6 and Resources/Sub/T7 */
+#define SCOPES 3
+
+static void item_name( WCHAR *name, UINT32 size, UINT32 i )
+{
+    swprintf( name, size, i == ITEMS - 1 ? L"Resources/Sub/T%u" : L"Resources/T%u", i );
+}
+
 static void write_schema( struct buffer *b )
 {
-    static const char names[] = "\0Resources\0T0\0T1\0T2\0T3\0T4\0T5\0T6\0T7";
+    static const char names[] = "\0Resources\0Sub\0T0\0T1\0T2\0T3\0T4\0T5\0T6\0T7";
+    static const struct { UINT16 parent, path_length; char first; BYTE length; UINT16 name; } scopes[SCOPES] =
+        { { 0, 0, 0, 0, 0 }, { 0, 9, 'R', 9, 1 }, { 1, 13, 'S', 3, 11 } };
+    static const UINT16 children[SCOPES][2] = { { 1, 1 }, { ITEMS, SCOPES - 1 }, { 1, SCOPES + ITEMS - 1 } };   /* how many, the first */
     UINT32 i, header;
 
     put16( b, 1 );
@@ -94,37 +104,40 @@ static void write_schema( struct buffer *b )
     put16( b, 0 );
     put32( b, 0 );
     put32( b, 0 );              /* checksum */
-    put32( b, 2 );              /* scopes */
+    put32( b, SCOPES );
     put32( b, ITEMS );
     put_text( b, L"ms-appx://Test/" );
     put_text( b, L"Test" );
     put16( b, 0 );
     header = b->size;
-    put16( b, 12 );             /* the longest path */
+    put16( b, 16 );             /* the longest path */
     put16( b, 0 );
-    put32( b, 2 + ITEMS );
-    put32( b, 2 );
+    put32( b, SCOPES + ITEMS );
+    put32( b, SCOPES );
     put32( b, ITEMS );
     put32( b, sizeof(names) );  /* characters */
     put32( b, 0 );              /* the size of all this, filled in below */
-    for (i = 0; i < 2 + ITEMS; i++)
+    /* the root, Resources, its children (Sub, T0 to T6), Sub's child (T7) */
+    for (i = 0; i < SCOPES + ITEMS; i++)
     {
-        put16( b, i < 2 ? 0 : 1 );                              /* parent */
-        put16( b, i ? i < 2 ? 9 : 12 : 0 );                     /* length of the path */
-        put16( b, i ? i < 2 ? 'R' : 'T' : 0 );
-        put8( b, i ? i < 2 ? 9 : 2 : 0 );                       /* length of the name */
-        put8( b, i < 2 ? 0x10 : 0 );                            /* a scope, or an item; in the UTF-16 block */
-        put16( b, i ? i < 2 ? 1 : 11 + 3 * (i - 2) : 0 );       /* offset of the name */
-        put16( b, i < 2 ? i : i - 2 );                          /* index */
+        BOOL scope = i < SCOPES, last = i == SCOPES + ITEMS - 1;
+
+        put16( b, scope ? scopes[i].parent : last ? 2 : 1 );
+        put16( b, scope ? scopes[i].path_length : last ? 16 : 12 );
+        put16( b, scope ? scopes[i].first : 'T' );
+        put8( b, scope ? scopes[i].length : 2 );
+        put8( b, scope ? 0x10 : 0 );                            /* a scope, or an item; in the UTF-16 block */
+        put16( b, scope ? scopes[i].name : 15 + 3 * (i - SCOPES) );
+        put16( b, scope ? i : i - SCOPES );                     /* index */
     }
-    for (i = 0; i < 2; i++)
+    for (i = 0; i < SCOPES; i++)
     {
         put16( b, i );
-        put16( b, i ? ITEMS : 1 );                              /* children */
-        put16( b, i ? 2 : 1 );
+        put16( b, children[i][0] );
+        put16( b, children[i][1] );
         put16( b, 0 );
     }
-    for (i = 0; i < ITEMS; i++) put16( b, 2 + i );
+    for (i = 0; i < ITEMS; i++) put16( b, SCOPES + i );
     for (i = 0; i < sizeof(names); i++) put16( b, names[i] );
     align8( b );
     *(UINT32 *)(b->data + header + 20) = b->size - header;
@@ -363,7 +376,7 @@ static void test_texts( enum variant variant )
         WCHAR name[32], want[32];
         HSTRING str;
 
-        swprintf( name, ARRAY_SIZE(name), L"Resources/T%u", i );
+        item_name( name, ARRAY_SIZE(name), i );
         for (l = 0; l < LANGUAGES; l++)
         {
             IResourceCandidate *candidate = NULL;
@@ -401,6 +414,104 @@ static void test_texts( enum variant variant )
     RoUninitialize();
 }
 
+static WCHAR package_root[MAX_PATH];
+
+static LONG WINAPI fake_GetPackagePathByFullName( const WCHAR *name, UINT32 *length, WCHAR *path )
+{
+    lstrcpynW( path, package_root, *length );
+    *length = wcslen( path ) + 1;
+    return ERROR_SUCCESS;
+}
+
+/* The names of applications in a manifest, as WineExplorer's shell asks for them. A package needs an installation: the
+ * module's import is changed in this process, and the folder of this program is the package. */
+static void test_manifest_names(void)
+{
+    static const char manifest[] =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\""
+        " xmlns:uap=\"http://schemas.microsoft.com/appx/manifest/uap/windows10\"><Applications>"
+        "<Application Id=\"A\"><uap:VisualElements DisplayName=\"ms-resource:T1\" Description=\"a\"/></Application>"
+        "<Application Id=\"B\"><uap:VisualElements DisplayName=\"ms-resource:Resources/T2\" Description=\"b\"/></Application>"
+        "<Application Id=\"C\"><uap:VisualElements DisplayName=\"ms-resource:Resources/Sub/T7\" Description=\"c\"/></Application>"
+        "<Application Id=\"D\"><uap:VisualElements DisplayName=\"ms-resource:Sub/T7\" Description=\"d\"/></Application>"
+        "<Application Id=\"E\"><uap:VisualElements DisplayName=\"ms-resource:///Resources/T3\" Description=\"e\"/></Application>"
+        "<Application Id=\"F\"><uap:VisualElements DisplayName=\"ms-resource:///Sub/T7\" Description=\"f\"/></Application>"
+        "<Application Id=\"G\"><uap:VisualElements DisplayName=\"ms-resource:Sub/None\" Description=\"g\"/></Application>"
+        "<Application Id=\"H\"><uap:VisualElements DisplayName=\"Plain/Name\" Description=\"h\"/></Application>"
+        "</Applications></Package>";
+    static const struct { const WCHAR *id, *end; } tests[] =
+    {
+        { L"A", L":1" }, { L"B", L":2" }, { L"C", L":7" },
+        { L"D", L":7" },        /* not at the root, but under Resources: the Clock's */
+        { L"E", L":3" },
+        { L"F", NULL },         /* a path from the root stays one */
+        { L"G", NULL },
+        { L"H", L"Plain/Name" },
+    };
+    HRESULT (WINAPI *pWexApplicationName)( const WCHAR *full_name, const WCHAR *app_id, WCHAR *name, UINT32 length );
+    char *module = (char *)LoadLibraryW( L"windows.applicationmodel.dll" );
+    void *function = GetProcAddress( GetModuleHandleW( L"kernelbase.dll" ), "GetPackagePathByFullName" );
+    const IMAGE_IMPORT_DESCRIPTOR *import;
+    const IMAGE_NT_HEADERS *nt;
+    WCHAR path[MAX_PATH], name[64];
+    BOOL found = FALSE;
+    DWORD written;
+    HANDLE file;
+    HRESULT hr;
+    UINT32 i;
+
+    if (!(pWexApplicationName = (void *)GetProcAddress( (HMODULE)module, "WexApplicationName" )))
+    {
+        win_skip( "WexApplicationName is Wine's own.\n" );
+        return;
+    }
+    nt = (void *)(module + ((IMAGE_DOS_HEADER *)module)->e_lfanew);
+    import = (void *)(module + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+    for (; import->Name; import++)
+    {
+        void **thunk;
+
+        for (thunk = (void **)(module + import->FirstThunk); *thunk; thunk++)
+        {
+            DWORD protect;
+
+            if (*thunk != function) continue;
+            VirtualProtect( thunk, sizeof(*thunk), PAGE_READWRITE, &protect );
+            *thunk = fake_GetPackagePathByFullName;
+            VirtualProtect( thunk, sizeof(*thunk), protect, &protect );
+            found = TRUE;
+        }
+    }
+    ok( found, "the import was not found.\n" );
+    if (!found) return;
+
+    GetModuleFileNameW( NULL, package_root, ARRAY_SIZE(package_root) );
+    *wcsrchr( package_root, '\\' ) = 0;
+    swprintf( path, ARRAY_SIZE(path), L"%s\\AppxManifest.xml", package_root );
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu.\n", GetLastError() );
+    WriteFile( file, manifest, sizeof(manifest) - 1, &written, NULL );
+    CloseHandle( file );
+
+    RoInitialize( RO_INIT_MULTITHREADED );
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "application %s", wine_dbgstr_w( tests[i].id ) );
+        wcscpy( name, L"untouched" );
+        hr = pWexApplicationName( L"Wine.Test_1.0.0.0_neutral__8wekyb3d8bbwe", tests[i].id, name, ARRAY_SIZE(name) );
+        if (tests[i].end)
+        {
+            size_t length = wcslen( name ), end = wcslen( tests[i].end );
+            ok( hr == S_OK && length >= end && !wcscmp( name + length - end, tests[i].end ), "got hr %#lx, %s.\n", hr, wine_dbgstr_w( name ) );
+        }
+        else ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ) && !name[0], "got hr %#lx, %s.\n", hr, wine_dbgstr_w( name ) );
+        winetest_pop_context();
+    }
+    RoUninitialize();
+    DeleteFileW( path );
+}
+
 START_TEST(resources)
 {
     WCHAR temp[MAX_PATH], folder[MAX_PATH], self[MAX_PATH], copy[MAX_PATH], pri[MAX_PATH], command[2 * MAX_PATH];
@@ -414,6 +525,7 @@ START_TEST(resources)
     if (argc > 2)
     {
         test_texts( atoi( argv[2] ) );
+        if (atoi( argv[2] ) == VARIANT_GOOD) test_manifest_names();
         return;
     }
 

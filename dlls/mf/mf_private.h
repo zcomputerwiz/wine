@@ -135,4 +135,16 @@ extern HRESULT stream_sink_get_device_manager(IMFStreamSink *stream_sink, IUnkno
 
 extern HRESULT enum_audio_capture_sources(IMFAttributes *attributes, IMFActivate ***sources, UINT32 *ret_count);
 
+/* stretch.c: other speeds at the same pitch */
+struct time_stretch;
+extern struct time_stretch *time_stretch_create(unsigned int channels, unsigned int sample_rate, BOOL is_float);
+extern void time_stretch_destroy(struct time_stretch *stretch);
+extern void time_stretch_reset(struct time_stretch *stretch);
+extern unsigned int time_stretch_get_hop(const struct time_stretch *stretch);
+extern BOOL time_stretch_is_empty(const struct time_stretch *stretch);
+extern BOOL time_stretch_push(struct time_stretch *stretch, const void *data, unsigned int count, LONGLONG time);
+extern BOOL time_stretch_end(struct time_stretch *stretch);
+extern BOOL time_stretch_is_ready(const struct time_stretch *stretch);
+extern void time_stretch_render(struct time_stretch *stretch, float rate, void *data, LONGLONG *time);
+
 extern HRESULT create_http_bytestream(const WCHAR *url, BOOL secure, void **out);

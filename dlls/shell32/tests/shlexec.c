@@ -30,6 +30,8 @@
  *   we could check
  */
 
+#define COBJMACROS
+
 #include <stdio.h>
 #include <assert.h>
 
@@ -37,6 +39,7 @@
 #include "winbase.h"
 #include "windef.h"
 #include "shellapi.h"
+#include "shlobj.h"
 #include "shlwapi.h"
 #include "ddeml.h"
 
@@ -210,6 +213,7 @@ static void CALLBACK childTimeout(HWND wnd, UINT msg, UINT_PTR timer, DWORD time
 static void doChild(int argc, char** argv)
 {
     char *filename, buffer[MAX_PATH];
+    STARTUPINFOA startup;
     HANDLE hFile, map;
     int i;
     UINT_PTR timer;
@@ -237,6 +241,10 @@ static void doChild(int argc, char** argv)
     }
     GetModuleFileNameA(GetModuleHandleA(NULL), buffer, sizeof(buffer));
     childPrintf(hFile, "longPath=%s\r\n", encodeA(buffer));
+    GetCurrentDirectoryA(sizeof(buffer), buffer);
+    childPrintf(hFile, "curDir=%s\r\n", encodeA(buffer));
+    GetStartupInfoA(&startup);
+    childPrintf(hFile, "showWindow=%d\r\n", (startup.dwFlags & STARTF_USESHOWWINDOW) ? startup.wShowWindow : -1);
 
     /* Check environment variable inheritance */
     *buffer = '\0';
@@ -2392,6 +2400,140 @@ static void test_exes(void)
     }
 }
 
+/* The directory and the show command of a verb come from the caller of the context menu, not from the item */
+static void test_context_menu_directory(void)
+{
+    static const struct
+    {
+        const char *verb;
+        BOOL ex, unicode;   /* CMINVOKECOMMANDINFOEX, CMIC_MASK_UNICODE */
+        int dirA, dirW;     /* 0: none, 1: the test's directory, 2: the Windows directory */
+        int show;
+        int expect_dir;     /* 0: the caller's current directory */
+        int expect_show;
+        BOOL wine_only;     /* a prompt on Windows, or not known how it is there */
+    }
+    tests[] =
+    {
+        { "Open", FALSE, FALSE, 0, 0, SW_SHOWNORMAL,      0, SW_SHOWNORMAL },
+        { "Open", FALSE, FALSE, 1, 0, SW_SHOWMINNOACTIVE, 1, SW_SHOWMINNOACTIVE },
+        { "Open", TRUE,  TRUE,  2, 1, SW_SHOWNORMAL,      1, SW_SHOWNORMAL },
+        { "Open", TRUE,  FALSE, 1, 2, SW_SHOWNORMAL,      1, SW_SHOWNORMAL },
+        { "Open", TRUE,  TRUE,  0, 0, SW_SHOWNORMAL,      0, SW_SHOWNORMAL },
+        { "Open", FALSE, FALSE, 1, 0, 0,                  1, SW_SHOWNORMAL, TRUE },
+        { "runas", TRUE, TRUE,  1, 1, SW_SHOWNORMAL,      0, SW_SHOWNORMAL, TRUE },
+    };
+    char dirs[3][MAX_PATH], buffer[MAX_PATH + 16];
+    WCHAR dirsW[3][MAX_PATH], file[MAX_PATH + 16];
+    LPCITEMIDLIST child;
+    IContextMenu *menu;
+    IShellFolder *folder;
+    ITEMIDLIST *pidl;
+    HMENU popup;
+    HRESULT hr;
+    UINT i, id = 0;
+    int pos;
+
+    if (skip_shlexec_tests)
+    {
+        skip("No context menu tests due to lack of .shlexec association\n");
+        return;
+    }
+    if (winetest_platform_is_wine) create_test_verb("shlexec.shlexec", "runas", 0, "runas \"%1\"");
+
+    GetCurrentDirectoryA(MAX_PATH, dirs[0]);
+    get_long_path_name(tmpdir, dirs[1], MAX_PATH);
+    GetWindowsDirectoryA(dirs[2], MAX_PATH);
+    for (i = 0; i < 3; i++) MultiByteToWideChar(CP_ACP, 0, dirs[i], -1, dirsW[i], MAX_PATH);
+    swprintf(file, ARRAY_SIZE(file), L"%s\\test file.shlexec", dirsW[1]);
+
+    hr = SHParseDisplayName(file, NULL, &pidl, 0, NULL);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    hr = SHBindToParent(pidl, &IID_IShellFolder, (void **)&folder, &child);
+    ok(hr == S_OK, "got %#lx\n", hr);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        CMINVOKECOMMANDINFOEX info = { tests[i].ex ? sizeof(CMINVOKECOMMANDINFOEX) : sizeof(CMINVOKECOMMANDINFO) };
+
+        if (tests[i].wine_only && !winetest_platform_is_wine) continue;
+        winetest_push_context("test %u", i);
+        hr = IShellFolder_GetUIObjectOf(folder, NULL, 1, &child, &IID_IContextMenu, NULL, (void **)&menu);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        popup = CreatePopupMenu();
+        hr = IContextMenu_QueryContextMenu(menu, popup, 0, 1, 0x7fff, CMF_NORMAL);
+        ok(SUCCEEDED(hr), "got %#lx\n", hr);
+        for (pos = 0; pos < GetMenuItemCount(popup); pos++)
+        {
+            id = GetMenuItemID(popup, pos);
+            if (id && id != ~0u && SUCCEEDED(IContextMenu_GetCommandString(menu, id - 1, GCS_VERBA, NULL, buffer, MAX_PATH)) &&
+                !lstrcmpiA(buffer, tests[i].verb)) break;
+        }
+        ok(pos < GetMenuItemCount(popup), "no verb %s\n", tests[i].verb);
+
+        info.fMask = tests[i].unicode ? CMIC_MASK_UNICODE : 0;
+        info.lpVerb = MAKEINTRESOURCEA(id - 1);
+        info.lpVerbW = MAKEINTRESOURCEW(id - 1);
+        info.nShow = tests[i].show;
+        if (tests[i].dirA) info.lpDirectory = dirs[tests[i].dirA];
+        if (tests[i].dirW) info.lpDirectoryW = dirsW[tests[i].dirW];
+
+        sprintf(shell_call, "context menu %s", tests[i].verb);
+        DeleteFileA(child_file);
+        hr = IContextMenu_InvokeCommand(menu, (CMINVOKECOMMANDINFO *)&info);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        ok(!WaitForSingleObject(hEvent, 5000), "the program did not run\n");
+        WritePrivateProfileStringA(NULL, NULL, NULL, child_file);
+        okChildString("argvA3", tests[i].verb);
+        okChildPath("curDir", dirs[tests[i].expect_dir]);
+        okChildInt("showWindow", tests[i].expect_show);
+
+        DestroyMenu(popup);
+        IContextMenu_Release(menu);
+        winetest_pop_context();
+    }
+    GetCurrentDirectoryA(sizeof(buffer), buffer);
+    ok(!lstrcmpiA(buffer, dirs[0]), "the caller's directory is now %s\n", buffer);
+
+    IShellFolder_Release(folder);
+    ILFree(pidl);
+    if (winetest_platform_is_wine) myRegDeleteTreeA(HKEY_CLASSES_ROOT, "shlexec.shlexec\\shell\\runas");
+}
+
+static void test_exe_class(void)
+{
+    WCHAR path[MAX_PATH], buf[MAX_PATH], type[MAX_PATH];
+    SHFILEINFOW info, unknown;
+    DWORD len;
+    LONG size;
+    HRESULT hr;
+
+    buf[0] = 0;
+    size = sizeof(buf);
+    ok(!RegQueryValueW(HKEY_CLASSES_ROOT, L".exe", buf, &size), ".exe has no class\n");
+    ok(!wcscmp(buf, L"exefile"), "got class %s\n", debugstr_w(buf));
+
+    len = ARRAY_SIZE(buf);
+    hr = AssocQueryStringW(0, ASSOCSTR_COMMAND, L".exe", L"open", buf, &len);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (hr == S_OK) ok(!wcscmp(buf, L"\"%1\" %*"), "got command %s\n", debugstr_w(buf));
+
+    len = ARRAY_SIZE(type);
+    hr = AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".exe", NULL, type, &len);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (hr != S_OK) type[0] = 0;
+
+    GetWindowsDirectoryW(path, ARRAY_SIZE(path));
+    wcscat(path, L"\\regedit.exe");
+    ok(!!SHGetFileInfoW(path, 0, &info, sizeof(info), SHGFI_TYPENAME | SHGFI_SYSICONINDEX), "SHGetFileInfo failed\n");
+    ok(!wcscmp(info.szTypeName, type), "got type %s instead of %s\n", debugstr_w(info.szTypeName), debugstr_w(type));
+
+    /* the icon is the program's own one */
+    ok(!!SHGetFileInfoW(L"c:\\file.noassoc", FILE_ATTRIBUTE_NORMAL, &unknown, sizeof(unknown),
+                        SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX), "SHGetFileInfo failed\n");
+    ok(info.iIcon != unknown.iIcon, "a program has the icon %d of an unknown type\n", info.iIcon);
+}
+
 typedef struct
 {
     const char* command;
@@ -3062,6 +3204,8 @@ START_TEST(shlexec)
     test_find_executable();
     test_lnks();
     test_exes();
+    test_exe_class();
+    test_context_menu_directory();
     test_dde();
     test_dde_default_app();
     test_directory();

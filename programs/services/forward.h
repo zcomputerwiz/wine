@@ -24,6 +24,7 @@
 #ifndef __WINE_PROGRAMS_SERVICES_FORWARD_H
 #define __WINE_PROGRAMS_SERVICES_FORWARD_H
 
+extern void revert_client(void);   /* rpc.c */
 extern BOOL forward_available(void);
 extern DWORD forward_open_manager( DWORD access, SC_RPC_HANDLE *remote, BOOL wait );
 extern DWORD forward_close( SC_RPC_HANDLE *remote );

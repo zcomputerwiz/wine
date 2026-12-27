@@ -9,5 +9,4 @@ SOURCES = \
 	display.c \
 	imaging.c \
 	main.c \
-	native.idl \
-	weakref.c
+	native.idl

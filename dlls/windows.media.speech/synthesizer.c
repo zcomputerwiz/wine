@@ -20,6 +20,7 @@
 #include "private.h"
 
 #include "wine/debug.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(speech);
 
@@ -31,7 +32,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(speech);
 struct voice_information
 {
     IVoiceInformation IVoiceInformation_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     HSTRING id;
     HSTRING display_name;
@@ -68,6 +69,12 @@ static HRESULT WINAPI voice_information_QueryInterface( IVoiceInformation *iface
         return S_OK;
     }
 
+    if (IsEqualGUID(iid, &IID_IWeakReferenceSource))
+    {
+        IWeakReferenceSource_AddRef((*out = &impl->weak_source.IWeakReferenceSource_iface));
+        return S_OK;
+    }
+
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
     *out = NULL;
     return E_NOINTERFACE;
@@ -76,7 +83,7 @@ static HRESULT WINAPI voice_information_QueryInterface( IVoiceInformation *iface
 static ULONG WINAPI voice_information_AddRef( IVoiceInformation *iface )
 {
     struct voice_information *impl = impl_from_IVoiceInformation(iface);
-    ULONG ref = InterlockedIncrement(&impl->ref);
+    ULONG ref = weak_reference_strong_add_ref(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
     return ref;
 }
@@ -84,7 +91,7 @@ static ULONG WINAPI voice_information_AddRef( IVoiceInformation *iface )
 static ULONG WINAPI voice_information_Release( IVoiceInformation *iface )
 {
     struct voice_information *impl = impl_from_IVoiceInformation(iface);
-    ULONG ref = InterlockedDecrement(&impl->ref);
+    ULONG ref = weak_reference_strong_release(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
 
     if (!ref)
@@ -202,11 +209,12 @@ static HRESULT voice_information_create( const WCHAR *display_name, const WCHAR 
         hr = WindowsCreateString(locale, wcslen(locale), &voice_info->language);
     if (SUCCEEDED(hr))
         hr = WindowsCreateString(description, len + langlen - 1, &voice_info->description);
+    voice_info->IVoiceInformation_iface.lpVtbl = &voice_information_vtbl;
+    if (SUCCEEDED(hr))
+        hr = weak_reference_source_init(&voice_info->weak_source, (IUnknown *)&voice_info->IVoiceInformation_iface);
     if (SUCCEEDED(hr))
     {
         voice_info->gender = gender;
-        voice_info->ref = 1;
-        voice_info->IVoiceInformation_iface.lpVtbl = &voice_information_vtbl;
 
         *out = &voice_info->IVoiceInformation_iface;
 
@@ -237,12 +245,11 @@ HRESULT voice_information_clone( IVoiceInformation *voice, IVoiceInformation **o
         hr = IVoiceInformation_get_Description(voice, &voice_info->description);
     if (SUCCEEDED(hr))
         hr = IVoiceInformation_get_Gender(voice, &voice_info->gender);
+    voice_info->IVoiceInformation_iface.lpVtbl = &voice_information_vtbl;
     if (SUCCEEDED(hr))
-    {
-        voice_info->IVoiceInformation_iface.lpVtbl = &voice_information_vtbl;
-        voice_info->ref = 1;
+        hr = weak_reference_source_init(&voice_info->weak_source, (IUnknown *)&voice_info->IVoiceInformation_iface);
+    if (SUCCEEDED(hr))
         *out = &voice_info->IVoiceInformation_iface;
-    }
     else
         voice_information_delete(voice_info);
 
@@ -436,7 +443,7 @@ struct synthesis_stream
     ISpeechSynthesisStream ISpeechSynthesisStream_iface;
     IRandomAccessStream IRandomAccessStream_iface;
     IInputStream IInputStream_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     IVector_IMediaMarker *markers;
 };
@@ -475,6 +482,12 @@ HRESULT WINAPI synthesis_stream_QueryInterface( ISpeechSynthesisStream *iface, R
         return S_OK;
     }
 
+    if (IsEqualGUID(iid, &IID_IWeakReferenceSource))
+    {
+        IWeakReferenceSource_AddRef((*out = &impl->weak_source.IWeakReferenceSource_iface));
+        return S_OK;
+    }
+
     FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
     *out = NULL;
     return E_NOINTERFACE;
@@ -483,7 +496,7 @@ HRESULT WINAPI synthesis_stream_QueryInterface( ISpeechSynthesisStream *iface, R
 ULONG WINAPI synthesis_stream_AddRef( ISpeechSynthesisStream *iface )
 {
     struct synthesis_stream *impl = impl_from_ISpeechSynthesisStream(iface);
-    ULONG ref = InterlockedIncrement(&impl->ref);
+    ULONG ref = weak_reference_strong_add_ref(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
     return ref;
 }
@@ -491,7 +504,7 @@ ULONG WINAPI synthesis_stream_AddRef( ISpeechSynthesisStream *iface )
 ULONG WINAPI synthesis_stream_Release( ISpeechSynthesisStream *iface )
 {
     struct synthesis_stream *impl = impl_from_ISpeechSynthesisStream(iface);
-    ULONG ref = InterlockedDecrement(&impl->ref);
+    ULONG ref = weak_reference_strong_release(&impl->weak_source);
 
     TRACE("iface %p, ref %lu.\n", iface, ref);
 
@@ -1010,9 +1023,13 @@ static HRESULT synthesis_stream_create( ISpeechSynthesisStream **out )
     impl->ISpeechSynthesisStream_iface.lpVtbl = &synthesis_stream_vtbl;
     impl->IRandomAccessStream_iface.lpVtbl = &synthesis_stream_random_access_vtbl;
     impl->IInputStream_iface.lpVtbl = &synthesis_stream_input_vtbl;
-    impl->ref = 1;
     if (FAILED(hr = vector_inspectable_create(&markers_iids, (IVector_IInspectable**)&impl->markers)))
         goto error;
+    if (FAILED(hr = weak_reference_source_init(&impl->weak_source, (IUnknown *)&impl->ISpeechSynthesisStream_iface)))
+    {
+        IVector_IMediaMarker_Release(impl->markers);
+        goto error;
+    }
 
     TRACE("created ISpeechSynthesisStream %p.\n", impl);
     *out = &impl->ISpeechSynthesisStream_iface;
@@ -1033,7 +1050,7 @@ struct synthesizer_options
     ISpeechSynthesizerOptions ISpeechSynthesizerOptions_iface;
     ISpeechSynthesizerOptions2 ISpeechSynthesizerOptions2_iface;
     ISpeechSynthesizerOptions3 ISpeechSynthesizerOptions3_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     /* options */
     boolean include_word_boundary;
@@ -1081,6 +1098,12 @@ static HRESULT WINAPI synthesizer_options_QueryInterface( ISpeechSynthesizerOpti
         return S_OK;
     }
 
+    if (IsEqualGUID(iid, &IID_IWeakReferenceSource))
+    {
+        IWeakReferenceSource_AddRef((*out = &impl->weak_source.IWeakReferenceSource_iface));
+        return S_OK;
+    }
+
     FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
     *out = NULL;
     return E_NOINTERFACE;
@@ -1089,7 +1112,7 @@ static HRESULT WINAPI synthesizer_options_QueryInterface( ISpeechSynthesizerOpti
 static ULONG WINAPI synthesizer_options_AddRef( ISpeechSynthesizerOptions *iface )
 {
     struct synthesizer_options *impl = impl_from_ISpeechSynthesizerOptions(iface);
-    ULONG ref = InterlockedIncrement(&impl->ref);
+    ULONG ref = weak_reference_strong_add_ref(&impl->weak_source);
 
     TRACE("iface %p, ref %lu.\n", iface, ref);
     return ref;
@@ -1098,7 +1121,7 @@ static ULONG WINAPI synthesizer_options_AddRef( ISpeechSynthesizerOptions *iface
 static ULONG WINAPI synthesizer_options_Release( ISpeechSynthesizerOptions *iface )
 {
     struct synthesizer_options *impl = impl_from_ISpeechSynthesizerOptions(iface);
-    ULONG ref = InterlockedDecrement(&impl->ref);
+    ULONG ref = weak_reference_strong_release(&impl->weak_source);
 
     TRACE("iface %p, ref %lu.\n", iface, ref);
     if (!ref)
@@ -1310,6 +1333,7 @@ static const struct ISpeechSynthesizerOptions3Vtbl synthesizer_options3_vtbl =
 static HRESULT synthesizer_options_create( struct synthesizer_options **out )
 {
     struct synthesizer_options *options;
+    HRESULT hr;
 
     if (!(options = calloc(1, sizeof(*options)))) return E_OUTOFMEMORY;
 
@@ -1320,7 +1344,11 @@ static HRESULT synthesizer_options_create( struct synthesizer_options **out )
     options->audio_pitch = 1.0;
     options->audio_volume = 1.0;
     options->speaking_rate = 1.0;
-    options->ref = 1;
+    if (FAILED(hr = weak_reference_source_init(&options->weak_source, (IUnknown *)&options->ISpeechSynthesizerOptions_iface)))
+    {
+        free(options);
+        return hr;
+    }
 
     *out = options;
 
@@ -1340,7 +1368,7 @@ struct synthesizer
     ISpeechSynthesizer ISpeechSynthesizer_iface;
     ISpeechSynthesizer2 ISpeechSynthesizer2_iface;
     IClosable IClosable_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     struct synthesizer_options *options;
     IVoiceInformation *current_voice;
@@ -1383,6 +1411,12 @@ static HRESULT WINAPI synthesizer_QueryInterface( ISpeechSynthesizer *iface, REF
         return S_OK;
     }
 
+    if (IsEqualGUID(iid, &IID_IWeakReferenceSource))
+    {
+        IWeakReferenceSource_AddRef((*out = &impl->weak_source.IWeakReferenceSource_iface));
+        return S_OK;
+    }
+
     FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
     *out = NULL;
     return E_NOINTERFACE;
@@ -1391,7 +1425,7 @@ static HRESULT WINAPI synthesizer_QueryInterface( ISpeechSynthesizer *iface, REF
 static ULONG WINAPI synthesizer_AddRef( ISpeechSynthesizer *iface )
 {
     struct synthesizer *impl = impl_from_ISpeechSynthesizer(iface);
-    ULONG ref = InterlockedIncrement(&impl->ref);
+    ULONG ref = weak_reference_strong_add_ref(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
     return ref;
 }
@@ -1399,7 +1433,7 @@ static ULONG WINAPI synthesizer_AddRef( ISpeechSynthesizer *iface )
 static ULONG WINAPI synthesizer_Release( ISpeechSynthesizer *iface )
 {
     struct synthesizer *impl = impl_from_ISpeechSynthesizer(iface);
-    ULONG ref = InterlockedDecrement(&impl->ref);
+    ULONG ref = weak_reference_strong_release(&impl->weak_source);
 
     TRACE("iface %p, ref %lu.\n", iface, ref);
 
@@ -1721,13 +1755,14 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
     if (FAILED(hr = voice_information_clone(static_voice, &impl->current_voice)))
         goto failed;
 
-    IVoiceInformation_Release(static_voice);
-    IVectorView_VoiceInformation_Release(voice_infos);
-
     impl->ISpeechSynthesizer_iface.lpVtbl = &synthesizer_vtbl;
     impl->ISpeechSynthesizer2_iface.lpVtbl = &synthesizer2_vtbl;
     impl->IClosable_iface.lpVtbl = &closable_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init(&impl->weak_source, (IUnknown *)&impl->ISpeechSynthesizer_iface)))
+        goto failed;
+
+    IVoiceInformation_Release(static_voice);
+    IVectorView_VoiceInformation_Release(voice_infos);
 
     *instance = (IInspectable *)&impl->ISpeechSynthesizer_iface;
     return S_OK;
@@ -1735,6 +1770,7 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
 failed:
     if (static_voice) IVoiceInformation_Release(static_voice);
     if (voice_infos) IVectorView_VoiceInformation_Release(voice_infos);
+    if (impl->current_voice) IVoiceInformation_Release(impl->current_voice);
     if (impl->options) ISpeechSynthesizerOptions_Release(&impl->options->ISpeechSynthesizerOptions_iface);
     free(impl);
     *instance = NULL;

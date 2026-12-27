@@ -23,6 +23,7 @@
 #include <activation.h>
 
 #include "private.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL( wintypes );
 
@@ -30,7 +31,8 @@ struct propertyset
 {
     IPropertySet IPropertySet_iface;
     IObservableMap_HSTRING_IInspectable IObservableMap_HSTRING_IInspectable_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
+    BOOL destroying;
 
     const WCHAR *class_name;
     IInspectable *map_inner;
@@ -62,6 +64,12 @@ static HRESULT STDMETHODCALLTYPE propertyset_QueryInterface( IPropertySet *iface
         IUnknown_AddRef( (IUnknown *)*out );
         return S_OK;
     }
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ) && !impl->destroying)
+    {
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
+        IPropertySet_AddRef( iface );
+        return S_OK;
+    }
 
     if (SUCCEEDED(IInspectable_QueryInterface( impl->map_inner, iid, out ))) return S_OK;
 
@@ -72,7 +80,10 @@ static HRESULT STDMETHODCALLTYPE propertyset_QueryInterface( IPropertySet *iface
 static ULONG STDMETHODCALLTYPE propertyset_AddRef( IPropertySet *iface )
 {
     struct propertyset *impl = impl_from_IPropertySet( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref;
+
+    if (impl->destroying) return 1;
+    ref = weak_reference_strong_add_ref( &impl->weak_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -80,14 +91,16 @@ static ULONG STDMETHODCALLTYPE propertyset_AddRef( IPropertySet *iface )
 static ULONG STDMETHODCALLTYPE propertyset_Release( IPropertySet *iface )
 {
     struct propertyset *impl = impl_from_IPropertySet( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref;
 
+    if (impl->destroying) return 1;
+    ref = weak_reference_strong_release( &impl->weak_source );
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
     if (!ref)
     {
         /* guard against re-entry if inner releases an outer iface */
-        InterlockedIncrement( &impl->ref );
+        impl->destroying = TRUE;
         IInspectable_Release( impl->map_inner );
         free( impl );
     }
@@ -255,12 +268,17 @@ static HRESULT STDMETHODCALLTYPE factory_ActivateInstance( IActivationFactory *i
 
     impl->IPropertySet_iface.lpVtbl = &propertyset_vtbl;
     impl->IObservableMap_HSTRING_IInspectable_iface.lpVtbl = &propertyset_IObservableMap_vtbl;
-    impl->ref = 1;
     impl->class_name = factory->class_name;
 
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->IPropertySet_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     if (FAILED(hr = multi_threaded_map_create( &iids, (IInspectable *)&impl->IPropertySet_iface,
                                                &impl->IObservableMap_HSTRING_IInspectable_iface, &impl->map_inner )))
     {
+        weak_reference_strong_release( &impl->weak_source );
         free( impl );
         return hr;
     }

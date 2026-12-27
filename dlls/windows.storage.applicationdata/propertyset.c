@@ -21,6 +21,7 @@
 #include "private.h"
 
 #include "wine/debug.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(data);
 
@@ -68,7 +69,7 @@ struct property_set
     IObservableMap_HSTRING_IInspectable IObservableMap_HSTRING_IInspectable_iface;
     IMap_HSTRING_IInspectable IMap_HSTRING_IInspectable_iface;
     IIterable_IKeyValuePair_HSTRING_IInspectable IIterable_IKeyValuePair_HSTRING_IInspectable_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     struct store *store;
     const WCHAR *class_name;
     SRWLOCK handlers_lock;
@@ -96,6 +97,8 @@ static HRESULT WINAPI property_set_QueryInterface( IPropertySet *iface, REFIID i
         *out = &impl->IMap_HSTRING_IInspectable_iface;
     else if (IsEqualGUID( iid, &IID_IIterable_IKeyValuePair_HSTRING_IInspectable ))
         *out = &impl->IIterable_IKeyValuePair_HSTRING_IInspectable_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
     else
     {
         *out = NULL;
@@ -107,7 +110,7 @@ static HRESULT WINAPI property_set_QueryInterface( IPropertySet *iface, REFIID i
 
 static ULONG WINAPI property_set_AddRef( IPropertySet *iface )
 {
-    return InterlockedIncrement( &impl_from_IPropertySet( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IPropertySet( iface )->weak_reference_source );
 }
 
 static void entries_clear( struct store *store )
@@ -136,7 +139,7 @@ static void store_release( struct store *store )
 static ULONG WINAPI property_set_Release( IPropertySet *iface )
 {
     struct property_set *impl = impl_from_IPropertySet( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
     struct handler *h, *next;
 
     if (!ref)
@@ -766,13 +769,18 @@ static const IIterable_IKeyValuePair_HSTRING_IInspectableVtbl iterable_vtbl =
 static HRESULT object_create( struct store *store, const WCHAR *class_name, IPropertySet **out )
 {
     struct property_set *impl;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IPropertySet_iface.lpVtbl = &property_set_vtbl;
     impl->IObservableMap_HSTRING_IInspectable_iface.lpVtbl = &observable_map_vtbl;
     impl->IMap_HSTRING_IInspectable_iface.lpVtbl = &map_vtbl;
     impl->IIterable_IKeyValuePair_HSTRING_IInspectable_iface.lpVtbl = &iterable_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source, (IUnknown *)&impl->IPropertySet_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     impl->store = store;
     impl->class_name = class_name;
     InitializeSRWLock( &impl->handlers_lock );

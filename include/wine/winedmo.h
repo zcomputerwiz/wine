@@ -50,6 +50,9 @@ NTSTATUS CDECL winedmo_demuxer_read( struct winedmo_demuxer demuxer, UINT *strea
 NTSTATUS CDECL winedmo_demuxer_seek( struct winedmo_demuxer demuxer, INT64 timestamp );
 NTSTATUS CDECL winedmo_demuxer_stream_lang( struct winedmo_demuxer demuxer, UINT stream, WCHAR *buffer, UINT len );
 NTSTATUS CDECL winedmo_demuxer_stream_name( struct winedmo_demuxer demuxer, UINT stream, WCHAR *buffer, UINT len );
+/* a tag of the file in memory that winedmo_free releases, or NULL (dlls/winedmo/unixlib.h has the names) */
+void * CDECL winedmo_demuxer_file_tag( struct winedmo_demuxer demuxer, const char *name, UINT32 *size );
+void CDECL winedmo_free( void *data );
 NTSTATUS CDECL winedmo_demuxer_stream_type( struct winedmo_demuxer demuxer, UINT stream,
                                             GUID *major, union winedmo_format **format );
 

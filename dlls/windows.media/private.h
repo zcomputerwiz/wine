@@ -28,7 +28,12 @@
 #include "winstring.h"
 
 #include "activation.h"
+#include "roapi.h"
+#include "weakreference.h"
 
+#define WIDL_using_Windows_Media
+#define WIDL_using_Windows_Media_Core
+#define WIDL_using_Windows_Media_Playback
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
@@ -41,6 +46,7 @@
 #define WIDL_using_Windows_Media_MediaProperties
 #define WIDL_using_Windows_Media_Transcoding
 #include "windows.media.transcoding.h"
+#include "windows.media.playback.h"
 
 extern IActivationFactory *captions_factory;
 extern IActivationFactory *media_transcoder_factory;
@@ -49,6 +55,67 @@ extern IActivationFactory *audio_properties_factory;
 extern IActivationFactory *video_properties_factory;
 extern IActivationFactory *container_properties_factory;
 extern IActivationFactory *property_set_factory;
+extern IActivationFactory *media_binder_factory;
+extern IActivationFactory *media_source_factory;
+extern IActivationFactory *playback_item_factory;
+
+/* handlers.c: all handlers are called alike, with the object and one more or none, so one type stands for all of them */
+struct handler_list
+{
+    struct handler *handlers;
+    UINT32 count;
+};
+
+extern HRESULT handler_list_add( struct handler_list *list, UINT32 event, void *handler, EventRegistrationToken *token );
+extern HRESULT handler_list_remove( struct handler_list *list, UINT32 event, EventRegistrationToken token );
+extern void handler_list_raise( struct handler_list *list, UINT32 event, void *sender, void *args );
+extern void handler_list_clear( struct handler_list *list );
+
+/* mediabinder.c: what a source is made from, one of them; a file has a reference, too */
+struct media_content
+{
+    IUriRuntimeClass *uri;
+    IRandomAccessStream *stream;
+    IRandomAccessStreamReference *reference;
+    IStorageItem *file;
+    HSTRING type; /* of the stream or the reference */
+};
+
+extern void media_content_clear( struct media_content *content );
+extern void media_content_copy( struct media_content *to, const struct media_content *from );
+extern HRESULT media_content_set_file( struct media_content *content, IStorageFile *file );
+
+struct media_binding;
+extern HRESULT media_binding_create( IMediaBinder *binder, struct media_binding **out );
+extern void media_binding_addref( struct media_binding *binding );
+extern void media_binding_release( struct media_binding *binding );
+extern void media_binding_cancel( struct media_binding *binding );
+extern HRESULT media_binding_run( struct media_binding *binding, struct media_content *content );
+/* A binder has one source and knows it weakly: MF_E_INVALIDREQUEST if it has one. */
+extern HRESULT media_binder_set_source( IMediaBinder *binder, IWeakReference *source );
+
+/* mediasource.c */
+extern HRESULT time_span_reference_create( INT64 value, IReference_TimeSpan **out );
+/* A source has one item and knows it weakly. MF_E_SHUTDOWN if it is closed, MF_E_UNEXPECTED if it has one. */
+extern HRESULT media_source_set_item( IMediaSource2 *source, IWeakReference *item );
+/* S_OK and NULL if it has none */
+extern HRESULT media_source_get_item( IMediaSource2 *source, IMediaPlaybackItem **item );
+
+/* the streams of an open source; MF_E_UNEXPECTED if it is not open */
+struct IMFPresentationDescriptor; /* mfidl.h, which main.c cannot have: the identifiers in it are those of mfuuid */
+struct IMFStreamDescriptor;
+extern HRESULT media_source_get_descriptor( IMediaSource2 *source, struct IMFPresentationDescriptor **desc );
+
+/* playbackitem.c: the source is open. The first of these makes the tracks if there are none yet, the second tells the program of them, once. */
+extern void playback_item_set_tracks( IMediaPlaybackItem *item, struct IMFPresentationDescriptor *desc );
+extern void playback_item_raise_tracks( IMediaPlaybackItem *item );
+
+/* tracks.c: a stream that is neither sound nor pictures fails */
+extern HRESULT media_track_create( struct IMFStreamDescriptor *desc, UINT32 index, IWeakReference *item, BOOL *video, IMediaTrack **out );
+extern IVectorChangedEventArgs *inserted_args_create( UINT32 index );
+
+/* displayprops.c */
+extern HRESULT display_properties_create( IMediaItemDisplayProperties *from, IMediaItemDisplayProperties **out );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \

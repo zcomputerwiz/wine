@@ -20,6 +20,7 @@
 #include "private.h"
 
 #include "wine/debug.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(speech);
 
@@ -33,7 +34,7 @@ struct list_constraint
 {
     ISpeechRecognitionListConstraint ISpeechRecognitionListConstraint_iface;
     ISpeechRecognitionConstraint ISpeechRecognitionConstraint_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     BOOLEAN enabled;
     IVector_HSTRING *commands;
@@ -71,6 +72,12 @@ static HRESULT WINAPI list_constraint_QueryInterface( ISpeechRecognitionListCons
         return S_OK;
     }
 
+    if (IsEqualGUID(iid, &IID_IWeakReferenceSource))
+    {
+        IWeakReferenceSource_AddRef((*out = &impl->weak_source.IWeakReferenceSource_iface));
+        return S_OK;
+    }
+
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
     *out = NULL;
     return E_NOINTERFACE;
@@ -79,7 +86,7 @@ static HRESULT WINAPI list_constraint_QueryInterface( ISpeechRecognitionListCons
 static ULONG WINAPI list_constraint_AddRef( ISpeechRecognitionListConstraint *iface )
 {
     struct list_constraint *impl = impl_from_ISpeechRecognitionListConstraint(iface);
-    ULONG ref = InterlockedIncrement(&impl->ref);
+    ULONG ref = weak_reference_strong_add_ref(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
     return ref;
 }
@@ -88,7 +95,7 @@ static ULONG WINAPI list_constraint_Release( ISpeechRecognitionListConstraint *i
 {
     struct list_constraint *impl = impl_from_ISpeechRecognitionListConstraint(iface);
 
-    ULONG ref = InterlockedDecrement(&impl->ref);
+    ULONG ref = weak_reference_strong_release(&impl->weak_source);
     TRACE("iface %p, ref %lu.\n", iface, ref);
 
     if (!ref)
@@ -363,7 +370,8 @@ static HRESULT WINAPI constraint_factory_CreateWithTag( ISpeechRecognitionListCo
 
     impl->ISpeechRecognitionListConstraint_iface.lpVtbl = &speech_recognition_list_constraint_vtbl;
     impl->ISpeechRecognitionConstraint_iface.lpVtbl = &speech_recognition_constraint_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init(&impl->weak_source, (IUnknown *)&impl->ISpeechRecognitionListConstraint_iface)))
+        goto error;
 
     TRACE("created SpeechRecognitionListConstraint %p.\n", impl);
 
