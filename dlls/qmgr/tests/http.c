@@ -44,12 +44,13 @@ static void send_answer( SOCKET s, const char *request )
     ULONGLONG length;
     const char *extra = "";
     int status = 200;
+    BOOL cut = !strncmp( path ? path : "", "/whole-", 7 );
 
     if (!path) return;
-    if (!strncmp( path, "/whole ", 7 ) || !strncmp( path, "/part", 5 ))
+    if (!strncmp( path, "/whole", 6 ) || !strncmp( path, "/part", 5 ))
     {
         if (body) status = 206;
-        if (!strncmp( path, "/whole ", 7 )) extra = "Content-Range: bytes 0-21/22\r\n";
+        if (!strncmp( path, "/whole", 6 )) extra = "Content-Range: bytes 0-21/22\r\n";
         if (!strncmp( path, "/part ", 6 )) extra = "Content-Range: bytes 0-21/40\r\n";
     }
     if (!strncmp( path, "/chunked ", 9 ))
@@ -59,6 +60,25 @@ static void send_answer( SOCKET s, const char *request )
         send( s, head, strlen( head ), 0 );
         if (!body) return;
         sprintf( head, "%x\r\n%s\r\n", (int)strlen( content ), content );
+        send( s, head, strlen( head ), 0 );
+        return;
+    }
+    if (!strncmp( path, "/both", 5 ))
+    {
+        /* both ways to tell the size, which agree or do not */
+        sprintf( head, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n", path[5] == ' ' ? (int)strlen( content ) : 1000 );
+        send( s, head, strlen( head ), 0 );
+        if (!body) return;
+        sprintf( head, "%x\r\n%s\r\n0\r\n\r\n", (int)strlen( content ), content );
+        send( s, head, strlen( head ), 0 );
+        return;
+    }
+    if (body && cut)
+    {
+        /* the range is the whole file, the content is not */
+        sprintf( head, "HTTP/1.1 206 Partial\r\nConnection: close\r\n%s%s\r\n%.10s", extra,
+                 strncmp( path, "/whole-short ", 13 ) ? "" : "Content-Length: 10\r\n", content );
         send( s, head, strlen( head ), 0 );
         return;
     }
@@ -312,7 +332,7 @@ static void test_status(void)
 }
 
 /* a part of the file that nobody asked for is not the file */
-static void test_partial( const char *path, HRESULT expect )
+static void test_partial( const char *path, HRESULT expect, BOOL transient )
 {
     IBackgroundCopyJob *job;
     BG_JOB_STATE state;
@@ -322,7 +342,8 @@ static void test_partial( const char *path, HRESULT expect )
     if ((job = start_job( path )))
     {
         state = wait_job( job );
-        ok( state == BG_JOB_STATE_ERROR, "got state %d\n", state );
+        todo_wine_if( transient )
+        ok( state == (transient ? BG_JOB_STATE_TRANSIENT_ERROR : BG_JOB_STATE_ERROR), "got state %d\n", state );
         check_error( job, expect );
         hr = IBackgroundCopyJob_Complete( job );
         ok( hr == BG_S_PARTIAL_COMPLETE, "got %#lx\n", hr );
@@ -493,10 +514,14 @@ START_TEST(http)
 
     test_success( "/file" );
     test_success( "/whole" );
+    test_success( "/both" );
     test_cancel();
     test_status();
-    test_partial( "/part", BG_E_INVALID_SERVER_RESPONSE );
-    test_partial( "/part-unnamed", BG_E_INSUFFICIENT_RANGE_SUPPORT );
+    test_partial( "/part", BG_E_INVALID_SERVER_RESPONSE, FALSE );
+    test_partial( "/part-unnamed", BG_E_INSUFFICIENT_RANGE_SUPPORT, FALSE );
+    test_partial( "/whole-cut", BG_E_CONNECTION_CLOSED, TRUE );
+    test_partial( "/whole-short", BG_E_CONNECTION_CLOSED, TRUE );
+    test_partial( "/both-wrong", BG_E_CONNECTION_CLOSED, TRUE );
     test_short( "/short", 1000 );
     test_short( "/huge", 5 * (ULONGLONG)0x40000000 );
     test_chunked();

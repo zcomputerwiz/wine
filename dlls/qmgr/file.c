@@ -226,7 +226,7 @@ static void set_last_error(BackgroundCopyFileImpl *file, BG_ERROR_CONTEXT contex
 }
 
 /* An answer with a part of a file is good only when the part is the whole file: no range was asked for. */
-static HRESULT check_partial_content(HINTERNET req)
+static HRESULT check_partial_content(HINTERNET req, UINT64 *size_ret)
 {
     UINT64 first, last, total;
     WCHAR range[80];
@@ -236,15 +236,17 @@ static HRESULT check_partial_content(HINTERNET req)
         return BG_E_INSUFFICIENT_RANGE_SUPPORT;
     if (swscanf(range, L"bytes %I64u-%I64u/%I64u", &first, &last, &total) != 3 || first || last + 1 != total)
         return BG_E_INVALID_SERVER_RESPONSE;
+    *size_ret = total;
     return S_OK;
 }
 
-static HRESULT hresult_from_http_response(HINTERNET req, DWORD code)
+/* The size is set only when a range tells it. */
+static HRESULT hresult_from_http_response(HINTERNET req, DWORD code, UINT64 *size)
 {
     switch (code)
     {
     case 200: return S_OK;
-    case 206: return check_partial_content(req);
+    case 206: return check_partial_content(req, size);
     case 400: return BG_E_HTTP_ERROR_400;
     case 401: return BG_E_HTTP_ERROR_401;
     case 404: return BG_E_HTTP_ERROR_404;
@@ -274,18 +276,19 @@ static void CALLBACK progress_callback_http(HINTERNET handle, DWORD_PTR context,
     case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
     {
         DWORD code, size = sizeof(code);
-        UINT64 len;
+        UINT64 len = BG_SIZE_UNKNOWN;
         HRESULT hr;
 
         if (!WinHttpQueryHeaders(handle, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
                                  NULL, &code, &size, NULL))
             hr = HRESULT_FROM_WIN32(GetLastError());
         else
-            hr = hresult_from_http_response(handle, code);
+            hr = hresult_from_http_response(handle, code, &len);
         if (FAILED(hr)) set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, hr);
 
         size = sizeof(len);
-        if (WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64,
+        if (len != BG_SIZE_UNKNOWN ||
+            WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64,
                                 NULL, &len, &size, NULL))
         {
             file->fileProgress.BytesTotal = len;
