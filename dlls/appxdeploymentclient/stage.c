@@ -31,6 +31,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(appx);
  * them from the packages it already has. DeploymentOptions_DevelopmentMode is refused here, as Windows refuses it in every
  * install and stage call; the development argument (wexappx's --development, which installs a package whose signature is not
  * trusted) is for a caller that allows unsigned packages explicitly, and none passes it yet.
+ *
+ * An added package takes the place of an older version, as on Windows. A staged one stays beside it.
  */
 
 struct deployment_result
@@ -159,7 +161,8 @@ struct install_job
     IUnknown IUnknown_iface;
     LONG ref;
     IUriRuntimeClass *uri;
-    BOOL development;
+    BOOL stage;
+    DeploymentOptions options;
     BOOL all_users;          /* provisioning: wexappx install --all-users, on the file the family name was staged from */
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
 };
@@ -202,7 +205,7 @@ static ULONG WINAPI job_Release( IUnknown *iface )
 static const IUnknownVtbl job_vtbl = { job_QueryInterface, job_AddRef, job_Release };
 
 /* runs wexappx install on the file; the output is the error text */
-static HRESULT run_wexappx( const WCHAR *path, BOOL development, BOOL all_users, DWORD *exit_code, WCHAR **text )
+static HRESULT run_wexappx( const WCHAR *path, const WCHAR *options, DWORD *exit_code, WCHAR **text )
 {
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     STARTUPINFOW si = { sizeof(si) };
@@ -211,13 +214,12 @@ static HRESULT run_wexappx( const WCHAR *path, BOOL development, BOOL all_users,
     WCHAR *cmd;
     char buffer[2048];
     DWORD len = 0, got;
-    size_t cmd_len = wcslen( path ) + 64;
+    size_t cmd_len = wcslen( path ) + wcslen( options ) + 32;
     HRESULT hr = S_OK;
 
     *text = NULL;
     if (!(cmd = malloc( cmd_len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
-    swprintf( cmd, cmd_len, L"wexappx.exe install%ls%ls \"%ls\"", development ? L" --development" : L"",
-              all_users ? L" --all-users" : L"", path );
+    swprintf( cmd, cmd_len, L"wexappx.exe install%ls \"%ls\"", options, path );
 
     if (!CreatePipe( &read, &write, &sa, 0 ))
     {
@@ -295,7 +297,7 @@ static BOOL find_source( const WCHAR *family, WCHAR *path, DWORD len )
 static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
 {
     struct install_job *job = impl_from_IUnknown( param );
-    WCHAR path[MAX_PATH], *text = NULL;
+    WCHAR path[MAX_PATH], options[64], *text = NULL;
     IDeploymentResult *deployment;
     HSTRING abs_uri = NULL;
     DWORD size = ARRAY_SIZE(path), exit_code = 0;
@@ -330,13 +332,18 @@ static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT
         }
     }
 
-    if (FAILED(hr = run_wexappx( path, job->development, job->all_users, &exit_code, &text ))) return hr;
+    swprintf( options, ARRAY_SIZE(options), L"%ls%ls%ls%ls", job->all_users ? L" --all-users" : L"", job->stage ? L" --beside" : L"",
+              job->options & DeploymentOptions_ForceUpdateFromAnyVersion ? L" --any-version" : L"",
+              job->options & (DeploymentOptions_ForceApplicationShutdown | DeploymentOptions_ForceTargetApplicationShutdown)
+              ? L" --end-programs" : L"" );
+    if (FAILED(hr = run_wexappx( path, options, &exit_code, &text ))) return hr;
     TRACE( "wexappx exit code %lu, output %s.\n", exit_code, debugstr_w( text ) );
 
     if (!exit_code && !job->all_users) remember_source( text, path );
-    /* provisioning a package that is already provisioned is not an error */
-    if (exit_code && job->all_users && text && wcsstr( text, L"is already installed" )) exit_code = 0;
-    hr = exit_code ? HRESULT_FROM_WIN32( ERROR_INSTALL_FAILURE ) : S_OK;
+    /* the errors of a deployment are its exit code (a higher version is there, the package is in use, ...) */
+    if (!exit_code) hr = S_OK;
+    else if (exit_code >= ERROR_INSTALL_OPEN_PACKAGE_FAILED && exit_code < ERROR_INSTALL_OPEN_PACKAGE_FAILED + 100) hr = HRESULT_FROM_WIN32( exit_code );
+    else hr = HRESULT_FROM_WIN32( ERROR_INSTALL_FAILURE );
     if (SUCCEEDED(result_create( text ? text : L"", hr, &deployment )))
     {
         result->vt = VT_UNKNOWN;
@@ -346,7 +353,7 @@ static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT
     return hr;
 }
 
-HRESULT start_install( IUriRuntimeClass *uri, DeploymentOptions options, BOOL development, async_operation **out )
+HRESULT start_install( IUriRuntimeClass *uri, DeploymentOptions options, BOOL stage, async_operation **out )
 {
     struct install_job *job;
     HRESULT hr;
@@ -360,7 +367,8 @@ HRESULT start_install( IUriRuntimeClass *uri, DeploymentOptions options, BOOL de
     job->IUnknown_iface.lpVtbl = &job_vtbl;
     job->ref = 1;
     IUriRuntimeClass_AddRef( (job->uri = uri) );
-    job->development = development;
+    job->stage = stage;
+    job->options = options;
 
     hr = async_deployment_create( NULL, &job->IUnknown_iface, install_callback, out );
     IUnknown_Release( &job->IUnknown_iface );

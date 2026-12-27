@@ -149,7 +149,7 @@ static HRESULT WINAPI package_manager_StagePackageAsync( IPackageManager *iface,
     IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
     FIXME( "iface %p, uri %p, dependencies %p, operation %p stub!\n", iface, uri, dependencies, operation );
-    return start_install( uri, DeploymentOptions_None, FALSE, operation );
+    return start_install( uri, DeploymentOptions_None, TRUE, operation );
 }
 
 static HRESULT WINAPI package_manager_RegisterPackageAsync( IPackageManager *iface, IUriRuntimeClass *uri, IIterable_Uri *dependencies,
@@ -272,7 +272,7 @@ static HRESULT WINAPI package_manager2_StagePackageWithOptionsAsync( IPackageMan
     DeploymentOptions options, IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
     FIXME( "iface %p, uri %p, dependencies %p, options %d, operation %p stub!\n", iface, uri, dependencies, options, operation );
-    return start_install( uri, options, FALSE, operation );
+    return start_install( uri, options, TRUE, operation );
 }
 
 static HRESULT WINAPI package_manager2_RegisterPackageByFullNameAsync( IPackageManager2 *iface, HSTRING name, IIterable_HSTRING *dependencies,
@@ -376,19 +376,19 @@ PM6_FAIL( RequestAddPackageByAppInstallerFileAsync, IUriRuntimeClass *uri, AddPa
           IPackageVolume *volume, async_operation **operation )
 /* the three that name a package by Uri install it (stage.c); the volume, the optional packages and the related packages are
  * not honoured yet */
-#define PM6_INSTALL( name, ... ) \
+#define PM6_INSTALL( name, stage, ... ) \
     static HRESULT WINAPI package_manager6_##name( IPackageManager6 *iface, __VA_ARGS__ ) \
     { \
         TRACE( "iface %p, " #name ".\n", iface ); \
-        return start_install( uri, options, FALSE, operation ); \
+        return start_install( uri, options, stage, operation ); \
     }
-PM6_INSTALL( AddPackageToVolumeAndRelatedSetAsync, IUriRuntimeClass *uri, IIterable_Uri *dependencies, DeploymentOptions options,
+PM6_INSTALL( AddPackageToVolumeAndRelatedSetAsync, FALSE, IUriRuntimeClass *uri, IIterable_Uri *dependencies, DeploymentOptions options,
              IPackageVolume *volume, IIterable_HSTRING *optional_family_names, IIterable_Uri *uris_to_install,
              IIterable_Uri *related_uris, async_operation **operation )
-PM6_INSTALL( StagePackageToVolumeAndRelatedSetAsync, IUriRuntimeClass *uri, IIterable_Uri *dependencies, DeploymentOptions options,
+PM6_INSTALL( StagePackageToVolumeAndRelatedSetAsync, TRUE, IUriRuntimeClass *uri, IIterable_Uri *dependencies, DeploymentOptions options,
              IPackageVolume *volume, IIterable_HSTRING *optional_family_names, IIterable_Uri *uris_to_install,
              IIterable_Uri *related_uris, async_operation **operation )
-PM6_INSTALL( RequestAddPackageAsync, IUriRuntimeClass *uri, IIterable_Uri *dependencies, DeploymentOptions options,
+PM6_INSTALL( RequestAddPackageAsync, FALSE, IUriRuntimeClass *uri, IIterable_Uri *dependencies, DeploymentOptions options,
              IPackageVolume *volume, IIterable_HSTRING *optional_family_names, IIterable_Uri *related_uris,
              async_operation **operation )
 
