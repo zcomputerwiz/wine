@@ -30,4 +30,8 @@ void check_task_time(void);
 void load_at_tasks(void);
 void check_missed_task_time(void);
 
+/* WineExplorer: TRUE in the instance of a user's session (its token has the per-session marker group, wex_caller.h).
+ * Only session 0's instance, or the one of a plain prefix, starts jobs; a session's instance leaves them to it. */
+extern BOOL schedsvc_per_session;
+
 #endif /* __WINE_SCHEDSVC_PRIVATE_H__ */

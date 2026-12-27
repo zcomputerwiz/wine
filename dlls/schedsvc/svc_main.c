@@ -27,6 +27,8 @@
 #include "atsvc.h"
 #include "schrpc.h"
 #include "wine/debug.h"
+#define WEX_CALLER_CONSTANTS_ONLY
+#include "wine/wex_caller.h"
 
 #include "schedsvc_private.h"
 
@@ -34,6 +36,27 @@ WINE_DEFAULT_DEBUG_CHANNEL(schedsvc);
 
 static const WCHAR scheduleW[] = {'S','c','h','e','d','u','l','e',0};
 static SERVICE_STATUS_HANDLE schedsvc_handle;
+BOOL schedsvc_per_session;
+
+/* whether this process is a user session's instance of the service: its token has the marker group S-1-87-1 and it
+ * does not run in session 0. The marker belongs to the service, "one in every session": session 0's instance has it
+ * too, and that one runs the jobs */
+static BOOL is_per_session_instance(void)
+{
+    SID_IDENTIFIER_AUTHORITY authority = { { 0, 0, 0, 0, 0, WEX_SESSION_SERVICE_AUTHORITY } };
+    DWORD session = 0;
+    BOOL member = FALSE, asked;
+    PSID sid;
+
+    /* session 0's runs the jobs; outside it only an instance known to have no marker does (a plain prefix): every
+     * question that cannot be answered makes it a user session's */
+    if (!ProcessIdToSessionId( GetCurrentProcessId(), &session )) return TRUE;
+    if (!session) return FALSE;
+    if (!AllocateAndInitializeSid( &authority, 1, WEX_SESSION_SERVICE_RID, 0, 0, 0, 0, 0, 0, 0, &sid )) return TRUE;
+    asked = CheckTokenMembership( NULL, sid, &member );
+    FreeSid( sid );
+    return !asked || member;
+}
 static HANDLE done_event, hjob_queue;
 
 void add_process_to_queue(HANDLE process)
@@ -389,6 +412,8 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR *argv)
     DWORD tid;
 
     TRACE("starting Task Scheduler Service\n");
+    schedsvc_per_session = is_per_session_instance();
+    if (schedsvc_per_session) TRACE("a session's instance: jobs are started by session 0's\n");
 
     schedsvc_handle = RegisterServiceCtrlHandlerW(scheduleW, schedsvc_handler);
     if (!schedsvc_handle)

@@ -196,6 +196,86 @@ START_TEST(rpcapi)
     ok(!info, "expected NULL, info %p\n", info);
     MIDL_user_free(path);
 
+    /* a name with a ".." part stays inside the tasks folder: refused */
+    path = NULL;
+    info = NULL;
+    hr = SchRpcRegisterTask(L"Wine\\..\\..\\WineTaskOutside", xml1, TASK_CREATE, NULL, TASK_LOGON_NONE, 0, NULL, &path, &info);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    ok(!path, "expected NULL, path %s\n", wine_dbgstr_w(path));
+    MIDL_user_free(path);
+    {
+        WCHAR outside[MAX_PATH];
+        GetSystemDirectoryW(outside, ARRAY_SIZE(outside));
+        lstrcatW(outside, L"\\WineTaskOutside");
+        ok(GetFileAttributesW(outside) == INVALID_FILE_ATTRIBUTES, "a file was made outside the tasks folder\n");
+        DeleteFileW(outside);
+    }
+    hr = SchRpcCreateFolder(L"Wine\\..\\..\\WineFolderOutside", NULL, 0);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    hr = SchRpcDelete(L"Wine\\..\\..\\WineFolderOutside", 0);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    xml = NULL;
+    hr = SchRpcRetrieveTask(L"..\\..\\win.ini", L"", &count, &xml);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    MIDL_user_free(xml);
+
+    /* a drive or a stream (':'), refused */
+    path = NULL;
+    info = NULL;
+    hr = SchRpcRegisterTask(L"Wine\\Task1:stream", xml1, TASK_CREATE, NULL, TASK_LOGON_NONE, 0, NULL, &path, &info);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    ok(!path, "expected NULL, path %s\n", wine_dbgstr_w(path));
+    MIDL_user_free(path);
+    path = NULL;
+    hr = SchRpcRegisterTask(L"C:\\WineTaskOutside", xml1, TASK_CREATE, NULL, TASK_LOGON_NONE, 0, NULL, &path, &info);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    ok(GetFileAttributesW(L"C:\\WineTaskOutside") == INVALID_FILE_ATTRIBUTES, "a file was made outside the tasks folder\n");
+    DeleteFileW(L"C:\\WineTaskOutside");
+    MIDL_user_free(path);
+
+    /* a part that ends in a dot or a space: refused */
+    path = NULL;
+    hr = SchRpcRegisterTask(L"Wine\\Task1.", xml1, TASK_CREATE, NULL, TASK_LOGON_NONE, 0, NULL, &path, &info);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    MIDL_user_free(path);
+    path = NULL;
+    hr = SchRpcRegisterTask(L"Wine \\Task1", xml1, TASK_CREATE, NULL, TASK_LOGON_NONE, 0, NULL, &path, &info);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    MIDL_user_free(path);
+
+    /* a link in the tasks folder that leads out of it: refused (WineExplorer; not measured on Windows) */
+    {
+        WCHAR link[MAX_PATH], target[MAX_PATH], task[MAX_PATH];
+        GetSystemDirectoryW(link, ARRAY_SIZE(link));
+        lstrcatW(link, L"\\tasks\\WineLink");
+        GetTempPathW(ARRAY_SIZE(target), target);
+        lstrcatW(target, L"WineLinkTarget");
+        CreateDirectoryW(target, NULL);
+        if (!CreateSymbolicLinkW(link, target, SYMBOLIC_LINK_FLAG_DIRECTORY))
+            skip("no link: error %lu\n", GetLastError());
+        else
+        {
+            path = NULL;
+            info = NULL;
+            hr = SchRpcRegisterTask(L"WineLink\\Task1", xml1, TASK_CREATE, NULL, TASK_LOGON_NONE, 0, NULL, &path, &info);
+            ok(FAILED(hr), "got %#lx\n", hr);
+            ok(!path, "expected NULL, path %s\n", wine_dbgstr_w(path));
+            MIDL_user_free(path);
+            hr = SchRpcCreateFolder(L"WineLink\\Folder", NULL, 0);
+            ok(FAILED(hr), "got %#lx\n", hr);
+            lstrcpyW(task, target);
+            lstrcatW(task, L"\\Task1");
+            ok(GetFileAttributesW(task) == INVALID_FILE_ATTRIBUTES, "a task was written through the link\n");
+            DeleteFileW(task);
+            lstrcpyW(task, target);
+            lstrcatW(task, L"\\Folder");
+            ok(GetFileAttributesW(task) == INVALID_FILE_ATTRIBUTES, "a folder was made through the link\n");
+            RemoveDirectoryW(task);
+            RemoveDirectoryW(link);
+        }
+        RemoveDirectoryW(target);
+    }
+
     for (i = 0; i < ARRAY_SIZE(open_existing_task); i++)
     {
         winetest_push_context("%lu", i);

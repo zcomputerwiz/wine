@@ -1235,6 +1235,7 @@ SOURCES = \
 	wine/wex_media_frames.h \
 	wine/wex_pipe.h \
 	wine/wex_place.h \
+	wine/wex_rpc_caller.h \
 	wine/wex_shell_start.h \
 	wine/wex_toast.h \
 	wine/wingdi16.h \
