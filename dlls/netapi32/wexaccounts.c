@@ -52,7 +52,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(netapi32);
 #define USER_NAME_PARMNUM      1
 #define USER_PASSWORD_PARMNUM  3
 #define USER_PRIV_PARMNUM      5
-#define USER_FLAGS_PARMNUM     8
 
 #define TYPE_STANDARD  0
 #define TYPE_ADMIN     1
@@ -284,7 +283,6 @@ static NET_API_STATUS map_status( DWORD err, DWORD status, NET_API_STATUS notfou
     case WEXA_LOGGED_IN:    return ERROR_SHARING_VIOLATION;   /* no closer code: the account is in use */
     case WEXA_BUSY:         return ERROR_BUSY;
     case WEXA_UNAVAILABLE:  return RPC_S_SERVER_UNAVAILABLE;
-    case WEXA_PASSWORD_ONLY: return ERROR_PARTIAL_COPY;  /* see wexa_user_setinfo */
     case WEXA_LAST_ADMIN:   return NERR_LastAdmin;
     case WEXA_BLANK_REFUSED: return NERR_PasswordTooShort;   /* this machine's PAM would take a blank password everywhere */
     default:                return ERROR_INVALID_DATA;
@@ -771,17 +769,10 @@ NET_API_STATUS wexa_user_setinfo( const WCHAR *username, DWORD level, BYTE *buf,
     {
         USER_INFO_1 *info = (USER_INFO_1 *)buf;
         BOOL locked = (info->usri1_flags & UF_ACCOUNTDISABLE) != 0;
-        NET_API_STATUS ret;
 
         if (!info->usri1_password || !*info->usri1_password) return set_locked( username, locked );
-        /* one request: a refusal comes before the password is changed */
-        ret = set_password( username, info->usri1_password, locked );
-        if (ret == ERROR_PARTIAL_COPY)
-        {
-            ERR( "the password of %s is changed, but its flags are not\n", debugstr_w(username) );
-            if (parm_err) *parm_err = USER_FLAGS_PARMNUM;
-        }
-        return ret;
+        /* one request and one write: a refusal of either comes before the password is changed */
+        return set_password( username, info->usri1_password, locked );
     }
     case 1003:  /* the password */
     {

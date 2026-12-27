@@ -56,8 +56,7 @@ enum wexa_status
     WEXA_SYNC_PENDING,
     WEXA_BLANK_REFUSED,   /* a blank password is refused on this machine: PAM still accepts empty passwords outside the greeter */
     /* DeleteUser with remove_files=1 was sent and had not answered after about 8 s; it continues on the bus */
-    WEXA_DELETE_PENDING,
-    WEXA_PASSWORD_ONLY    /* a password and the account's state in one request: the password is changed, the state is not */
+    WEXA_DELETE_PENDING
 };
 
 struct wexa_request
