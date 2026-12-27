@@ -64,11 +64,30 @@ static BOOL task_path_ok(const WCHAR *path)
     return TRUE;
 }
 
+/* whether a part of TARGET from START on, as far as it exists, is a link or junction (a directory link of Linux included) */
+static BOOL task_path_has_link(WCHAR *target, WCHAR *start)
+{
+    WCHAR *p = start, save;
+    DWORD attr;
+
+    for (;;)
+    {
+        p += wcscspn(p, L"\\/");
+        save = *p;
+        *p = 0;
+        attr = GetFileAttributesW(target);
+        *p = save;
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return TRUE;
+        if (!save) return FALSE;
+        p++;
+    }
+}
+
 /* NULL with ERROR_INVALID_NAME for a path that would leave the folder */
 static WCHAR *get_full_name(const WCHAR *path, WCHAR **relative_path)
 {
     static const WCHAR tasksW[] = { '\\','t','a','s','k','s','\\',0 };
-    WCHAR *target;
+    WCHAR *target, *start;
     int len;
 
     if (!task_path_ok(path))
@@ -89,7 +108,15 @@ static WCHAR *get_full_name(const WCHAR *path, WCHAR **relative_path)
         if (relative_path)
             *relative_path = target + lstrlenW(target) - 1;
         while (*path == '\\') path++;
+        start = target + lstrlenW(target);
         lstrcatW(target, path);
+        if (task_path_has_link(target, start))
+        {
+            WARN("refusing %s: it goes through a link\n", debugstr_w(path));
+            free(target);
+            SetLastError(ERROR_INVALID_NAME);
+            return NULL;
+        }
     }
     return target;
 }
