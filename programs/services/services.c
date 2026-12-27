@@ -47,7 +47,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(service);
 
 struct scmdatabase *active_database;
 
-DWORD service_pipe_timeout = 10000;
+DWORD service_pipe_timeout = 30000;  /* as Windows */
 DWORD service_kill_timeout = 60000;
 static DWORD default_preshutdown_timeout = 180000;
 static DWORD autostart_delay = 120000;
@@ -2048,6 +2048,12 @@ static void load_registry_parameters(void)
     DWORD type, count, val;
 
     if (RegOpenKeyW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control", &key )) return;
+
+    /* a REG_DWORD on Windows */
+    count = sizeof(val);
+    if (!RegQueryValueExW( key, L"ServicesPipeTimeout", NULL, &type, (BYTE *)&val, &count ) &&
+        type == REG_DWORD && val)
+        service_pipe_timeout = val;
 
     count = sizeof(buffer);
     if (!RegQueryValueExW( key, L"ServicesPipeTimeout", NULL, &type, (BYTE *)buffer, &count ) &&
