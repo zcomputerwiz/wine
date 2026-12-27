@@ -1476,6 +1476,23 @@ static struct object *key_lookup_name( struct object *obj, struct unicode_str *n
     return grab_object( found );
 }
 
+/* BXSRV-56: is it a key whose Wow6432Node is the 32-bit view of what is below the key? Only by its place, Machine\Software and the
+ * Software\Classes of the machine and of a user, as on Windows. Anywhere else a key of that name is a key like any other: a user can make
+ * one beside a key that the user may not write, which would lead 32-bit programs from there to the user's own. (Below a user's Classes
+ * everything is the user's; without such a key there is one view there, B417.) */
+static int key_has_wow_view( struct key *key )
+{
+    struct key *k = key;
+    int classes = key_name_is( k, "Classes" );
+
+    /* lab builds: the union that a managed profile's HKEY_CLASSES_ROOT is */
+    if (key->e1s_view && key->e1s_view->view == key) return TRUE;
+    if (classes && !(k = get_parent( k ))) return FALSE;
+    if (!key_name_is( k, "Software" ) || !(k = get_parent( k ))) return FALSE;
+    if (key_name_is( k, "Machine" )) return get_parent( k ) == root_key;
+    return classes && (k = get_parent( k )) && key_is_user_root( k );
+}
+
 static int key_link_name( struct object *obj, struct object_name *name, struct object *parent )
 {
     struct key *key = (struct key *)obj;
@@ -1503,8 +1520,7 @@ static int key_link_name( struct object *obj, struct object_name *name, struct o
     for (i = ++parent_key->last_subkey; i > index; i--)
         parent_key->subkeys[i] = parent_key->subkeys[i - 1];
     parent_key->subkeys[index] = (struct key *)grab_object( key );
-    if (is_wow6432node( name->name, name->len ) &&
-        !is_wow6432node( parent_key->obj.name->name, parent_key->obj.name->len ))
+    if (is_wow6432node( name->name, name->len ) && key_has_wow_view( parent_key ))
         parent_key->wow6432node = key;
     name->parent = parent;
     return 1;
@@ -1826,6 +1842,7 @@ static void rename_key( struct key *key, struct unicode_str new_name )
 {
     struct object_name *new_name_ptr;
     struct key *parent = get_parent( key );
+    struct unicode_str tmp;
     data_size_t len;
     int i, index, cur_index;
 
@@ -1877,6 +1894,11 @@ static void rename_key( struct key *key, struct unicode_str new_name )
 
     free( key->obj.name );
     key->obj.name = new_name_ptr;
+
+    /* the view belongs to the place */
+    tmp.str = wow6432node;
+    tmp.len = sizeof(wow6432node);
+    key->wow6432node = key_has_wow_view( key ) ? find_subkey( key, tmp, &index ) : NULL;
 
     if (debug_level > 1) dump_operation( key, NULL, "Rename" );
     touch_key_ex( key, REG_NOTIFY_CHANGE_NAME, !(key->flags & KEY_VOLATILE) );
