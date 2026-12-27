@@ -12472,6 +12472,77 @@ static void test_topmost_owner(void)
 
 /* what a topmost window does to its popups and its owner: O owns P and Q, P owns G; T and U are others. A step names a
  * window and its place: ^ HWND_TOPMOST, _ HWND_NOTOPMOST, t HWND_TOP, or > and the window to be behind. Then come the topmost ones. */
+struct topmost_owner
+{
+    HANDLE ready, stop;
+    HWND hwnd;
+};
+
+static DWORD WINAPI topmost_owner_thread(void *arg)
+{
+    struct topmost_owner *owner = arg;
+    MSG msg;
+
+    owner->hwnd = create_tool_window(WS_POPUP | WS_VISIBLE, 0);
+    SetEvent(owner->ready);
+    while (MsgWaitForMultipleObjects(1, &owner->stop, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
+        while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    DestroyWindow(owner->hwnd);
+    return 0;
+}
+
+static void test_topmost_owner_thread(void)
+{
+    struct topmost_owner owner = { CreateEventA(NULL, FALSE, FALSE, NULL), CreateEventA(NULL, FALSE, FALSE, NULL) };
+    HANDLE thread = CreateThread(NULL, 0, topmost_owner_thread, &owner, 0, NULL);
+    HWND popup;
+
+    ok(!WaitForSingleObject(owner.ready, 5000), "the thread has no window\n");
+    popup = create_tool_window(WS_POPUP | WS_VISIBLE, owner.hwnd);
+    SetWindowPos(owner.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    flush_events(TRUE);
+    ok(is_topmost(owner.hwnd), "owner is not topmost\n");
+    ok(is_topmost(popup), "popup is not topmost\n");
+
+    SetWindowPos(popup, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    todo_wine ok(!is_topmost(popup), "popup is still topmost right after the call\n");
+    flush_events(TRUE);  /* both threads look at their messages */
+    ok(!is_topmost(owner.hwnd), "owner is still topmost\n");
+    ok(!is_topmost(popup), "popup is still topmost\n");
+
+    DestroyWindow(popup);
+    SetEvent(owner.stop);
+    ok(!WaitForSingleObject(thread, 5000), "the thread does not end\n");
+    CloseHandle(thread);
+    CloseHandle(owner.ready);
+    CloseHandle(owner.stop);
+}
+
+/* a child keeps WS_EX_TOPMOST from its creation, but it has no effect and does not spread */
+static void test_topmost_children(void)
+{
+    HWND parent = create_tool_window(WS_POPUP, 0), child[3], hwnd;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(child); i++)
+        child[i] = CreateWindowExA(i ? 0 : WS_EX_TOPMOST, "static", "", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, parent, 0, 0, NULL);
+    ok(is_topmost(child[0]), "child 0 has no mark\n");
+
+    SetWindowPos(child[1], child[0], 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    ok(!is_topmost(child[1]), "child 1 got the mark from child 0\n");
+    SetWindowPos(child[2], HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    ok(!is_topmost(child[2]), "child 2 got the mark\n");
+    hwnd = GetWindow(parent, GW_CHILD);
+    ok(hwnd == child[2], "child 2 is not at the top\n");
+    SetWindowPos(child[1], child[0], 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    ok(!is_topmost(child[1]), "child 1 got the mark from child 0\n");
+    SetWindowPos(child[0], HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    ok(is_topmost(child[0]), "child 0 lost the mark\n");
+    hwnd = GetWindow(child[0], GW_HWNDNEXT);
+    ok(!hwnd, "child 0 is not at the bottom\n");
+    DestroyWindow(parent);
+}
+
 static void test_topmost_popups(void)
 {
     static const char names[] = "GPQOTU";
@@ -12511,6 +12582,8 @@ static void test_topmost_popups(void)
         { "P^ Tt O_", "" },
         { "O^ Tt G_", "" },
         { "U^ T>U", "TU" },
+        { "P^ G^ P>U", "" },
+        { "O^ O>U", "" },
     };
     static const DWORD show[] = { 0, WS_VISIBLE };
     HWND windows[ARRAY_SIZE(names) - 1], after;
@@ -16827,6 +16900,8 @@ START_TEST(win)
      */
     test_topmost_owner();
     test_topmost_popups();
+    test_topmost_owner_thread();
+    test_topmost_children();
     test_topmost();
 
     test_shell_window();

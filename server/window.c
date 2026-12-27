@@ -386,7 +386,8 @@ static unsigned int get_window_dpi( struct window *win )
 /* link a window at the right place in the siblings list */
 static int link_window( struct window *win, struct window *previous )
 {
-    bool topmost = is_topmost( win );
+    bool child = !is_desktop_window( win->parent );  /* WineExplorer: as on Windows, its WS_EX_TOPMOST is a bit without effect */
+    bool topmost = !child && is_topmost( win );
     bool above_owner = previous != WINPTR_NOTOPMOST;  /* WineExplorer: there the owner follows, see swp_owner_popups */
     struct list *old_prev;
 
@@ -413,7 +414,7 @@ static int link_window( struct window *win, struct window *previous )
     else if (previous == WINPTR_TOP)
     {
         struct list *entry = win->parent->children.next;
-        if (!topmost)  /* put it above the first non-topmost window */
+        if (!topmost && !child)  /* put it above the first non-topmost window */
         {
             while (entry != &win->parent->children)
             {
@@ -434,6 +435,8 @@ static int link_window( struct window *win, struct window *previous )
         list_add_after( &previous->entry, &win->entry );
         topmost = is_topmost( previous );  /* WineExplorer: as on Windows, whatever comes after it */
     }
+
+    if (child) topmost = is_topmost( win );  /* unchanged */
 
     SHARED_WRITE_BEGIN( win->shared, window_shm_t )
     {

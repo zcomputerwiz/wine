@@ -4517,6 +4517,9 @@ static HWND swp_owner_popups( HWND hwnd, HWND after, UINT flags, BOOL with_owner
     }
 
     if (after == HWND_BOTTOM) goto done;
+    /* a topmost window that goes behind an ordinary one loses the mark in the server */
+    if (after == HWND_NOTOPMOST || (after != HWND_TOP && after != HWND_TOPMOST && is_topmost( hwnd ) && !is_topmost( after )))
+        lower = !(flags & SWP_NOZORDER);
     if (lower)
     {
         /* the mark goes from all popups first, from back to front, so that their order stays */
