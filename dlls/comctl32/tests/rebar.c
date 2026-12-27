@@ -1069,6 +1069,9 @@ static void test_bandinfo(void)
 
 static void test_colors(void)
 {
+    static const INT indices[] = { COLOR_BTNFACE, COLOR_BTNTEXT };
+    static const COLORREF colors[] = { RGB(10, 200, 30), RGB(200, 10, 220) };
+    COLORREF old_colors[ARRAY_SIZE(indices)];
     COLORSCHEME scheme;
     COLORREF clr;
     BOOL ret;
@@ -1110,6 +1113,37 @@ static void test_colors(void)
     ret = SendMessageA(hRebar, RB_GETBANDINFOA, 0, (LPARAM)&bi);
     ok(ret, "RB_GETBANDINFOA failed\n");
     compare(bi.clrFore, RGB(0, 0, 0), "%lx");
+    DestroyWindow(hRebar);
+
+    /* a band without colors of its own follows the system colors, one that was given them keeps them */
+    old_colors[0] = GetSysColor(COLOR_BTNFACE);
+    old_colors[1] = GetSysColor(COLOR_BTNTEXT);
+    hRebar = create_rebar_control(0);
+    add_band_w(hRebar, "", 0, 10, 10);
+    add_band_w(hRebar, "", 0, 10, 10);
+    bi.clrBack = old_colors[0];
+    bi.clrFore = old_colors[1];
+    ret = SendMessageA(hRebar, RB_SETBANDINFOA, 1, (LPARAM)&bi);
+    ok(ret, "RB_SETBANDINFOA failed\n");
+
+    ret = SetSysColors(ARRAY_SIZE(indices), indices, colors);
+    ok(ret, "SetSysColors failed\n");
+    SendMessageA(hRebar, WM_SYSCOLORCHANGE, 0, 0);
+    ret = SendMessageA(hRebar, RB_GETBANDINFOA, 0, (LPARAM)&bi);
+    ok(ret, "RB_GETBANDINFOA failed\n");
+    compare(bi.clrBack, colors[0], "%lx");
+    compare(bi.clrFore, colors[1], "%lx");
+    ret = SendMessageA(hRebar, RB_GETBANDINFOA, 1, (LPARAM)&bi);
+    ok(ret, "RB_GETBANDINFOA failed\n");
+    compare(bi.clrBack, old_colors[0], "%lx");
+    compare(bi.clrFore, old_colors[1], "%lx");
+
+    SetSysColors(ARRAY_SIZE(indices), indices, old_colors);
+    SendMessageA(hRebar, WM_SYSCOLORCHANGE, 0, 0);
+    ret = SendMessageA(hRebar, RB_GETBANDINFOA, 0, (LPARAM)&bi);
+    ok(ret, "RB_GETBANDINFOA failed\n");
+    compare(bi.clrBack, old_colors[0], "%lx");
+    compare(bi.clrFore, old_colors[1], "%lx");
 
     DestroyWindow(hRebar);
 }
