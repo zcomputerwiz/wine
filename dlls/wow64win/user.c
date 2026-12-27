@@ -5164,7 +5164,8 @@ NTSTATUS WINAPI wow64_NtUserThunkedMenuItemInfo( UINT *args )
             info.dwItemData = info32->dwItemData;
             info.dwTypeData = UlongToPtr( info32->dwTypeData );
             info.cch = info32->cch;
-            info.hbmpItem = UlongToHandle( info32->hbmpItem );
+            /* HBMMENU_CALLBACK is -1; other handles may have the high bit set too */
+            info.hbmpItem = info32->hbmpItem == ~0u ? HBMMENU_CALLBACK : UlongToHandle( info32->hbmpItem );
             break;
         case NtUserCheckMenuRadioItem:
             info.cch = info32->cch;

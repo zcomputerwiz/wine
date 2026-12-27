@@ -75,7 +75,7 @@ struct menu
     DWORD       dwContextHelpID;
     ULONG_PTR   dwMenuData;     /* application defined value */
     HMENU       hSysMenuOwner;  /* handle to the dummy sys menu holder */
-    WORD        textOffset;     /* offset of text when items have both bitmaps and text */
+    WORD        textOffset;     /* offset of text when items have both bitmaps and text; themed: width of the column for bitmaps */
     BOOL        themed;         /* the visual style draws this menu */
 };
 
@@ -129,14 +129,18 @@ typedef struct
 /* Margins for popup menus */
 #define MENU_MARGIN  3
 
-/* The columns of a popup menu that the visual style draws, in pixels at 96 DPI, as on Windows 11 */
-#define THEMED_MENU_TEXT        35  /* where the text starts */
-#define THEMED_MENU_TEXT_ONLY   20  /* the same with MNS_NOCHECK */
+/* The columns of a popup menu that the visual style draws, in pixels at 96 DPI, as measured on Windows 11 (scripts/menu-bitmap-probe.c of
+ * WineExplorer). Check marks and bitmaps share a column, on its right side: it is as wide as the widest bitmap, and at least a check mark.
+ * With MNS_NOCHECK there is no such column, and bitmaps are not shown. */
+#define THEMED_MENU_GLYPH        6  /* before that column */
+#define THEMED_MENU_GLYPH_SIZE  16  /* a check mark, an arrow */
+#define THEMED_MENU_GAP         13  /* between the column and the text */
+#define THEMED_MENU_TEXT_ONLY    7  /* where the text starts with MNS_NOCHECK */
 #define THEMED_MENU_TAB         34  /* between the text and the short cut */
 #define THEMED_MENU_END         23  /* after the short cut, with the arrow */
-#define THEMED_MENU_ROW          7  /* what a row is higher than its text */
-#define THEMED_MENU_GLYPH        6  /* check mark and arrow: distance from the left, and size of the cell */
-#define THEMED_MENU_GLYPH_SIZE  16
+#define THEMED_MENU_NO_TEXT     19  /* after the column when the item has no text */
+#define THEMED_MENU_ROW          4  /* what a row is higher than its text */
+#define THEMED_MENU_BITMAP_ROW   6  /* what a row is higher than its bitmap or check mark */
 
 #define ITEM_PREV  -1
 #define ITEM_NEXT  1
@@ -2037,9 +2041,10 @@ static void get_bitmap_item_size( struct menu_item *item, SIZE *size, HWND owner
     }
 }
 
+/* the DPI of the menu's font and metrics; get_thread_dpi() is 0 in a program that is aware of each monitor's DPI */
 static int menu_dpi( int size )
 {
-    return muldiv( size, get_thread_dpi(), USER_DEFAULT_SCREEN_DPI );
+    return muldiv( size, get_system_dpi(), USER_DEFAULT_SCREEN_DPI );
 }
 
 /* Let the visual style (uxtheme) draw a part of a menu. Returns 0 if it does not draw menus, else the text color with
@@ -2055,14 +2060,33 @@ static DWORD draw_themed_menu_part( HWND hwnd, HDC hdc, const RECT *rect, UINT p
     return ret_len == sizeof(BOOL) ? *(DWORD *)ret_ptr : 0;
 }
 
+/* where the column for check marks and bitmaps ends, and where the text starts, in an item of a themed popup menu */
+static int themed_menu_column_end( const struct menu *menu )
+{
+    return menu_dpi( THEMED_MENU_GLYPH ) + menu->textOffset;
+}
+
+static int themed_menu_text( const struct menu *menu )
+{
+    if (menu->dwStyle & MNS_NOCHECK) return menu_dpi( THEMED_MENU_TEXT_ONLY );
+    return themed_menu_column_end( menu ) + menu_dpi( THEMED_MENU_GAP );
+}
+
+/* does the item show its bitmap in a themed popup menu? */
+static BOOL themed_menu_shows_bitmap( const struct menu *menu, const struct menu_item *item )
+{
+    if (!item->hbmpItem || (menu->dwStyle & MNS_NOCHECK)) return FALSE;
+    return !(menu->dwStyle & MNS_CHECKORBMP) || !((item->fState & MF_CHECKED) || item->hUnCheckBit);
+}
+
 /* the check mark or the arrow of an item, in the middle of its cell */
-static void draw_themed_menu_glyph( HWND hwnd, HDC hdc, const RECT *item, UINT part, UINT state )
+static void draw_themed_menu_glyph( HWND hwnd, HDC hdc, const struct menu *menu, const RECT *item, UINT part, UINT state )
 {
     int size = menu_dpi( THEMED_MENU_GLYPH_SIZE );
     RECT rect = *item;
 
     if (part == MENU_POPUPSUBMENU) rect.left = rect.right - menu_dpi( THEMED_MENU_END );
-    else rect.left += menu_dpi( THEMED_MENU_GLYPH );
+    else rect.left += themed_menu_column_end( menu ) - size;
     rect.right = rect.left + size;
     draw_themed_menu_part( hwnd, hdc, &rect, part, state );
 }
@@ -2131,7 +2155,23 @@ static void calc_menu_item_size( HDC hdc, struct menu_item *item, HWND owner, IN
     item_height = 0;
     item->xTab = 0;
 
-    if (!menu_bar)
+    if (!menu_bar && menu->themed)
+    {
+        /* the sizes of the bitmaps are known: calc_themed_menu_column */
+        if (menu->dwStyle & MNS_NOCHECK) item_height = menu_dpi( THEMED_MENU_GLYPH_SIZE );
+        else if (themed_menu_shows_bitmap( menu, item )) item_height = item->bmpsize.cy + menu_dpi( THEMED_MENU_BITMAP_ROW );
+        else item_height = menu_dpi( THEMED_MENU_GLYPH_SIZE ) + menu_dpi( THEMED_MENU_BITMAP_ROW );
+
+        item->rect.right += themed_menu_text( menu );
+        if (item->text)
+        {
+            item->rect.right += menu_dpi( THEMED_MENU_TAB );
+            item->xTab = item->rect.right;
+            item->rect.right += menu_dpi( THEMED_MENU_END ) - 2;
+        }
+        else item->rect.right += menu_dpi( THEMED_MENU_NO_TEXT );
+    }
+    else if (!menu_bar)
     {
         if (item->hbmpItem)
         {
@@ -2146,20 +2186,10 @@ static void calc_menu_item_size( HDC hdc, struct menu_item *item, HWND owner, IN
             /* big pictures (the 32 pixel icons of the classic Start menu) fill the row */
             item_height = size.cy + (size.cy >= 32 ? 0 : 2);
         }
-        if (menu->themed)
-        {
-            item->rect.right += menu_dpi( menu->dwStyle & MNS_NOCHECK ? THEMED_MENU_TEXT_ONLY : THEMED_MENU_TEXT ) +
-                                menu_dpi( THEMED_MENU_TAB );
-            item->xTab = item->rect.right;
-            item->rect.right += menu_dpi( THEMED_MENU_END ) - 2;
-        }
-        else
-        {
         if (!(menu->dwStyle & MNS_NOCHECK)) item->rect.right += check_bitmap_width;
         item->rect.right += 4 + menucharsize.cx;
         item->xTab = item->rect.right;
         item->rect.right += arrow_bitmap_width;
-        }
     }
     else if (item->hbmpItem) /* menu_bar */
     {
@@ -2433,7 +2463,7 @@ static void draw_bitmap_item( HWND hwnd, HDC hdc, struct menu_item *item, const 
             TRACE( " height %d rect %s\n", logfont.lfHeight, wine_dbgstr_rect( rect ));
             hfont = NtGdiHfontCreate( &logfont, sizeof(logfont), 0, 0, NULL );
             prev_font = NtGdiSelectFont( hdc, hfont );
-            NtGdiExtTextOutW( hdc, rect->left, rect->top + 2, 0, NULL, &bmchr, 1, NULL, 0 );
+            NtGdiExtTextOutW( hdc, rect->left + (menu->themed ? (w - logfont.lfHeight + 1) / 2 : 0), rect->top + 2, 0, NULL, &bmchr, 1, NULL, 0 );
             NtGdiSelectFont( hdc, prev_font );
             NtGdiDeleteObjectApp( hfont );
         }
@@ -2611,7 +2641,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
         NtGdiGetAndSetDCDword( hdc, NtGdiGetBkColor, old_bk, NULL );
         NtGdiGetAndSetDCDword( hdc, NtGdiGetTextColor, old_text, NULL );
         if (item->fType & MF_POPUP && menu->themed)
-            draw_themed_menu_glyph( hwnd, hdc, &rect, MENU_POPUPSUBMENU, item->fState & MF_GRAYED ? MSM_DISABLED : MSM_NORMAL );
+            draw_themed_menu_glyph( hwnd, hdc, menu, &rect, MENU_POPUPSUBMENU, item->fState & MF_GRAYED ? MSM_DISABLED : MSM_NORMAL );
         else if (item->fType & MF_POPUP)
             draw_popup_arrow( hdc, rect, arrow_width, arrow_height );
         goto done;
@@ -2721,6 +2751,8 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
             else
                 bmprc.left = item->text ? menucharsize.cx : 0;
         }
+        else if (menu->themed)
+            bmprc.left = themed_menu_column_end( menu ) - item->bmpsize.cx;
         else if (menu->dwStyle & MNS_NOCHECK)
             bmprc.left = 4;
         else if (menu->dwStyle & MNS_CHECKORBMP)
@@ -2743,8 +2775,8 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
         UINT check_bitmap_width = get_system_metrics( SM_CXMENUCHECK );
         UINT check_bitmap_height = get_system_metrics( SM_CYMENUCHECK );
 
-        /* Draw the check mark */
-        if (!(menu->dwStyle & MNS_NOCHECK))
+        /* Draw the check mark; the visual style shows it or the bitmap in the one column */
+        if (!(menu->dwStyle & MNS_NOCHECK) && !(menu->themed && themed_menu_shows_bitmap( menu, item )))
         {
             bm = (item->fState & MF_CHECKED) ? item->hCheckBit :
                 item->hUnCheckBit;
@@ -2753,7 +2785,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
                 HDC mem_hdc = NtGdiCreateCompatibleDC( hdc );
 
                 NtGdiSelectBitmap( mem_hdc, bm );
-                NtGdiBitBlt( hdc, rect.left + (menu->themed ? menu_dpi( THEMED_MENU_GLYPH ) : 0), (y - check_bitmap_height) / 2,
+                NtGdiBitBlt( hdc, rect.left + (menu->themed ? themed_menu_column_end( menu ) - check_bitmap_width : 0), (y - check_bitmap_height) / 2,
                              check_bitmap_width, check_bitmap_height,
                              mem_hdc, 0, 0, SRCCOPY, 0, 0 );
                 NtGdiDeleteObjectApp( mem_hdc );
@@ -2763,7 +2795,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
             {
                 BOOL disabled = item->fState & MF_GRAYED;
 
-                draw_themed_menu_glyph( hwnd, hdc, &rect, MENU_POPUPCHECK, item->fType & MFT_RADIOCHECK ?
+                draw_themed_menu_glyph( hwnd, hdc, menu, &rect, MENU_POPUPCHECK, item->fType & MFT_RADIOCHECK ?
                                         (disabled ? MC_BULLETDISABLED : MC_BULLETNORMAL) :
                                         (disabled ? MC_CHECKMARKDISABLED : MC_CHECKMARKNORMAL) );
                 checked = TRUE;
@@ -2792,7 +2824,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
                 checked = TRUE;
             }
         }
-        if (item->hbmpItem && !(checked && (menu->dwStyle & MNS_CHECKORBMP)))
+        if (menu->themed ? themed_menu_shows_bitmap( menu, item ) : item->hbmpItem && !(checked && (menu->dwStyle & MNS_CHECKORBMP)))
         {
             POINT origorg;
             /* some applications make this assumption on the DC's origin */
@@ -2804,8 +2836,8 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
         if (menu->themed)
         {
             if (item->fType & MF_POPUP)
-                draw_themed_menu_glyph( hwnd, hdc, &rect, MENU_POPUPSUBMENU, item->fState & MF_GRAYED ? MSM_DISABLED : MSM_NORMAL );
-            rect.left += menu_dpi( menu->dwStyle & MNS_NOCHECK ? THEMED_MENU_TEXT_ONLY : THEMED_MENU_TEXT );
+                draw_themed_menu_glyph( hwnd, hdc, menu, &rect, MENU_POPUPSUBMENU, item->fState & MF_GRAYED ? MSM_DISABLED : MSM_NORMAL );
+            rect.left += themed_menu_text( menu );
             rect.right -= menu_dpi( THEMED_MENU_END );
         }
         else
@@ -2815,6 +2847,9 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
         rect.left += 4;
         if (!(menu->dwStyle & MNS_NOCHECK))
             rect.left += check_bitmap_width;
+        /* the bitmaps have the place of the check marks, and what they need more */
+        if (menu->dwStyle & MNS_CHECKORBMP)
+            rect.left += max( 0, menu->textOffset - (menu->dwStyle & MNS_NOCHECK ? 0 : (int)check_bitmap_width ));
         rect.right -= arrow_width;
         }
     }
@@ -2837,7 +2872,7 @@ static void draw_menu_item( HWND hwnd, struct menu *menu, HWND owner, HDC hdc,
 
         if (!menu_show_cues) format |= DT_HIDEPREFIX;
 
-        if (!(menu->dwStyle & MNS_CHECKORBMP))
+        if (!(menu->dwStyle & MNS_CHECKORBMP) && (menu_bar || !menu->themed))
             rect.left += menu->textOffset;
 
         if (item->fState & MFS_DEFAULT)
@@ -3140,6 +3175,41 @@ HWND is_menu_active(void)
     return top_popup;
 }
 
+/* Does the visual style draw this popup menu? */
+static BOOL is_themed_popup_menu( const struct menu *menu )
+{
+    UINT i;
+
+    /* a program's own background stays with the plain look */
+    if (menu->hbrBack) return FALSE;
+    /* As on Windows, a menu with an item that the program draws, or only its bitmap, has the plain look and layout as a whole: the program
+     * draws on the colors of the system, and counts on the places that the parts have always had. */
+    for (i = 0; i < menu->nItems; i++)
+        if ((menu->items[i].fType & MF_OWNERDRAW) || menu->items[i].hbmpItem == HBMMENU_CALLBACK) return FALSE;
+    return !!draw_themed_menu_part( 0, 0, NULL, 0, 0 );
+}
+
+/* the bitmaps of a themed popup menu, and the width of the column that they have with the check marks */
+static void calc_themed_menu_column( struct menu *menu )
+{
+    int glyph = menu_dpi( THEMED_MENU_GLYPH_SIZE );
+    UINT i;
+
+    menu->textOffset = glyph;
+    for (i = 0; i < menu->nItems; i++)
+    {
+        struct menu_item *item = &menu->items[i];
+
+        if (!item->hbmpItem) continue;
+        /* the marks of the system menu are as big as a check mark */
+        if (item->hbmpItem >= HBMMENU_POPUP_CLOSE && item->hbmpItem <= HBMMENU_POPUP_MINIMIZE)
+            item->bmpsize.cx = item->bmpsize.cy = glyph;
+        else
+            get_bitmap_item_size( item, &item->bmpsize, menu->hwndOwner );
+        menu->textOffset = max( menu->textOffset, item->bmpsize.cx );
+    }
+}
+
 /* Calculate the size of a popup menu */
 static void calc_popup_menu_size( struct menu *menu, UINT max_height )
 {
@@ -3152,8 +3222,7 @@ static void calc_popup_menu_size( struct menu *menu, UINT max_height )
     menu->Width = menu->Height = 0;
     SetRectEmpty( &menu->items_rect );
 
-    /* a program's own background stays with the plain look */
-    menu->themed = !menu->hbrBack && draw_themed_menu_part( 0, 0, NULL, 0, 0 );
+    menu->themed = is_themed_popup_menu( menu );
     if (menu->nItems == 0) return;
     hdc = NtUserGetDC( 0 );
 
@@ -3161,6 +3230,7 @@ static void calc_popup_menu_size( struct menu *menu, UINT max_height )
 
     start = 0;
     menu->textOffset = 0;
+    if (menu->themed) calc_themed_menu_column( menu );
 
     while (start < menu->nItems)
     {
@@ -3207,7 +3277,7 @@ static void calc_popup_menu_size( struct menu *menu, UINT max_height )
      * least one item with both text and bitmap then bitmaps are
      * on the left and texts left aligned with the right hand side
      * of the bitmaps */
-    if (!textandbmp) menu->textOffset = 0;
+    if (!textandbmp && !menu->themed) menu->textOffset = 0;
 
     menu->nTotalHeight = menu->items_rect.bottom;
 

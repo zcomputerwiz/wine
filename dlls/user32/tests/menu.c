@@ -31,6 +31,8 @@
 #include "wingdi.h"
 #include "winuser.h"
 
+#include "uxtheme.h"
+
 #include "wine/test.h"
 
 static ATOM atomMenuCheckClass;
@@ -1164,6 +1166,189 @@ static void test_menu_bmp_and_string(void)
     }
     /* clean up */
     DestroyWindow(hwnd);
+}
+
+/* Popup menus that the visual style draws. The numbers are those of Windows 11 at 96 DPI. */
+static void test_themed_popup_menu( DPI_AWARENESS_CONTEXT context )
+{
+    static const struct
+    {
+        DWORD style;
+        int kind;       /* 0: no bitmap, 1: HBMMENU_CALLBACK, 2: a bitmap */
+        SIZE size;
+        int text;       /* where the text starts, or the left side of a bitmap that the program draws */
+        int height;     /* of the item without its text */
+    }
+    tests[] =
+    {
+        { 0,                               0, {  0,  0 }, 35, 22 },
+        { MNS_NOCHECK,                     0, {  0,  0 },  7, 16 },
+        { MNS_CHECKORBMP,                  0, {  0,  0 }, 35, 22 },
+        /* bitmaps have the column of the check marks */
+        { 0,                               2, { 10, 10 }, 35, 16 },
+        { 0,                               2, { 16, 16 }, 35, 22 },
+        { 0,                               2, { 22, 18 }, 41, 24 },
+        { 0,                               2, { 42, 32 }, 61, 38 },
+        { MNS_CHECKORBMP,                  2, { 42, 32 }, 61, 38 },
+        /* and are not shown without it */
+        { MNS_NOCHECK,                     2, { 42, 32 },  7, 16 },
+        /* with an item that the program draws the visual style has nothing to do with the menu */
+        { 0,                               1, { 22, 18 },  4 },
+        { MNS_NOCHECK,                     1, { 22, 18 },  4 },
+        { MNS_CHECKORBMP,                  1, { 22, 18 },  2 },
+        { MNS_NOCHECK,                     1, { 42, 32 },  4 },
+        { MNS_NOCHECK | MNS_CHECKORBMP,    1, { 42, 32 },  4 },
+    };
+    static const WCHAR text[] = L"A text";
+    DPI_AWARENESS_CONTEXT old_context = SetThreadDpiAwarenessContext( context );
+    NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
+    BITMAP arrow = { 0 };
+    HFONT font;
+    RECT rc, long_rc;
+    HWND hwnd;
+    HDC hdc;
+    UINT dpi = GetDpiForSystem();
+    int i;
+
+    hwnd = CreateWindowExA( 0, (LPCSTR)MAKEINTATOM(atomMenuCheckClass), NULL, WS_VISIBLE, 0, 0, 200, 200, NULL, NULL, NULL, NULL );
+    ok( hwnd != NULL, "CreateWindowEx failed with error %ld\n", GetLastError() );
+    SetWindowLongPtrA( hwnd, GWLP_WNDPROC, (LONG_PTR)menu_ownerdraw_wnd_proc );
+    GetObjectA( LoadBitmapA( 0, (LPCSTR)OBM_MNARROW ), sizeof(arrow), &arrow );
+    MOD_maxid = 0;
+
+    SystemParametersInfoW( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0 );
+    font = CreateFontIndirectW( &ncm.lfMenuFont );
+    hdc = GetDC( 0 );
+    font = SelectObject( hdc, font );
+    SetRectEmpty( &rc );
+    DrawTextW( hdc, text, -1, &rc, DT_SINGLELINE | DT_CALCRECT );
+    SetRectEmpty( &long_rc );
+    DrawTextW( hdc, L"A long text that has no bitmap", -1, &long_rc, DT_SINGLELINE | DT_CALCRECT );
+    DeleteObject( SelectObject( hdc, font ));
+    ReleaseDC( 0, hdc );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        MENUINFO info = { .cbSize = sizeof(info), .fMask = MIM_STYLE, .dwStyle = tests[i].style };
+        MENUITEMINFOW item = { .cbSize = sizeof(item), .fMask = MIIM_STRING | MIIM_DATA, .dwTypeData = (WCHAR *)text };
+        HMENU menu = CreatePopupMenu();
+        HBITMAP bitmap = NULL;
+        RECT rect;
+        int expect;
+        BOOL ret;
+
+        winetest_push_context( "test %d", i );
+        MODsizes[0] = tests[i].size;
+        SetRectEmpty( &MOD_rc[0] );
+        if (tests[i].kind)
+        {
+            if (tests[i].kind == 2) bitmap = CreateBitmap( tests[i].size.cx, tests[i].size.cy, 1, 1, NULL );
+            item.fMask |= MIIM_BITMAP;
+            item.hbmpItem = bitmap ? bitmap : HBMMENU_CALLBACK;
+        }
+        SetMenuInfo( menu, &info );
+        InsertMenuItemW( menu, 0, TRUE, &item );
+        TrackPopupMenu( menu, TPM_RETURNCMD, 100, 100, 0, hwnd, NULL );
+        ret = GetMenuItemRect( hwnd, menu, 0, &rect );
+        ok( ret, "GetMenuItemRect failed with error %ld\n", GetLastError() );
+        OffsetRect( &rect, -rect.left, -rect.top );
+
+        if (tests[i].kind == 1)
+        {
+            expect = tests[i].text;
+            if (!tests[i].style) expect += GetSystemMetrics( SM_CXMENUCHECK );
+            ok( MOD_rc[0].left == expect, "bitmap at %ld instead of %d\n", MOD_rc[0].left, expect );
+            ok( MOD_rc[0].right == expect + tests[i].size.cx, "bitmap ends at %ld\n", MOD_rc[0].right );
+            ok( rect.right >= MOD_rc[0].right + rc.right + arrow.bmWidth, "%ld is no room for the bitmap up to %ld, the text of %ld and the arrow of %d\n",
+                rect.right, MOD_rc[0].right, rc.right, arrow.bmWidth );
+            /* exactly the width of the other tests without a visual style */
+            if (winetest_platform_is_wine)
+            {
+                expect = 4 + (tests[i].style & MNS_NOCHECK ? 0 : GetSystemMetrics( SM_CXMENUCHECK )) + arrow.bmWidth + MOD_avec +
+                         tests[i].size.cx + 2 + 2 + rc.right;
+                ok( rect.right == expect, "width %ld instead of %d\n", rect.right, expect );
+            }
+        }
+        else
+        {
+            expect = MulDiv( tests[i].text + 34 + 23, dpi, 96 ) + rc.right;
+            /* each part is rounded for itself */
+            ok( abs( rect.right - expect ) <= (dpi == 96 ? 0 : 4), "width %ld instead of %d\n", rect.right, expect );
+            expect = max( MulDiv( tests[i].height, dpi, 96 ), rc.bottom + MulDiv( 4, dpi, 96 ));
+            if (dpi == 96) ok( rect.bottom == expect, "height %ld instead of %d\n", rect.bottom, expect );
+        }
+        DestroyMenu( menu );
+        if (bitmap) DeleteObject( bitmap );
+        winetest_pop_context();
+    }
+
+    /* The longest text belongs to an item without a bitmap. The text of each item starts behind the bitmaps; the visual style has room for
+     * that, while without it Windows does not count it, and such a text is cut off or reaches into the short cuts. */
+    for (i = 0; i < 6; i++)
+    {
+        static const DWORD styles[] = { 0, MNS_NOCHECK, MNS_CHECKORBMP };
+        MENUINFO info = { .cbSize = sizeof(info), .fMask = MIM_STYLE, .dwStyle = styles[i % 3] };
+        MENUITEMINFOW item = { .cbSize = sizeof(item), .fMask = MIIM_STRING | MIIM_BITMAP };
+        HMENU menu = CreatePopupMenu();
+        HBITMAP bitmap = CreateBitmap( 32, 32, 1, 1, NULL );
+        RECT rect;
+        int expect;
+
+        winetest_push_context( "long text, test %d", i );
+        MODsizes[0].cx = MODsizes[0].cy = 32;
+        SetMenuInfo( menu, &info );
+        item.dwTypeData = (WCHAR *)L"A";
+        item.hbmpItem = i < 3 ? bitmap : HBMMENU_CALLBACK;
+        InsertMenuItemW( menu, 0, TRUE, &item );
+        item.fMask = MIIM_STRING;
+        item.dwTypeData = (WCHAR *)L"A long text that has no bitmap";
+        InsertMenuItemW( menu, 1, TRUE, &item );
+        TrackPopupMenu( menu, TPM_RETURNCMD, 100, 100, 0, hwnd, NULL );
+        GetMenuItemRect( hwnd, menu, 1, &rect );
+        if (i < 3) expect = MulDiv( (styles[i] & MNS_NOCHECK ? 7 : 6 + 13) + 34 + 23, dpi, 96 ) + (styles[i] & MNS_NOCHECK ? 0 : 32);
+        else expect = 4 + (styles[i % 3] & MNS_NOCHECK ? 0 : GetSystemMetrics( SM_CXMENUCHECK )) + arrow.bmWidth + MOD_avec + 2;
+        expect += long_rc.right;
+        ok( abs( rect.right - rect.left - expect ) <= (dpi == 96 ? 0 : 4), "width %ld instead of %d\n", rect.right - rect.left, expect );
+        DestroyMenu( menu );
+        DeleteObject( bitmap );
+        winetest_pop_context();
+    }
+    DestroyWindow( hwnd );
+    SetThreadDpiAwarenessContext( old_context );
+}
+
+static void test_themed_popup_menus(void)
+{
+    HTHEME (WINAPI *pOpenThemeData)( HWND, const WCHAR * );
+    HRESULT (WINAPI *pCloseThemeData)( HTHEME );
+    BOOL (WINAPI *pIsThemePartDefined)( HTHEME, int, int );
+    HMODULE uxtheme = LoadLibraryA( "uxtheme.dll" );
+    HTHEME theme;
+    BOOL parts;
+
+    pOpenThemeData = (void *)GetProcAddress( uxtheme, "OpenThemeData" );
+    pCloseThemeData = (void *)GetProcAddress( uxtheme, "CloseThemeData" );
+    pIsThemePartDefined = (void *)GetProcAddress( uxtheme, "IsThemePartDefined" );
+    parts = (theme = pOpenThemeData( NULL, L"Menu" )) && pIsThemePartDefined( theme, 14 /* MENU_POPUPITEM */, 0 );
+    if (theme) pCloseThemeData( theme );
+    FreeLibrary( uxtheme );
+    if (!parts)
+    {
+        skip( "the visual style does not draw menus\n" );
+        return;
+    }
+    if (!winetest_platform_is_wine)
+    {
+        win_skip( "the layout is another one in each version of Windows\n" );
+        return;
+    }
+    winetest_push_context( "per monitor" );
+    test_themed_popup_menu( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
+    winetest_pop_context();
+    if (GetDpiForSystem() != 96) return;   /* the menu font is made once in a program */
+    winetest_push_context( "unaware" );
+    test_themed_popup_menu( DPI_AWARENESS_CONTEXT_UNAWARE );
+    winetest_pop_context();
 }
 
 static void test_menu_add_string( void )
@@ -4427,6 +4612,7 @@ START_TEST(menu)
     test_getmenubarinfo();
     test_GetMenuItemRect();
     test_menu_bmp_and_string();
+    test_themed_popup_menus();
     test_menu_getmenuinfo();
     test_menu_setmenuinfo();
     test_menu_input();
