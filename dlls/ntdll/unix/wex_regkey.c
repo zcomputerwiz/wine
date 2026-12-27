@@ -27,7 +27,10 @@
  *   session 0 (wineserver --session0). Session 0 is reached over a channel of the process's own: a socket that the
  *   server got from session 0 with a description of the process's token. All threads share it under a mutex. The
  *   entry keeps the key's absolute path, so that it survives a new channel: when the channel is lost, the next call
- *   gets a new one and opens each key again by its path before using it.
+ *   gets a new one and opens each key again by its path before using it. The path and the entry's view (KEY_WOW64_*)
+ *   name the key together. A name relative to a key is opened as the program asked, as in this process's own server
+ *   (B415: without a flag a 32-bit program stays in the view its parent was opened in); when that is another view than
+ *   the parent's, no such pair names the key, and the entry gets the key's real name in the 64-bit view.
  * - virtual store (T2b): UAC registry virtualization. For a 32-bit program with a limited token (not elevated, not
  *   SYSTEM or a service account), keys under HKLM\Software other than Classes, Microsoft\Windows,
  *   Microsoft\Windows NT and the machine key sets (Wine\Crypto\RSA and DSS) are virtualized, as on Windows since Vista: a write that session 0 refuses goes to the
@@ -714,8 +717,8 @@ unsigned int wexkey_session0_call( void *req_ptr, HANDLE handle, obj_handle_t *f
 
 /* a new key handle for a handle of session 0 opened on the given channel generation (S0_NOT_OPEN: to be opened by
  * its path at its first use) */
-HANDLE wexkey_add_session0( obj_handle_t remote, unsigned int generation, const UNICODE_STRING *path,
-                            ACCESS_MASK access, ULONG attributes )
+static HANDLE wexkey_add_session0( obj_handle_t remote, unsigned int generation, const UNICODE_STRING *path,
+                                   ACCESS_MASK access, ULONG attributes )
 {
     struct wexkey *key;
     sigset_t sigset;
@@ -739,53 +742,166 @@ HANDLE wexkey_add_session0( obj_handle_t remote, unsigned int generation, const 
     return ret;
 }
 
-/* close a session 0 key's handle there; with the mutex held */
-static void s0_free( struct wexkey *key )
+/* close a handle there that was got on the given channel generation; with the mutex held */
+static void s0_close( obj_handle_t remote, unsigned int generation )
 {
     unsigned int status;
 
-    if (key->generation == s0_generation && s0_request_fd != -1)
+    if (generation == s0_generation && s0_request_fd != -1)
     {
         SERVER_START_REQ( close_handle )
         {
-            req->handle = key->remote;
+            req->handle = remote;
             if (!s0_transfer( &__req, &status )) s0_disconnect();
         }
         SERVER_END_REQ;
     }
 }
 
-/* WineExplorer system tier: session 0 serves every program on one connection kind, so a request states the
- * program's registry view (the 32-bit view of a WoW64 program) unless the caller chose one */
-ACCESS_MASK wexkey_view( ACCESS_MASK access )
+/* WineExplorer system tier: session 0 serves every program on one connection kind, so a request with an absolute name
+ * states the program's registry view (the 32-bit view of a WoW64 program) unless the caller chose one. An entry's
+ * access always states it. */
+static ACCESS_MASK s0_view( ACCESS_MASK access )
 {
     if (access & (KEY_WOW64_32KEY | KEY_WOW64_64KEY)) return access;
     return access | (is_wow64() ? KEY_WOW64_32KEY : KEY_WOW64_64KEY);
 }
 
-/* open a key of session 0 by its absolute path (not virtualized) */
-static NTSTATUS s0_open( HANDLE *key, const UNICODE_STRING *path, ACCESS_MASK access )
+/* the access of a create or an open as it is sent. B415: with a parent, a 32-bit program's request without a flag stays
+ * without one: the server then leaves the parent as it was opened, and KEY_WOW64_32KEY would lead it from a key of the
+ * 64-bit view to its Wow6432Node twin. */
+ACCESS_MASK wexkey_target_access( const struct wexkey_target *t, ACCESS_MASK access )
 {
+    if (t->remote) return t->parent && is_wow64() ? access : s0_view( access );
+    /* a per-session key below a key of the 64-bit view, opened here by its absolute path */
+    if (t->use_abs && t->parent_view == KEY_WOW64_64KEY && !(access & KEY_WOW64_32KEY)) return access | KEY_WOW64_64KEY;
+    return access;
+}
+
+/* a key that is the same one in both views, and so is every name below it: \Registry\Machine, \Registry\User and a
+ * user's key (not its _Classes) */
+static BOOL s0_no_view( const WCHAR *path, unsigned int count )
+{
+    static const WCHAR classes[] = {'_','c','l','a','s','s','e','s'};
+    unsigned int i, n;
+
+    if (wex_session_key_match( path, count, "\\Registry\\Machine" ) == count) return TRUE;
+    if (!(n = wex_session_key_match( path, count, "\\Registry\\User" ))) return FALSE;
+    if (n == count) return TRUE;
+    for (i = n + 1; i < count; i++) if (path[i] == '\\') return FALSE;
+    if (count - n - 1 < ARRAY_SIZE(classes)) return TRUE;
+    for (i = 0; i < ARRAY_SIZE(classes); i++)
+    {
+        WCHAR ch = path[count - ARRAY_SIZE(classes) + i];
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        if (ch != classes[i]) return TRUE;
+    }
+    return FALSE;
+}
+
+/* The real name of a key that was just opened there, asked on the same channel: a key of another view than its parent's
+ * cannot be opened again by the path it was opened with. When the channel is lost in between, the open has failed. The
+ * caller frees name->Buffer. */
+static unsigned int s0_real_name( obj_handle_t remote, unsigned int generation, UNICODE_STRING *name )
+{
+    data_size_t size = 1024, total;
+    unsigned int status;
+    sigset_t sigset;
+
+    wexkey_lock( &sigset );
+    for (;;)
+    {
+        status = STATUS_PIPE_DISCONNECTED;
+        if (generation != s0_generation || s0_request_fd == -1) break;
+        if (!(name->Buffer = malloc( size )))
+        {
+            status = STATUS_NO_MEMORY;
+            break;
+        }
+        total = 0;
+        SERVER_START_REQ( enum_key )
+        {
+            req->hkey       = remote;
+            req->index      = -1;
+            req->info_class = KeyNameInformation;
+            wine_server_set_reply( req, name->Buffer, size );
+            if (!s0_transfer( &__req, &status ))
+            {
+                s0_disconnect();
+                status = STATUS_PIPE_DISCONNECTED;
+            }
+            else if (!status) total = reply->total;
+        }
+        SERVER_END_REQ;
+        if (!status && total && total <= min( size, 0xfffe ))
+        {
+            name->Length = name->MaximumLength = total;
+            break;
+        }
+        free( name->Buffer );
+        name->Buffer = NULL;
+        if (status) break;
+        if (total <= size)
+        {
+            status = STATUS_OBJECT_NAME_INVALID;
+            break;
+        }
+        size = total;
+    }
+    if (status) s0_close( remote, generation );
+    wexkey_unlock( &sigset );
+    return status;
+}
+
+/* the handle of a key that session 0 has opened or created for a target, with the access that the program asked for */
+unsigned int wexkey_add_target( HANDLE *key, obj_handle_t remote, unsigned int generation, const struct wexkey_target *t,
+                                ACCESS_MASK access, ULONG attributes )
+{
+    UNICODE_STRING name;
+    unsigned int status;
+
+    access = s0_view( access );
+    if (t->parent && t->parent_view &&
+        t->parent_view != (access & KEY_WOW64_64KEY ? KEY_WOW64_64KEY : KEY_WOW64_32KEY))
+    {
+        if ((status = s0_real_name( remote, generation, &name ))) return status;
+        if (s0_machine_path( name.Buffer, name.Length ) || s0_user_path( name.Buffer, name.Length ))
+        {
+            access = (access & ~KEY_WOW64_32KEY) | KEY_WOW64_64KEY;
+            *key = wexkey_add_session0( remote, generation, &name, access, attributes );
+        }
+        else *key = wexkey_add_session0( remote, generation, &t->path, access, attributes );
+        free( name.Buffer );
+    }
+    else *key = wexkey_add_session0( remote, generation, &t->path, access, attributes );
+    return *key ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+/* open a key of session 0 (not virtualized) */
+unsigned int wexkey_open_target( HANDLE *key, const OBJECT_ATTRIBUTES *attr, const struct wexkey_target *t,
+                                 ACCESS_MASK access, ULONG attributes )
+{
+    const UNICODE_STRING *name = t->use_abs ? &t->path : attr->ObjectName;
     unsigned int status, generation = 0;
-    ACCESS_MASK view = wexkey_view( access );
 
     *key = 0;
     SERVER_START_REQ( open_key )
     {
         req->parent     = 0;
-        req->access     = view;
-        req->attributes = OBJ_CASE_INSENSITIVE;
-        wine_server_add_data( req, path->Buffer, path->Length );
-        status = wexkey_session0_call( req, 0, NULL, &generation );
-        if (!status && !(*key = wexkey_add_session0( reply->hkey, generation, path, view, OBJ_CASE_INSENSITIVE )))
-            status = STATUS_NO_MEMORY;
+        req->access     = wexkey_target_access( t, access );
+        req->attributes = attributes;
+        wine_server_add_data( req, name->Buffer, name->Length );
+        status = wexkey_session0_call( req, t->parent, &req->parent, &generation );
+        if (!status) status = wexkey_add_target( key, reply->hkey, generation, t, access, attributes );
     }
     SERVER_END_REQ;
     return status;
 }
 
-/* the absolute path of a name relative to a key of the table; the caller frees path->Buffer */
-static NTSTATUS full_path( HANDLE parent, enum wexkey_kind kind, const UNICODE_STRING *name, UNICODE_STRING *path )
+/* the absolute path of a name relative to a key of the table, and the view of that key (0: it has none); the caller
+ * frees path->Buffer */
+static NTSTATUS full_path( HANDLE parent, enum wexkey_kind kind, const UNICODE_STRING *name, UNICODE_STRING *path,
+                           ACCESS_MASK *view )
 {
     struct wexkey *key;
     unsigned int len;
@@ -807,6 +923,11 @@ static NTSTATUS full_path( HANDLE parent, enum wexkey_kind kind, const UNICODE_S
                 memcpy( path->Buffer + key->len / sizeof(WCHAR) + 1, name->Buffer, name->Length );
             }
             path->Length = path->MaximumLength = len;
+            if (view)
+            {
+                if (s0_no_view( key->path, key->len / sizeof(WCHAR) )) *view = 0;
+                else *view = key->access & KEY_WOW64_64KEY ? KEY_WOW64_64KEY : KEY_WOW64_32KEY;
+            }
         }
     }
     wexkey_unlock( &sigset );
@@ -896,7 +1017,8 @@ NTSTATUS wexkey_target_init( const OBJECT_ATTRIBUTES *attr, struct wexkey_target
     memset( t, 0, sizeof(*t) );
     if (wexkey_is_handle( attr->RootDirectory ))
     {
-        if ((status = full_path( attr->RootDirectory, WEXKEY_SESSION0, attr->ObjectName, &t->path ))) return status;
+        if ((status = full_path( attr->RootDirectory, WEXKEY_SESSION0, attr->ObjectName, &t->path, &t->parent_view )))
+            return status;
         t->owned = TRUE;
         t->parent = attr->RootDirectory;
         if (!(t->remote = s0_route_path( t->path.Buffer, t->path.Length )))
@@ -905,6 +1027,7 @@ NTSTATUS wexkey_target_init( const OBJECT_ATTRIBUTES *attr, struct wexkey_target
             t->abs.RootDirectory = 0;
             t->abs.ObjectName = &t->path;
             t->use_abs = TRUE;
+            t->parent = 0;
         }
     }
     else if (!attr->RootDirectory && attr->ObjectName &&
@@ -1060,12 +1183,12 @@ static HANDLE virt_add( HANDLE real, HANDLE store, const UNICODE_STRING *real_pa
 #define VIRT_WRITE (KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_CREATE_LINK | DELETE | WRITE_DAC | WRITE_OWNER | \
                     GENERIC_WRITE | GENERIC_ALL)
 
-/* after a create or open of an absolute path that session 0 answered with status (key: its handle on success):
- * virtualize it when the process and the path qualify; returns the final status */
-NTSTATUS wexkey_virtualize( NTSTATUS status, HANDLE *key, const UNICODE_STRING *path, ACCESS_MASK access,
-                            BOOL create, ULONG *dispos )
+/* after a create or open of a target that session 0 answered with status (key: its handle on success): virtualize it
+ * when the process and the path qualify; returns the final status */
+NTSTATUS wexkey_virtualize( NTSTATUS status, HANDLE *key, const OBJECT_ATTRIBUTES *attr, const struct wexkey_target *t,
+                            ACCESS_MASK access, BOOL create, ULONG *dispos )
 {
-    UNICODE_STRING store = { 0 };
+    UNICODE_STRING store = { 0 }, path = { 0 };
     const WCHAR *rest;
     unsigned int rest_count;
     HANDLE real = 0, store_key = 0, handle;
@@ -1075,7 +1198,7 @@ NTSTATUS wexkey_virtualize( NTSTATUS status, HANDLE *key, const UNICODE_STRING *
     if (status != STATUS_SUCCESS && status != STATUS_ACCESS_DENIED && status != STATUS_OBJECT_NAME_NOT_FOUND)
         return status;
     if (status == STATUS_ACCESS_DENIED && !(access & VIRT_WRITE)) return status;
-    if (!virt_scope( path, &rest, &rest_count ) || !virt_qualifies()) return status;
+    if (!virt_scope( &t->path, &rest, &rest_count ) || !virt_qualifies()) return status;
     if (!virt_store_path( rest, rest_count, &store )) return status;
 
     if (status == STATUS_SUCCESS)
@@ -1087,7 +1210,8 @@ NTSTATUS wexkey_virtualize( NTSTATUS status, HANDLE *key, const UNICODE_STRING *
     }
     else
     {
-        if (!s0_open( &real, path, KEY_READ | view )) existed = TRUE;  /* not virtualized */
+        /* the same key, in the same way: a name relative to a key keeps that key's view (B415) */
+        if (!wexkey_open_target( &real, attr, t, KEY_READ | view, OBJ_CASE_INSENSITIVE )) existed = TRUE;
         else real = 0;
         if (virt_open_path( &store_key, &store, KEY_ALL_ACCESS, FALSE )) store_key = 0;
         else existed = TRUE;
@@ -1100,18 +1224,21 @@ NTSTATUS wexkey_virtualize( NTSTATUS status, HANDLE *key, const UNICODE_STRING *
             goto done;
         }
     }
-    if (!(handle = virt_add( real, store_key, path, &store, access )))
+    /* the real key's path as its own entry has it: names below it and copies in other processes start from there */
+    if ((real && full_path( real, WEXKEY_SESSION0, NULL, &path, NULL )) ||
+        !(handle = virt_add( real, store_key, real ? &path : &t->path, &store, access )))
     {
         if (store_key) NtClose( store_key );
         if (real && real != *key) NtClose( real );
         goto done;
     }
-    TRACE( "virtualized %s -> %p\n", debugstr_us(path), handle );
+    TRACE( "virtualized %s -> %p\n", debugstr_us(real ? &path : &t->path), handle );
     *key = handle;
     if (dispos) *dispos = existed ? REG_OPENED_EXISTING_KEY : REG_CREATED_NEW_KEY;
     status = STATUS_SUCCESS;
 done:
     free( store.Buffer );
+    free( path.Buffer );
     return status;
 }
 
@@ -1197,17 +1324,22 @@ static BOOL virt_handles( HANDLE handle, HANDLE *real, HANDLE *store )
     return key != NULL;
 }
 
-/* a create or open relative to a virtual key: the same, by the absolute path of the real key */
+/* a create or open relative to a virtual key: the same, relative to its real key, or by the absolute path when there is
+ * only a store key */
 NTSTATUS wexkey_virtual_relative( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
                                   const UNICODE_STRING *class, ULONG options, ULONG *dispos, BOOL create )
 {
     OBJECT_ATTRIBUTES abs = *attr;
-    UNICODE_STRING path;
+    UNICODE_STRING path = { 0 };
+    HANDLE store;
     NTSTATUS status;
 
-    if ((status = full_path( attr->RootDirectory, WEXKEY_VIRTUAL, attr->ObjectName, &path ))) return status;
-    abs.RootDirectory = 0;
-    abs.ObjectName = &path;
+    if (!virt_handles( attr->RootDirectory, &abs.RootDirectory, &store )) return STATUS_INVALID_HANDLE;
+    if (!abs.RootDirectory)
+    {
+        if ((status = full_path( attr->RootDirectory, WEXKEY_VIRTUAL, attr->ObjectName, &path, NULL ))) return status;
+        abs.ObjectName = &path;
+    }
     status = create ? NtCreateKey( key, access, &abs, 0, class, options, dispos ) : NtOpenKeyEx( key, access, &abs, options );
     free( path.Buffer );
     return status;
@@ -1382,7 +1514,7 @@ NTSTATUS wexkey_close( HANDLE handle )
     wexkey_lock( &sigset );
     if ((key = get_key( handle, WEXKEY_FREE )))
     {
-        if (key->kind == WEXKEY_SESSION0) s0_free( key );
+        if (key->kind == WEXKEY_SESSION0) s0_close( key->remote, key->generation );
         real = key->real;
         store = key->store;
         path = key->path;

@@ -279,6 +279,7 @@ struct wexkey_target
     BOOL              use_abs;  /* open here by the absolute path */
     OBJECT_ATTRIBUTES abs;
     HANDLE            parent;   /* remote: the session 0 key that the name is relative to, or 0 */
+    ACCESS_MASK       parent_view; /* the view that key was opened in (KEY_WOW64_*), 0 when it has none */
 };
 extern BOOL wexkey_is_handle( HANDLE handle );
 extern BOOL wexkey_is_virtual( HANDLE handle );
@@ -292,13 +293,15 @@ extern NTSTATUS wexkey_receive( HANDLE section, unsigned int size, HANDLE *handl
 extern NTSTATUS wexkey_user_key_path( HANDLE token, char *buffer, size_t size, unsigned int *len );
 extern NTSTATUS wexkey_target_init( const OBJECT_ATTRIBUTES *attr, struct wexkey_target *t );
 extern void wexkey_target_free( struct wexkey_target *t );
-extern ACCESS_MASK wexkey_view( ACCESS_MASK access );
+extern ACCESS_MASK wexkey_target_access( const struct wexkey_target *t, ACCESS_MASK access );
+extern unsigned int wexkey_add_target( HANDLE *key, obj_handle_t remote, unsigned int generation,
+                                       const struct wexkey_target *t, ACCESS_MASK access, ULONG attributes );
+extern unsigned int wexkey_open_target( HANDLE *key, const OBJECT_ATTRIBUTES *attr, const struct wexkey_target *t,
+                                        ACCESS_MASK access, ULONG attributes );
 extern unsigned int wexkey_session0_call( void *req_ptr, HANDLE handle, obj_handle_t *field,
                                           unsigned int *generation );
-extern HANDLE wexkey_add_session0( obj_handle_t remote, unsigned int generation, const UNICODE_STRING *path,
-                                   ACCESS_MASK access, ULONG attributes );
-extern NTSTATUS wexkey_virtualize( NTSTATUS status, HANDLE *key, const UNICODE_STRING *path, ACCESS_MASK access,
-                                   BOOL create, ULONG *dispos );
+extern NTSTATUS wexkey_virtualize( NTSTATUS status, HANDLE *key, const OBJECT_ATTRIBUTES *attr,
+                                   const struct wexkey_target *t, ACCESS_MASK access, BOOL create, ULONG *dispos );
 extern NTSTATUS wexkey_virtual_relative( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
                                          const UNICODE_STRING *class, ULONG options, ULONG *dispos, BOOL create );
 extern NTSTATUS wexkey_virtual_store( HANDLE handle, HANDLE *store );

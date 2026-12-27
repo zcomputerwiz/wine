@@ -90,18 +90,20 @@ NTSTATUS WINAPI NtCreateKey( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRI
 
     SERVER_START_REQ( create_key )
     {
-        req->access     = access;
+        req->access     = wexkey_target_access( &target, access );
         req->options    = options;
         wine_server_add_data( req, objattr, len );
         if (class) wine_server_add_data( req, class->Buffer, class->Length );
         if (target.remote)
         {
-            req->access = wexkey_view( access );
             ret = wexkey_session0_call( req, target.parent, &objattr->rootdir, &generation );
-            if ((ret == STATUS_SUCCESS || ret == STATUS_OBJECT_NAME_EXISTS) &&
-                !(*key = wexkey_add_session0( reply->hkey, generation, &target.path, wexkey_view( access ),
-                                              objattr->attributes | ((options & REG_OPTION_OPEN_LINK) ? OBJ_OPENLINK : 0) )))
-                ret = STATUS_NO_MEMORY;
+            if (ret == STATUS_SUCCESS || ret == STATUS_OBJECT_NAME_EXISTS)
+            {
+                unsigned int status = wexkey_add_target( key, reply->hkey, generation, &target, access,
+                                                         objattr->attributes |
+                                                         ((options & REG_OPTION_OPEN_LINK) ? OBJ_OPENLINK : 0) );
+                if (status) ret = status;
+            }
         }
         else
         {
@@ -120,7 +122,7 @@ NTSTATUS WINAPI NtCreateKey( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRI
     {
         if (dispos) *dispos = REG_CREATED_NEW_KEY;
     }
-    if (target.remote) ret = wexkey_virtualize( ret, key, &target.path, access, TRUE, dispos );  /* T2b */
+    if (target.remote) ret = wexkey_virtualize( ret, key, attr, &target, access, TRUE, dispos );  /* T2b */
 
     TRACE( "<- %p\n", *key );
     free( objattr );
@@ -147,7 +149,7 @@ NTSTATUS WINAPI NtCreateKeyTransacted( HANDLE *key, ACCESS_MASK access, const OB
  */
 NTSTATUS WINAPI NtOpenKeyEx( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, ULONG options )
 {
-    unsigned int ret, generation = 0;
+    unsigned int ret;
     ULONG attributes;
     struct wexkey_target target;
     const OBJECT_ATTRIBUTES *use;
@@ -166,27 +168,25 @@ NTSTATUS WINAPI NtOpenKeyEx( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRI
 
     attributes = attr->Attributes | OBJ_CASE_INSENSITIVE;
 
+    if (target.remote)  /* WineExplorer: session 0, and the virtual store (T2b) */
+    {
+        ret = wexkey_open_target( key, attr, &target, access, attributes );
+        ret = wexkey_virtualize( ret, key, attr, &target, access, FALSE, NULL );
+        wexkey_target_free( &target );
+        TRACE("<- %p\n", *key);
+        return ret;
+    }
+
     SERVER_START_REQ( open_key )
     {
         req->parent     = wine_server_obj_handle( use->RootDirectory );
-        req->access     = access;
+        req->access     = wexkey_target_access( &target, access );
         req->attributes = attributes;
         wine_server_add_data( req, use->ObjectName->Buffer, use->ObjectName->Length );
-        if (target.remote)
-        {
-            req->access = wexkey_view( access );
-            ret = wexkey_session0_call( req, target.parent, &req->parent, &generation );
-            if (!ret && !(*key = wexkey_add_session0( reply->hkey, generation, &target.path, wexkey_view( access ), attributes )))
-                ret = STATUS_NO_MEMORY;
-        }
-        else
-        {
-            ret = wine_server_call( req );
-            *key = wine_server_ptr_handle( reply->hkey );
-        }
+        ret = wine_server_call( req );
+        *key = wine_server_ptr_handle( reply->hkey );
     }
     SERVER_END_REQ;
-    if (target.remote) ret = wexkey_virtualize( ret, key, &target.path, access, FALSE, NULL );  /* T2b */
     wexkey_target_free( &target );
     TRACE("<- %p\n", *key);
     return ret;
