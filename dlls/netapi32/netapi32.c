@@ -48,6 +48,7 @@
 #include "dsgetdc.h"
 #include "davclnt.h"
 #include "wine/debug.h"
+#include "wine/exception.h"
 #include "wine/list.h"
 #include "initguid.h"
 
@@ -296,16 +297,44 @@ NET_API_STATUS WINAPI NetStatisticsGet(LMSTR server, LMSTR service,
     return res;
 }
 
+/* an RPC failure of the scheduler's interface (no scheduler runs, say) is the call's error, not the caller's crash */
+static LONG WINAPI sched_rpc_filter(EXCEPTION_POINTERS *eptr)
+{
+    return I_RpcExceptionFilter(eptr->ExceptionRecord->ExceptionCode);
+}
+
 NET_API_STATUS WINAPI NetScheduleJobAdd(LPCWSTR server, LPBYTE bufptr, LPDWORD jobid)
 {
+    NET_API_STATUS ret;
+
     TRACE("(%s, %p, %p)\n", debugstr_w(server), bufptr, jobid);
-    return NetrJobAdd(server, (AT_INFO *)bufptr, jobid);
+    __TRY
+    {
+        ret = NetrJobAdd(server, (AT_INFO *)bufptr, jobid);
+    }
+    __EXCEPT(sched_rpc_filter)
+    {
+        ret = GetExceptionCode();
+    }
+    __ENDTRY
+    return ret;
 }
 
 NET_API_STATUS WINAPI NetScheduleJobDel(LPCWSTR server, DWORD minjobid, DWORD maxjobid)
 {
+    NET_API_STATUS ret;
+
     TRACE("(%s, %lu, %lu)\n", debugstr_w(server), minjobid, maxjobid);
-    return NetrJobDel(server, minjobid, maxjobid);
+    __TRY
+    {
+        ret = NetrJobDel(server, minjobid, maxjobid);
+    }
+    __EXCEPT(sched_rpc_filter)
+    {
+        ret = GetExceptionCode();
+    }
+    __ENDTRY
+    return ret;
 }
 
 NET_API_STATUS WINAPI NetScheduleJobEnum(LPCWSTR server, LPBYTE* bufptr, DWORD prefmaxsize, LPDWORD entriesread,
@@ -318,7 +347,15 @@ NET_API_STATUS WINAPI NetScheduleJobEnum(LPCWSTR server, LPBYTE* bufptr, DWORD p
 
     container.EntriesRead = 0;
     container.Buffer = NULL;
-    ret = NetrJobEnum(server, &container, prefmaxsize, totalentries, resumehandle);
+    __TRY
+    {
+        ret = NetrJobEnum(server, &container, prefmaxsize, totalentries, resumehandle);
+    }
+    __EXCEPT(sched_rpc_filter)
+    {
+        ret = GetExceptionCode();
+    }
+    __ENDTRY
     if (ret == ERROR_SUCCESS)
     {
         *bufptr = (LPBYTE)container.Buffer;
@@ -329,8 +366,19 @@ NET_API_STATUS WINAPI NetScheduleJobEnum(LPCWSTR server, LPBYTE* bufptr, DWORD p
 
 NET_API_STATUS WINAPI NetScheduleJobGetInfo(LPCWSTR server, DWORD jobid, LPBYTE *bufptr)
 {
+    NET_API_STATUS ret;
+
     TRACE("(%s, %lu, %p)\n", debugstr_w(server), jobid, bufptr);
-    return NetrJobGetInfo(server, jobid, (LPAT_INFO *)bufptr);
+    __TRY
+    {
+        ret = NetrJobGetInfo(server, jobid, (LPAT_INFO *)bufptr);
+    }
+    __EXCEPT(sched_rpc_filter)
+    {
+        ret = GetExceptionCode();
+    }
+    __ENDTRY
+    return ret;
 }
 
 /************************************************************
