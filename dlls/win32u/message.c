@@ -4949,7 +4949,8 @@ static BOOL process_message( struct send_message_info *info, DWORD_PTR *res_ptr,
     if (!(info->dest_tid = get_window_thread( info->hwnd, &dest_pid ))) return FALSE;
     if (is_exiting_thread( info->dest_tid )) return FALSE;
 
-    if (info->params && info->dest_tid == GetCurrentThreadId() &&
+    /* an internal message, which dwmapi sends too, is for this module and not for the window procedure */
+    if (info->params && info->dest_tid == GetCurrentThreadId() && !(info->msg & 0x80000000) &&
         !is_hooked( WH_CALLWNDPROC ) && !is_hooked( WH_CALLWNDPROCRET ) &&
         thread_info->msg_call_depth <= MAX_WINPROC_RECURSION)
     {

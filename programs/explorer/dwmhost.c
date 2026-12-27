@@ -22,7 +22,7 @@
 
 /*
  * Starts and supervises the DWM broker of the desktop this explorer manages
- * (docs/DWM_ARCHITECTURE.md section 3). Off unless HKCU\Software\WineExplorer\Shell\DwmService is non-zero.
+ * (docs/DWM_ARCHITECTURE.md section 3). Off unless HKCU\Software\WineExplorer\Shell\DwmService is non-zero, and in Safe Mode.
  */
 
 #include <stdarg.h>
@@ -51,7 +51,8 @@ static BOOL dwm_service_enabled(void)
 {
     DWORD value = 0, size = sizeof(value);
 
-    return !RegGetValueW( HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"DwmService",
+    return !GetSystemMetrics( SM_CLEANBOOT ) &&
+           !RegGetValueW( HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"DwmService",
                           RRF_RT_REG_DWORD, NULL, &value, &size ) && value;
 }
 
@@ -124,9 +125,19 @@ static DWORD WINAPI dwm_supervisor( void *arg )
     }
 }
 
+/* At the start of the desktop, and when a theme with desktop effects comes. It stays when they go: it holds what the programs
+ * told it. */
 void start_dwm_broker(void)
 {
-    if (dwm_thread || !dwm_service_enabled()) return;
+    if (!dwm_service_enabled()) return;
+    if (dwm_thread)
+    {
+        if (WaitForSingleObject( dwm_thread, 0 )) return;
+        /* it had given up: the user chose such a theme again */
+        CloseHandle( dwm_thread );
+        CloseHandle( dwm_stop_event );
+        dwm_thread = dwm_stop_event = NULL;
+    }
     if (!(dwm_desktop = GetThreadDesktop( GetCurrentThreadId() ))) return;
     if (!(dwm_stop_event = CreateEventW( NULL, TRUE, FALSE, NULL ))) return;
     dwm_thread = CreateThread( NULL, 0, dwm_supervisor, NULL, 0, NULL );

@@ -53,15 +53,14 @@ static NTSTATUS WINAPI User32DrawNonClientButton( void *args, ULONG size )
     return STATUS_SUCCESS;
 }
 
-/* uxtheme draws the frames of high contrast, where no theme is active: then nobody has loaded it for a program that
- * does not do so itself (load_uxtheme), and such a program may also have started before high contrast */
-static void load_high_contrast_frames(void)
+/* A program that starts without a visual style does not keep uxtheme (load_uxtheme). It needs it when a theme with frames
+ * of its own comes while it runs, and for the frames of high contrast, where no visual style is active: win32u says so. */
+static void load_uxtheme_frames( UINT flags )
 {
     static BOOL tried;
-    HIGHCONTRASTW info = { sizeof(info) };
 
-    if (tried || user_api->pNonClientFrameDraw != USER_NonClientFrameDraw) return;
-    if (!NtUserSystemParametersInfo( SPI_GETHIGHCONTRAST, sizeof(info), &info, 0 ) || !(info.dwFlags & HCF_HIGHCONTRASTON)) return;
+    if (tried || user_api->pNonClientFrameDraw != USER_NonClientFrameDraw ||
+        !(flags & (NCFRAME_DWM_FRAME_EFFECTS | NCFRAME_VISUAL_STYLE))) return;
     LoadLibraryW( L"uxtheme.dll" );
     tried = TRUE;  /* after it: another thread that draws its first frame now waits for the loader as well */
 }
@@ -71,7 +70,7 @@ static NTSTATUS WINAPI User32DrawNonClientFrame( void *args, ULONG size )
     const struct draw_non_client_frame_params *params = args;
     BOOL ret;
 
-    load_high_contrast_frames();
+    load_uxtheme_frames( params->flags );
     ret = user_api->pNonClientFrameDraw( params->hwnd, params->hdc, params->rect, params->style,
                                          params->ex_style, params->flags );
     return NtCallbackReturn( &ret, sizeof(ret), STATUS_SUCCESS );

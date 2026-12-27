@@ -33,4 +33,7 @@ extern NTSTATUS dwm_client_thumb_del( HWND dest, UINT handle );
 /* dwmapi_main.c: hands a new broker this process's attributes and thumbnails */
 extern void dwm_resend_state(void);
 
+/* dwmapi_main.c: the DwmService switch */
+BOOL dwm_service_is_enabled(void);
+
 #endif

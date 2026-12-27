@@ -70,6 +70,7 @@ static struct broker_link links[DWM_CLIENT_LINKS];
 static unsigned int next_evicted;
 static HANDLE io_event;
 static BOOL broker_changed;
+static LONG broker_missed;   /* something was not told to it, since the effects were off */
 
 /* A program that starts together with the shell sets its window's attributes before the broker serves the desktop, and
  * often never again: they are handed over by a timer, 100 ms apart for 2 s and then each second for 30 s. A failed call
@@ -126,19 +127,13 @@ static void retry_later(void)
     retry_armed = TRUE;
 }
 
-/* The DwmService gate (HKCU\Software\WineExplorer\Shell), read once per process: without it no desktop starts a
- * broker, so the attribute and thumbnail calls do not ask for one. */
+/* The DwmService gate (HKCU\Software\WineExplorer\Shell): without it no desktop starts a broker, so the attribute and
+ * thumbnail calls do not ask for one. The theme changes it while programs run. */
 static BOOL broker_enabled(void)
 {
-    static int enabled = -1;
-
-    if (enabled < 0)
-    {
-        DWORD value = 0, size = sizeof(value);
-        enabled = !RegGetValueW( HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"DwmService",
-                                 RRF_RT_REG_DWORD, NULL, &value, &size ) && value;
-    }
-    return enabled;
+    if (dwm_service_is_enabled()) return TRUE;
+    InterlockedExchange( &broker_missed, TRUE );
+    return FALSE;
 }
 
 static void close_link( struct broker_link *link )
@@ -296,6 +291,7 @@ static NTSTATUS dwm_client_call_window( uint32_t opcode, HWND hwnd, const void *
     status = call_locked( get_link( desktop ), opcode, hwnd, in, in_len, out, out_len, timeout_ms );
     resend = broker_changed;
     broker_changed = FALSE;
+    if (!status && InterlockedExchange( &broker_missed, FALSE )) resend = TRUE;
     if (status == STATUS_PORT_DISCONNECTED && retry) retry_later();
     LeaveCriticalSection( &dwm_client_cs );
 

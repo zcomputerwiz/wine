@@ -250,39 +250,92 @@ static BOOL get_attribute_value(HWND hwnd, DWORD attribute, DWORD *value)
 }
 
 
-/* The development gates (docs/DWM_ARCHITECTURE.md), read once per process: DwmAlpha (glass), DwmFrameEffects (the
- * non-client frame is glass too) and DwmMaterials (blur and accents; without it they make nothing glass). */
-static BOOL read_gate(const WCHAR *name)
+/* The switches of the desktop effects (docs/DWM_ARCHITECTURE.md) in HKCU\Software\WineExplorer\Shell. The theme changes them
+ * while windows live, and a paint asks for them many times: they are read again only when the key says that it changed. In
+ * Safe Mode they count as not there. */
+struct dwm_settings
 {
-    DWORD value = 0, cb = sizeof(value);
-    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", name, RRF_RT_REG_DWORD, NULL,
-                        &value, &cb) == ERROR_SUCCESS && value != 0;
+    BOOL has_composition;   /* Composition and DwmService are both there */
+    BOOL composition;
+    BOOL service;           /* DwmService: the broker */
+    BOOL alpha;             /* DwmAlpha: glass */
+    BOOL frames;            /* DwmFrameEffects: the non-client frame is glass too */
+    BOOL materials;         /* DwmMaterials: blur and accents; without it they make nothing glass */
+    DWORD frame_style;      /* DwmFrameStyle (P13): 0 the Windows 10/11 frame, 1 the Vista/7 Aero frame (every captioned window
+                             * glass, blurred), 2 Windows 8's, 3 the theme's own frames, as with DwmFrameEffects off */
+};
+static SRWLOCK settings_lock = SRWLOCK_INIT;
+static HKEY settings_key;
+static HANDLE settings_changed;
+
+static BOOL read_setting(const WCHAR *name, DWORD *value)
+{
+    DWORD type, size = sizeof(*value);
+
+    if (!RegQueryValueExW(settings_key, name, NULL, &type, (BYTE *)value, &size) && type == REG_DWORD) return TRUE;
+    *value = 0;
+    return FALSE;
+}
+
+/* FALSE: nothing tells of a change, so read them the next time too. The request for the notice comes before the values. */
+static BOOL read_settings(struct dwm_settings *settings)
+{
+    DWORD service, composition, value;
+    BOOL watched = FALSE;
+    int i;
+
+    memset(settings, 0, sizeof(*settings));
+    if (GetSystemMetrics(SM_CLEANBOOT)) return TRUE;
+    if (!settings_changed) settings_changed = CreateEventW(NULL, FALSE, FALSE, NULL);
+    for (i = 0; i < 2 && !watched; i++)   /* twice: the key may have been deleted and made again */
+    {
+        if (!settings_key && RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", 0,
+                                           KEY_QUERY_VALUE | KEY_NOTIFY, &settings_key)) settings_key = NULL;
+        if (!settings_key) return FALSE;
+        if (settings_changed && !RegNotifyChangeKeyValue(settings_key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, settings_changed, TRUE))
+            watched = TRUE;
+        else if (!i)
+        {
+            RegCloseKey(settings_key);
+            settings_key = NULL;
+        }
+    }
+    settings->has_composition = read_setting(L"DwmService", &service) & read_setting(L"Composition", &composition);
+    settings->service = service != 0;
+    settings->composition = service && composition;
+    settings->alpha = read_setting(L"DwmAlpha", &value) && value;
+    settings->frames = read_setting(L"DwmFrameEffects", &value) && value;
+    settings->materials = read_setting(L"DwmMaterials", &value) && value;
+    settings->frame_style = read_setting(L"DwmFrameStyle", &value) && value <= 3 ? value : 0;
+    return watched;
+}
+
+static struct dwm_settings dwm_settings(void)
+{
+    static struct dwm_settings settings;
+    static BOOL valid;
+    struct dwm_settings ret;
+
+    AcquireSRWLockExclusive(&settings_lock);
+    if (!valid || (settings_changed && WaitForSingleObject(settings_changed, 0) != WAIT_TIMEOUT)) valid = read_settings(&settings);
+    ret = settings;
+    ReleaseSRWLockExclusive(&settings_lock);
+    return ret;
+}
+
+BOOL dwm_service_is_enabled(void)
+{
+    return dwm_settings().service;
 }
 
 static BOOL dwm_composition_is_enabled(void)
 {
-    static int enabled = -1;
-    if (enabled < 0)
-    {
-        DWORD dwm_srv = 0, comp = 0, cb = sizeof(DWORD);
-        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"DwmService",
-                         RRF_RT_REG_DWORD, NULL, &dwm_srv, &cb) == ERROR_SUCCESS &&
-            RegGetValueW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"Composition",
-                         RRF_RT_REG_DWORD, NULL, &comp, &cb) == ERROR_SUCCESS)
-        {
-            enabled = (dwm_srv != 0 && comp != 0);
-        }
-        else
-        {
-            RTL_OSVERSIONINFOEXW version;
-            version.dwOSVersionInfoSize = sizeof(version);
-            if (!RtlGetVersion(&version))
-                enabled = (version.dwMajorVersion > 6 || (version.dwMajorVersion == 6 && version.dwMinorVersion >= 3));
-            else
-                enabled = 0;
-        }
-    }
-    return enabled != 0;
+    RTL_OSVERSIONINFOEXW version = { sizeof(version) };
+    struct dwm_settings settings = dwm_settings();
+
+    if (settings.has_composition) return settings.composition;
+    if (RtlGetVersion(&version)) return FALSE;
+    return version.dwMajorVersion > 6 || (version.dwMajorVersion == 6 && version.dwMinorVersion >= 3);
 }
 
 /**********************************************************************
@@ -317,52 +370,36 @@ static DWORD dwm_frame_style(void);
  * glass, so its windows get none, and have the classic frame. The Windows 10/11 frame needs no style. */
 static BOOL dwm_alpha_is_enabled(void)
 {
-    static int enabled = -1, no_themes = -1;
-    if (enabled < 0) enabled = read_gate(L"DwmAlpha");
-    if (!enabled) return FALSE;
+    static int no_themes = -1;
+
+    if (!dwm_settings().alpha) return FALSE;
     if (no_themes < 0) no_themes = wine_has_compat_layer(L"DISABLETHEMES");
     return !no_themes || dwm_frame_style() != 1;
 }
 
 static BOOL dwm_frame_is_enabled(void)
 {
-    static int enabled = -1;
-    if (enabled < 0) enabled = read_gate(L"DwmFrameEffects");
-    return enabled && dwm_frame_style() != 3;
+    struct dwm_settings settings = dwm_settings();
+
+    return settings.frames && settings.frame_style != 3;
 }
 
 /* As the shell's bridge reads it (wexshell dwm_bridge.c): high contrast or a disabled transparency turn the
  * materials off, so no window is made glass for a backdrop that is not drawn. */
 static BOOL dwm_materials_is_enabled(void)
 {
-    static int enabled = -1;
-    if (enabled < 0)
-    {
-        HIGHCONTRASTW hc = { sizeof(hc) };
-        DWORD value = 1, cb = sizeof(value);
+    HIGHCONTRASTW hc = { sizeof(hc) };
+    DWORD value = 1, cb = sizeof(value);
 
-        enabled = read_gate(L"DwmMaterials");
-        if (enabled && SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
-            (hc.dwFlags & HCF_HIGHCONTRASTON))
-            enabled = 0;
-        if (enabled && !RegGetValueW(HKEY_CURRENT_USER,
-                                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                                     L"EnableTransparency", RRF_RT_REG_DWORD, NULL, &value, &cb) && !value)
-            enabled = 0;
-    }
-    return enabled;
+    if (!dwm_settings().materials) return FALSE;
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON)) return FALSE;
+    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                        L"EnableTransparency", RRF_RT_REG_DWORD, NULL, &value, &cb) || value;
 }
 
-/* DwmFrameStyle (P13): 0 the Windows 10/11 frame, 1 the Vista/7 Aero frame (every captioned window glass, blurred),
- * 2 Windows 8's, 3 the theme's own frames, as with DwmFrameEffects off.
- * Read each time: the theme changes it while windows live. */
 static DWORD dwm_frame_style(void)
 {
-    DWORD value = 0, cb = sizeof(value);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"DwmFrameStyle",
-                     RRF_RT_REG_DWORD, NULL, &value, &cb) != ERROR_SUCCESS || value > 3)
-        return 0;
-    return value;
+    return dwm_settings().frame_style;
 }
 
 /* Set or clear the glass props on a same-process window and force a repaint. With the DwmFrameEffects gate on,
@@ -482,7 +519,7 @@ static void set_glass(HWND hwnd, const MARGINS *margins, BOOL quiet)
         RemovePropW(hwnd, L"__wine_dwm_alpha");
         SetPropW(hwnd, L"__wine_dwm_frame", (HANDLE)3);
     }
-    else if (any || dwm_frame_is_enabled())
+    else if (dwm_alpha_is_enabled() && (any || dwm_frame_is_enabled()))
     {
         for (i = 0; i < 4; i++)
         {
@@ -585,6 +622,13 @@ void WINAPI WexDwmpRefreshFrame(HWND hwnd)
     get_glass_margins(hwnd, &margins);
     if (!GetPropW(hwnd, L"__wine_dwm_frame"))
     {
+        /* the program's own glass, and nothing composes it any more */
+        if (GetPropW(hwnd, L"__wine_dwm_alpha") && !dwm_alpha_is_enabled())
+        {
+            set_glass(hwnd, &margins, TRUE);
+            update_backdrop(hwnd);
+            return;
+        }
         /* a window's first frame, which uxtheme asks for */
         if (!GetPropW(hwnd, L"__wine_aero_asked") || !dwm_alpha_is_enabled()) return;
         /* glass without a frame, under a theme with frames of its own, is the program's: it keeps its margins, and the
@@ -607,6 +651,7 @@ void WINAPI WexDwmpRefreshFrame(HWND hwnd)
         return;
     }
     set_glass(hwnd, &margins, FALSE);
+    update_backdrop(hwnd);  /* without effects a flat colour stands for the material */
 }
 
 /**********************************************************************
@@ -1591,8 +1636,12 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
     if (reason == DLL_PROCESS_ATTACH)
         DisableThreadLibraryCalls(instance);
     else if (reason == DLL_PROCESS_DETACH && !reserved)   /* FreeLibrary: the iconic sections go with it */
+    {
         for (i = 0; i < ICONIC_TABLE_SIZE * 2; i++)
             if (iconic_table[i / 2].section[i % 2]) CloseHandle(iconic_table[i / 2].section[i % 2]);
+        if (settings_key) RegCloseKey(settings_key);
+        if (settings_changed) CloseHandle(settings_changed);
+    }
     return TRUE;
 }
 
