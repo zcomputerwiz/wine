@@ -95,6 +95,9 @@ static WORD default_keyc2scan[0x100];
 /* the layouts of the X server's keyboard map are its groups; each has its own virtual keys and, if there are several, its HKL */
 static WORD group_keyc2vkey[XkbNumKbdGroups][256];
 static HKL group_hkl[XkbNumKbdGroups];
+static BOOL group_altgr[XkbNumKbdGroups]; /* the right Alt key is AltGr in that group */
+static unsigned int altgr_modifier = Mod5Mask; /* what X has in the state while AltGr is down */
+static BOOL altgr_control_sent; /* a left Ctrl key that nobody pressed went down with AltGr */
 static int nb_groups = 1, active_group;
 static BYTE pressed_group[256];  /* group + 1 with which a key went down */
 int xkb_event_base = 0;
@@ -1351,12 +1354,38 @@ static WORD EVENT_event_to_vkey( XIC xic, XKeyEvent *e)
 }
 
 
+/* whether the user holds the left Ctrl key */
+static BOOL left_control_pressed(void)
+{
+    char keys[32];
+    int keycode;
+
+    XQueryKeymap( thread_init_display(), keys );
+    for (keycode = min_keycode; keycode <= max_keycode; keycode++)
+        if ((group_keyc2vkey[active_group][keycode] & 0xff) == VK_LCONTROL && (keys[keycode / 8] & (1 << (keycode % 8)))) return TRUE;
+    return FALSE;
+}
+
 /***********************************************************************
  *           X11DRV_send_keyboard_input
  */
 static void X11DRV_send_keyboard_input( HWND hwnd, WORD vkey, WORD scan, UINT flags, UINT time )
 {
     INPUT input;
+
+    /* As on Windows, AltGr is the left Ctrl key and the right Alt key: Ctrl goes down first, unless there is one down, and up
+     * first, unless the user holds it. The flag may be another process's, when the focus has changed in between. */
+    if (vkey == VK_RMENU && (flags & KEYEVENTF_KEYUP))
+    {
+        if ((group_altgr[active_group] || altgr_control_sent) && !left_control_pressed())
+            X11DRV_send_keyboard_input( hwnd, VK_LCONTROL, 0x21d, KEYEVENTF_KEYUP, time );
+        altgr_control_sent = FALSE;
+    }
+    else if (vkey == VK_RMENU && group_altgr[active_group] && !(NtUserGetAsyncKeyState( VK_CONTROL ) & 0x8000))
+    {
+        X11DRV_send_keyboard_input( hwnd, VK_LCONTROL, 0x21d, 0, time );
+        altgr_control_sent = TRUE;
+    }
 
     TRACE_(key)( "hwnd %p vkey=%04x scan=%04x flags=%04x\n", hwnd, vkey, scan, flags );
 
@@ -1455,6 +1484,9 @@ BOOL X11DRV_KeymapNotify( HWND hwnd, XEvent *event )
             if (event->xkeymap.key_vector[i] & (1<<j)) keys[vkey & 0xff].pressed = TRUE;
         }
     }
+
+    /* the left Ctrl key goes with AltGr */
+    if (keys[VK_RMENU].pressed && group_altgr[active_group] && !keys[VK_RCONTROL].pressed) keys[VK_LCONTROL].pressed = TRUE;
 
     /* X11DRV_KeymapNotify reports physical keys only, and may arrive ahead of
      * a queued ButtonPress or KeyPress; never drop a modifier that Sticky Keys
@@ -2322,6 +2354,7 @@ static void init_keycode_mappings( Display *display, int group, const char *layo
     e2.type = KeyPress;
 
     memset(keyc2vkey, 0, sizeof(group_keyc2vkey[group]));
+    group_altgr[group] = FALSE;
     for (keyc = min_keycode; keyc <= max_keycode; keyc++)
     {
         char buf[30];
@@ -2336,6 +2369,9 @@ static void init_keycode_mappings( Display *display, int group, const char *layo
             if ((keysym >> 8) == 0xFF)         /* non-character key */
             {
                 vkey = nonchar_key_vkey[keysym & 0xff];
+            } else if (keysym == XK_ISO_Level3_Shift && keyc2scan( keyc, 0 ) == 0x138) {
+                vkey = VK_RMENU;
+                group_altgr[group] = TRUE;
             } else if ((keysym >> 8) == 0x1008FF) { /* XFree86 vendor keys */
                 vkey = xfree86_vendor_key_vkey[keysym & 0xff];
                 /* All vendor keys are extended with a scan code of 0 per testing on WinXP */
@@ -2666,6 +2702,12 @@ void init_keyboard_layouts( Display *display )
         layout_keys = get_group_layout_keys( display, group, group < ARRAY_SIZE(layouts) ? layouts[group] : NULL );
         TRACE( "group %d %s Windows' virtual keys\n", group, layout_keys ? "has" : "does not have" );
         init_keycode_mappings( display, i, layout_keys, kbd_layout );
+
+        for (int key = 0; group_altgr[i] && key < 8 * mmp->max_keypermod; key++)
+        {
+            KeyCode keycode = mmp->modifiermap[key];
+            if (keycode && group_keysym( display, keycode, group, 0 ) == XK_ISO_Level3_Shift) altgr_modifier = 1 << (key / mmp->max_keypermod);
+        }
     }
     XFreeModifiermap( mmp );
     init_group_hkls( layouts );
@@ -4000,6 +4042,7 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
     KeySym keysym = 0;
     INT ret;
     int keyc, group;
+    BOOL altgr = FALSE;
     const WORD *keyc2vkey;
     char buf[10];
     char *lpChar = buf;
@@ -4015,8 +4058,15 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
 
     if ((lpKeyState[VK_MENU] & 0x80) && (lpKeyState[VK_CONTROL] & 0x80))
     {
-        TRACE_(key)("Ctrl+Alt+[key] won't generate a character\n");
-        return 0;
+        /* AltGr is Ctrl and Alt, and with a layout that has AltGr so are any Ctrl and any Alt key, as on Windows */
+        pthread_mutex_lock( &kbd_mutex );
+        altgr = group_altgr[translation_group( hkl )];
+        pthread_mutex_unlock( &kbd_mutex );
+        if (!altgr)
+        {
+            TRACE_(key)("Ctrl+Alt+[key] won't generate a character\n");
+            return 0;
+        }
     }
 
     e.display = display;
@@ -4046,7 +4096,8 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
 	TRACE_(key)("LockMask = %04x\n", LockMask);
 	e.state |= LockMask;
     }
-    if (lpKeyState[VK_CONTROL] & 0x80)
+    if (altgr) e.state |= altgr_modifier;
+    else if (lpKeyState[VK_CONTROL] & 0x80)
     {
 	TRACE_(key)("ControlMask = %04x\n", ControlMask);
 	e.state |= ControlMask;
@@ -4149,6 +4200,21 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
         TRACE_(key)("%s : keysym=%lx (%s), # of chars=%d / %s\n",
                     (e.type == KeyPress) ? "KeyPress" : "KeyRelease",
                     keysym, ksname, ret, debugstr_an(lpChar, ret));
+    }
+
+    /* a key that is the same with AltGr as without it has no character with AltGr on Windows (Space, Enter, the number pad) */
+    if (altgr)
+    {
+        XKeyEvent plain = e;
+        KeySym plain_keysym = 0;
+
+        plain.state &= ~altgr_modifier;
+        XLookupString( &plain, NULL, 0, &plain_keysym, NULL );
+        if (plain_keysym == keysym)
+        {
+            ret = 0;
+            goto found;
+        }
     }
 
     /* Ctrl and a letter key of a layout without Latin letters: X takes the character from another layout, if there is one */

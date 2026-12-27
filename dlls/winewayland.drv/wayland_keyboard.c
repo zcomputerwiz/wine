@@ -112,7 +112,8 @@ static struct list xkb_layouts = LIST_INIT(xkb_layouts);
 static struct rxkb_context *rxkb_context;
 static HKL keyboard_hkl; /* the HKL matching the currently active xkb group; other threads read it */
 static BOOL keyboard_altgr; /* the right Alt key is AltGr in that group */
-static BOOL right_control_sent; /* with the right Alt key that is down */
+static BOOL altgr_control_sent; /* with the right Alt key that is down */
+static BOOL left_control_down; /* the user holds it */
 
 void activate_keyboard_hkl(HWND hwnd, BOOL ime)
 {
@@ -732,12 +733,24 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_context *xkb_conte
             if (mod_mask & control_mask) vkey2wch.wch[mod] = WCH_NONE; /* on Windows CTRL+key behave specifically */
             else vkey2wch.wch[mod] = get_key_wchar(xkb_state, keyc, &accents[mod]);
 
+            /* a key that is the same with AltGr as without it has no character with AltGr on Windows (Space, Enter) */
+            if (mod >= 6 && vkey2wch.wch[mod] == vkey2wch.wch[mod - 6] && accents[mod] == accents[mod - 6])
+            {
+                vkey2wch.wch[mod] = WCH_NONE;
+                accents[mod] = WCH_NONE;
+            }
+
             if (vkey2wch.wch[mod] != WCH_NONE) found = TRUE;
 
             xkb_state_update_mask(xkb_state, 0, 0, mod_mask | capslock_mask, 0, 0, xkb_group);
 
             if (mod_mask & control_mask) caps_vkey2wch.wch[mod] = WCH_NONE; /* on Windows CTRL+key behave specifically */
             else caps_vkey2wch.wch[mod] = get_key_wchar(xkb_state, keyc, &caps_accents[mod]);
+            if (mod >= 6 && caps_vkey2wch.wch[mod] == caps_vkey2wch.wch[mod - 6] && caps_accents[mod] == caps_accents[mod - 6])
+            {
+                caps_vkey2wch.wch[mod] = WCH_NONE;
+                caps_accents[mod] = WCH_NONE;
+            }
 
             if (caps_vkey2wch.wch[mod] != WCH_NONE &&
                 (caps_vkey2wch.wch[mod] != vkey2wch.wch[mod] || caps_accents[mod] != accents[mod])) caps_found = TRUE;
@@ -945,6 +958,17 @@ static void keyboard_handle_keymap(void *data, struct wl_keyboard *wl_keyboard,
     xkb_keymap_unref(xkb_keymap);
 }
 
+/* the left Ctrl key that goes with AltGr; programs know it by its scan code */
+static void send_altgr_control(HWND hwnd, uint32_t state)
+{
+    INPUT input = {0};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = VK_LCONTROL;
+    input.ki.wScan = 0x21d;
+    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) input.ki.dwFlags |= KEYEVENTF_KEYUP;
+    NtUserSendHardwareInput(hwnd, 0, &input, 0);
+}
+
 static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard,
                                   uint32_t serial, struct wl_surface *wl_surface,
                                   struct wl_array *keys)
@@ -1007,7 +1031,13 @@ static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard
         scan = key2scan(*key);
         input.ki.wScan = (scan & 0x300) ? scan + 0xdf00 : scan;
         vkey = NtUserMapVirtualKeyEx(input.ki.wScan, MAPVK_VSC_TO_VK_EX, keyboard_hkl);
+        if (*key == KEY_LEFTCTRL) left_control_down = TRUE;
         if (NtUserGetAsyncKeyState(vkey) & 0x8000) continue;
+        if (*key == KEY_RIGHTALT && keyboard_altgr && !(NtUserGetAsyncKeyState(VK_CONTROL) & 0x8000))
+        {
+            send_altgr_control(hwnd, WL_KEYBOARD_KEY_STATE_PRESSED);
+            altgr_control_sent = TRUE;
+        }
         input.ki.dwFlags = KEYEVENTF_SCANCODE;
         if (scan & ~0xff) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
         NtUserSendHardwareInput(hwnd, 0, &input, 0);
@@ -1040,7 +1070,7 @@ static void keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
     /* The spec for the leave event tells us to treat all keys as released,
      * and for any key repetition to stop. */
     release_all_keys(hwnd);
-    right_control_sent = FALSE;
+    altgr_control_sent = left_control_down = FALSE;
 
     if ((win = wayland_win_data_get(hwnd)))
     {
@@ -1054,16 +1084,6 @@ static void keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
     if (private_view) NtUserPostMessage(hwnd, WM_WAYLAND_CLEAR_FOREGROUND, epoch, 0);
 
     /* FIXME: update foreground window as well */
-}
-
-static void send_right_control(HWND hwnd, uint32_t state)
-{
-    INPUT input = {0};
-    input.type = INPUT_KEYBOARD;
-    input.ki.wScan = 0xe000 | (key2scan(KEY_RIGHTCTRL) & 0xff);
-    input.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY;
-    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) input.ki.dwFlags |= KEYEVENTF_KEYUP;
-    NtUserSendHardwareInput(hwnd, 0, &input, 0);
 }
 
 static void keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
@@ -1080,11 +1100,17 @@ static void keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
 
     TRACE_(key)("serial=%u hwnd=%p key=%d scan=%#x state=%#x\n", serial, hwnd, key, scan, state);
 
-    /* Windows sends VK_CONTROL + VK_MENU only if the layout has KLLF_ALTGR */
-    if (key == KEY_RIGHTALT && (state == WL_KEYBOARD_KEY_STATE_RELEASED ? right_control_sent : keyboard_altgr))
+    /* Windows sends VK_CONTROL + VK_MENU only if the layout has KLLF_ALTGR, and VK_CONTROL only if no Ctrl key is down */
+    if (key == KEY_LEFTCTRL) left_control_down = state != WL_KEYBOARD_KEY_STATE_RELEASED;
+    if (key == KEY_RIGHTALT && state == WL_KEYBOARD_KEY_STATE_RELEASED)
     {
-        send_right_control(hwnd, state);
-        right_control_sent = state != WL_KEYBOARD_KEY_STATE_RELEASED;
+        if ((keyboard_altgr || altgr_control_sent) && !left_control_down) send_altgr_control(hwnd, state);
+        altgr_control_sent = FALSE;
+    }
+    else if (key == KEY_RIGHTALT && keyboard_altgr && !(NtUserGetAsyncKeyState(VK_CONTROL) & 0x8000))
+    {
+        send_altgr_control(hwnd, state);
+        altgr_control_sent = TRUE;
     }
 
     input.type = INPUT_KEYBOARD;
