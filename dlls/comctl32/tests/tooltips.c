@@ -1450,6 +1450,47 @@ static void test_TTM_ADJUSTRECT(BOOL is_v6)
     DestroyWindow(hwnd);
 }
 
+static void test_system_colors(BOOL is_v6)
+{
+    static const INT index[] = {COLOR_INFOBK, COLOR_INFOTEXT};
+    static const COLORREF colors[] = {RGB(0x33, 0x22, 0x11), RGB(0x66, 0x55, 0x44)};
+    COLORREF old[ARRAY_SIZE(index)], color;
+    HWND parent, tip, own;
+
+    old[0] = GetSysColor(COLOR_INFOBK);
+    old[1] = GetSysColor(COLOR_INFOTEXT);
+    parent = CreateWindowA(WC_STATICA, NULL, WS_POPUP, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    ok(!!parent, "Failed to create the parent, error %lu.\n", GetLastError());
+    tip = CreateWindowA(TOOLTIPS_CLASSA, NULL, WS_POPUP, 0, 0, 0, 0, parent, NULL, NULL, NULL);
+    ok(!!tip, "Failed to create a tooltip, error %lu.\n", GetLastError());
+    own = CreateWindowA(TOOLTIPS_CLASSA, NULL, WS_POPUP, 0, 0, 0, 0, parent, NULL, NULL, NULL);
+    ok(!!own, "Failed to create a tooltip, error %lu.\n", GetLastError());
+    SendMessageA(own, TTM_SETTIPBKCOLOR, RGB(255, 0, 0), 0);
+    SendMessageA(own, TTM_SETTIPTEXTCOLOR, RGB(0, 255, 0), 0);
+
+    color = SendMessageA(tip, TTM_GETTIPBKCOLOR, 0, 0);
+    ok(color == old[0], "Got background %#lx, expected %#lx.\n", color, old[0]);
+
+    /* a tooltip that exists already follows the system's colors */
+    SetSysColors(ARRAY_SIZE(index), index, colors);
+    color = SendMessageA(tip, TTM_GETTIPBKCOLOR, 0, 0);
+    ok(color == colors[0] || broken(is_v6 && color == old[0]) /* with a theme */, "Got background %#lx.\n", color);
+    color = SendMessageA(tip, TTM_GETTIPTEXTCOLOR, 0, 0);
+    ok(color == colors[1] || broken(is_v6 && color == old[1]), "Got text %#lx.\n", color);
+
+    /* colors of the program stay */
+    color = SendMessageA(own, TTM_GETTIPBKCOLOR, 0, 0);
+    ok(color == RGB(255, 0, 0), "Got background %#lx.\n", color);
+    SendMessageA(own, WM_SETTINGCHANGE, 0, 0);
+    color = SendMessageA(own, TTM_GETTIPBKCOLOR, 0, 0);
+    ok(color == RGB(255, 0, 0), "Got background %#lx after WM_SETTINGCHANGE.\n", color);
+    color = SendMessageA(own, TTM_GETTIPTEXTCOLOR, 0, 0);
+    ok(color == RGB(0, 255, 0), "Got text %#lx after WM_SETTINGCHANGE.\n", color);
+
+    SetSysColors(ARRAY_SIZE(index), index, old);
+    DestroyWindow(parent);
+}
+
 START_TEST(tooltips)
 {
     ULONG_PTR ctx_cookie;
@@ -1473,6 +1514,7 @@ START_TEST(tooltips)
     test_TTM_ADDTOOL(FALSE);
     test_TTN_SHOW();
     test_TTM_ADJUSTRECT(FALSE);
+    test_system_colors(FALSE);
 
     if (!load_v6_module(&ctx_cookie, &hCtx))
         return;
@@ -1486,6 +1528,7 @@ START_TEST(tooltips)
     test_TTM_ADDTOOL(TRUE);
     test_TTN_SHOW();
     test_TTM_ADJUSTRECT(TRUE);
+    test_system_colors(TRUE);
 
     unload_v6_module(ctx_cookie, hCtx);
 }
