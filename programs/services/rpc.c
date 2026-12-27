@@ -35,6 +35,7 @@
 #include "wine/debug.h"
 #include "wine/wex_caller.h"
 #include "wine/wex_pipe.h"
+#include "wine/wex_rpc_caller.h"
 
 #include "services.h"
 #include "svcctl.h"
@@ -83,42 +84,10 @@ static BOOL access_checks_enforced(void)
     return __wine_elevation_enforced();
 }
 
-/* The end of RpcImpersonateClient. A thread that keeps the client's identity would serve the next caller with it: when neither
- * rpcrt4 nor advapi32 can end the impersonation, the process ends (wex_pipe.h). */
+/* The end of RpcImpersonateClient (wex_rpc_caller.h) */
 void revert_client(void)
 {
-    if (RpcRevertToSelf() != RPC_S_OK) wex_revert_to_self();
-}
-
-/* BWO-10: whether the RPC client is an elevated administrator or SYSTEM of session 0 itself, as the server decides it for
- * every service (token_caller_class); while access checks are off every client is, as for check_client_access. LocalService
- * and NetworkService of session 0 are not, nor is a session's system role: a standard user's session has one too. Anything
- * that cannot be checked is not. */
-static BOOL caller_is_administrator(void)
-{
-    BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
-    BOOL have_token, ret = FALSE;
-    DWORD size;
-    HANDLE token;
-
-    if (!access_checks_enforced()) return TRUE;
-    if (RpcImpersonateClient(NULL) != RPC_S_OK) return FALSE;
-    have_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
-    revert_client();
-    if (!have_token) return FALSE;
-    switch (wex_caller_class_of_token(token))
-    {
-    case WEX_CALLER_ELEVATED_ADMIN:
-        ret = TRUE;
-        break;
-    case WEX_CALLER_SYSTEM_LOCAL:
-        /* (not CheckTokenMembership: it looks at the groups only, SYSTEM is the user) */
-        ret = GetTokenInformation(token, TokenUser, user, sizeof(user), &size) &&
-              IsWellKnownSid(((TOKEN_USER *)user)->User.Sid, WinLocalSystemSid);
-        break;
-    }
-    CloseHandle(token);
-    return ret;
+    wex_rpc_revert_client();
 }
 
 /* While enforced, check the access the client asks for against a default descriptor, using the client's token.
@@ -1467,7 +1436,7 @@ DWORD __cdecl svcctl_ChangeServiceConfig2W( SC_RPC_HANDLE hService, SC_RPC_CONFI
          * whatever the service's descriptor grants, and the service starts protected in session 0 only */
         if (config.launchprotected->dwLaunchProtected > SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT)
             return ERROR_INVALID_PARAMETER;
-        if (!caller_is_administrator()) return ERROR_ACCESS_DENIED;
+        if (!wex_rpc_caller_is_administrator()) return ERROR_ACCESS_DENIED;
         service_lock( service->service_entry );
         service->service_entry->launch_protected = config.launchprotected->dwLaunchProtected;
         save_service_config( service->service_entry );
