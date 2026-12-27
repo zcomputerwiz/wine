@@ -451,9 +451,9 @@ static HRESULT WINAPI BackgroundCopyJob_Complete(IBackgroundCopyJob4 *iface)
             else
                 hr = BG_S_PARTIAL_COMPLETE;
         }
+        job->state = BG_JOB_STATE_ACKNOWLEDGED;
     }
 
-    job->state = BG_JOB_STATE_ACKNOWLEDGED;
     LeaveCriticalSection(&job->cs);
 
     return hr;

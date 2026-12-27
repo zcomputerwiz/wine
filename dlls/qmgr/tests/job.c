@@ -737,6 +737,21 @@ static void test_CancelNoTarget(void)
     DeleteFileW(test_remotePathA);
 }
 
+static void test_CompleteCancelled(void)
+{
+    BG_JOB_STATE state;
+    HRESULT hr;
+
+    hr = IBackgroundCopyJob_Cancel(test_job);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    hr = IBackgroundCopyJob_Complete(test_job);
+    ok(hr == BG_E_INVALID_STATE, "got 0x%08lx\n", hr);
+    state = BG_JOB_STATE_ERROR;
+    hr = IBackgroundCopyJob_GetState(test_job, &state);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    ok(state == BG_JOB_STATE_CANCELLED, "got %u\n", state);
+}
+
 /* The files keep the order in which they were added */
 static void test_FileOrder(void)
 {
@@ -950,6 +965,7 @@ START_TEST(job)
         test_CompleteLocalURL,
         test_CancelKeepsTarget,
         test_CancelNoTarget,
+        test_CompleteCancelled,
         test_FileOrder,
         test_Cancel, /* must be last */
         0
