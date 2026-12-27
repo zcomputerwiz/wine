@@ -1,0 +1,365 @@
+/*
+ * Unit test suite for the answers of an HTTP server to a job
+ *
+ * Copyright 2026 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include <stdio.h>
+#include <winsock2.h>
+
+#define COBJMACROS
+
+#include "wine/test.h"
+#include "bits.h"
+#include "bits5_0.h"
+
+static const char old_content[] = "the file that was there before";
+static const char new_content[] = "the file of the server";
+
+static IBackgroundCopyManager *manager;
+static WCHAR target[MAX_PATH];
+static unsigned short port;
+static HANDLE slow_started, slow_release;
+
+static void send_answer( SOCKET s, const char *request )
+{
+    BOOL body = strncmp( request, "HEAD ", 5 );
+    const char *path = strchr( request, '/' ), *content = new_content;
+    char head[256], half[500];
+    ULONGLONG length;
+    const char *extra = "";
+    int status = 200;
+
+    if (!path) return;
+    if (!strncmp( path, "/whole ", 7 ) || !strncmp( path, "/part", 5 ))
+    {
+        if (body) status = 206;
+        if (!strncmp( path, "/whole ", 7 )) extra = "Content-Range: bytes 0-21/22\r\n";
+        if (!strncmp( path, "/part ", 6 )) extra = "Content-Range: bytes 0-21/40\r\n";
+    }
+    if (!strncmp( path, "/status/", 8 ))
+    {
+        status = atoi( path + 8 );
+        content = "an error page";
+    }
+    length = strlen( content );
+    if (!strncmp( path, "/slow ", 6 )) length = 2 * sizeof(half);
+
+    if (status == 204 || status == 304)
+    {
+        body = FALSE;
+        sprintf( head, "HTTP/1.1 %d Status\r\nConnection: close\r\n\r\n", status );
+    }
+    else sprintf( head, "HTTP/1.1 %d Status\r\nConnection: close\r\n%sContent-Length: %I64u\r\n\r\n",
+                  status, extra, length );
+    send( s, head, strlen( head ), 0 );
+    if (!body) return;
+
+    if (length == strlen( content ))
+    {
+        send( s, content, length, 0 );
+        return;
+    }
+    memset( half, 'x', sizeof(half) );
+    send( s, half, sizeof(half), 0 );
+    if (!strncmp( path, "/slow ", 6 ))
+    {
+        SetEvent( slow_started );
+        WaitForSingleObject( slow_release, 20000 );
+    }
+}
+
+static DWORD CALLBACK server_thread( void *arg )
+{
+    SOCKET s, server = (SOCKET)arg;
+    char request[4096];
+    int len, ret;
+
+    while ((s = accept( server, NULL, NULL )) != INVALID_SOCKET)
+    {
+        for (len = 0; len < sizeof(request) - 1; len += ret)
+        {
+            if ((ret = recv( s, request + len, sizeof(request) - 1 - len, 0 )) <= 0) break;
+            request[len + ret] = 0;
+            if (strstr( request, "\r\n\r\n" ))
+            {
+                send_answer( s, request );
+                break;
+            }
+        }
+        shutdown( s, SD_SEND );
+        while (recv( s, request, sizeof(request), 0 ) > 0) /* nothing */;
+        closesocket( s );
+    }
+    return 0;
+}
+
+static SOCKET start_server( HANDLE *thread )
+{
+    struct sockaddr_in addr = { AF_INET };
+    int len = sizeof(addr);
+    SOCKET s;
+
+    s = socket( AF_INET, SOCK_STREAM, 0 );
+    ok( s != INVALID_SOCKET, "socket failed %d\n", WSAGetLastError() );
+    addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    ok( !bind( s, (struct sockaddr *)&addr, sizeof(addr) ), "bind failed %d\n", WSAGetLastError() );
+    ok( !listen( s, 5 ), "listen failed %d\n", WSAGetLastError() );
+    ok( !getsockname( s, (struct sockaddr *)&addr, &len ), "getsockname failed %d\n", WSAGetLastError() );
+    port = ntohs( addr.sin_port );
+    *thread = CreateThread( NULL, 0, server_thread, (void *)s, 0, NULL );
+    return s;
+}
+
+static void write_target(void)
+{
+    HANDLE file;
+    DWORD size;
+    BOOL ret;
+
+    file = CreateFileW( target, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
+    ret = WriteFile( file, old_content, strlen( old_content ), &size, NULL );
+    ok( ret, "got error %lu\n", GetLastError() );
+    CloseHandle( file );
+}
+
+#define check_target( content ) check_target_( __LINE__, content )
+static void check_target_( int line, const char *content )
+{
+    char buf[2048];
+    DWORD size = 0;
+    HANDLE file;
+
+    file = CreateFileW( target, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok_(__FILE__, line)( file != INVALID_HANDLE_VALUE, "the target is gone, error %lu\n", GetLastError() );
+    if (file == INVALID_HANDLE_VALUE) return;
+    ReadFile( file, buf, sizeof(buf) - 1, &size, NULL );
+    buf[size] = 0;
+    ok_(__FILE__, line)( !strcmp( buf, content ), "got %lu bytes, %s\n", size, debugstr_a( buf ) );
+    CloseHandle( file );
+}
+
+/* a job for one file of the server, whose target exists already */
+static IBackgroundCopyJob *start_job( const char *path )
+{
+    BITS_JOB_PROPERTY_VALUE value;
+    IBackgroundCopyJob5 *job5;
+    IBackgroundCopyJob *job;
+    WCHAR url[128];
+    HRESULT hr;
+    GUID id;
+
+    write_target();
+    hr = IBackgroundCopyManager_CreateJob( manager, L"winetest http", BG_JOB_TYPE_DOWNLOAD, &id, &job );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    if (hr != S_OK) return NULL;
+
+    /* also with a connection that is paid by its use */
+    if (SUCCEEDED(IBackgroundCopyJob_QueryInterface( job, &IID_IBackgroundCopyJob5, (void **)&job5 )))
+    {
+        value.Dword = BITS_COST_STATE_TRANSFER_ALWAYS;
+        IBackgroundCopyJob5_SetProperty( job5, BITS_JOB_PROPERTY_ID_COST_FLAGS, value );
+        IBackgroundCopyJob5_Release( job5 );
+    }
+    /* foreground: the job does not wait for others */
+    IBackgroundCopyJob_SetPriority( job, BG_JOB_PRIORITY_FOREGROUND );
+
+    swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%u%S", port, path );
+    hr = IBackgroundCopyJob_AddFile( job, url, target );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    hr = IBackgroundCopyJob_Resume( job );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    return job;
+}
+
+static BG_JOB_STATE wait_job( IBackgroundCopyJob *job )
+{
+    BG_JOB_STATE state = BG_JOB_STATE_QUEUED;
+    DWORD start = GetTickCount();
+
+    while (GetTickCount() - start < 30000)
+    {
+        IBackgroundCopyJob_GetState( job, &state );
+        if (state == BG_JOB_STATE_TRANSFERRED || state == BG_JOB_STATE_ERROR ||
+            state == BG_JOB_STATE_TRANSIENT_ERROR) break;
+        Sleep( 20 );
+    }
+    return state;
+}
+
+static void check_error( IBackgroundCopyJob *job, HRESULT expect )
+{
+    BG_ERROR_CONTEXT context = 0;
+    IBackgroundCopyError *error;
+    HRESULT hr, code = S_OK;
+
+    hr = IBackgroundCopyJob_GetError( job, &error );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    if (hr != S_OK) return;
+    hr = IBackgroundCopyError_GetError( error, &context, &code );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( context == BG_ERROR_CONTEXT_REMOTE_FILE, "got context %d\n", context );
+    ok( code == expect, "got code %#lx, expected %#lx\n", code, expect );
+    IBackgroundCopyError_Release( error );
+}
+
+static void test_success( const char *path )
+{
+    IBackgroundCopyJob *job;
+    BG_JOB_STATE state;
+    HRESULT hr;
+
+    if (!(job = start_job( path ))) return;
+    state = wait_job( job );
+    ok( state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
+    check_target( old_content );
+    hr = IBackgroundCopyJob_Complete( job );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_target( new_content );
+    IBackgroundCopyJob_Release( job );
+}
+
+/* a job whose server says no never counts as transferred, and never touches the target */
+static void test_status(void)
+{
+    static const struct
+    {
+        int status;
+        BOOL transient;
+    }
+    tests[] =
+    {
+        { 201, TRUE }, { 204, TRUE }, { 304, TRUE }, { 400 }, { 403 }, { 404 }, { 405 }, { 408, TRUE },
+        { 409, TRUE }, { 410 }, { 429 }, { 500, TRUE }, { 501, TRUE }, { 502, TRUE }, { 503, TRUE }, { 599, TRUE },
+    };
+    IBackgroundCopyJob *job;
+    BG_JOB_STATE state;
+    unsigned int i;
+    char path[32];
+    HRESULT hr;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%d", tests[i].status );
+        sprintf( path, "/status/%d", tests[i].status );
+        if ((job = start_job( path )))
+        {
+            state = wait_job( job );
+            ok( state == BG_JOB_STATE_ERROR || state == BG_JOB_STATE_TRANSIENT_ERROR, "got state %d\n", state );
+            todo_wine_if( tests[i].transient )
+            ok( state == (tests[i].transient ? BG_JOB_STATE_TRANSIENT_ERROR : BG_JOB_STATE_ERROR),
+                "got state %d\n", state );
+            check_error( job, MAKE_HRESULT( SEVERITY_ERROR, FACILITY_HTTP, tests[i].status ) );
+            hr = IBackgroundCopyJob_Complete( job );
+            ok( hr == BG_S_PARTIAL_COMPLETE, "got %#lx\n", hr );
+            check_target( old_content );
+            IBackgroundCopyJob_Release( job );
+        }
+        winetest_pop_context();
+    }
+}
+
+/* a part of the file that nobody asked for is not the file */
+static void test_partial( const char *path, HRESULT expect )
+{
+    IBackgroundCopyJob *job;
+    BG_JOB_STATE state;
+    HRESULT hr;
+
+    winetest_push_context( "%s", path );
+    if ((job = start_job( path )))
+    {
+        state = wait_job( job );
+        ok( state == BG_JOB_STATE_ERROR, "got state %d\n", state );
+        check_error( job, expect );
+        hr = IBackgroundCopyJob_Complete( job );
+        ok( hr == BG_S_PARTIAL_COMPLETE, "got %#lx\n", hr );
+        check_target( old_content );
+        IBackgroundCopyJob_Release( job );
+    }
+    winetest_pop_context();
+}
+
+static void test_cancel(void)
+{
+    IBackgroundCopyJob *job;
+    BG_JOB_STATE state;
+    HRESULT hr;
+    DWORD ret;
+
+    /* in the middle of the transfer */
+    if (!(job = start_job( "/slow" ))) return;
+    ret = WaitForSingleObject( slow_started, 30000 );
+    ok( !ret, "the transfer did not start\n" );
+    hr = IBackgroundCopyJob_Cancel( job );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    SetEvent( slow_release );
+    check_target( old_content );
+    IBackgroundCopyJob_Release( job );
+
+    /* after it */
+    if (!(job = start_job( "/file" ))) return;
+    state = wait_job( job );
+    ok( state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
+    hr = IBackgroundCopyJob_Cancel( job );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_target( old_content );
+    IBackgroundCopyJob_Release( job );
+}
+
+START_TEST(http)
+{
+    WCHAR dir[MAX_PATH];
+    HANDLE thread;
+    WSADATA data;
+    SOCKET server;
+    HRESULT hr;
+
+    CoInitializeEx( NULL, COINIT_MULTITHREADED );
+    hr = CoCreateInstance( &CLSID_BackgroundCopyManager, NULL, CLSCTX_LOCAL_SERVER,
+                           &IID_IBackgroundCopyManager, (void **)&manager );
+    if (FAILED(hr))
+    {
+        win_skip( "no BITS service, %#lx\n", hr );
+        CoUninitialize();
+        return;
+    }
+    WSAStartup( MAKEWORD(2, 2), &data );
+    slow_started = CreateEventW( NULL, FALSE, FALSE, NULL );
+    slow_release = CreateEventW( NULL, FALSE, FALSE, NULL );
+    GetTempPathW( ARRAY_SIZE(dir), dir );
+    GetTempFileNameW( dir, L"qmh", 0, target );
+    server = start_server( &thread );
+
+    test_success( "/file" );
+    test_success( "/whole" );
+    test_cancel();
+    test_status();
+    test_partial( "/part", BG_E_INVALID_SERVER_RESPONSE );
+    test_partial( "/part-unnamed", BG_E_INSUFFICIENT_RANGE_SUPPORT );
+
+    closesocket( server );
+    WaitForSingleObject( thread, 30000 );
+    CloseHandle( thread );
+    DeleteFileW( target );
+    CloseHandle( slow_started );
+    CloseHandle( slow_release );
+    IBackgroundCopyManager_Release( manager );
+    WSACleanup();
+    CoUninitialize();
+}

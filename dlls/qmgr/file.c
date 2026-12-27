@@ -196,11 +196,26 @@ HRESULT BackgroundCopyFileConstructor(BackgroundCopyJobImpl *owner,
     return S_OK;
 }
 
-static HRESULT hresult_from_http_response(DWORD code)
+/* An answer with a part of a file is good only when the part is the whole file: no range was asked for. */
+static HRESULT check_partial_content(HINTERNET req)
+{
+    UINT64 first, last, total;
+    WCHAR range[80];
+    DWORD size = sizeof(range);
+
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_RANGE, NULL, range, &size, NULL))
+        return BG_E_INSUFFICIENT_RANGE_SUPPORT;
+    if (swscanf(range, L"bytes %I64u-%I64u/%I64u", &first, &last, &total) != 3 || first || last + 1 != total)
+        return BG_E_INVALID_SERVER_RESPONSE;
+    return S_OK;
+}
+
+static HRESULT hresult_from_http_response(HINTERNET req, DWORD code)
 {
     switch (code)
     {
     case 200: return S_OK;
+    case 206: return check_partial_content(req);
     case 400: return BG_E_HTTP_ERROR_400;
     case 401: return BG_E_HTTP_ERROR_401;
     case 404: return BG_E_HTTP_ERROR_404;
@@ -211,8 +226,9 @@ static HRESULT hresult_from_http_response(DWORD code)
     case 504: return BG_E_HTTP_ERROR_504;
     case 505: return BG_E_HTTP_ERROR_505;
     default:
-        FIXME("unhandled response code %lu\n", code);
-        return S_OK;
+        /* whatever else the server sends, it is not the file */
+        WARN("response code %lu\n", code);
+        return MAKE_HRESULT(SEVERITY_ERROR, FACILITY_HTTP, code);
     }
 }
 
@@ -234,7 +250,7 @@ static void CALLBACK progress_callback_http(HINTERNET handle, DWORD_PTR context,
         if (WinHttpQueryHeaders(handle, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
                                 NULL, &code, &size, NULL))
         {
-            if ((job->error.code = hresult_from_http_response(code)))
+            if ((job->error.code = hresult_from_http_response(handle, code)))
             {
                 EnterCriticalSection(&job->cs);
 

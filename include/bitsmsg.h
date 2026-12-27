@@ -52,6 +52,7 @@
 #define BG_E_NEW_OWNER_NO_FILE_ACCESS           0x80200016
 #define BG_E_PROXY_LIST_TOO_LARGE               0x80200018
 #define BG_E_PROXY_BYPASS_LIST_TOO_LARGE        0x80200019
+#define BG_E_INVALID_SERVER_RESPONSE            0x8020001B
 #define BG_E_TOO_MANY_FILES                     0x8020001C
 #define BG_E_LOCAL_FILE_CHANGED                 0x8020001D
 #define BG_E_TOO_LARGE                          0x80200020
