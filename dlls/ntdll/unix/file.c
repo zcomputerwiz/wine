@@ -4926,8 +4926,27 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
              * read-only, files can still be created in it) */
             if (!server_get_unix_fd( *handle, 0, &fd, &needs_close, NULL, NULL ))
             {
-                if (fd_set_dos_attrib( fd, attributes, TRUE, !!(options & FILE_DIRECTORY_FILE) ) == -1 &&
-                    errno != ENOTSUP)
+                BOOL is_dir = !!(options & FILE_DIRECTORY_FILE);
+                int ret = fd_set_dos_attrib( fd, attributes, TRUE, is_dir );
+
+                /* WineExplorer B429: the owner of an elevated program's file in the machine root is another uid, and
+                 * read-only it takes the attribute from its owner only. Not for others: this sets the mode, too */
+                if (ret == -1 && errno == EACCES && !is_dir && (attributes & FILE_ATTRIBUTE_READONLY) &&
+                    sysrun_client_is_system())
+                {
+                    SERVER_START_REQ( set_owned_file_info )
+                    {
+                        req->handle      = wine_server_obj_handle( *handle );
+                        req->attributes  = attributes;
+                        req->atime       = 0;
+                        req->mtime       = 0;
+                        req->force_xattr = TRUE;
+                        if (!wine_server_call( req )) ret = 0;
+                        else errno = EACCES;
+                    }
+                    SERVER_END_REQ;
+                }
+                if (ret == -1 && errno != ENOTSUP)
                     WARN( "Failed to set extended attribute " SAMBA_XATTR_DOS_ATTRIB ". errno %d (%s)",
                           errno, strerror( errno ) );
                 if (needs_close) close( fd );
