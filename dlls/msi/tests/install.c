@@ -2067,6 +2067,68 @@ static const msi_table aup4_tables[] =
     ADD_TABLE(aup2_property)
 };
 
+static const char rt_component_dat[] =
+    "Component\tComponentId\tDirectory_\tAttributes\tCondition\tKeyPath\n"
+    "s72\tS38\ts72\ti2\tS255\tS72\n"
+    "Component\tComponent\n"
+    "runtime\t{D9A9C1B4-7F1C-4B1D-9C57-3B1F0A2E3981}\tSystemFolder\t0\t\truntime\n";
+
+static const char rt64_component_dat[] =
+    "Component\tComponentId\tDirectory_\tAttributes\tCondition\tKeyPath\n"
+    "s72\tS38\ts72\ti2\tS255\tS72\n"
+    "Component\tComponent\n"
+    "runtime\t{D9A9C1B4-7F1C-4B1D-9C57-3B1F0A2E3982}\tSystem64Folder\t256\t\truntime\n";
+
+static const char rt_directory_dat[] =
+    "Directory\tDirectory_Parent\tDefaultDir\n"
+    "s72\tS72\tl255\n"
+    "Directory\tDirectory\n"
+    "SystemFolder\tTARGETDIR\t.:msitest\n"
+    "System64Folder\tTARGETDIR\t.:msitest\n"
+    "TARGETDIR\t\tSourceDir\n";
+
+static const char rt_feature_dat[] =
+    "Feature\tFeature_Parent\tTitle\tDescription\tDisplay\tLevel\tDirectory_\tAttributes\n"
+    "s38\tS38\tL64\tL255\tI2\ti2\tS72\ti2\n"
+    "Feature\tFeature\n"
+    "feature\t\tFeature\tFeature\t2\t1\tTARGETDIR\t0\n";
+
+static const char rt_feature_comp_dat[] =
+    "Feature_\tComponent_\n"
+    "s38\ts72\n"
+    "FeatureComponents\tFeature_\tComponent_\n"
+    "feature\truntime\n";
+
+static const char rt_file_dat[] =
+    "File\tComponent_\tFileName\tFileSize\tVersion\tLanguage\tAttributes\tSequence\n"
+    "s72\ts72\tl255\ti4\tS72\tS20\tI2\ti2\n"
+    "File\tFile\n"
+    "runtime\truntime\tmsvcp140_2.dll\t500\t14.1.0.0\t\t8192\t1\n";
+
+static const msi_table rt_tables[] =
+{
+    ADD_TABLE(rt_component),
+    ADD_TABLE(rt_directory),
+    ADD_TABLE(rt_feature),
+    ADD_TABLE(rt_feature_comp),
+    ADD_TABLE(rt_file),
+    ADD_TABLE(pp_install_exec_seq),
+    ADD_TABLE(rof_media),
+    ADD_TABLE(property),
+};
+
+static const msi_table rt64_tables[] =
+{
+    ADD_TABLE(rt64_component),
+    ADD_TABLE(rt_directory),
+    ADD_TABLE(rt_feature),
+    ADD_TABLE(rt_feature_comp),
+    ADD_TABLE(rt_file),
+    ADD_TABLE(pp_install_exec_seq),
+    ADD_TABLE(rof_media),
+    ADD_TABLE(property),
+};
+
 static const msi_table fiu_tables[] =
 {
     ADD_TABLE(rof_component),
@@ -5633,6 +5695,107 @@ static BOOL file_matches_data(LPCSTR file, LPCSTR data)
     return FALSE;
 }
 
+/* 1: one of Wine's own DLLs, 0: another file, -1: none; not redirected */
+static int is_builtin_dll(const char *path, WORD *machine)
+{
+    char buffer[1024];
+    IMAGE_NT_HEADERS *nt;
+    DWORD size = 0;
+    HANDLE file;
+    void *cookie;
+
+    *machine = 0;
+    if (is_wow64) Wow64DisableWow64FsRedirection(&cookie);
+    file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (is_wow64) Wow64RevertWow64FsRedirection(cookie);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    ReadFile(file, buffer, sizeof(buffer), &size, NULL);
+    CloseHandle(file);
+    if (size != sizeof(buffer) || memcmp(buffer, "MZ", 2) || strcmp(buffer + sizeof(IMAGE_DOS_HEADER), "Wine builtin DLL")) return 0;
+    nt = (IMAGE_NT_HEADERS *)(buffer + ((IMAGE_DOS_HEADER *)buffer)->e_lfanew);
+    if ((char *)(nt + 1) <= buffer + sizeof(buffer)) *machine = nt->FileHeader.Machine;
+    return 1;
+}
+
+/* Wine's own DLLs of the Visual C++ runtime give way to the package's whatever their version, and are back when the
+ * package is gone */
+static void test_runtime_dlls(void)
+{
+    static const struct { BOOL is_64bit; const char *dir, *template; } tests[] =
+    {
+        { FALSE, "syswow64", "Intel;1033" },
+        { TRUE,  "system32", "x64;1033" },
+    };
+    char path[MAX_PATH], windows[MAX_PATH];
+    WORD machine, before;
+    unsigned int i;
+    int ret;
+    UINT r;
+
+    if (!is_wow64 && sizeof(void *) == sizeof(int))
+    {
+        skip("test needs 64-bit Windows\n");
+        return;
+    }
+    if (!is_process_elevated())
+    {
+        skip("process is limited\n");
+        return;
+    }
+
+    GetWindowsDirectoryA(windows, sizeof(windows));
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s", tests[i].dir);
+        sprintf(path, "%s\\%s\\msvcp140_2.dll", windows, tests[i].dir);
+        if (is_builtin_dll(path, &before) != 1)
+        {
+            win_skip("no DLL of Wine's own\n");
+            winetest_pop_context();
+            continue;
+        }
+
+        CreateDirectoryA("msitest", NULL);
+        create_file("msitest\\msvcp140_2.dll", 500);
+        if (tests[i].is_64bit)
+        {
+            create_database_template(msifile, rt64_tables, ARRAY_SIZE(rt64_tables), 200, tests[i].template);
+        }
+        else
+        {
+            create_database_template(msifile, rt_tables, ARRAY_SIZE(rt_tables), 200, tests[i].template);
+        }
+
+        r = MsiInstallProductA(msifile, "FULL=1");
+        ok(r == ERROR_SUCCESS, "got %u\n", r);
+        ret = is_builtin_dll(path, &machine);
+        ok(!ret, "got %d\n", ret);
+
+        r = MsiInstallProductA(msifile, "REMOVE=ALL FULL=1");
+        ok(r == ERROR_SUCCESS, "got %u\n", r);
+        ret = is_builtin_dll(path, &machine);
+        ok(ret == 1, "got %d\n", ret);
+        ok(machine == before, "got %#x, before %#x\n", machine, before);
+
+        /* the restored one gives way again */
+        r = MsiInstallProductA(msifile, "FULL=1");
+        ok(r == ERROR_SUCCESS, "got %u\n", r);
+        ret = is_builtin_dll(path, &machine);
+        ok(!ret, "got %d\n", ret);
+        r = MsiInstallProductA(msifile, "REMOVE=ALL FULL=1");
+        ok(r == ERROR_SUCCESS, "got %u\n", r);
+        ret = is_builtin_dll(path, &machine);
+        ok(ret == 1, "got %d\n", ret);
+
+        DeleteFileA("msitest\\msvcp140_2.dll");
+        RemoveDirectoryA("msitest");
+        DeleteFileA(msifile);
+        winetest_pop_context();
+    }
+}
+
 static void test_file_in_use(void)
 {
     UINT r;
@@ -6823,6 +6986,7 @@ START_TEST(install)
     test_installed_prop();
     test_maintenance_dirs();
     test_maintenance_dirs_modify();
+    test_runtime_dlls();
     test_file_in_use();
     test_file_in_use_cab();
     test_allusers_prop();

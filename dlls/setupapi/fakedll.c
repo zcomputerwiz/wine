@@ -1357,6 +1357,73 @@ BOOL create_fake_dll( const WCHAR *name, const WCHAR *source )
 }
 
 
+static const WCHAR *get_machine_pe_dir( WORD machine )
+{
+    switch (machine)
+    {
+    case IMAGE_FILE_MACHINE_I386:  return L"\\i386-windows";
+    case IMAGE_FILE_MACHINE_AMD64: return L"\\x86_64-windows";
+    case IMAGE_FILE_MACHINE_ARMNT: return L"\\arm-windows";
+    case IMAGE_FILE_MACHINE_ARM64: return L"\\aarch64-windows";
+    default: return NULL;
+    }
+}
+
+static BOOL place_builtin_dll( const WCHAR *source, const WCHAR *dest )
+{
+    HANDLE file = CreateFileW( source, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+    BOOL ret;
+
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    ret = is_fake_dll( file );
+    CloseHandle( file );
+    if (!ret) return FALSE;
+
+    if (use_symlinks() && !wine_create_symlink( source, dest )) return TRUE;
+    return CopyFileW( source, dest, TRUE );
+}
+
+/***********************************************************************
+ *            wine_restore_dll  (SETUPAPI.@)
+ *
+ * WineExplorer B398: put Wine's own DLL back at PATH, where nothing is any more, as a new prefix has it. MACHINE says
+ * which one: a 32-bit installer removes 64-bit files too. PATH is not redirected; for system32 the caller has to turn
+ * the redirection off. FALSE when Wine has no such DLL, or something is there.
+ */
+BOOL CDECL wine_restore_dll( const WCHAR *path, WORD machine )
+{
+    const WCHAR *build_dir = _wgetenv( L"WINEBUILDDIR" ), *arch_dir = get_machine_pe_dir( machine );
+    const WCHAR *name = wcsrchr( path, '\\' ), *dir;
+    unsigned int i, len, base;
+    WCHAR *source;
+    BOOL ret = FALSE;
+
+    TRACE( "%s %04x\n", debugstr_w(path), machine );
+
+    if (!arch_dir || !name || !(base = wcslen( ++name ))) return FALSE;
+    if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES) return FALSE;
+
+    if (build_dir)
+    {
+        len = wcslen( build_dir ) + ARRAY_SIZE( L"\\dlls\\" ) + 2 * base + wcslen( arch_dir ) + 2;
+        if (!(source = malloc( len * sizeof(WCHAR) ))) return FALSE;
+        if (base > 4 && !wcsicmp( name + base - 4, L".dll" )) base -= 4;
+        swprintf( source, len, L"%s\\dlls\\%.*s%s\\%s", build_dir, base, name, arch_dir, name );
+        ret = place_builtin_dll( source, path );
+        free( source );
+    }
+    for (i = 0; !ret && (dir = enum_load_path( i )); i++)
+    {
+        len = wcslen( dir ) + wcslen( arch_dir ) + wcslen( name ) + 2;
+        if (!(source = malloc( len * sizeof(WCHAR) ))) return FALSE;
+        swprintf( source, len, L"%s%s\\%s", dir, arch_dir, name );
+        ret = place_builtin_dll( source, path );
+        free( source );
+    }
+    return ret;
+}
+
+
 /***********************************************************************
  *            cleanup_fake_dlls
  */
