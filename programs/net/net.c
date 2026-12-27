@@ -229,6 +229,35 @@ static BOOL StopService(SC_HANDLE SCManager, SC_HANDLE serviceHandle)
     return result;
 }
 
+/* WineExplorer: StartService returns before the service's first report, as on Windows; whether it runs is known once it is no longer
+ * starting. It has 30 seconds, and again after each step that it reports. */
+static BOOL wait_for_start(SC_HANDLE service)
+{
+    ULONGLONG since = GetTickCount64();
+    SERVICE_STATUS status;
+    DWORD check_point = 0;
+
+    for (;;)
+    {
+        if (!QueryServiceStatus(service, &status)) return FALSE;
+        if (status.dwCurrentState != SERVICE_START_PENDING) break;
+        if (status.dwCheckPoint != check_point)
+        {
+            check_point = status.dwCheckPoint;
+            since = GetTickCount64();
+        }
+        if (GetTickCount64() - since > 30000)
+        {
+            SetLastError(ERROR_SERVICE_REQUEST_TIMEOUT);
+            return FALSE;
+        }
+        Sleep(100);
+    }
+    if (status.dwCurrentState != SERVICE_STOPPED) return TRUE;
+    SetLastError(status.dwWin32ExitCode ? status.dwWin32ExitCode : ERROR_SERVICE_NOT_ACTIVE);
+    return FALSE;
+}
+
 static BOOL net_service(int operation, const WCHAR* service_name)
 {
     SC_HANDLE SCManager, serviceHandle;
@@ -258,7 +287,7 @@ static BOOL net_service(int operation, const WCHAR* service_name)
     {
     case NET_START:
         output_string(STRING_START_SVC, service_display_name);
-        result = StartServiceW(serviceHandle, 0, NULL);
+        result = StartServiceW(serviceHandle, 0, NULL) && wait_for_start(serviceHandle);
 
         if(result) output_string(STRING_START_SVC_SUCCESS, service_display_name);
         else

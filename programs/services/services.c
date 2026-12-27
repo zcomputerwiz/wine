@@ -707,6 +707,7 @@ static void scmdatabase_remove_service(struct scmdatabase *db, struct service_en
 }
 
 static BOOL always_started(const struct service_entry *service);
+static void service_process_ended(struct service_entry *service);
 
 static int __cdecl compare_service(const void *a, const void *b)
 {
@@ -746,23 +747,19 @@ static void CALLBACK delayed_autostart_callback(TP_CALLBACK_INSTANCE *instance, 
     unsigned int i;
     DWORD err;
 
-    scmdatabase_lock_startup(active_database, INFINITE);
-
     for (i = 0; i < params->count; i++)
     {
         service = params->services[i];
         if (service->status.dwCurrentState == SERVICE_STOPPED)
         {
             TRACE("Starting delayed auto-start service %s\n", debugstr_w(service->name));
-            err = service_start(service, 0, NULL);
-            if (err != ERROR_SUCCESS)
+            err = service_start(service, 0, NULL, START_CHECKED | START_WAIT_STATUS);
+            if (err != ERROR_SUCCESS && err != ERROR_SERVICE_ALREADY_RUNNING && err != ERROR_SHUTDOWN_IN_PROGRESS)
                 FIXME("Delayed auto-start service %s failed to start: %ld\n",
                       wine_dbgstr_w(service->name), err);
         }
         release_service(service);
     }
-
-    scmdatabase_unlock_startup(active_database);
 
     free(params->services);
     free(params);
@@ -810,8 +807,8 @@ static BOOL schedule_delayed_autostart(struct service_entry **services, unsigned
 /* WineExplorer Safe Mode: in Safe Mode (SafeBoot\Option's OptionValue 1) only what SafeBoot\Minimal lists may
  * start, with Networking (2) what SafeBoot\Network lists: a service by its name or its load order group, as on
  * Windows. Without a list (a prefix older than the lists) nothing is held back. Checked where a service is asked
- * to start (automatic start, StartService), not in service_start: that also starts the internal Winedevice hosts
- * that run the drivers, which no list names. */
+ * to start (automatic start, StartService's START_CHECKED), not for the internal Winedevice hosts that run the
+ * drivers, which no list names. */
 static HKEY safeboot_list;
 
 static void load_safeboot_list(void)
@@ -840,7 +837,7 @@ static BOOL safeboot_listed(const WCHAR *name)
     return TRUE;
 }
 
-BOOL safeboot_allows(const struct service_entry *service)
+static BOOL safeboot_allows(const struct service_entry *service)
 {
     return !safeboot_list || safeboot_listed(service->name) || safeboot_listed(service->config.lpLoadOrderGroup);
 }
@@ -866,9 +863,8 @@ static BOOL is_root_pnp_service(HDEVINFO set, const struct service_entry *servic
 
 /* WineExplorer system tier (B44): every session's service manager with the system role (session 0's and a user
  * session's, where SamSs is one of the session's own services) runs the Security Accounts Manager (lsass) from the
- * start, as Windows does. Started on demand instead (secur32's start_samss), a service that authenticates in its own
- * start-up asks for it while the database's startup lock is still held for that same start, and waits out the lock's
- * timeout; and a standard user's program may not start a service at all, so its authentication packages fail. */
+ * start, as Windows does: a standard user's program may not start a service at all (secur32's start_samss), so its
+ * authentication packages would fail. */
 static BOOL always_started(const struct service_entry *service)
 {
     return system_role && !wcsicmp(service->name, L"SamSs");
@@ -915,7 +911,6 @@ static void scmdatabase_autostart_services(struct scmdatabase *db)
 
     scmdatabase_unlock(db);
     qsort(services_list, size, sizeof(services_list[0]), compare_service);
-    scmdatabase_lock_startup(db, INFINITE);
 
     for (i = 0; i < size; i++)
     {
@@ -945,14 +940,13 @@ static void scmdatabase_autostart_services(struct scmdatabase *db)
             services_list[delayed_cnt++] = service;
             continue;
         }
-        err = service_start(service, 0, NULL);
-        if (err != ERROR_SUCCESS)
+        /* (one of the services before it can have started it) */
+        err = service_start(service, 0, NULL, START_WAIT_STATUS);
+        if (err != ERROR_SUCCESS && err != ERROR_SERVICE_ALREADY_RUNNING)
             WINE_FIXME("Auto-start service %s failed to start: %ld\n",
                        wine_dbgstr_w(service->name), err);
         release_service(service);
     }
-
-    scmdatabase_unlock_startup(db);
 
     if (!delayed_cnt || !schedule_delayed_autostart(services_list, delayed_cnt))
         free(services_list);
@@ -1116,7 +1110,8 @@ static DWORD scmdatabase_create(struct scmdatabase **db)
     if (!*db)
         return ERROR_NOT_ENOUGH_SERVER_MEMORY;
 
-    (*db)->service_start_lock = FALSE;
+    (*db)->starting = 0;
+    (*db)->stopping = FALSE;
     list_init(&(*db)->processes);
     list_init(&(*db)->services);
 
@@ -1279,25 +1274,6 @@ DWORD service_reload_config(struct service_entry *entry)
 #undef TAKE
 }
 
-BOOL scmdatabase_lock_startup(struct scmdatabase *db, int timeout)
-{
-    while (InterlockedCompareExchange(&db->service_start_lock, TRUE, FALSE))
-    {
-        if (timeout != INFINITE)
-        {
-            timeout -= 10;
-            if (timeout <= 0) return FALSE;
-        }
-        Sleep(10);
-    }
-    return TRUE;
-}
-
-void scmdatabase_unlock_startup(struct scmdatabase *db)
-{
-    InterlockedCompareExchange(&db->service_start_lock, FALSE, TRUE);
-}
-
 void scmdatabase_lock(struct scmdatabase *db)
 {
     EnterCriticalSection(&db->cs);
@@ -1318,8 +1294,8 @@ void service_unlock(struct service_entry *service)
     LeaveCriticalSection(&service->db->cs);
 }
 
-/* only one service started at a time, so there is no race on the registry
- * value here */
+/* The name of the next service's pipe, valid under the database lock. Several services can be starting, so the service's
+ * program gets it in its environment (SERVICE_PIPE_VARIABLE); the registry has the name of the latest one. */
 static LPWSTR service_get_pipe_name(void)
 {
     static WCHAR name[ARRAY_SIZE(L"\\\\.\\pipe\\net\\NtControlPipe") + 10]; /* lstrlenW("4294967295") */
@@ -1637,6 +1613,30 @@ static DWORD watch_protected_exit(HANDLE process, DWORD pid)
     return ERROR_SUCCESS;
 }
 
+/* a copy of an environment block (NULL: this process's) with ENTRY ("NAME=value") in place of any of that name */
+static WCHAR *copy_environment(const WCHAR *block, const WCHAR *entry)
+{
+    size_t len = 0, name_len = wcschr(entry, '=') + 1 - entry;
+    WCHAR *ret, *q, *own = NULL;
+    const WCHAR *p;
+
+    if (!block && !(block = own = GetEnvironmentStringsW())) return NULL;
+    for (p = block; *p; p += lstrlenW(p) + 1) len += lstrlenW(p) + 1;
+    if ((ret = malloc((len + lstrlenW(entry) + 2) * sizeof(WCHAR))))
+    {
+        for (p = block, q = ret; *p; p += lstrlenW(p) + 1)
+        {
+            if (!wcsnicmp(p, entry, name_len)) continue;
+            wcscpy(q, p);
+            q += lstrlenW(p) + 1;
+        }
+        wcscpy(q, entry);
+        q[lstrlenW(entry) + 1] = 0;
+    }
+    if (own) FreeEnvironmentStringsW(own);
+    return ret;
+}
+
 /* WineExplorer: in session 0, each service's debug output (its stderr: ntdll's WINEDEBUGLOG) goes to
  * /var/log/wineexplorer/services/NAME.log (the installed machine's tmpfiles.d makes the folder, session 0's account's
  * only). Where the folder is not there, the service cannot open the file and keeps the stderr it inherits (the
@@ -1646,154 +1646,104 @@ static DWORD watch_protected_exit(HANDLE process, DWORD pid)
 static WCHAR *service_log_environment(const WCHAR *name, const WCHAR *block)
 {
     static const WCHAR var[] = L"WINEDEBUGLOG=";
-    const WCHAR *p, *src = block;
-    WCHAR entry[MAX_PATH], *ret, *q, *own = NULL;
-    size_t len = 0;
+    WCHAR entry[MAX_PATH];
     int i, n;
 
     if (!in_session0) return NULL;
-    /* no block from the token (CreateEnvironmentBlock fails for session 0's SYSTEM): a service then gets this
-     * process's environment, so the copy starts from that */
-    if (!src && !(src = own = GetEnvironmentStringsW())) return NULL;
 
     /* the name as a file name: letters, digits, '-', '_' and '.', nothing else */
     n = swprintf(entry, ARRAY_SIZE(entry), L"%s/var/log/wineexplorer/services/", var);
     for (i = 0; name[i] && n < ARRAY_SIZE(entry) - 8; i++)
         entry[n++] = (iswalnum(name[i]) || name[i] == '-' || name[i] == '_' || name[i] == '.') ? name[i] : '_';
-    if (!i || name[0] == '.')
-    {
-        if (own) FreeEnvironmentStringsW(own);
-        return NULL;
-    }
+    if (!i || name[0] == '.') return NULL;
     wcscpy(entry + n, L".log");
-
-    for (p = src; *p; p += lstrlenW(p) + 1) len += lstrlenW(p) + 1;
-    if (!(ret = malloc((len + lstrlenW(entry) + 2) * sizeof(WCHAR))))
-    {
-        if (own) FreeEnvironmentStringsW(own);
-        return NULL;
-    }
-    for (p = src, q = ret; *p; p += lstrlenW(p) + 1)
-    {
-        if (!wcsnicmp(p, var, ARRAY_SIZE(var) - 1)) continue;  /* one of its own: ours is the one */
-        wcscpy(q, p);
-        q += lstrlenW(p) + 1;
-    }
-    wcscpy(q, entry);
-    q += lstrlenW(entry) + 1;
-    *q = 0;
-    if (own) FreeEnvironmentStringsW(own);
-    return ret;
+    /* (no block from the token, as CreateEnvironmentBlock fails for session 0's SYSTEM: then a copy of this process's) */
+    return copy_environment(block, entry);
 }
 
-static DWORD service_start_process(struct service_entry *service_entry, struct process_entry **new_process,
-                                   BOOL *shared_process)
+/* One winedevice host for each load order group: who looks for one, and makes it when there is none, does so alone.
+ * Taken before the database lock, never while waiting for a host's drivers. */
+static CRITICAL_SECTION driver_host_cs;
+static CRITICAL_SECTION_DEBUG driver_host_cs_debug =
+{
+    0, 0, &driver_host_cs, { &driver_host_cs_debug.ProcessLocksList, &driver_host_cs_debug.ProcessLocksList },
+    0, 0, { (DWORD_PTR)(__FILE__ ": driver_host_cs") }
+};
+static CRITICAL_SECTION driver_host_cs = { &driver_host_cs_debug, -1, 0, 0, 0, 0 };
+
+/* the process that will run the driver */
+static DWORD driver_start_process(struct service_entry *service_entry, struct process_entry **new_process)
+{
+    struct service_entry *winedevice_entry;
+    struct process_entry *process = NULL;
+    BOOL is_wow64 = FALSE;
+    WCHAR *path, *group;
+    HANDLE handles[2];
+    DWORD err;
+
+    EnterCriticalSection(&driver_host_cs);
+    service_lock(service_entry);
+    if (!(err = get_service_binary_path(service_entry, &path)))
+    {
+        err = get_winedevice_binary_path(service_entry, &path, &is_wow64);
+        if (!err && !(process = get_winedevice_process(service_entry, path, is_wow64)))
+        {
+            if (!(err = add_winedevice_service(service_entry, path, is_wow64, &winedevice_entry)))
+            {
+                group = wcsdup(winedevice_entry->config.lpLoadOrderGroup);
+                service_unlock(service_entry);
+                err = service_start(winedevice_entry, group != NULL, (const WCHAR **)&group, START_WAIT_STATUS);
+                free(group);
+                service_lock(service_entry);
+                if (!err && !(process = grab_process(winedevice_entry->process))) err = ERROR_SERVICE_REQUEST_TIMEOUT;
+                release_service(winedevice_entry);
+            }
+        }
+        free(path);
+    }
+    if (!err)
+    {
+        service_entry->process = grab_process(process);
+        service_entry->shared_process = TRUE;
+        process->use_count++;
+    }
+    service_unlock(service_entry);
+    LeaveCriticalSection(&driver_host_cs);
+    if (err) return err;
+
+    /* another driver of this host can be starting */
+    handles[0] = process->control_mutex;
+    handles[1] = process->process;
+    if (WaitForMultipleObjects(2, handles, FALSE, 30000) != WAIT_OBJECT_0)
+    {
+        release_process(process);
+        return ERROR_SERVICE_REQUEST_TIMEOUT;
+    }
+    *new_process = process;
+    return ERROR_SUCCESS;
+}
+
+/* the service's own new process */
+static DWORD service_start_process(struct service_entry *service_entry, struct process_entry **new_process)
 {
     struct process_entry *process;
     PROCESS_INFORMATION pi;
     STARTUPINFOW si;
-    BOOL is_wow64 = FALSE;
     HANDLE token, service_token = NULL;
     const WCHAR *sddl;
     void *service_environment = NULL, *block;
+    WCHAR *path, *pipe_name, *service_env, *pipe_env, pipe_entry[ARRAY_SIZE(SERVICE_PIPE_VARIABLE) + 48];
     DWORD launch_protected;
-    WCHAR *path, *service_env;
     DWORD err;
     int tries;
     BOOL r;
 
     service_lock(service_entry);
 
-    /* No marked-for-delete check here: a winedevice host's entry is marked for delete when it is made
-     * (add_winedevice_service) and then started. StartService refuses a deleted service (rpc.c), and so does a
-     * restart after a failure (failure_action_callback). */
-    if ((process = service_entry->process))
-    {
-        if (WaitForSingleObject(process->process, 0) == WAIT_TIMEOUT)
-        {
-            service_unlock(service_entry);
-            return ERROR_SERVICE_ALREADY_RUNNING;
-        }
-        service_entry->process = NULL;
-        process->use_count--;
-        release_process(process);
-    }
-
-    service_entry->force_shutdown = FALSE;
-
     if ((err = get_service_binary_path(service_entry, &path)))
     {
         service_unlock(service_entry);
         return err;
-    }
-
-    if (service_entry->config.dwServiceType == SERVICE_KERNEL_DRIVER ||
-        service_entry->config.dwServiceType == SERVICE_FILE_SYSTEM_DRIVER)
-    {
-        struct service_entry *winedevice_entry;
-        WCHAR *group;
-
-        if ((err = get_winedevice_binary_path(service_entry, &path, &is_wow64)))
-        {
-            service_unlock(service_entry);
-            free(path);
-            return err;
-        }
-
-        if ((process = get_winedevice_process(service_entry, path, is_wow64)))
-        {
-            free(path);
-            goto found;
-        }
-
-        err = add_winedevice_service(service_entry, path, is_wow64, &winedevice_entry);
-        free(path);
-        if (err != ERROR_SUCCESS)
-        {
-            service_unlock(service_entry);
-            return err;
-        }
-
-        group = wcsdup(winedevice_entry->config.lpLoadOrderGroup);
-        service_unlock(service_entry);
-
-        err = service_start(winedevice_entry, group != NULL, (const WCHAR **)&group);
-        free(group);
-        if (err != ERROR_SUCCESS)
-        {
-            release_service(winedevice_entry);
-            return err;
-        }
-
-        service_lock(service_entry);
-        process = grab_process(winedevice_entry->process);
-        release_service(winedevice_entry);
-
-        if (!process)
-        {
-            service_unlock(service_entry);
-            return ERROR_SERVICE_REQUEST_TIMEOUT;
-        }
-
-found:
-        service_entry->status.dwCurrentState = SERVICE_START_PENDING;
-        service_entry->status.dwControlsAccepted = 0;
-        ResetEvent(service_entry->status_changed_event);
-
-        service_entry->process = grab_process(process);
-        service_entry->shared_process = *shared_process = TRUE;
-        process->use_count++;
-        service_unlock(service_entry);
-
-        err = WaitForSingleObject(process->control_mutex, 30000);
-        if (err != WAIT_OBJECT_0)
-        {
-            release_process(process);
-            return ERROR_SERVICE_REQUEST_TIMEOUT;
-        }
-
-        *new_process = process;
-        return ERROR_SUCCESS;
     }
 
     /* BWO-10: a protected service starts in session 0 only (B238 scope); elsewhere it fails as a refused
@@ -1828,12 +1778,12 @@ found:
 
     for (tries = 0; tries < 100; tries++)
     {
-        const WCHAR *pipe_name = service_get_pipe_name();
-
+        pipe_name = service_get_pipe_name();
         err = process_create(pipe_name, sddl, &process);
         if (err != ERROR_ACCESS_DENIED && err != ERROR_PIPE_BUSY) break;
         WINE_ERR("the pipe %s is there already, error = %lu: taking the next name\n", wine_dbgstr_w(pipe_name), err);
     }
+    swprintf(pipe_entry, ARRAY_SIZE(pipe_entry), L"%s=%s", SERVICE_PIPE_VARIABLE, pipe_name);   /* the name that worked */
     if (err)
     {
         WINE_ERR("failed to create process object for %s, error = %lu\n",
@@ -1859,13 +1809,9 @@ found:
         CloseHandle(token);
     }
 
-    service_entry->status.dwCurrentState = SERVICE_START_PENDING;
-    service_entry->status.dwControlsAccepted = 0;
-    ResetEvent(service_entry->status_changed_event);
-
     scmdatabase_add_process(service_entry->db, process);
     service_entry->process = grab_process(process);
-    service_entry->shared_process = *shared_process = FALSE;
+    service_entry->shared_process = FALSE;
     process->use_count++;
     service_unlock(service_entry);
 
@@ -1873,6 +1819,9 @@ found:
     block = service_environment ? service_environment : environment;
     service_env = service_log_environment(service_entry->name, block);
     if (service_env) block = service_env;
+    /* and the name of its pipe (without memory for that it takes the latest one, as a program without the variable does) */
+    pipe_env = copy_environment(block, pipe_entry);
+    if (pipe_env) block = pipe_env;
     if (launch_protected)
     {
         /* BWO-10: the protection level goes to the process creation, which decides (a shipped server refuses
@@ -1885,6 +1834,7 @@ found:
     else
         r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, block, NULL, &si, &pi);
     if (!r) err = GetLastError();
+    free(pipe_env);
     free(service_env);
     if (service_environment) DestroyEnvironmentBlock(service_environment);
     if (service_token) CloseHandle(service_token);
@@ -1892,14 +1842,16 @@ found:
     if (!r)
     {
         WINE_ERR("cannot start %s, error = %lu\n", wine_dbgstr_w(service_entry->name), err);
-        process_terminate(process);
+        ReleaseMutex(process->control_mutex);
         release_process(process);
         return err;
     }
     /* the creator's handle to a protected process has no SET_QUOTA, so it cannot join the job that reports exits:
      * its exit is reported by a wait on the handle instead (SYNCHRONIZE stays) */
+    service_lock(service_entry);
     process->process_id = pi.dwProcessId;
     process->process = pi.hProcess;
+    service_unlock(service_entry);
     CloseHandle( pi.hThread );
     if (launch_protected)
     {
@@ -1908,7 +1860,7 @@ found:
             /* the creator keeps TERMINATE on its protected child */
             WINE_ERR("cannot watch protected process %04lx of %s for its exit, error %lu: start failed\n",
                      pi.dwProcessId, wine_dbgstr_w(service_entry->name), err);
-            process_terminate(process);
+            ReleaseMutex(process->control_mutex);
             release_process(process);
             return err;
         }
@@ -1937,39 +1889,83 @@ static DWORD service_wait_for_startup(struct service_entry *service, struct proc
            ERROR_SUCCESS : ERROR_SERVICE_REQUEST_TIMEOUT;
 }
 
+/* Is this the process that was started for the service, or one that came from it (a wrapper such as cmd /c starts the
+ * service's program)? An id can have been given anew, but a parent is older than its child. */
+static BOOL process_is_client(const struct process_entry *process, DWORD pid)
+{
+    FILETIME child = { ~0u, ~0u }, created, exited, kernel, user;
+    PROCESS_BASIC_INFORMATION info;
+    HANDLE handle;
+    unsigned int i;
+    BOOL ok;
+
+    for (i = 0; pid && i < 32; i++)
+    {
+        if (!(handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid))) return FALSE;
+        ok = GetProcessTimes(handle, &created, &exited, &kernel, &user) && CompareFileTime(&created, &child) <= 0 &&
+             !NtQueryInformationProcess(handle, ProcessBasicInformation, &info, sizeof(info), NULL);
+        CloseHandle(handle);
+        if (!ok) return FALSE;
+        if (pid == process->process_id) return TRUE;
+        child = created;
+        pid = info.InheritedFromUniqueProcessId;
+    }
+    return FALSE;
+}
+
+/* Wait until the service's program has connected to its pipe. The pipe's name is no secret (sechost takes the latest one
+ * from the registry when it has no other), and who gets the start message is the service: any other process is refused. */
+static DWORD process_wait_for_client(struct process_entry *process, const WCHAR *name)
+{
+    ULONGLONG now, end = GetTickCount64() + service_pipe_timeout;
+    HANDLE handles[2] = { process->overlapped_event, process->process };
+    OVERLAPPED overlapped = { 0 };
+    DWORD len, pid;
+
+    while ((now = GetTickCount64()) < end)
+    {
+        overlapped.hEvent = process->overlapped_event;
+        if (!ConnectNamedPipe(process->control_pipe, &overlapped))
+        {
+            if (GetLastError() == ERROR_IO_PENDING)
+            {
+                if (WaitForMultipleObjects( 2, handles, FALSE, end - now ) != WAIT_OBJECT_0)
+                    CancelIo(process->control_pipe);
+                if (!GetOverlappedResult(process->control_pipe, &overlapped, &len, FALSE)) break;
+            }
+            else if (GetLastError() != ERROR_PIPE_CONNECTED && GetLastError() != ERROR_NO_DATA /* gone again */)
+            {
+                WINE_ERR("pipe connect failed\n");
+                return ERROR_SERVICE_REQUEST_TIMEOUT;
+            }
+        }
+        if (!GetNamedPipeClientProcessId(process->control_pipe, &pid)) pid = 0;
+        if (process_is_client(process, pid)) return ERROR_SUCCESS;
+        /* (often why the service itself gets error 1053: its program does not have the variable and took another pipe) */
+        WINE_ERR("process %04lx is not the program of service %s, which is process %04lx: refused\n", pid,
+                 wine_dbgstr_w(name), GetProcessId(process->process));
+        DisconnectNamedPipe(process->control_pipe);
+    }
+    WINE_ERR("service %s failed to start\n", wine_dbgstr_w(name));
+    return ERROR_SERVICE_REQUEST_TIMEOUT;
+}
+
 /******************************************************************************
  * process_send_start_message
  */
 static DWORD process_send_start_message(struct process_entry *process, BOOL shared_process,
                                         const WCHAR *name, const WCHAR **argv, DWORD argc)
 {
-    OVERLAPPED overlapped;
     DWORD i, len, result;
     WCHAR *str, *p;
 
     WINE_TRACE("%p %s %p %ld\n", process, wine_dbgstr_w(name), argv, argc);
 
-    overlapped.hEvent = process->overlapped_event;
-    if (!ConnectNamedPipe(process->control_pipe, &overlapped))
+    /* (the pipe of a driver host that runs already has its client) */
+    if (!process->connected)
     {
-        if (GetLastError() == ERROR_IO_PENDING)
-        {
-            HANDLE handles[2];
-            handles[0] = process->overlapped_event;
-            handles[1] = process->process;
-            if (WaitForMultipleObjects( 2, handles, FALSE, service_pipe_timeout ) != WAIT_OBJECT_0)
-                CancelIo(process->control_pipe);
-            if (!GetOverlappedResult(process->control_pipe, &overlapped, &len, FALSE))
-            {
-                WINE_ERR("service %s failed to start\n", wine_dbgstr_w(name));
-                return ERROR_SERVICE_REQUEST_TIMEOUT;
-            }
-        }
-        else if (GetLastError() != ERROR_PIPE_CONNECTED)
-        {
-            WINE_ERR("pipe connect failed\n");
-            return ERROR_SERVICE_REQUEST_TIMEOUT;
-        }
+        if ((result = process_wait_for_client(process, name))) return result;
+        process->connected = TRUE;
     }
 
     len = lstrlenW(name) + 1;
@@ -1998,36 +1994,108 @@ static DWORD process_send_start_message(struct process_entry *process, BOOL shar
     return result;
 }
 
-DWORD service_start(struct service_entry *service, DWORD service_argc, LPCWSTR *service_argv)
+/* the service has no process any more; under the database lock */
+static void service_leave_process(struct service_entry *service)
 {
-    struct process_entry *process = NULL;
-    BOOL shared_process;
-    DWORD err;
+    struct process_entry *process = service->process;
 
-    err = service_start_process(service, &process, &shared_process);
+    if (!process) return;
+    service->process = NULL;
+    if (!--process->use_count) process_terminate(process);
+    release_process(process);
+}
+
+static BOOL service_is_driver(const struct service_entry *service)
+{
+    return service->config.dwServiceType == SERVICE_KERNEL_DRIVER ||
+           service->config.dwServiceType == SERVICE_FILE_SYSTEM_DRIVER;
+}
+
+/* a process that has not been made yet counts: another thread is making it */
+static BOOL process_has_ended(const struct process_entry *process)
+{
+    return process->process && WaitForSingleObject(process->process, 0) != WAIT_TIMEOUT;
+}
+
+DWORD service_start(struct service_entry *service, DWORD service_argc, LPCWSTR *service_argv, DWORD flags)
+{
+    struct scmdatabase *db = service->db;
+    struct process_entry *process = NULL;
+    ULONGLONG end = GetTickCount64() + 30000;
+    BOOL driver, told = FALSE;
+    DWORD err = ERROR_SUCCESS;
+
+    service_lock(service);
+    /* Who starts a driver uses it right away, without a look at its state (httpapi, setupapi): the second one waits until
+     * the first has it loaded. Not for ever, since a driver can ask for itself. */
+    while (service->starter && service_is_driver(service) && GetTickCount64() < end)
+    {
+        service_unlock(service);
+        Sleep(10);
+        service_lock(service);
+    }
+    /* services.exe's own winedevice hosts are marked for delete from the start (add_winedevice_service) and started
+     * without START_CHECKED */
+    if ((flags & START_CHECKED) && service->config.dwStartType == SERVICE_DISABLED) err = ERROR_SERVICE_DISABLED;
+    else if ((flags & START_CHECKED) && is_marked_for_delete(service)) err = ERROR_SERVICE_MARKED_FOR_DELETE;
+    else if ((flags & START_CHECKED) && !safeboot_allows(service)) err = ERROR_NOT_SAFEBOOT_SERVICE;
+    else if (db->stopping) err = ERROR_SHUTDOWN_IN_PROGRESS;
+    /* (one that has stopped again already can be started, though its last start has not returned yet) */
+    else if (service->starter && service->status.dwCurrentState != SERVICE_STOPPED) err = ERROR_SERVICE_ALREADY_RUNNING;
+    else if (service->process && !process_has_ended(service->process)) err = ERROR_SERVICE_ALREADY_RUNNING;
+    if (err)
+    {
+        service_unlock(service);
+        return err;
+    }
+    service_leave_process(service);
+    db->starting++;
+    service->starter = &process;   /* only this call's as long as it lasts */
+    service->force_shutdown = FALSE;
+    service->status.dwCurrentState = SERVICE_START_PENDING;
+    service->status.dwControlsAccepted = 0;
+    service->status.dwCheckPoint = 0;
+    service->status.dwWaitHint = 2000;
+    ResetEvent(service->status_changed_event);
+    driver = service_is_driver(service);
+    service_unlock(service);
+
+    /* From here on without the lock: others start their services meanwhile. The control mutex of the process is ours. */
+    err = driver ? driver_start_process(service, &process) : service_start_process(service, &process);
     if (err == ERROR_SUCCESS)
     {
-        err = process_send_start_message(process, shared_process, service->name, service_argv, service_argc);
-
-        if (err == ERROR_SUCCESS)
+        err = process_send_start_message(process, driver, service->name, service_argv, service_argc);
+        told = err == ERROR_SUCCESS;
+        if (told && (driver || (flags & START_WAIT_STATUS)))
             err = service_wait_for_startup(service, process);
-
-        if (err != ERROR_SUCCESS)
-        {
-            service_lock(service);
-            if (service->process)
-            {
-                service->status.dwCurrentState = SERVICE_STOPPED;
-                service->process = NULL;
-                if (!--process->use_count) process_terminate(process);
-                release_process(process);
-            }
-            service_unlock(service);
-        }
-
         ReleaseMutex(process->control_mutex);
-        release_process(process);
     }
+
+    service_lock(service);
+    if (service->starter == &process)
+    {
+        service->starter = NULL;
+        /* The monitor left a process that ended before now to us. It is a failure like any later one, once the service has
+         * been told to start, also for who waits for its first status. */
+        if (told && service->process && process_has_ended(service->process)) service_process_ended(service);
+        else if (err)
+        {
+            /* (a driver that failed has reported it) */
+            BOOL reported = service->status.dwCurrentState == SERVICE_STOPPED;
+
+            service->status.dwCurrentState = SERVICE_STOPPED;
+            service->status.dwControlsAccepted = 0;
+            service_leave_process(service);
+            if (!reported)
+            {
+                SetEvent(service->status_changed_event);
+                notify_service_state(service);
+            }
+        }
+    }
+    db->starting--;
+    service_unlock(service);
+    if (process) release_process(process);
 
     WINE_TRACE("returning %ld\n", err);
     return err;
@@ -2085,9 +2153,8 @@ static void load_registry_parameters(void)
 /* SERVICE_CONFIG_FAILURE_ACTIONS: an action, once its delay has passed. A service has at most one pending action,
  * its restart_timer, which holds a reference to it and is taken out of it under the database lock by whoever ends
  * it: this callback, or service_cancel_restart (DeleteService, the end of services.exe), which then closes it. */
-/* Under the database lock: services.exe is ending (no restart starts any more), and the number of callbacks that took
- * their timer and still run, which the end waits for before the database is torn down. */
-static BOOL restarts_stopping;
+/* Under the database lock: the number of callbacks that took their timer and still run, which the end of services.exe
+ * waits for before the database is torn down. */
 static LONG restarts_running;
 
 /* The failure command as it is run: every %1% is the number of the failure, as in the "/fail=%1%" that Windows' Services
@@ -2183,8 +2250,8 @@ static void CALLBACK failure_action_callback(TP_CALLBACK_INSTANCE *instance, voi
     struct service_entry *service = context;
     struct scmdatabase *db = service->db;
     SC_ACTION_TYPE action = SC_ACTION_NONE;
-    BOOL mine, start;
     DWORD err, failure = 0;
+    BOOL mine;
 
     scmdatabase_lock(db);
     if ((mine = service->restart_timer == timer))
@@ -2204,22 +2271,10 @@ static void CALLBACK failure_action_callback(TP_CALLBACK_INSTANCE *instance, voi
         goto done;
     }
 
-    scmdatabase_lock_startup(db, INFINITE);
-    scmdatabase_lock(db);
-    start = !restarts_stopping;
-    scmdatabase_unlock(db);
-    service_lock(service);
-    /* not a service deleted or disabled meanwhile */
-    start = start && service->status.dwCurrentState == SERVICE_STOPPED && !is_marked_for_delete(service) &&
-            service->config.dwStartType != SERVICE_DISABLED;
-    service_unlock(service);
-    if (start)
-    {
-        WINE_TRACE("restarting %s after its failure\n", wine_dbgstr_w(service->name));
-        if ((err = service_start(service, 0, NULL)))
-            WINE_WARN("%s did not restart after its failure: %lu\n", wine_dbgstr_w(service->name), err);
-    }
-    scmdatabase_unlock_startup(db);
+    /* not a service deleted or disabled meanwhile, or started by someone */
+    WINE_TRACE("restarting %s after its failure\n", wine_dbgstr_w(service->name));
+    if ((err = service_start(service, 0, NULL, START_CHECKED | START_WAIT_STATUS)))
+        WINE_WARN("%s did not restart after its failure: %lu\n", wine_dbgstr_w(service->name), err);
 done:
     CloseThreadpoolTimer(timer);
     release_service(service);
@@ -2243,16 +2298,34 @@ void service_cancel_restart(struct service_entry *service)
     release_service(service);
 }
 
-/* the end of services.exe, before the database is torn down: no restart starts any more, the pending ones are
- * cancelled, and the ones already running are waited for */
+/* The end of services.exe: no service starts any more, and those that are being started end with their programs. */
+static void scmdatabase_end_starts(struct scmdatabase *db)
+{
+    struct service_entry *service;
+    LONG starting;
+
+    for (;;)
+    {
+        scmdatabase_lock(db);
+        db->stopping = TRUE;
+        if ((starting = db->starting))
+        {
+            LIST_FOR_EACH_ENTRY(service, &db->services, struct service_entry, entry)
+                if (service->starter && service->process) TerminateProcess(service->process->process, 0);
+        }
+        scmdatabase_unlock(db);
+        if (!starting) break;
+        Sleep(10);
+    }
+}
+
+/* the end of services.exe, before the database is torn down: the pending restarts are cancelled, and the ones already
+ * running are waited for */
 static void scmdatabase_cancel_restarts(struct scmdatabase *db)
 {
     struct service_entry *service, *found;
     LONG running;
 
-    scmdatabase_lock(db);
-    restarts_stopping = TRUE;
-    scmdatabase_unlock(db);
     for (;;)
     {
         found = NULL;
@@ -2279,8 +2352,9 @@ static void scmdatabase_cancel_restarts(struct scmdatabase *db)
 }
 
 /* The service failed (its process ended while it ran): count the failure, restarting the count when the reset
- * period has passed since the last one, and take the action for this failure (the last action repeats). Called with
- * the database locked. */
+ * period has passed since the last one, and take the action for this failure (the last action repeats, and then a
+ * restart waits for a second at least: with a delay of 0 there would be a row of processes without an end). Called
+ * with the database locked. */
 static void service_failed(struct service_entry *service)
 {
     ULONGLONG now = GetTickCount64();
@@ -2288,16 +2362,18 @@ static void service_failed(struct service_entry *service)
     SC_ACTION action;
     TP_TIMER *timer;
     FILETIME ft;
-    DWORD index;
+    DWORD index, last;
 
-    if (!service->failure_actions_count || is_marked_for_delete(service) || restarts_stopping) return;
+    if (!service->failure_actions_count || is_marked_for_delete(service) || service->db->stopping) return;
+    last = min(service->failure_count, service->failure_actions_count);
     if (service->failure_count && service->failure_reset_period != INFINITE &&
         now - service->last_failure > (ULONGLONG)service->failure_reset_period * 1000)
         service->failure_count = 0;
     service->failure_count++;
     service->last_failure = now;
-    index = service->failure_count < service->failure_actions_count ? service->failure_count : service->failure_actions_count;
+    index = min(service->failure_count, service->failure_actions_count);
     action = service->failure_actions[index - 1];
+    if (index == last && action.Delay < 1000) action.Delay = 1000;
 
     switch (action.Type)
     {
@@ -2325,11 +2401,31 @@ static void service_failed(struct service_entry *service)
     }
 }
 
+/* The service's process ended without a word from the service. Called with the database locked. */
+static void service_process_ended(struct service_entry *service)
+{
+    struct process_entry *process = service->process;
+
+    WINE_TRACE("Stopping service %s.\n", debugstr_w(service->config.lpBinaryPathName));
+    service->status.dwCurrentState = SERVICE_STOPPED;
+    service->status.dwControlsAccepted = 0;
+    service->status.dwWin32ExitCode = ERROR_PROCESS_ABORTED;
+    service->status.dwServiceSpecificExitCode = 0;
+    service->status.dwCheckPoint = 0;
+    service->status.dwWaitHint = 0;
+    SetEvent(service->status_changed_event);
+
+    service->process = NULL;
+    process->use_count--;
+    release_process(process);
+    notify_service_state(service);
+    service_failed(service);
+}
+
 static DWORD WINAPI process_monitor_thread_proc( void *arg )
 {
     struct scmdatabase *db = active_database;
     struct service_entry *service;
-    struct process_entry *process;
     OVERLAPPED *overlapped;
     ULONG_PTR value;
     DWORD key, pid;
@@ -2345,24 +2441,13 @@ static DWORD WINAPI process_monitor_thread_proc( void *arg )
         scmdatabase_lock(db);
         LIST_FOR_EACH_ENTRY(service, &db->services, struct service_entry, entry)
         {
-            if (service->status.dwCurrentState != SERVICE_RUNNING || !service->process
-                    || service->process->process_id != pid) continue;
-
-            WINE_TRACE("Stopping service %s.\n", debugstr_w(service->config.lpBinaryPathName));
-            service->status.dwCurrentState = SERVICE_STOPPED;
-            service->status.dwControlsAccepted = 0;
-            service->status.dwWin32ExitCode = ERROR_PROCESS_ABORTED;
-            service->status.dwServiceSpecificExitCode = 0;
-            service->status.dwCheckPoint = 0;
-            service->status.dwWaitHint = 0;
-            SetEvent(service->status_changed_event);
-
-            process = service->process;
-            service->process = NULL;
-            process->use_count--;
-            release_process(process);
-            notify_service_state(service);
-            service_failed(service);
+            if (!service->process || service->process->process_id != pid) continue;
+            /* still starting: service_start sees it */
+            if (service->starter) continue;
+            /* (StartService does not wait for the first status, so the service can have ended before it reported RUNNING) */
+            if (service->status.dwCurrentState != SERVICE_RUNNING &&
+                service->status.dwCurrentState != SERVICE_START_PENDING) continue;
+            service_process_ended(service);
         }
         scmdatabase_unlock(db);
     }
@@ -2504,12 +2589,14 @@ int __cdecl main(int argc, char *argv[])
     {
         /* WineExplorer B216 step 2: a session's own service manager starts what session 0's services launch here */
         if (forward_mode && system_role) start_launch_collector();
-        scmdatabase_autostart_services(active_database);
+        /* (first: programs can start services while the list is being started) */
         process_monitor_thread = CreateThread(NULL, 0, process_monitor_thread_proc, NULL, 0, NULL);
+        scmdatabase_autostart_services(active_database);
         SetEvent(started_event);
         WaitForSingleObject(exit_event, INFINITE);
         PostQueuedCompletionStatus(job_completion_port, 0, 0, NULL);
         WaitForSingleObject(process_monitor_thread, INFINITE);
+        scmdatabase_end_starts(active_database);
         scmdatabase_cancel_restarts(active_database);  /* no new failure can arm one now */
         scmdatabase_wait_terminate(active_database);
         if (delayed_autostart_cleanup)
