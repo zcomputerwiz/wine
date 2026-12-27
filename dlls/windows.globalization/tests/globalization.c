@@ -43,7 +43,8 @@
 #include "windows.globalization.fonts.h"
 #define WIDL_using_Windows_System_UserProfile
 #include "windows.system.userprofile.h"
-
+#include "wine/weakref.h"
+#include "weakreference.h"
 #include "wine/test.h"
 
 /* kernel32.dll */
@@ -699,6 +700,71 @@ static void check_ymd_( int line, ICalendar *calendar, INT32 ey, INT32 emo, INT3
                            y, mo, d, h, mi, s, ns, ey, emo, ed, eh, emi, es, ens );
 }
 
+static ULONG check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
+{
+    IUnknown *object = instance, *identity, *actual, *requested = NULL;
+    IWeakReference *weak = NULL, *other;
+    IWeakReferenceSource *source;
+    IInspectable *resolved;
+    HRESULT hr;
+    ULONG ref;
+
+    if (factory)
+    {
+        source = (void *)0xdeadbeef;
+        hr = IActivationFactory_QueryInterface( factory, &IID_IWeakReferenceSource, (void **)&source );
+        ok( hr == E_NOINTERFACE && !source, "Factory QueryInterface returned %#lx, %p.\n", hr, source );
+        if (SUCCEEDED(hr) && source) IWeakReferenceSource_Release( source );
+    }
+
+    hr = IUnknown_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr))
+        return IUnknown_Release( object );
+    hr = IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&identity );
+    ok( hr == S_OK, "Object QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReferenceSource_QueryInterface( source, &IID_IUnknown, (void **)&actual );
+    ok( hr == S_OK && actual == identity, "Source identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+    if (SUCCEEDED(hr)) IUnknown_Release( actual );
+
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK && !!weak, "GetWeakReference returned %#lx, %p.\n", hr, weak );
+    if (FAILED(hr) || !weak)
+    {
+        IWeakReferenceSource_Release( source );
+        IUnknown_Release( identity );
+        return IUnknown_Release( object );
+    }
+    hr = IWeakReferenceSource_GetWeakReference( source, &other );
+    ok( hr == S_OK && other == weak, "GetWeakReference returned %#lx, %p, expected %p.\n", hr, other, weak );
+    if (SUCCEEDED(hr)) IWeakReference_Release( other );
+    IWeakReferenceSource_Release( source );
+
+    hr = IUnknown_QueryInterface( object, iid, (void **)&requested );
+    ok( hr == S_OK, "Requested interface QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReference_Resolve( weak, iid, &resolved );
+    ok( hr == S_OK && resolved == (void *)requested, "Resolve returned %#lx, %p, expected %p.\n", hr, resolved, requested );
+    if (requested) IUnknown_Release( requested );
+    IUnknown_Release( identity );
+    ref = IUnknown_Release( object );
+    if (SUCCEEDED(hr) && resolved)
+    {
+        hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&actual );
+        ok( hr == S_OK && actual == identity, "Resolve identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+        if (SUCCEEDED(hr) && actual) IUnknown_Release( actual );
+        ref = IInspectable_Release( resolved );
+    }
+    if (final_release)
+    {
+        resolved = (IInspectable *)0xdeadbeef;
+        hr = IWeakReference_Resolve( weak, iid, &resolved );
+        ok( hr == S_OK && !resolved, "Resolve after destruction returned %#lx, %p.\n", hr, resolved );
+        if (SUCCEEDED(hr) && resolved && resolved != (void *)0xdeadbeef) IInspectable_Release( resolved );
+    }
+    IWeakReference_Release( weak );
+    return ref;
+}
+
 static void test_Calendar(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_Globalization_Calendar;
@@ -756,7 +822,7 @@ static void test_Calendar(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     trace_str( ITimeZoneOnCalendar_GetTimeZone( tz, &str ) );
     ITimeZoneOnCalendar_Release( tz );
-    ICalendar_Release( calendar );
+    check_weak_reference( factory, calendar, &IID_ITimeZoneOnCalendar, TRUE );
 
     /* en-US, Gregorian, 24 hours, UTC: deterministic */
     hr = IActivationFactory_QueryInterface( factory, &IID_ICalendarFactory2, (void **)&factory2 );
@@ -2088,6 +2154,141 @@ static void test_CurrencyFormatter(void)
     IActivationFactory_Release( factory );
 }
 
+struct weak_test_object
+{
+    IUnknown IUnknown_iface;
+    struct weak_reference_source source;
+    IWeakReference *weak;
+    LONG *destroyed;
+};
+
+static ULONG WINAPI weak_test_addref( IUnknown *iface )
+{
+    struct weak_test_object *object = CONTAINING_RECORD( iface, struct weak_test_object, IUnknown_iface );
+
+    return weak_reference_strong_add_ref( &object->source );
+}
+
+static HRESULT WINAPI weak_test_query( IUnknown *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ))
+    {
+        *out = iface;
+        IUnknown_AddRef( iface );
+        return S_OK;
+    }
+
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI weak_test_release( IUnknown *iface )
+{
+    struct weak_test_object *object = CONTAINING_RECORD( iface, struct weak_test_object, IUnknown_iface );
+    ULONG ref = weak_reference_strong_release( &object->source );
+
+    if (!ref)
+    {
+        IInspectable *resolved = (IInspectable *)0xdeadbeef;
+        HRESULT hr = IWeakReference_Resolve( object->weak, &IID_IUnknown, &resolved );
+
+        ok( hr == S_OK && !resolved, "Resolve during destruction returned %#lx, %p.\n", hr, resolved );
+        InterlockedIncrement( object->destroyed );
+        free( object );
+    }
+    return ref;
+}
+
+static const IUnknownVtbl weak_test_vtbl =
+{
+    weak_test_query,
+    weak_test_addref,
+    weak_test_release,
+};
+
+struct weak_test_thread
+{
+    IWeakReference *weak;
+    HANDLE ready;
+    LONG owner_released;
+};
+
+static DWORD WINAPI weak_test_resolve_thread( void *arg )
+{
+    struct weak_test_thread *thread = arg;
+    IInspectable *resolved;
+    BOOL released;
+    HRESULT hr;
+
+    do
+    {
+        released = InterlockedCompareExchange( &thread->owner_released, 0, 0 );
+        hr = IWeakReference_Resolve( thread->weak, &IID_IUnknown, &resolved );
+        if (SUCCEEDED(hr) && resolved) IUnknown_Release( (IUnknown *)resolved );
+        SetEvent( thread->ready );
+    } while (hr == S_OK && resolved && !released);
+
+    ok( hr == S_OK && !resolved, "Final Resolve returned %#lx, %p (owner released %d).\n", hr, resolved, released );
+    return 0;
+}
+
+static void test_weak_reference_race(void)
+{
+    struct weak_test_object *object;
+    struct weak_test_thread thread;
+    IInspectable *resolved;
+    HANDLE worker;
+    LONG destroyed;
+    unsigned int i;
+    HRESULT hr;
+
+    thread.ready = CreateEventW( NULL, TRUE, FALSE, NULL );
+    ok( !!thread.ready, "CreateEventW failed, error %lu.\n", GetLastError() );
+    if (!thread.ready) return;
+
+    for (i = 0; i < 100; ++i)
+    {
+        object = malloc( sizeof(*object) );
+        ok( !!object, "Failed to allocate test object.\n" );
+        if (!object) break;
+
+        destroyed = 0;
+        object->IUnknown_iface.lpVtbl = &weak_test_vtbl;
+        object->destroyed = &destroyed;
+        hr = weak_reference_source_init( &object->source, &object->IUnknown_iface );
+        ok( hr == S_OK, "weak_reference_source_init returned %#lx.\n", hr );
+        if (FAILED(hr))
+        {
+            free( object );
+            break;
+        }
+
+        IWeakReferenceSource_GetWeakReference( &object->source.IWeakReferenceSource_iface, &thread.weak );
+        object->weak = thread.weak;
+        thread.owner_released = 0;
+        ResetEvent( thread.ready );
+        worker = CreateThread( NULL, 0, weak_test_resolve_thread, &thread, 0, NULL );
+        ok( !!worker, "CreateThread failed, error %lu.\n", GetLastError() );
+        if (worker) WaitForSingleObject( thread.ready, INFINITE );
+        IUnknown_Release( &object->IUnknown_iface );
+        InterlockedExchange( &thread.owner_released, 1 );
+        if (worker)
+        {
+            WaitForSingleObject( worker, INFINITE );
+            CloseHandle( worker );
+        }
+
+        ok( destroyed == 1, "Destructor ran %ld times.\n", destroyed );
+        resolved = (IInspectable *)0xdeadbeef;
+        hr = IWeakReference_Resolve( thread.weak, &IID_IUnknown, &resolved );
+        ok( hr == S_OK && !resolved, "Resolve after destruction returned %#lx, %p.\n", hr, resolved );
+        IWeakReference_Release( thread.weak );
+        if (!worker) break;
+    }
+
+    CloseHandle( thread.ready );
+}
+
 static void check_groups( ICharacterGroupingsFactory *factory, const WCHAR *language, UINT32 want_count, const WCHAR *want )
 {
     IVectorView_CharacterGrouping *view;
@@ -2270,6 +2471,7 @@ START_TEST(globalization)
     test_CalendarIdentifiers();
     test_DateTimeFormatter();
     test_CurrencyFormatter();
+    test_weak_reference_race();
 
     RoUninitialize();
 }

@@ -246,6 +246,7 @@ enum presentation_flags
     SESSION_FLAG_RESTARTING = 0x40,
     SESSION_FLAG_PRESENTATION_ENDING = 0x80,
     SESSION_FLAG_SINKS_SUBSCRIBED = 0x100,
+    SESSION_FLAG_END_OF_PRESENTATION_RAISED = 0x200,
 };
 
 struct media_session
@@ -494,7 +495,9 @@ static HRESULT session_submit_command(struct media_session *session, struct sess
     EnterCriticalSection(&session->cs);
     if (SUCCEEDED(hr = session_is_shut_down(session)))
     {
-        session->presentation.flags &= ~SESSION_FLAG_PRESENTATION_ENDING;
+        /* The end that is under way remains one, the command comes after it. */
+        if (session->command_state != COMMAND_STATE_STOPPING_SINKS && session->command_state != COMMAND_STATE_STOPPING_SOURCES)
+            session->presentation.flags &= ~SESSION_FLAG_PRESENTATION_ENDING;
         if (list_empty(&session->commands) && session->command_state == COMMAND_STATE_COMPLETE)
         {
             hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD, &session->commands_callback, &op->IUnknown_iface);
@@ -995,6 +998,8 @@ static struct topo_node *session_get_topo_node_output(const struct media_session
     return down_node;
 }
 
+static void session_raise_end_of_presentation(struct media_session *session);
+
 static void session_command_complete(struct media_session *session)
 {
     struct session_op *op;
@@ -1009,6 +1014,11 @@ static void session_command_complete(struct media_session *session)
         op = LIST_ENTRY(e, struct session_op, entry);
         hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD, &session->commands_callback, &op->IUnknown_iface);
         if (SUCCEEDED(hr)) session->command_state = COMMAND_STATE_SUBMITTED;
+    }
+    else if (session->state == SESSION_STATE_STARTED)
+    {
+        /* The end may have come during the command, or was given up for it. */
+        session_raise_end_of_presentation(session);
     }
 }
 
@@ -1392,7 +1402,7 @@ static void session_clear_end_of_presentation(struct media_session *session)
     {
         node->flags &= ~TOPO_NODE_END_OF_STREAM;
     }
-    session->presentation.topo_status = MF_TOPOSTATUS_READY;
+    session->presentation.flags &= ~SESSION_FLAG_END_OF_PRESENTATION_RAISED;
 }
 
 static void session_set_stopped(struct media_session *session, MediaEventType event_type, HRESULT status)
@@ -1409,6 +1419,7 @@ static void session_set_stopped(struct media_session *session, MediaEventType ev
         IMFMediaEvent_Release(event);
     }
     session_clear_end_of_presentation(session);
+    session->presentation.topo_status = MF_TOPOSTATUS_READY;
     session_command_complete(session);
 }
 
@@ -3418,6 +3429,7 @@ static void session_set_source_object_state(struct media_session *session, IUnkn
             session->state = SESSION_STATE_STOPPED;
             session->command_state = COMMAND_STATE_STARTING_SOURCES;
             session->presentation.flags |= SESSION_FLAG_RESTARTING;
+            session_clear_end_of_presentation(session);
             session_flush_transforms(session);
 
             /* Start sources */
@@ -4398,8 +4410,33 @@ static void session_nodes_unset_mask(struct media_session *session, MF_TOPOLOGY_
     }
 }
 
+/* The sources and the sinks may be at their end in any order. */
+static void session_end_presentation(struct media_session *session)
+{
+    HRESULT hr;
+
+    if (!(session->presentation.flags & SESSION_FLAG_PRESENTATION_ENDING) ||
+            !session_nodes_is_mask_set(session, MF_TOPOLOGY_OUTPUT_NODE, TOPO_NODE_END_OF_STREAM))
+    {
+        return;
+    }
+
+    session_set_topo_status(session, S_OK, MF_TOPOSTATUS_ENDED);
+    session_set_caps(session, session->caps & ~MFSESSIONCAP_PAUSE);
+
+    IMFPresentationClock_GetTime(session->clock, &session->presentation.clock_stop_time);
+    if (SUCCEEDED(hr = IMFPresentationClock_Stop(session->clock)))
+        session->command_state = COMMAND_STATE_STOPPING_SINKS;
+    else
+        session_set_stopped(session, MESessionEnded, hr);
+}
+
 static void session_raise_end_of_presentation(struct media_session *session)
 {
+    /* Without a topology there are no nodes, and everything would seem to be at its end. */
+    if (session->presentation.topo_status == MF_TOPOSTATUS_INVALID)
+        return;
+
     if (!session_nodes_is_mask_set(session, MF_TOPOLOGY_SOURCESTREAM_NODE, TOPO_NODE_END_OF_STREAM))
         return;
 
@@ -4408,7 +4445,12 @@ static void session_raise_end_of_presentation(struct media_session *session)
         if (session_nodes_is_mask_set(session, MF_TOPOLOGY_MAX, SOURCE_FLAG_END_OF_PRESENTATION))
         {
             session->presentation.flags |= SESSION_FLAG_PRESENTATION_ENDING;
-            IMFMediaEventQueue_QueueEventParamVar(session->event_queue, MEEndOfPresentation, &GUID_NULL, S_OK, NULL);
+            if (!(session->presentation.flags & SESSION_FLAG_END_OF_PRESENTATION_RAISED))
+            {
+                session->presentation.flags |= SESSION_FLAG_END_OF_PRESENTATION_RAISED;
+                IMFMediaEventQueue_QueueEventParamVar(session->event_queue, MEEndOfPresentation, &GUID_NULL, S_OK, NULL);
+            }
+            session_end_presentation(session);
         }
     }
 }
@@ -4449,8 +4491,8 @@ static void session_handle_end_of_presentation(struct media_session *session, IM
 
 static void session_sink_stream_marker(struct media_session *session, IMFStreamSink *stream_sink)
 {
-    struct topo_node *node;
-    HRESULT hr;
+    struct topo_node *node, *source;
+    DWORD output;
 
     if (!(node = session_get_node_object(session, (IUnknown *)stream_sink, MF_TOPOLOGY_OUTPUT_NODE))
             || node->flags & TOPO_NODE_END_OF_STREAM)
@@ -4458,20 +4500,15 @@ static void session_sink_stream_marker(struct media_session *session, IMFStreamS
         return;
     }
 
+    /* A sink that is flushed for a seek gives back the marker of the end it does not reach any more. */
+    for (source = node; source && source->type != MF_TOPOLOGY_SOURCESTREAM_NODE;)
+        source = session_get_topo_node_input(session, source, 0, &output);
+    if (source && !(source->flags & TOPO_NODE_END_OF_STREAM))
+        return;
+
     node->flags |= TOPO_NODE_END_OF_STREAM;
 
-    if (session->presentation.flags & SESSION_FLAG_PRESENTATION_ENDING &&
-            session_nodes_is_mask_set(session, MF_TOPOLOGY_OUTPUT_NODE, TOPO_NODE_END_OF_STREAM))
-    {
-        session_set_topo_status(session, S_OK, MF_TOPOSTATUS_ENDED);
-        session_set_caps(session, session->caps & ~MFSESSIONCAP_PAUSE);
-
-        IMFPresentationClock_GetTime(session->clock, &session->presentation.clock_stop_time);
-        if (SUCCEEDED(hr = IMFPresentationClock_Stop(session->clock)))
-            session->command_state = COMMAND_STATE_STOPPING_SINKS;
-        else
-            session_set_stopped(session, MESessionEnded, hr);
-    }
+    session_end_presentation(session);
 }
 
 static void session_sink_stream_scrub_complete(struct media_session *session, IMFStreamSink *stream_sink)

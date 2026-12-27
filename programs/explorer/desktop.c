@@ -791,11 +791,116 @@ static DWORD WINAPI display_settings_restorer_thread( void *param )
 }
 
 static WNDPROC desktop_orig_wndproc;
+static UINT shellwindows_retry_message;
+
+static void confirm_keyboard_aid( UINT action )
+{
+    static BOOL confirming;
+    static UINT current_action;
+    static UINT pending[3];
+    static unsigned int pending_count;
+    WCHAR title[64], prompt[128];
+    unsigned int i;
+
+    if (action != SPI_SETSTICKYKEYS && action != SPI_SETFILTERKEYS && action != SPI_SETMOUSEKEYS)
+        return;
+
+    if (confirming)
+    {
+        if (action == current_action) return;
+        for (i = 0; i < pending_count; i++)
+            if (pending[i] == action) return;
+        if (pending_count < ARRAY_SIZE(pending))
+            pending[pending_count++] = action;
+        return;
+    }
+
+    if (!LoadStringW( NULL, IDS_KEYBOARD_AIDS, title, ARRAY_SIZE(title) )) return;
+
+    confirming = TRUE;
+    for (;;)
+    {
+        STICKYKEYS sticky = { sizeof(sticky) };
+        FILTERKEYS filter = { sizeof(filter) };
+        MOUSEKEYS mouse = { sizeof(mouse) };
+        UINT string_id;
+        BOOL is_on = FALSE;
+        int answer;
+
+        current_action = action;
+        switch (action)
+        {
+        case SPI_SETSTICKYKEYS:
+            string_id = IDS_CONFIRM_STICKYKEYS;
+            is_on = SystemParametersInfoW( SPI_GETSTICKYKEYS, 0, &sticky, 0 ) &&
+                    (sticky.dwFlags & SKF_STICKYKEYSON);
+            break;
+        case SPI_SETFILTERKEYS:
+            string_id = IDS_CONFIRM_FILTERKEYS;
+            is_on = SystemParametersInfoW( SPI_GETFILTERKEYS, 0, &filter, 0 ) &&
+                    (filter.dwFlags & FKF_FILTERKEYSON);
+            break;
+        case SPI_SETMOUSEKEYS:
+            string_id = IDS_CONFIRM_MOUSEKEYS;
+            is_on = SystemParametersInfoW( SPI_GETMOUSEKEYS, 0, &mouse, 0 ) &&
+                    (mouse.dwFlags & MKF_MOUSEKEYSON);
+            break;
+        default:
+            string_id = 0;
+            break;
+        }
+        if (is_on && string_id && LoadStringW( NULL, string_id, prompt, ARRAY_SIZE(prompt) ))
+        {
+            answer = MessageBoxW( NULL, prompt, title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND );
+            if (answer != IDYES)
+            {
+                switch (action)
+                {
+                case SPI_SETSTICKYKEYS:
+                    if (SystemParametersInfoW( SPI_GETSTICKYKEYS, 0, &sticky, 0 ) && (sticky.dwFlags & SKF_STICKYKEYSON))
+                    {
+                        sticky.dwFlags &= ~SKF_STICKYKEYSON;
+                        if (SystemParametersInfoW( action, 0, &sticky, SPIF_UPDATEINIFILE ))
+                            SendNotifyMessageW( HWND_BROADCAST, WM_SETTINGCHANGE, action, (LPARAM)L"" );
+                    }
+                    break;
+                case SPI_SETFILTERKEYS:
+                    if (SystemParametersInfoW( SPI_GETFILTERKEYS, 0, &filter, 0 ) && (filter.dwFlags & FKF_FILTERKEYSON))
+                    {
+                        filter.dwFlags &= ~FKF_FILTERKEYSON;
+                        if (SystemParametersInfoW( action, 0, &filter, SPIF_UPDATEINIFILE ))
+                            SendNotifyMessageW( HWND_BROADCAST, WM_SETTINGCHANGE, action, (LPARAM)L"" );
+                    }
+                    break;
+                case SPI_SETMOUSEKEYS:
+                    if (SystemParametersInfoW( SPI_GETMOUSEKEYS, 0, &mouse, 0 ) && (mouse.dwFlags & MKF_MOUSEKEYSON))
+                    {
+                        mouse.dwFlags &= ~MKF_MOUSEKEYSON;
+                        if (SystemParametersInfoW( action, 0, &mouse, SPIF_UPDATEINIFILE ))
+                            SendNotifyMessageW( HWND_BROADCAST, WM_SETTINGCHANGE, action, (LPARAM)L"" );
+                    }
+                    break;
+                }
+            }
+        }
+        if (!pending_count) break;
+        action = pending[0];
+        memmove( pending, pending + 1, (--pending_count) * sizeof(pending[0]) );
+    }
+    current_action = 0;
+    confirming = FALSE;
+}
 
 /* window procedure for the desktop window */
 static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPARAM lp )
 {
     TRACE( "got msg %04x wp %Ix lp %Ix\n", message, wp, lp );
+
+    if (shellwindows_retry_message && message == shellwindows_retry_message)
+    {
+        shellwindows_init();
+        return 0;
+    }
 
     switch(message)
     {
@@ -810,6 +915,14 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
 
     case WM_CLOSE:
         PostQuitMessage(0);
+        return 0;
+
+    case WM_ENDSESSION:
+        if (wp) desktop_orig_wndproc( hwnd, WM_WINE_KEYBOARD_AIDS, WINE_KEYBOARD_AIDS_STOP, 0 );
+        break;
+
+    case WM_WINE_CONFIRM_KEYBOARD_AID:
+        confirm_keyboard_aid( wp );
         return 0;
 
     case WM_SETCURSOR:
@@ -1311,6 +1424,7 @@ void manage_desktop( WCHAR *arg )
 
         desktop_orig_wndproc = (WNDPROC)SetWindowLongPtrW( hwnd, GWLP_WNDPROC,
             (LONG_PTR)desktop_wnd_proc );
+        SendMessageW( hwnd, WM_WINE_KEYBOARD_AIDS, WINE_KEYBOARD_AIDS_START, 0 );
         SendMessageW( hwnd, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW( 0, MAKEINTRESOURCEW(OIC_WINLOGO)));
         if (name) set_desktop_window_title( hwnd, name );
         SetWindowPos( hwnd, 0, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -1367,6 +1481,7 @@ void manage_desktop( WCHAR *arg )
         }
     }
 
+    shellwindows_retry_message = RegisterWindowMessageW( L"__wine_shellwindows_retry" );
     desktopshellbrowserwindow_init();
     shellwindows_init();
 
@@ -1383,6 +1498,7 @@ void manage_desktop( WCHAR *arg )
             if (plugin_started) TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        SendMessageW( hwnd, WM_WINE_KEYBOARD_AIDS, WINE_KEYBOARD_AIDS_STOP, 0 );
         TRACE( "desktop message loop exiting for hwnd %p\n", hwnd );
     }
 
@@ -2632,13 +2748,19 @@ static void desktopshellbrowserwindow_init(void)
 
 static void shellwindows_init(void)
 {
+    static BOOL initialized;
     HRESULT hr;
 
-    CoInitialize(NULL);
+    if (shellwindows_classfactory.classreg) return;
 
-    shellwindows.IShellWindows_iface.lpVtbl = &shellwindowsvtbl;
-    InitializeCriticalSectionEx(&shellwindows.cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
-    shellwindows.cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": shellwindows.cs");
+    if (!initialized)
+    {
+        CoInitialize(NULL);
+        shellwindows.IShellWindows_iface.lpVtbl = &shellwindowsvtbl;
+        InitializeCriticalSectionEx(&shellwindows.cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+        shellwindows.cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": shellwindows.cs");
+        initialized = TRUE;
+    }
 
     hr = CoRegisterClassObject(&CLSID_ShellWindows,
         (IUnknown*)&shellwindows_classfactory.IClassFactory_iface,
@@ -2647,5 +2769,13 @@ static void shellwindows_init(void)
         &shellwindows_classfactory.classreg);
 
     if (FAILED(hr))
+    {
+        /* CoRegisterClassObject may create a local registration before marshaling fails. */
+        if (shellwindows_classfactory.classreg)
+        {
+            CoRevokeClassObject(shellwindows_classfactory.classreg);
+            shellwindows_classfactory.classreg = 0;
+        }
         WARN("Failed to register ShellWindows object: %08lx\n", hr);
+    }
 }

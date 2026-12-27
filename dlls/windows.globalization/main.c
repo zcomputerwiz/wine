@@ -19,6 +19,7 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "weakreference.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(locale);
 

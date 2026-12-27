@@ -1602,6 +1602,74 @@ static void test_registry_mapping(void)
     ok(ret, "got error %lu\n", GetLastError());
 }
 
+static const char threads_ini[] = ".\\winetest_threads.ini";
+static LONG threads_done;
+
+static DWORD WINAPI profile_writer( void *arg )
+{
+    char key[16], value[16];
+    int i, nr = (INT_PTR)arg;
+
+    for (i = 0; i < 50; i++)
+    {
+        sprintf( key, "k%d_%d", nr, i );
+        sprintf( value, "%d", i + 1 );
+        if (!WritePrivateProfileStringA( "threads", key, value, threads_ini )) return 1;
+    }
+    return 0;
+}
+
+static DWORD WINAPI profile_reader( void *arg )
+{
+    char other[] = ".\\winetest_threads0.ini", key[16];
+    int i = 0, val;
+
+    while (!ReadAcquire( &threads_done ))
+    {
+        sprintf( key, "k0_%d", i % 50 );
+        val = GetPrivateProfileIntA( "threads", key, 0, threads_ini );
+        if (val && val != i % 50 + 1) return 1;
+        /* more files than the cache of Wine has places */
+        other[18] = '0' + i % 10;
+        if (GetPrivateProfileIntA( "threads", key, 7, other ) != 7) return 2;
+        i++;
+    }
+    return 0;
+}
+
+/* reading in some threads must not make another one lose what it writes */
+static void test_profile_threads(void)
+{
+    HANDLE threads[4];
+    char key[16];
+    DWORD code, res;
+    int i, j;
+
+    DeleteFileA( threads_ini );
+    for (i = 0; i < 2; i++) threads[i] = CreateThread( NULL, 0, profile_writer, (void *)(INT_PTR)i, 0, NULL );
+    for (; i < 4; i++) threads[i] = CreateThread( NULL, 0, profile_reader, NULL, 0, NULL );
+
+    res = WaitForMultipleObjects( 2, threads, TRUE, 60000 );
+    ok( res != WAIT_TIMEOUT, "the writers did not end\n" );
+    InterlockedExchange( &threads_done, 1 );
+    for (i = 0; i < 4; i++)
+    {
+        res = WaitForSingleObject( threads[i], 10000 );
+        ok( !res, "%d: wait returned %lu\n", i, res );
+        GetExitCodeThread( threads[i], &code );
+        ok( !code, "%d: failed with %lu\n", i, code );
+        CloseHandle( threads[i] );
+    }
+    for (j = 0; j < 2; j++)
+        for (i = 0; i < 50; i++)
+        {
+            sprintf( key, "k%d_%d", j, i );
+            res = GetPrivateProfileIntA( "threads", key, 0, threads_ini );
+            ok( res == i + 1, "%s: got %lu\n", key, res );
+        }
+    DeleteFileA( threads_ini );
+}
+
 START_TEST(profile)
 {
     test_profile_int();
@@ -1631,4 +1699,5 @@ START_TEST(profile)
     test_WritePrivateProfileString();
     test_profile_struct();
     test_registry_mapping();
+    test_profile_threads();
 }

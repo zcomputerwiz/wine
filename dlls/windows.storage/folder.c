@@ -20,8 +20,8 @@
 
 /* A storage item is a path. The behaviour follows what Windows 11 did with the probe of WineExplorer
  * (tests/uwp/u1_1 in that repository): names that are relative paths, "name (2).ext" for unique names, the
- * error codes. The streams of a file are in filestream.c, thumbnails in thumbnail.c. The extra properties are not
- * implemented. */
+ * error codes. The streams of a file are in filestream.c, thumbnails in thumbnail.c, the properties of its contents in
+ * fileprops.c. */
 
 #include <assert.h>
 #include <stdlib.h>
@@ -47,6 +47,7 @@ struct storage_item
     IStorageFolderQueryOperations IStorageFolderQueryOperations_iface;
     IStorageItemProperties IStorageItemProperties_iface;
     IStorageFilePropertiesWithAvailability IStorageFilePropertiesWithAvailability_iface;
+    IStorageItemPropertiesWithProvider IStorageItemPropertiesWithProvider_iface;
     IRandomAccessStreamReference IRandomAccessStreamReference_iface;
     IInputStreamReference IInputStreamReference_iface;
     LONG ref;
@@ -433,13 +434,26 @@ HRESULT storage_call_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *res
     return call->run( call, result );
 }
 
-#define START_CALL( create, call, operation )                                                      \
+HRESULT storage_call_threaded( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+{
+    struct storage_call *call = storage_call_from_IUnknown( param );
+    HRESULT init, hr;
+
+    if (!called_async) return STATUS_PENDING;
+    init = CoInitializeEx( NULL, COINIT_MULTITHREADED );
+    hr = call->run( call, result );
+    if (SUCCEEDED(init)) CoUninitialize();
+    return hr;
+}
+
+#define START_CALL( create, call, operation ) START_CALL_( create, call, storage_call_async, operation )
+#define START_CALL_( create, call, callback, operation )                                           \
     do                                                                                             \
     {                                                                                              \
         struct storage_call *call_ = (call);                                                       \
         HRESULT hr_;                                                                               \
         if (!call_) return E_OUTOFMEMORY;                                                          \
-        hr_ = create( NULL, &call_->IUnknown_iface, storage_call_async, operation );               \
+        hr_ = create( NULL, &call_->IUnknown_iface, callback, operation );                         \
         IUnknown_Release( &call_->IUnknown_iface );                                                \
         return hr_;                                                                                \
     } while (0)
@@ -1011,6 +1025,8 @@ static HRESULT item_query_interface( struct storage_item *impl, REFIID iid, void
         *out = &impl->IStorageItemProperties_iface;
     else if (IsEqualGUID( iid, &IID_IStorageItem2 ))
         *out = &impl->IStorageItem2_iface;
+    else if (IsEqualGUID( iid, &IID_IStorageItemPropertiesWithProvider ))
+        *out = &impl->IStorageItemPropertiesWithProvider_iface;
     else if (impl->folder && IsEqualGUID( iid, &IID_IStorageFolder ))
         *out = &impl->IStorageFolder_iface;
     else if (impl->folder && IsEqualGUID( iid, &IID_IStorageFolder2 ))
@@ -1059,10 +1075,11 @@ static ULONG item_release( struct storage_item *impl )
 static HRESULT item_get_iids( struct storage_item *impl, ULONG *iid_count, IID **iids )
 {
     const IID *folder_iids[] = { &IID_IStorageFolder, &IID_IStorageItem, &IID_IStorageFolderQueryOperations,
-                                 &IID_IStorageItemProperties, &IID_IStorageItem2, &IID_IStorageFolder2 };
+                                 &IID_IStorageItemProperties, &IID_IStorageItem2, &IID_IStorageItemPropertiesWithProvider,
+                                 &IID_IStorageFolder2 };
     const IID *file_iids[] = { &IID_IStorageFile, &IID_IStorageItem, &IID_IStorageItemProperties, &IID_IStorageItem2,
-                               &IID_IStorageFilePropertiesWithAvailability, &IID_IRandomAccessStreamReference,
-                               &IID_IInputStreamReference };
+                               &IID_IStorageItemPropertiesWithProvider, &IID_IStorageFilePropertiesWithAvailability,
+                               &IID_IRandomAccessStreamReference, &IID_IInputStreamReference };
     const IID **list = impl->folder ? folder_iids : file_iids;
     ULONG i, count = impl->folder ? ARRAY_SIZE(folder_iids) : ARRAY_SIZE(file_iids);
 
@@ -1127,6 +1144,7 @@ DEFINE_ITEM_IFACE( storage_item2, IStorageItem2 )
 DEFINE_ITEM_IFACE( folder_query, IStorageFolderQueryOperations )
 DEFINE_ITEM_IFACE( item_properties, IStorageItemProperties )
 DEFINE_ITEM_IFACE( file_availability, IStorageFilePropertiesWithAvailability )
+DEFINE_ITEM_IFACE( item_provider, IStorageItemPropertiesWithProvider )
 DEFINE_ITEM_IFACE( stream_reference, IRandomAccessStreamReference )
 DEFINE_ITEM_IFACE( input_reference, IInputStreamReference )
 
@@ -2072,6 +2090,8 @@ static HRESULT WINAPI item_properties_GetThumbnailAsync( IStorageItemProperties 
 {
     struct storage_item *impl = impl_from_IStorageItemProperties( iface );
     struct storage_call *call;
+    BOOL media = FALSE;
+    WCHAR *path;
     HRESULT hr;
 
     TRACE( "iface %p, mode %d, size %u, options %#x, operation %p.\n", iface, mode, size, options, operation );
@@ -2090,7 +2110,14 @@ static HRESULT WINAPI item_properties_GetThumbnailAsync( IStorageItemProperties 
         call->size = size;
         call->flags = options;
     }
-    START_CALL( async_operation_thumbnail_create, call, (IAsyncOperation_StorageItemThumbnail **)operation );
+    /* the picture in a sound file takes a while */
+    if (!impl->folder && (path = item_path( impl )))
+    {
+        media = file_is_media( path );
+        free( path );
+    }
+    START_CALL_( async_operation_thumbnail_create, call, media ? storage_call_threaded : storage_call_async,
+                 (IAsyncOperation_StorageItemThumbnail **)operation );
 }
 
 static HRESULT WINAPI item_properties_GetThumbnailAsyncOverloadDefaultSizeDefaultOptions( IStorageItemProperties *iface,
@@ -2143,10 +2170,13 @@ static HRESULT WINAPI item_properties_get_FolderRelativeId( IStorageItemProperti
 
 static HRESULT WINAPI item_properties_get_Properties( IStorageItemProperties *iface, IInspectable **value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
+    struct storage_item *impl = impl_from_IStorageItemProperties( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
     if (!value) return E_POINTER;
     *value = NULL;
-    return E_NOTIMPL;
+    return content_properties_create( (IInspectable *)&impl->IStorageItem_iface, value );
 }
 
 static const struct IStorageItemPropertiesVtbl item_properties_vtbl =
@@ -2190,6 +2220,29 @@ static const struct IStorageFilePropertiesWithAvailabilityVtbl file_availability
     file_availability_GetTrustLevel,
     /* IStorageFilePropertiesWithAvailability methods */
     file_availability_get_IsAvailable,
+};
+
+/* IStorageItemPropertiesWithProvider */
+
+static HRESULT WINAPI item_provider_get_Provider( IStorageItemPropertiesWithProvider *iface, IInspectable **value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (!value) return E_POINTER;
+    return storage_provider_get( value );
+}
+
+static const struct IStorageItemPropertiesWithProviderVtbl item_provider_vtbl =
+{
+    item_provider_QueryInterface,
+    item_provider_AddRef,
+    item_provider_Release,
+    /* IInspectable methods */
+    item_provider_GetIids,
+    item_provider_GetRuntimeClassName,
+    item_provider_GetTrustLevel,
+    /* IStorageItemPropertiesWithProvider methods */
+    item_provider_get_Provider,
 };
 
 /* IRandomAccessStreamReference and IInputStreamReference */
@@ -2263,6 +2316,7 @@ static struct storage_item *item_create( const WCHAR *path, BOOL folder )
     impl->IStorageFolderQueryOperations_iface.lpVtbl = &folder_query_vtbl;
     impl->IStorageItemProperties_iface.lpVtbl = &item_properties_vtbl;
     impl->IStorageFilePropertiesWithAvailability_iface.lpVtbl = &file_availability_vtbl;
+    impl->IStorageItemPropertiesWithProvider_iface.lpVtbl = &item_provider_vtbl;
     impl->IRandomAccessStreamReference_iface.lpVtbl = &stream_reference_vtbl;
     impl->IInputStreamReference_iface.lpVtbl = &input_reference_vtbl;
     impl->ref = 1;

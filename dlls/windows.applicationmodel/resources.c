@@ -26,6 +26,7 @@
 
 #include <stdlib.h>
 #include "private.h"
+#include "wine/weakref.h"
 #include "objbase.h"
 #include "roapi.h"
 #include "winnls.h"
@@ -151,7 +152,7 @@ struct qualifier_map
     IObservableMap_HSTRING_HSTRING IObservableMap_HSTRING_HSTRING_iface;
     IMap_HSTRING_HSTRING IMap_HSTRING_HSTRING_iface;
     IIterable_IKeyValuePair_HSTRING_HSTRING IIterable_IKeyValuePair_HSTRING_HSTRING_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
 
     SRWLOCK lock;
     struct qualifier_entry *entries;
@@ -177,6 +178,8 @@ static HRESULT WINAPI qualifier_map_QueryInterface( IObservableMap_HSTRING_HSTRI
         *out = &impl->IMap_HSTRING_HSTRING_iface;
     else if (IsEqualGUID( iid, &IID_IIterable_IKeyValuePair_HSTRING_HSTRING ))
         *out = &impl->IIterable_IKeyValuePair_HSTRING_HSTRING_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
     else
     {
         WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
@@ -189,13 +192,13 @@ static HRESULT WINAPI qualifier_map_QueryInterface( IObservableMap_HSTRING_HSTRI
 
 static ULONG WINAPI qualifier_map_AddRef( IObservableMap_HSTRING_HSTRING *iface )
 {
-    return InterlockedIncrement( &impl_from_IObservableMap_HSTRING_HSTRING( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IObservableMap_HSTRING_HSTRING( iface )->weak_source );
 }
 
 static ULONG WINAPI qualifier_map_Release( IObservableMap_HSTRING_HSTRING *iface )
 {
     struct qualifier_map *impl = impl_from_IObservableMap_HSTRING_HSTRING( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_source );
     UINT32 i;
 
     if (!ref)
@@ -763,13 +766,18 @@ static void qualifier_map_set_defaults( struct qualifier_map *impl )
 static HRESULT qualifier_map_create( struct qualifier_map **out )
 {
     struct qualifier_map *impl;
+    HRESULT hr;
 
     *out = NULL;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IObservableMap_HSTRING_HSTRING_iface.lpVtbl = &qualifier_map_vtbl;
     impl->IMap_HSTRING_HSTRING_iface.lpVtbl = &qualifier_imap_vtbl;
     impl->IIterable_IKeyValuePair_HSTRING_HSTRING_iface.lpVtbl = &qualifier_iterable_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->IObservableMap_HSTRING_HSTRING_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     InitializeSRWLock( &impl->lock );
     *out = impl;
     return S_OK;
@@ -2124,7 +2132,8 @@ static HRESULT loader_string( struct resource_loader *impl, const WCHAR *resourc
  * the 198 packages of a user (Package.DisplayName and friends against the manifest's Properties):
  *  - a name without a slash is under the map "Resources/" ("ms-resource:AppStoreName", Calculator's);
  *  - a name with a slash is a path from the root of the package's map ("ms-resource:Resources/AppStoreName", Notepad's;
- *    "ms-resource:StartMenuExperienceHost/PkgDisplayName", "ms-resource:LensSDK/Resources/AppStoreName");
+ *    "ms-resource:StartMenuExperienceHost/PkgDisplayName", "ms-resource:LensSDK/Resources/AppStoreName"), or, when there
+ *    is none, from "Resources/" ("ms-resource:AppName/Text", the Clock's: its window is "Clock" on Windows 10 19045);
  *  - "ms-resource://name/path" is the path from the root, in any case ("ms-resource://.../resources/APP_WINDOW_NAME");
  *  - a name the package's resources do not hold gives an empty string, not an error and not the name;
  *  - any other text is the value itself.
@@ -2132,10 +2141,16 @@ static HRESULT loader_string( struct resource_loader *impl, const WCHAR *resourc
 static HRESULT pri_manifest_string( struct pri *pri, const WCHAR *text, HSTRING *value )
 {
     struct resource_loader loader = {0};
+    HRESULT hr;
 
     loader.pri = pri;
     /* resource_full_name makes an "ms-resource://name/" or "/" name absolute whatever the prefix */
-    loader.prefix = (WCHAR *)(wcschr( text + 12, '/' ) ? L"" : L"Resources/");
+    if (wcschr( text + 12, '/' ))
+    {
+        loader.prefix = (WCHAR *)L"";
+        if (FAILED(hr = loader_string( &loader, text, value )) || *value || text[12] == '/') return hr;
+    }
+    loader.prefix = (WCHAR *)L"Resources/";
     return loader_string( &loader, text, value );
 }
 

@@ -20,6 +20,7 @@
 
 #include "initguid.h"
 #include "private.h"
+#include "weakreference.h" /* its identifiers, for client.c and filter.c */
 
 WINE_DEFAULT_DEBUG_CHANNEL(http);
 

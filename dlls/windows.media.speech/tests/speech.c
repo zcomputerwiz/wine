@@ -37,6 +37,7 @@
 #include "windows.media.speechrecognition.h"
 #define WIDL_using_Windows_Media_SpeechSynthesis
 #include "windows.media.speechsynthesis.h"
+#include "weakreference.h"
 #include "wine/test.h"
 
 #define AsyncStatus_Closed 4
@@ -828,6 +829,71 @@ static void test_ActivationFactory(void)
     RoUninitialize();
 }
 
+static ULONG check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
+{
+    IUnknown *object = instance, *identity, *actual, *requested = NULL;
+    IWeakReference *weak = NULL, *other;
+    IWeakReferenceSource *source;
+    IInspectable *resolved;
+    HRESULT hr;
+    ULONG ref;
+
+    if (factory)
+    {
+        source = (void *)0xdeadbeef;
+        hr = IActivationFactory_QueryInterface( factory, &IID_IWeakReferenceSource, (void **)&source );
+        ok( hr == E_NOINTERFACE && !source, "Factory QueryInterface returned %#lx, %p.\n", hr, source );
+        if (SUCCEEDED(hr) && source) IWeakReferenceSource_Release( source );
+    }
+
+    hr = IUnknown_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "%s: QueryInterface returned %#lx.\n", debugstr_guid( iid ), hr );
+    if (FAILED(hr))
+        return IUnknown_Release( object );
+    hr = IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&identity );
+    ok( hr == S_OK, "Object QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReferenceSource_QueryInterface( source, &IID_IUnknown, (void **)&actual );
+    ok( hr == S_OK && actual == identity, "Source identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+    if (SUCCEEDED(hr)) IUnknown_Release( actual );
+
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK && !!weak, "GetWeakReference returned %#lx, %p.\n", hr, weak );
+    if (FAILED(hr) || !weak)
+    {
+        IWeakReferenceSource_Release( source );
+        IUnknown_Release( identity );
+        return IUnknown_Release( object );
+    }
+    hr = IWeakReferenceSource_GetWeakReference( source, &other );
+    ok( hr == S_OK && other == weak, "GetWeakReference returned %#lx, %p, expected %p.\n", hr, other, weak );
+    if (SUCCEEDED(hr)) IWeakReference_Release( other );
+    IWeakReferenceSource_Release( source );
+
+    hr = IUnknown_QueryInterface( object, iid, (void **)&requested );
+    ok( hr == S_OK, "Requested interface QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReference_Resolve( weak, iid, &resolved );
+    ok( hr == S_OK && resolved == (void *)requested, "Resolve returned %#lx, %p, expected %p.\n", hr, resolved, requested );
+    if (requested) IUnknown_Release( requested );
+    IUnknown_Release( identity );
+    ref = IUnknown_Release( object );
+    if (SUCCEEDED(hr) && resolved)
+    {
+        hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&actual );
+        ok( hr == S_OK && actual == identity, "Resolve identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+        if (SUCCEEDED(hr) && actual) IUnknown_Release( actual );
+        ref = IInspectable_Release( resolved );
+    }
+    if (final_release)
+    {
+        resolved = (IInspectable *)0xdeadbeef;
+        hr = IWeakReference_Resolve( weak, iid, &resolved );
+        ok( hr == S_OK && !resolved, "Resolve after destruction returned %#lx, %p.\n", hr, resolved );
+        if (SUCCEEDED(hr) && resolved && resolved != (void *)0xdeadbeef) IInspectable_Release( resolved );
+    }
+    IWeakReference_Release( weak );
+    return ref;
+}
+
 static void test_SpeechSynthesizer(void)
 {
     static const WCHAR *simple_ssml =
@@ -1006,7 +1072,7 @@ static void test_SpeechSynthesizer(void)
     hr = IVoiceInformation_get_Id(voice, &default_voice_id);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
-    ref = IVoiceInformation_Release(voice);
+    ref = check_weak_reference( NULL, voice, &IID_IVoiceInformation, TRUE );
     ok(ref == 0, "Got unexpected ref %lu.\n", ref);
 
 skip_voices:
@@ -1133,7 +1199,7 @@ skip_voices:
     ref = IVectorView_IMediaMarker_Release(media_markers);
     ok(ref == 0, "Got unexpected ref %lu.\n", ref);
 
-    ref = ISpeechSynthesisStream_Release(ss_stream);
+    ref = check_weak_reference( NULL, ss_stream, &IID_ISpeechSynthesisStream, FALSE );
     todo_wine ok(ref == 0, "Got unexpected ref %lu.\n", ref);
 
     IAsyncOperation_SpeechSynthesisStream_Release(operation_ss_stream);
@@ -1260,7 +1326,7 @@ skip_voices:
                 ok(ref == 2, "Got unexpected ref %lu.\n", ref);
             }
 
-            ref = ISpeechSynthesizerOptions_Release(options);
+            ref = check_weak_reference( NULL, options, &IID_ISpeechSynthesizerOptions, FALSE );
             ok(ref == 1, "Got unexpected ref %lu.\n", ref);
         }
 
@@ -1274,7 +1340,7 @@ skip_voices:
     ref = ISpeechSynthesizer_Release(synthesizer);
     ok(ref == 1, "Got unexpected ref %lu.\n", ref);
 
-    ref = IInspectable_Release(inspectable);
+    ref = check_weak_reference( factory, inspectable, &IID_ISpeechSynthesizer, TRUE );
     ok(!ref, "Got unexpected ref %lu.\n", ref);
 
     IActivationFactory_Release(factory);
@@ -1400,6 +1466,7 @@ static void test_SpeechRecognizer(void)
     ref = ISpeechRecognizerFactory_Release(sr_factory);
     ok(ref == 2, "Got unexpected ref %lu.\n", ref);
 
+    check_interface(factory, &IID_IWeakReferenceSource, FALSE);
     ref = IActivationFactory_Release(factory);
     ok(ref == 1, "Got unexpected ref %lu.\n", ref);
 
@@ -1502,7 +1569,7 @@ static void test_SpeechRecognizer(void)
         ok(hr == S_OK, "ISpeechRecognitionCompilationResult_get_Status failed, hr %#lx.\n", hr);
         ok(result_status == SpeechRecognitionResultStatus_Success, "Got unexpected status %#x.\n", result_status);
 
-        ref = ISpeechRecognitionCompilationResult_Release(compilation_result);
+        ref = check_weak_reference( NULL, compilation_result, &IID_ISpeechRecognitionCompilationResult, FALSE );
         todo_wine ok(!ref , "Got unexpected ref %lu.\n", ref);
 
         compilation_result = (void *)0xdeadbeef;
@@ -1558,11 +1625,22 @@ static void test_SpeechRecognizer(void)
 
         IAsyncOperation_SpeechRecognitionCompilationResult_Release(operation);
 
+        session = NULL;
+        hr = IInspectable_QueryInterface(inspectable, &IID_ISpeechRecognizer2, (void **)&recognizer2);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = ISpeechRecognizer2_get_ContinuousRecognitionSession(recognizer2, &session);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            ISpeechRecognizer2_Release(recognizer2);
+        }
+
         ref = ISpeechRecognizer_Release(recognizer);
         ok(ref == 1, "Got unexpected ref %lu.\n", ref);
 
-        ref = IInspectable_Release(inspectable);
+        ref = check_weak_reference( NULL, inspectable, &IID_ISpeechRecognizer2, TRUE );
         ok(!ref, "Got unexpected ref %lu.\n", ref);
+        if (session) check_weak_reference( NULL, session, &IID_ISpeechContinuousRecognitionSession, TRUE );
 
         /* Test if AsyncInfo_Close waits for the handler to finish. */
         hr = RoActivateInstance(hstr, &inspectable);
@@ -1701,7 +1779,7 @@ static void test_SpeechRecognitionListConstraint(void)
     hr = ISpeechRecognitionListConstraintFactory_CreateWithTag(listconstraint_factory, &iterable_hstring.IIterable_HSTRING_iface, NULL, &listconstraint);
     ok(hr == S_OK, "ISpeechRecognitionListConstraintFactory_Create failed, hr %#lx.\n", hr);
 
-    ref = ISpeechRecognitionListConstraint_Release(listconstraint);
+    ref = check_weak_reference( factory, listconstraint, &IID_ISpeechRecognitionListConstraint, TRUE );
     ok(ref == 0, "Got unexpected ref %lu.\n", ref);
 
     iterator_hstring_create_static(&iterator_hstring, commands, ARRAY_SIZE(commands));

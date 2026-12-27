@@ -202,6 +202,9 @@ struct addr_range
     } *free;
 };
 
+/* B368: the user shared data, set only when its backing is sealed (see open_mapping) */
+static struct mapping *user_data_mapping;
+
 static size_t host_page_mask;
 static const size_t page_mask = 0xfff;
 static const size_t granularity_mask = 0xffff;
@@ -1399,6 +1402,7 @@ static void mapping_destroy( struct object *obj )
 {
     struct mapping *mapping = (struct mapping *)obj;
     assert( obj->ops == &mapping_ops );
+    if (mapping == user_data_mapping) user_data_mapping = NULL;
     if (mapping->fd) release_object( mapping->fd );
     if (mapping->committed) release_object( mapping->committed );
     if (mapping->shared) release_object( mapping->shared );
@@ -1910,6 +1914,7 @@ struct object *create_user_data_mapping( struct object *root, struct unicode_str
     if (sd && !set_sd_defaults_from_token( &mapping->obj, sd, OWNER_SECURITY_INFORMATION |
                                            GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, NULL ))
         fatal_error( "cannot set the user shared data's security descriptor\n" );
+    if (ro_fd != -1) user_data_mapping = mapping;
     return &mapping->obj;
 }
 
@@ -2120,6 +2125,23 @@ DECL_HANDLER(open_mapping)
         }
     }
     clear_error();
+    /* B368: every process maps the user shared data while it starts, with its own token. A sandbox's token (restricted
+     * to the null SID, all groups and the user disabled) passes no descriptor, so mapping for reading, and exactly
+     * that, is granted without one: on Windows every process has this page, whatever its token. Only this object,
+     * whose content every process sees anyway, and only while clients get a read-only file for it. */
+    if (user_data_mapping && !req->rootdir && req->access == SECTION_MAP_READ)
+    {
+        struct object_params params = { .ops = &mapping_ops, .name = name, .attr = req->attributes };
+        struct object *obj = open_named_object( &params );
+
+        if (!obj) return;
+        if (obj == &user_data_mapping->obj)
+            reply->handle = alloc_handle_no_access_check( current->process, obj, req->access, req->attributes );
+        else
+            reply->handle = alloc_handle( current->process, obj, req->access, req->attributes );
+        release_object( obj );
+        return;
+    }
     reply->handle = open_object( current->process, req->rootdir, req->access,
                                  &mapping_ops, name, req->attributes );
 }

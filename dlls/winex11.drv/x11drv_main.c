@@ -711,6 +711,7 @@ void X11DRV_ThreadDetach(void)
 
     if (data)
     {
+        x11drv_sticky_release_all( 0 );
         if (data->xim) XCloseIM( data->xim );
         if (data->font_set) XFreeFontSet( data->display, data->font_set );
         if (data->net_supported) XFree( data->net_supported );
@@ -773,7 +774,7 @@ struct x11drv_thread_data *x11drv_init_thread_data(void)
 
     XkbUseExtension( data->display, NULL, NULL );
     XkbSetDetectableAutoRepeat( data->display, True, NULL );
-    x11drv_init_thread_keyboard( data->display );
+    x11drv_init_thread_keyboard( data );
     /* Xlib asks the server for changes of the keyboard's layout only when it has loaded the keyboard map of a connection. At the first
      * key press that is too late: the server tells the layout of the real keyboard with it (B340). */
     XkbKeycodeToKeysym( data->display, 9, 0, 0 );

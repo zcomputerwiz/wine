@@ -102,6 +102,8 @@ struct video_frame_sink
     struct sample_queue queue;
     bool sample_request_pending;
     bool eos;
+    bool marker_pending; /* came while paused */
+    PROPVARIANT marker_context;
     CRITICAL_SECTION cs;
 };
 
@@ -177,6 +179,13 @@ static void video_frame_sink_sample_queue_free(struct video_frame_sink *sink)
 
     if (queue->presentation_sample)
         IMFSample_Release(queue->presentation_sample);
+}
+
+static void video_frame_sink_drop_marker(struct video_frame_sink *sink)
+{
+    if (sink->marker_pending)
+        PropVariantClear(&sink->marker_context);
+    sink->marker_pending = FALSE;
 }
 
 static void video_frame_sink_set_flag(struct video_frame_sink *sink, unsigned int mask, bool value)
@@ -455,6 +464,13 @@ static HRESULT WINAPI video_frame_sink_stream_PlaceMarker(IMFStreamSink *iface, 
         hr = IMFMediaEventQueue_QueueEventParamVar(sink->stream_event_queue, MEStreamSinkMarker,
                 &GUID_NULL, S_OK, context_value);
     }
+    else if (sink->state == SINK_STATE_PAUSED)
+    {
+        video_frame_sink_drop_marker(sink);
+        PropVariantInit(&sink->marker_context);
+        if (!context_value || SUCCEEDED(hr = PropVariantCopy(&sink->marker_context, context_value)))
+            sink->marker_pending = TRUE;
+    }
 
     LeaveCriticalSection(&sink->cs);
 
@@ -473,7 +489,10 @@ static HRESULT WINAPI video_frame_sink_stream_Flush(IMFStreamSink *iface)
     if (sink->is_shut_down)
         hr = MF_E_STREAMSINK_REMOVED;
     else
+    {
         video_frame_sink_sample_queue_flush(sink);
+        video_frame_sink_drop_marker(sink);
+    }
 
     LeaveCriticalSection(&sink->cs);
 
@@ -758,6 +777,7 @@ static ULONG WINAPI video_frame_sink_Release(IMFMediaSink *iface)
             IMFMediaEventQueue_Release(sink->stream_event_queue);
         }
         video_frame_sink_sample_queue_free(sink);
+        video_frame_sink_drop_marker(sink);
         DeleteCriticalSection(&sink->cs);
         free(sink);
     }
@@ -1011,6 +1031,7 @@ static HRESULT video_frame_sink_set_state(struct video_frame_sink *sink, enum si
             if (state == SINK_STATE_STOPPED)
             {
                 video_frame_sink_sample_queue_flush(sink);
+                video_frame_sink_drop_marker(sink);
                 video_frame_sink_set_flag(sink, FLAGS_FIRST_FRAME, FALSE);
                 sink->sample_request_pending = FALSE;
             }
@@ -1024,6 +1045,13 @@ static HRESULT video_frame_sink_set_state(struct video_frame_sink *sink, enum si
                 IMFStreamSink_QueueEvent(&sink->IMFStreamSink_iface, events[state], &GUID_NULL, S_OK, NULL);
             }
             sink->state = state;
+
+            if (state == SINK_STATE_RUNNING && sink->marker_pending)
+            {
+                video_frame_sink_sample_queue_flush(sink);
+                IMFMediaEventQueue_QueueEventParamVar(sink->stream_event_queue, MEStreamSinkMarker, &GUID_NULL, S_OK, &sink->marker_context);
+                video_frame_sink_drop_marker(sink);
+            }
         }
     }
 

@@ -225,7 +225,8 @@ static HRESULT WINAPI scheme_handler_BeginCreateObject(IMFSchemeHandler *iface, 
     IUnknown_Release(&context->IUnknown_iface);
     if (SUCCEEDED(hr))
     {
-        if (SUCCEEDED(hr = MFPutWorkItemEx(MFASYNC_CALLBACK_QUEUE_IO, item)))
+        /* The callback waits for the byte stream handler, whose work item goes to the I/O queue: this one must not take a thread there. */
+        if (SUCCEEDED(hr = MFPutWorkItemEx(MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION, item)))
         {
             if (cancel_cookie)
             {

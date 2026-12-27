@@ -383,7 +383,7 @@ uint64_t wg_parser_stream_get_duration(wg_parser_stream_t stream)
     return params.duration;
 }
 
-char *wg_parser_stream_get_tag(wg_parser_stream_t stream, enum wg_parser_tag tag)
+void *wg_parser_stream_get_tag_data(wg_parser_stream_t stream, enum wg_parser_tag tag, uint32_t *ret_size)
 {
     uint32_t size = 0;
     struct wg_parser_stream_get_tag_params params =
@@ -408,7 +408,15 @@ char *wg_parser_stream_get_tag(wg_parser_stream_t stream, enum wg_parser_tag tag
         free(buffer);
         return NULL;
     }
+    *ret_size = size;
     return buffer;
+}
+
+char *wg_parser_stream_get_tag(wg_parser_stream_t stream, enum wg_parser_tag tag)
+{
+    uint32_t size;
+
+    return wg_parser_stream_get_tag_data(stream, tag, &size);
 }
 
 void wg_parser_stream_seek(wg_parser_stream_t stream, double rate,

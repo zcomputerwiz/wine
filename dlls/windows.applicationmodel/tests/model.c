@@ -36,8 +36,11 @@
 #define WIDL_using_Windows_Storage
 #include "windows.applicationmodel.h"
 #include "windows.applicationmodel.appservice.h"
+#define WIDL_using_Windows_ApplicationModel_Resources_Core
+#include "windows.applicationmodel.resources.core.h"
 #include "windows.management.deployment.h"
 
+#include "weakreference.h"
 #include "wine/test.h"
 #include "winrt_test.h"
 
@@ -768,11 +771,77 @@ static void test_LimitedAccessFeatures(void)
     ok( ref == 1, "got ref %ld.\n", ref );
 }
 
+static ULONG check_weak_reference( IActivationFactory *factory, void *instance, REFIID iid, BOOL final_release )
+{
+    IUnknown *object = instance, *identity, *actual, *requested = NULL;
+    IWeakReference *weak = NULL, *other;
+    IWeakReferenceSource *source;
+    IInspectable *resolved;
+    HRESULT hr;
+    ULONG ref;
+
+    if (factory)
+    {
+        source = (void *)0xdeadbeef;
+        hr = IActivationFactory_QueryInterface( factory, &IID_IWeakReferenceSource, (void **)&source );
+        ok( hr == E_NOINTERFACE && !source, "Factory QueryInterface returned %#lx, %p.\n", hr, source );
+        if (SUCCEEDED(hr) && source) IWeakReferenceSource_Release( source );
+    }
+
+    hr = IUnknown_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source );
+    ok( hr == S_OK, "QueryInterface returned %#lx.\n", hr );
+    if (FAILED(hr))
+        return IUnknown_Release( object );
+    hr = IUnknown_QueryInterface( object, &IID_IUnknown, (void **)&identity );
+    ok( hr == S_OK, "Object QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReferenceSource_QueryInterface( source, &IID_IUnknown, (void **)&actual );
+    ok( hr == S_OK && actual == identity, "Source identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+    if (SUCCEEDED(hr)) IUnknown_Release( actual );
+
+    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
+    ok( hr == S_OK && !!weak, "GetWeakReference returned %#lx, %p.\n", hr, weak );
+    if (FAILED(hr) || !weak)
+    {
+        IWeakReferenceSource_Release( source );
+        IUnknown_Release( identity );
+        return IUnknown_Release( object );
+    }
+    hr = IWeakReferenceSource_GetWeakReference( source, &other );
+    ok( hr == S_OK && other == weak, "GetWeakReference returned %#lx, %p, expected %p.\n", hr, other, weak );
+    if (SUCCEEDED(hr)) IWeakReference_Release( other );
+    IWeakReferenceSource_Release( source );
+
+    hr = IUnknown_QueryInterface( object, iid, (void **)&requested );
+    ok( hr == S_OK, "Requested interface QueryInterface returned %#lx.\n", hr );
+    hr = IWeakReference_Resolve( weak, iid, &resolved );
+    ok( hr == S_OK && resolved == (void *)requested, "Resolve returned %#lx, %p, expected %p.\n", hr, resolved, requested );
+    if (requested) IUnknown_Release( requested );
+    IUnknown_Release( identity );
+    ref = IUnknown_Release( object );
+    if (SUCCEEDED(hr) && resolved)
+    {
+        hr = IWeakReference_Resolve( weak, &IID_IUnknown, (IInspectable **)&actual );
+        ok( hr == S_OK && actual == identity, "Resolve identity returned %#lx, %p, expected %p.\n", hr, actual, identity );
+        if (SUCCEEDED(hr) && actual) IUnknown_Release( actual );
+        ref = IInspectable_Release( resolved );
+    }
+    if (final_release)
+    {
+        resolved = (IInspectable *)0xdeadbeef;
+        hr = IWeakReference_Resolve( weak, iid, &resolved );
+        ok( hr == S_OK && !resolved, "Resolve after destruction returned %#lx, %p.\n", hr, resolved );
+        if (SUCCEEDED(hr) && resolved && resolved != (void *)0xdeadbeef) IInspectable_Release( resolved );
+    }
+    IWeakReference_Release( weak );
+    return ref;
+}
+
 static void test_AppServiceConnection(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_ApplicationModel_AppService_AppServiceConnection;
     IAsyncOperation_AppServiceConnectionStatus *operation;
     IAppServiceConnection *connection;
+    IActivationFactory *factory;
     AppServiceConnectionStatus status;
     IInspectable *inspectable;
     IAsyncInfo *info;
@@ -785,13 +854,17 @@ static void test_AppServiceConnection(void)
     hr = WindowsCreateString( class_name, wcslen( class_name ), &str );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = RoActivateInstance( str, &inspectable );
-    WindowsDeleteString( str );
     ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
     if (FAILED( hr ))
     {
+        WindowsDeleteString( str );
         win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( class_name ) );
         return;
     }
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( str );
+    if (FAILED(hr)) factory = NULL;
 
     check_interface( inspectable, &IID_IUnknown, TRUE, FALSE );
     check_interface( inspectable, &IID_IInspectable, TRUE, FALSE );
@@ -843,8 +916,53 @@ static void test_AppServiceConnection(void)
     IAsyncOperation_AppServiceConnectionStatus_Release( operation );
 
     IAppServiceConnection_Release( connection );
-    ref = IInspectable_Release( inspectable );
+    ref = check_weak_reference( factory, inspectable, &IID_IClosable, TRUE );
     ok( ref == 0, "got ref %ld.\n", ref );
+    if (factory) IActivationFactory_Release( factory );
+}
+
+static void test_QualifierValues(void)
+{
+    static const WCHAR *name = RuntimeClass_Windows_ApplicationModel_Resources_Core_ResourceContext;
+    IResourceContextStatics2 *statics;
+    IResourceContext *context, *clone;
+    IObservableMap_HSTRING_HSTRING *map;
+    IActivationFactory *factory;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( name, wcslen( name ), &str );
+    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+    WindowsDeleteString( str );
+    if (hr == REGDB_E_CLASSNOTREG)
+    {
+        win_skip( "ResourceContext is not registered.\n" );
+        return;
+    }
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IActivationFactory_QueryInterface( factory, &IID_IResourceContextStatics2, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (SUCCEEDED(hr))
+    {
+        hr = IResourceContextStatics2_GetForViewIndependentUse( statics, &context );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr))
+        {
+            hr = IResourceContext_Clone( context, &clone );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            IResourceContext_Release( context );
+            if (SUCCEEDED(hr))
+            {
+                hr = IResourceContext_get_QualifierValues( clone, &map );
+                ok( hr == S_OK, "got hr %#lx.\n", hr );
+                IResourceContext_Release( clone );
+                if (SUCCEEDED(hr)) check_weak_reference( factory, map, &IID_IMap_HSTRING_HSTRING, TRUE );
+            }
+        }
+        IResourceContextStatics2_Release( statics );
+    }
+    IActivationFactory_Release( factory );
 }
 
 START_TEST(model)
@@ -860,6 +978,7 @@ START_TEST(model)
     test_DesignMode();
     test_LimitedAccessFeatures();
     test_AppServiceConnection();
+    test_QualifierValues();
 
     RoUninitialize();
 }

@@ -352,9 +352,21 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
     return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
 }
 
-static void execute_verb(ContextMenu *menu, HWND hwnd, const WCHAR *verb)
+/* The menu itself names no directory: without one from the caller the program starts in the caller's own, as on
+ * Windows. The folder view gives its folder. */
+static void execute_verb(ContextMenu *menu, const CMINVOKECOMMANDINFO *invoke, const WCHAR *verb)
 {
+    const WCHAR *directory = NULL;
+    HWND hwnd = invoke->hwnd;
+    WCHAR buffer[MAX_PATH];
     unsigned int i;
+
+    if (invoke->cbSize >= sizeof(CMINVOKECOMMANDINFOEX) && (invoke->fMask & CMIC_MASK_UNICODE))
+        directory = ((const CMINVOKECOMMANDINFOEX *)invoke)->lpDirectoryW;
+    else if (invoke->lpDirectory && MultiByteToWideChar(CP_ACP, 0, invoke->lpDirectory, -1, buffer, ARRAY_SIZE(buffer)))
+        directory = buffer;
+    /* what runs as administrator does not start in the folder it lies in (Windows: always in system32) */
+    if (!wcsicmp(verb, L"runas")) directory = NULL;
 
     /* When the default "open" verb is invoked on a folder inside a hosting shell browser
      * (e.g. the common file dialog), navigate the browser into the folder instead of handing
@@ -387,9 +399,11 @@ static void execute_verb(ContextMenu *menu, HWND hwnd, const WCHAR *verb)
         info.cbSize = sizeof(info);
         info.fMask = SEE_MASK_IDLIST | SEE_MASK_CLASSNAME;
         info.lpIDList = abs_pidl;
+        info.lpDirectory = directory;
         info.lpClass = menu->filetype;
         info.hwnd = hwnd;
-        info.nShow = SW_SHOWNORMAL;
+        /* 0 is SW_HIDE, but also what a caller leaves that never thought of it, and nShow was ignored for long */
+        info.nShow = invoke->nShow ? invoke->nShow : SW_SHOWNORMAL;
         info.lpVerb = verb;
         ShellExecuteExW(&info);
         ILFree(abs_pidl);
@@ -1239,13 +1253,14 @@ error:
 
 static void get_filetype(LPCITEMIDLIST pidl, WCHAR filetype[MAX_PATH])
 {
+    filetype[0] = 0;
     if (_ILIsValue(pidl))
     {
         char ext[64], filetypeA[64];
 
         if (_ILGetExtension(pidl, ext, 64))
         {
-            HCR_MapTypeToValueA(ext, filetypeA, 64, TRUE);
+            if (!HCR_MapTypeToValueA(ext, filetypeA, 64, TRUE)) filetypeA[0] = 0;
             MultiByteToWideChar(CP_ACP, 0, filetypeA, -1, filetype, MAX_PATH);
         }
         else
@@ -1256,6 +1271,10 @@ static void get_filetype(LPCITEMIDLIST pidl, WCHAR filetype[MAX_PATH])
     else if (_ILIsFolder(pidl))
     {
         wcscpy(filetype, L"Folder");
+    }
+    else if (_ILIsDrive(pidl))
+    {
+        wcscpy(filetype, L"Drive");
     }
     else if (_ILIsSpecialFolder(pidl))
     {
@@ -1354,9 +1373,6 @@ static HRESULT WINAPI ItemMenu_InvokeCommand(
 {
     ContextMenu *This = impl_from_IContextMenu3(iface);
 
-    if (lpcmi->cbSize != sizeof(CMINVOKECOMMANDINFO))
-        FIXME("Is an EX structure\n");
-
     TRACE("(%p)->(invcom=%p verb=%p wnd=%p)\n",This,lpcmi,lpcmi->lpVerb, lpcmi->hwnd);
 
     if (IS_INTRESOURCE(lpcmi->lpVerb) && LOWORD(lpcmi->lpVerb) > FCIDM_SHVIEWLAST)
@@ -1385,7 +1401,7 @@ static HRESULT WINAPI ItemMenu_InvokeCommand(
 
         if (id >= VERB_ID_OFFSET && id - VERB_ID_OFFSET < This->verb_count)
         {
-            execute_verb(This, lpcmi->hwnd, This->verbs[id - VERB_ID_OFFSET].verb);
+            execute_verb(This, lpcmi, This->verbs[id - VERB_ID_OFFSET].verb);
             return S_OK;
         }
 

@@ -200,6 +200,112 @@ static void test_token_checks(void)
     CloseHandle( token );
 }
 
+/* this process's token at Low integrity, or NULL */
+static HANDLE create_low_token(void)
+{
+    SID_IDENTIFIER_AUTHORITY authority = { SECURITY_MANDATORY_LABEL_AUTHORITY };
+    TOKEN_MANDATORY_LABEL label = { { 0 } };
+    HANDLE token, low = NULL;
+    PSID low_sid;
+
+    if (!OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT |
+                           TOKEN_ASSIGN_PRIMARY, &token )) return NULL;
+    if (AllocateAndInitializeSid( &authority, 1, SECURITY_MANDATORY_LOW_RID, 0, 0, 0, 0, 0, 0, 0, &low_sid ))
+    {
+        label.Label.Attributes = SE_GROUP_INTEGRITY;
+        label.Label.Sid = low_sid;
+        if (!DuplicateTokenEx( token, 0, NULL, SecurityImpersonation, TokenPrimary, &low )) low = NULL;
+        else if (!SetTokenInformation( low, TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid( low_sid ) ))
+        {
+            CloseHandle( low );
+            low = NULL;
+        }
+        FreeSid( low_sid );
+    }
+    CloseHandle( token );
+    return low;
+}
+
+/* the DLL pipeserver.dll of this program's width, in a file */
+static BOOL extract_pipeserver( WCHAR *path )
+{
+    WCHAR dir[MAX_PATH];
+    HANDLE file;
+    HRSRC res;
+    DWORD size;
+    BOOL ret;
+
+    GetTempPathW( ARRAY_SIZE(dir), dir );
+    if (!GetTempFileNameW( dir, L"dwm", 0, path )) return FALSE;
+    if (!(res = FindResourceW( NULL, L"pipeserver.dll", L"TESTDLL" ))) return FALSE;
+    if ((file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0 )) == INVALID_HANDLE_VALUE) return FALSE;
+    ret = WriteFile( file, LockResource( LoadResource( NULL, res ) ), SizeofResource( NULL, res ), &size, NULL );
+    CloseHandle( file );
+    return ret;
+}
+
+/* wex_pipe_server_is looks at the image and at the token: a real system program (rundll32.exe, with a pipe server in it) is
+ * accepted with the user's ordinary token and refused with a sandbox's */
+static void test_server_token(void)
+{
+    WCHAR dll[MAX_PATH], name[64], cmd[2 * MAX_PATH + 100], dir[MAX_PATH];
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    HANDLE token, pipe;
+    unsigned int low, i;
+    BOOL ret;
+
+    if (OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token ))
+    {
+        ret = wex_token_is_ordinary( token );
+        CloseHandle( token );
+        if (!ret)
+        {
+            skip( "the test's own token is not ordinary (low integrity or restricted)\n" );
+            return;
+        }
+    }
+    ret = extract_pipeserver( dll );
+    ok( ret, "no pipeserver.dll: %lu\n", GetLastError() );
+    if (!ret) return;
+    GetSystemDirectoryW( dir, ARRAY_SIZE(dir) );
+    for (low = 0; low < 2; low++)
+    {
+        winetest_push_context( low ? "low" : "ordinary" );
+        swprintf( name, ARRAY_SIZE(name), L"\\\\.\\pipe\\dwm_channel_test_%lu_%u", GetCurrentProcessId(), low );
+        swprintf( cmd, ARRAY_SIZE(cmd), L"\"%s\\rundll32.exe\" \"%s\",serve %s", dir, dll, name );
+        token = low ? create_low_token() : NULL;
+        ok( !low || token, "no Low token: %lu\n", GetLastError() );
+        if (low) ret = token && CreateProcessAsUserW( token, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+        else ret = CreateProcessW( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+        ok( ret, "rundll32.exe does not start: %lu\n", GetLastError() );
+        if (ret)
+        {
+            pipe = INVALID_HANDLE_VALUE;
+            for (i = 0; i < 200 && (pipe = wex_pipe_connect( name, 2000 )) == INVALID_HANDLE_VALUE; i++)
+                if (WaitForSingleObject( pi.hProcess, 100 ) != WAIT_TIMEOUT) break;
+            ok( pipe != INVALID_HANDLE_VALUE, "no pipe: %lu\n", GetLastError() );
+            if (pipe != INVALID_HANDLE_VALUE)
+            {
+                ret = wex_pipe_server_is( pipe, L"rundll32.exe" );
+                ok( ret == !low, "the server check: got %d\n", ret );
+                ok( !wex_pipe_server_is( pipe, L"dwm.exe" ), "accepted as another program\n" );
+                CloseHandle( pipe );
+            }
+            if (WaitForSingleObject( pi.hProcess, 10000 ))
+            {
+                TerminateProcess( pi.hProcess, 1 );     /* the test's own child */
+                WaitForSingleObject( pi.hProcess, 5000 );
+            }
+            CloseHandle( pi.hProcess );
+            CloseHandle( pi.hThread );
+        }
+        if (token) CloseHandle( token );
+        winetest_pop_context();
+    }
+    DeleteFileW( dll );
+}
+
 struct other_desktop_window { HDESK desktop; HWND hwnd; HANDLE done, quit; };
 
 static DWORD WINAPI other_desktop_thread( void *arg )
@@ -350,33 +456,20 @@ static DWORD run_low_child(void)
     WCHAR cmd[MAX_PATH + 64], exe[MAX_PATH];
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi;
-    TOKEN_MANDATORY_LABEL label = { { 0 } };
-    SID_IDENTIFIER_AUTHORITY authority = { SECURITY_MANDATORY_LABEL_AUTHORITY };
-    PSID low_sid = NULL;
-    HANDLE token, low;
     DWORD code = 0xff;
+    HANDLE low;
 
     GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) );
     swprintf( cmd, ARRAY_SIZE(cmd), L"\"%s\" dwm_channel lowchild", exe );
-    if (!OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT |
-                           TOKEN_ASSIGN_PRIMARY, &token )) return code;
-    if (DuplicateTokenEx( token, 0, NULL, SecurityImpersonation, TokenPrimary, &low ) &&
-        AllocateAndInitializeSid( &authority, 1, SECURITY_MANDATORY_LOW_RID, 0, 0, 0, 0, 0, 0, 0, &low_sid ))
+    if (!(low = create_low_token())) return code;
+    if (CreateProcessAsUserW( low, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
     {
-        label.Label.Attributes = SE_GROUP_INTEGRITY;
-        label.Label.Sid = low_sid;
-        if (SetTokenInformation( low, TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid( low_sid ) ) &&
-            CreateProcessAsUserW( low, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
-        {
-            WaitForSingleObject( pi.hProcess, 20000 );
-            GetExitCodeProcess( pi.hProcess, &code );
-            CloseHandle( pi.hProcess );
-            CloseHandle( pi.hThread );
-        }
-        FreeSid( low_sid );
-        CloseHandle( low );
+        WaitForSingleObject( pi.hProcess, 20000 );
+        GetExitCodeProcess( pi.hProcess, &code );
+        CloseHandle( pi.hProcess );
+        CloseHandle( pi.hThread );
     }
-    CloseHandle( token );
+    CloseHandle( low );
     return code;
 }
 
@@ -467,6 +560,7 @@ START_TEST(dwm_channel)
     }
 
     test_token_checks();
+    test_server_token();
 
     module = GetModuleHandleW( L"dwmapi.dll" );
     if (!module) module = LoadLibraryW( L"dwmapi.dll" );

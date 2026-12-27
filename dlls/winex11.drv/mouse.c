@@ -1594,6 +1594,7 @@ BOOL X11DRV_ButtonPress( HWND hwnd, XEvent *xev )
     }
 
     pt = map_event_coords( hwnd, event->window, event->root, root, pt );
+    x11drv_sticky_button_event( hwnd, button, TRUE, event );
     send_mouse_input( hwnd, pt, MOUSEEVENTF_ABSOLUTE | flags, button_down_data[button], time, NULL );
     return TRUE;
 }
@@ -1614,6 +1615,7 @@ BOOL X11DRV_ButtonRelease( HWND hwnd, XEvent *xev )
 
     pt = map_event_coords( hwnd, event->window, event->root, root, pt );
     send_mouse_input( hwnd, pt, MOUSEEVENTF_ABSOLUTE | flags, button_up_data[button], time, NULL );
+    x11drv_sticky_button_event( hwnd, button, FALSE, event );
     return TRUE;
 }
 
@@ -1924,6 +1926,20 @@ void x11drv_xinput2_load(void)
 /***********************************************************************
  *           X11DRV_GenericEvent
  */
+void x11drv_select_accessx_raw_key( BOOL enable )
+{
+#ifdef HAVE_X11_EXTENSIONS_XINPUT2_H
+    struct x11drv_thread_data *data = x11drv_thread_data();
+    unsigned char bits[XIMaskLen(XI_RawKeyPress)] = {0};
+    XIEventMask mask = { XIAllDevices, sizeof(bits), bits };
+
+    if (!xinput2_available || !data || !data->root_events.mask) return;
+    if (enable) XISetMask( bits, XI_RawKeyPress );
+    pXISelectEvents( data->display, DefaultRootWindow( data->display ), &mask, 1 );
+    XFlush( data->display );
+#endif
+}
+
 BOOL X11DRV_GenericEvent( HWND hwnd, XEvent *xev )
 {
     BOOL ret = FALSE;
@@ -1935,6 +1951,14 @@ BOOL X11DRV_GenericEvent( HWND hwnd, XEvent *xev )
 
     switch (event->evtype)
     {
+    case XI_RawKeyPress:
+    {
+        const XIRawEvent *raw = event->data;
+        /* The XIAllDevices selection also receives the attached slave's event. */
+        if (!(raw->flags & XIKeyRepeat) && raw->deviceid != raw->sourceid)
+            ret = x11drv_accessx_raw_key( event->display, raw->detail );
+        break;
+    }
     case XI_DeviceChanged:
         ret = X11DRV_DeviceChanged( event );
         break;

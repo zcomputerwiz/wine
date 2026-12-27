@@ -27,6 +27,7 @@
 #include "roerrorapi.h"
 #include "wine/appservice_valueset.h"
 #include "wine/debug.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(model);
 
@@ -505,7 +506,7 @@ struct connection
 {
     IAppServiceConnection IAppServiceConnection_iface;
     IClosable IClosable_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
     HSTRING service_name;
     HSTRING family_name;
     struct as_end end;
@@ -994,6 +995,8 @@ static HRESULT WINAPI connection_QueryInterface( IAppServiceConnection *iface, R
         *out = &impl->IAppServiceConnection_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &impl->IClosable_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
     else
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
@@ -1006,13 +1009,13 @@ static HRESULT WINAPI connection_QueryInterface( IAppServiceConnection *iface, R
 
 static ULONG WINAPI connection_AddRef( IAppServiceConnection *iface )
 {
-    return InterlockedIncrement( &impl_from_IAppServiceConnection( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_IAppServiceConnection( iface )->weak_source );
 }
 
 static ULONG WINAPI connection_Release( IAppServiceConnection *iface )
 {
     struct connection *impl = impl_from_IAppServiceConnection( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_source );
 
     /* while the end is open the link holds a reference: at 0 it is closed */
     if (!ref)
@@ -1402,11 +1405,16 @@ static const struct IClosableVtbl closable_vtbl =
 static HRESULT connection_create( struct connection **out )
 {
     struct connection *impl;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IAppServiceConnection_iface.lpVtbl = &connection_vtbl;
     impl->IClosable_iface.lpVtbl = &closable_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->IAppServiceConnection_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     list_init( &impl->request_handlers.list );
     list_init( &impl->closed_handlers.list );
     as_end_init( &impl->end, &impl->IAppServiceConnection_iface );

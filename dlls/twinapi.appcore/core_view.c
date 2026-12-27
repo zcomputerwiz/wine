@@ -220,7 +220,7 @@ HRESULT dispatch_callback( ICoreDispatcher *dispatcher, void (*callback)( void *
 struct splash_screen
 {
     ISplashScreen ISplashScreen_iface;
-    LONG ref;
+    struct weak_reference_source weak_source;
     CRITICAL_SECTION cs;
     struct list dismissed_handlers;
 };
@@ -232,9 +232,17 @@ static inline struct splash_screen *impl_from_ISplashScreen( ISplashScreen *ifac
 
 static HRESULT WINAPI splash_QueryInterface( ISplashScreen *iface, REFIID iid, void **out )
 {
+    struct splash_screen *impl = impl_from_ISplashScreen( iface );
+
     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_ISplashScreen ))
     {
         *out = iface;
+        ISplashScreen_AddRef( iface );
+        return S_OK;
+    }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_source.IWeakReferenceSource_iface;
         ISplashScreen_AddRef( iface );
         return S_OK;
     }
@@ -244,13 +252,13 @@ static HRESULT WINAPI splash_QueryInterface( ISplashScreen *iface, REFIID iid, v
 
 static ULONG WINAPI splash_AddRef( ISplashScreen *iface )
 {
-    return InterlockedIncrement( &impl_from_ISplashScreen( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_ISplashScreen( iface )->weak_source );
 }
 
 static ULONG WINAPI splash_Release( ISplashScreen *iface )
 {
     struct splash_screen *impl = impl_from_ISplashScreen( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_source );
 
     if (!ref)
     {
@@ -315,10 +323,15 @@ static const ISplashScreenVtbl splash_vtbl =
 static HRESULT splash_create( ISplashScreen **out )
 {
     struct splash_screen *impl;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->ISplashScreen_iface.lpVtbl = &splash_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_source, (IUnknown *)&impl->ISplashScreen_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     list_init( &impl->dismissed_handlers );
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": splash_screen.cs");
@@ -647,7 +660,7 @@ struct core_view
     ICoreApplicationView ICoreApplicationView_iface;
     ICoreApplicationView2 ICoreApplicationView2_iface;
     ICoreApplicationView3 ICoreApplicationView3_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 
     struct list entry;       /* the views of the process */
     DWORD thread_id;
@@ -690,6 +703,8 @@ static HRESULT view_query( struct core_view *view, REFIID iid, void **out )
         *out = &view->ICoreApplicationView2_iface;
     else if (IsEqualGUID( iid, &IID_ICoreApplicationView3 ))
         *out = &view->ICoreApplicationView3_iface;
+    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+        *out = &view->weak_reference_source.IWeakReferenceSource_iface;
     else
     {
         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
@@ -702,13 +717,15 @@ static HRESULT view_query( struct core_view *view, REFIID iid, void **out )
 
 static ULONG view_release( struct core_view *view )
 {
-    ULONG ref = InterlockedDecrement( &view->ref );
+    ULONG ref;
 
+    /* Lookups take a reference under this lock and must not find a dead view. */
+    EnterCriticalSection( &views_cs );
+    ref = weak_reference_strong_release( &view->weak_reference_source );
+    if (!ref && view->entry.next) list_remove( &view->entry );
+    LeaveCriticalSection( &views_cs );
     if (!ref)
     {
-        EnterCriticalSection( &views_cs );
-        if (view->entry.next) list_remove( &view->entry );
-        LeaveCriticalSection( &views_cs );
         handler_list_clear( &view->activated_handlers );
         if (view->title_bar) ICoreApplicationViewTitleBar_Release( view->title_bar );
         ICoreDispatcher_Release( view->dispatcher );
@@ -726,7 +743,7 @@ static HRESULT WINAPI view_QueryInterface( ICoreApplicationView *iface, REFIID i
 
 static ULONG WINAPI view_AddRef( ICoreApplicationView *iface )
 {
-    return InterlockedIncrement( &impl_from_ICoreApplicationView( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_ICoreApplicationView( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI view_Release( ICoreApplicationView *iface )
@@ -811,7 +828,7 @@ static HRESULT WINAPI view2_QueryInterface( ICoreApplicationView2 *iface, REFIID
 
 static ULONG WINAPI view2_AddRef( ICoreApplicationView2 *iface )
 {
-    return InterlockedIncrement( &impl_from_ICoreApplicationView2( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_ICoreApplicationView2( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI view2_Release( ICoreApplicationView2 *iface )
@@ -867,7 +884,7 @@ static HRESULT WINAPI view3_QueryInterface( ICoreApplicationView3 *iface, REFIID
 
 static ULONG WINAPI view3_AddRef( ICoreApplicationView3 *iface )
 {
-    return InterlockedIncrement( &impl_from_ICoreApplicationView3( iface )->ref );
+    return weak_reference_strong_add_ref( &impl_from_ICoreApplicationView3( iface )->weak_reference_source );
 }
 
 static ULONG WINAPI view3_Release( ICoreApplicationView3 *iface )
@@ -958,12 +975,18 @@ HRESULT core_view_create( ICoreWindow *window, boolean is_main, ICoreApplication
     view->ICoreApplicationView_iface.lpVtbl = &view_vtbl;
     view->ICoreApplicationView2_iface.lpVtbl = &view2_vtbl;
     view->ICoreApplicationView3_iface.lpVtbl = &view3_vtbl;
-    view->ref = 1;
     view->thread_id = GetCurrentThreadId();
     view->is_main = is_main;
     ICoreWindow_AddRef( view->window = window );
     if (FAILED(hr = ICoreWindow_get_Dispatcher( window, &view->dispatcher )))
     {
+        ICoreWindow_Release( window );
+        free( view );
+        return hr;
+    }
+    if (FAILED(hr = weak_reference_source_init( &view->weak_reference_source, (IUnknown *)&view->ICoreApplicationView_iface )))
+    {
+        ICoreDispatcher_Release( view->dispatcher );
         ICoreWindow_Release( window );
         free( view );
         return hr;

@@ -43,7 +43,7 @@
 #include "windows.graphics.imaging.interop.h"
 
 #include "async_private.h"
-#include "weakref.h"
+#include "wine/weakref.h"
 
 /* exported by windowscodecs, not declared in the SDK headers */
 HRESULT WINAPI WICCreateImagingFactory_Proxy( UINT version, IWICImagingFactory **factory );

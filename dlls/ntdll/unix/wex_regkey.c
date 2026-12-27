@@ -128,6 +128,7 @@ struct wexkey
 static struct wexkey *keys;
 static unsigned int keys_count, keys_size;
 static pthread_mutex_t wexkey_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct thread_data *wexkey_owner;  /* the thread that has the mutex, for wexkey_abort_thread() */
 
 /* the channel to session 0 */
 static unsigned int s0_generation = 1;
@@ -141,10 +142,12 @@ static void wexkey_lock( sigset_t *old )
 {
     pthread_sigmask( SIG_BLOCK, &server_block_set, old );
     pthread_mutex_lock( &wexkey_mutex );
+    __atomic_store_n( &wexkey_owner, get_thread_data(), __ATOMIC_RELAXED );
 }
 
 static void wexkey_unlock( sigset_t *old )
 {
+    __atomic_store_n( &wexkey_owner, NULL, __ATOMIC_RELAXED );
     pthread_mutex_unlock( &wexkey_mutex );
     pthread_sigmask( SIG_SETMASK, old, NULL );
 }
@@ -349,6 +352,22 @@ static unsigned int s0_elapsed_ms( struct timespec *start )
     clock_gettime( CLOCK_MONOTONIC, &now );
     if (!start->tv_sec && !start->tv_nsec) *start = now;
     return (now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000;
+}
+
+static void s0_disconnect(void);
+
+/* The current thread ends. A call to this process's server doesn't return when another thread terminates this one, and such calls
+ * are made with the mutex held (s0_connect, s0_ask_hive): nobody else could release it. The mutex is taken when the process exits,
+ * too, so it is released without a look at process_exiting. */
+void wexkey_abort_thread(void)
+{
+    struct thread_data *data = get_thread_data();
+
+    if (!data || __atomic_load_n( &wexkey_owner, __ATOMIC_RELAXED ) != data) return;
+    /* a channel that still has its wait pipe here has no relay for change notifications: the next call makes a new one */
+    if (s0_wait_fd != -1) s0_disconnect();
+    __atomic_store_n( &wexkey_owner, NULL, __ATOMIC_RELAXED );
+    pthread_mutex_unlock( &wexkey_mutex );
 }
 
 /* ask the server again whether session 0 has the hive, which makes it try to hand it over when this process is its own

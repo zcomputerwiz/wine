@@ -383,6 +383,14 @@ static BITMAPINFO *load_png(const char *png_data, DWORD *size)
     width = png_get_image_width(png_ptr, info_ptr);
     height = png_get_image_height(png_ptr, info_ptr);
 
+    /* WineExplorer: larger than any icon, and the sizes below fit an int */
+    if (width <= 0 || width > 0x4000 || height <= 0 || height > 0x4000)
+    {
+        WARN("icon of %d x %d refused\n", width, height);
+        png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+        return NULL;
+    }
+
     rowbytes = (width * bpp + 7) / 8;
     image_size = height * rowbytes;
     if (bpp != 32) /* add a mask if there is no alpha */

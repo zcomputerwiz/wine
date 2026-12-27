@@ -20,7 +20,7 @@
 #include "initguid.h"
 #include "private.h"
 #include "dispatcherqueue.h"
-#include "weakref.h"
+#include "wine/weakref.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(messaging);
 

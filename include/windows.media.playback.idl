@@ -39,6 +39,7 @@ import "windows.storage.streams.idl";
 import "windows.ui.composition.idl";
 
 namespace Windows.Media.Playback {
+    typedef enum AutoLoadedDisplayPropertyKind AutoLoadedDisplayPropertyKind;
     typedef enum MediaPlaybackItemChangedReason MediaPlaybackItemChangedReason;
     typedef enum MediaPlaybackItemErrorCode MediaPlaybackItemErrorCode;
     typedef enum MediaBreakInsertionMethod MediaBreakInsertionMethod;
@@ -47,6 +48,7 @@ namespace Windows.Media.Playback {
     typedef enum MediaPlaybackState MediaPlaybackState;
     typedef enum SphericalVideoProjectionMode SphericalVideoProjectionMode;
     typedef enum StereoscopicVideoRenderMode StereoscopicVideoRenderMode;
+    typedef enum TimedMetadataTrackPresentationMode TimedMetadataTrackPresentationMode;
     typedef enum MediaPlayerAudioCategory MediaPlayerAudioCategory;
     typedef enum MediaPlayerAudioDeviceType MediaPlayerAudioDeviceType;
     typedef enum MediaPlayerError MediaPlayerError;
@@ -55,15 +57,22 @@ namespace Windows.Media.Playback {
     interface IBackgroundMediaPlayerStatics;
     interface ICurrentMediaPlaybackItemChangedEventArgs;
     interface ICurrentMediaPlaybackItemChangedEventArgs2;
+    interface IMediaItemDisplayProperties;
     interface IMediaPlaybackItem;
+    interface IMediaPlaybackItem2;
+    interface IMediaPlaybackItem3;
     interface IMediaPlaybackItemError;
     interface IMediaPlaybackItemFactory;
+    interface IMediaPlaybackItemFactory2;
+    interface IMediaPlaybackItemStatics;
     interface IMediaPlaybackItemFailedEventArgs;
     interface IMediaPlaybackItemOpenedEventArgs;
     interface IMediaPlaybackList;
     interface IMediaPlaybackList2;
     interface IMediaPlaybackList3;
     interface IMediaPlaybackSource;
+    interface IMediaPlaybackTimedMetadataTrackList;
+    interface ITimedMetadataPresentationModeChangedEventArgs;
     interface IMediaPlayer;
     interface IMediaPlayer2;
     interface IMediaPlayerDataReceivedEventArgs;
@@ -102,6 +111,8 @@ namespace Windows.Media.Playback {
 
     runtimeclass BackgroundMediaPlayer;
     runtimeclass CurrentMediaPlaybackItemChangedEventArgs;
+    runtimeclass MediaItemDisplayProperties;
+    runtimeclass MediaPlaybackAudioTrackList;
     runtimeclass MediaPlaybackItem;
     runtimeclass MediaPlaybackItemError;
     runtimeclass MediaPlaybackItemFailedEventArgs;
@@ -132,11 +143,20 @@ namespace Windows.Media.Playback {
     runtimeclass MediaPlaybackSession;
     runtimeclass MediaPlaybackSessionOutputDegradationPolicyState;
     runtimeclass MediaPlaybackSphericalVideoProjection;
+    runtimeclass MediaPlaybackTimedMetadataTrackList;
+    runtimeclass MediaPlaybackVideoTrackList;
     runtimeclass PlaybackMediaMarker;
     runtimeclass PlaybackMediaMarkerSequence;
     runtimeclass PlaybackMediaMarkerReachedEventArgs;
+    runtimeclass TimedMetadataPresentationModeChangedEventArgs;
 
     declare {
+        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.AudioTrack *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.AudioTrack *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.TimedMetadataTrack *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.TimedMetadataTrack *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.VideoTrack *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.VideoTrack *>;
         interface Windows.Foundation.Collections.IIterable<Windows.Media.Playback.MediaPlaybackItem *>;
         interface Windows.Foundation.Collections.IIterator<Windows.Media.Playback.MediaPlaybackItem *>;
         interface Windows.Foundation.Collections.IObservableVector<Windows.Media.Playback.MediaPlaybackItem *>;
@@ -176,7 +196,26 @@ namespace Windows.Media.Playback {
         interface Windows.Foundation.TypedEventHandler<Windows.Media.Playback.MediaPlaybackCommandManager *, Windows.Media.Playback.MediaPlaybackCommandManagerShuffleReceivedEventArgs *>;
         interface Windows.Foundation.TypedEventHandler<Windows.Media.Playback.MediaPlaybackCommandManagerCommandBehavior *, IInspectable *>;
         interface Windows.Foundation.TypedEventHandler<Windows.Media.Playback.MediaPlaybackSession *, IInspectable *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.Media.Playback.MediaPlaybackTimedMetadataTrackList *, Windows.Media.Playback.TimedMetadataPresentationModeChangedEventArgs *>;
     }
+
+    [contract(Windows.Foundation.UniversalApiContract, 4.0)]
+    enum AutoLoadedDisplayPropertyKind
+    {
+        None         = 0,
+        MusicOrVideo = 1,
+        Music        = 2,
+        Video        = 3,
+    };
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum TimedMetadataTrackPresentationMode
+    {
+        Disabled             = 0,
+        Hidden               = 1,
+        ApplicationPresented = 2,
+        PlatformPresented    = 3,
+    };
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0)
@@ -337,7 +376,6 @@ namespace Windows.Media.Playback {
     {
     }
 
-    /* the source (MediaSource) and the lists of tracks have no types here yet */
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.Media.Playback.MediaPlaybackItem),
@@ -353,10 +391,89 @@ namespace Windows.Media.Playback {
         [eventremove] HRESULT VideoTracksChanged([in] EventRegistrationToken token);
         [eventadd] HRESULT TimedMetadataTracksChanged([in] Windows.Foundation.TypedEventHandler<Windows.Media.Playback.MediaPlaybackItem *, Windows.Foundation.Collections.IVectorChangedEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
         [eventremove] HRESULT TimedMetadataTracksChanged([in] EventRegistrationToken token);
-        [propget] HRESULT Source([out, retval] IInspectable * *value);
-        [propget] HRESULT AudioTracks([out, retval] IInspectable * *value);
-        [propget] HRESULT VideoTracks([out, retval] IInspectable * *value);
-        [propget] HRESULT TimedMetadataTracks([out, retval] IInspectable * *value);
+        [propget] HRESULT Source([out, retval] Windows.Media.Core.MediaSource * *value);
+        [propget] HRESULT AudioTracks([out, retval] Windows.Media.Playback.MediaPlaybackAudioTrackList * *value);
+        [propget] HRESULT VideoTracks([out, retval] Windows.Media.Playback.MediaPlaybackVideoTrackList * *value);
+        [propget] HRESULT TimedMetadataTracks([out, retval] Windows.Media.Playback.MediaPlaybackTimedMetadataTrackList * *value);
+    }
+
+    /* MediaBreakSchedule is not there yet */
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.Media.Playback.MediaPlaybackItem),
+        uuid(d859d171-d7ef-4b81-ac1f-f40493cbb091)
+    ]
+    interface IMediaPlaybackItem2 : IInspectable
+        requires
+            Windows.Media.Playback.IMediaPlaybackItem,
+            Windows.Media.Playback.IMediaPlaybackSource
+    {
+        [propget] HRESULT BreakSchedule([out, retval] IInspectable * *value);
+        [propget] HRESULT StartTime([out, retval] Windows.Foundation.TimeSpan *value);
+        [propget] HRESULT DurationLimit([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
+        [propget] HRESULT CanSkip([out, retval] boolean *value);
+        [propput] HRESULT CanSkip([in] boolean value);
+        HRESULT GetDisplayProperties([out, retval] Windows.Media.Playback.MediaItemDisplayProperties **value);
+        HRESULT ApplyDisplayProperties([in] Windows.Media.Playback.MediaItemDisplayProperties *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 4.0),
+        exclusiveto(Windows.Media.Playback.MediaPlaybackItem),
+        uuid(0d328220-b80a-4d09-9ff8-f87094a1c831)
+    ]
+    interface IMediaPlaybackItem3 : IInspectable
+        requires
+            Windows.Media.Playback.IMediaPlaybackItem2,
+            Windows.Media.Playback.IMediaPlaybackItem,
+            Windows.Media.Playback.IMediaPlaybackSource
+    {
+        [propget] HRESULT IsDisabledInPlaybackList([out, retval] boolean *value);
+        [propput] HRESULT IsDisabledInPlaybackList([in] boolean value);
+        [propget] HRESULT TotalDownloadProgress([out, retval] DOUBLE *value);
+        [propget] HRESULT AutoLoadedDisplayProperties([out, retval] Windows.Media.Playback.AutoLoadedDisplayPropertyKind *value);
+        [propput] HRESULT AutoLoadedDisplayProperties([in] Windows.Media.Playback.AutoLoadedDisplayPropertyKind value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.Media.Playback.MediaItemDisplayProperties),
+        uuid(1e3c1b48-7097-4384-a217-c1291dfa8c16)
+    ]
+    interface IMediaItemDisplayProperties : IInspectable
+    {
+        [propget] HRESULT Type([out, retval] Windows.Media.MediaPlaybackType *value);
+        [propput] HRESULT Type([in] Windows.Media.MediaPlaybackType value);
+        [propget] HRESULT MusicProperties([out, retval] Windows.Media.MusicDisplayProperties * *value);
+        [propget] HRESULT VideoProperties([out, retval] Windows.Media.VideoDisplayProperties * *value);
+        [propget] HRESULT Thumbnail([out, retval] Windows.Storage.Streams.RandomAccessStreamReference * *value);
+        [propput] HRESULT Thumbnail([in] Windows.Storage.Streams.RandomAccessStreamReference * value);
+        HRESULT ClearAll();
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Media.Playback.MediaPlaybackTimedMetadataTrackList),
+        uuid(72b41319-bbfb-46a3-9372-9c9c744b9438)
+    ]
+    interface IMediaPlaybackTimedMetadataTrackList : IInspectable
+    {
+        [eventadd] HRESULT PresentationModeChanged([in] Windows.Foundation.TypedEventHandler<Windows.Media.Playback.MediaPlaybackTimedMetadataTrackList *, Windows.Media.Playback.TimedMetadataPresentationModeChangedEventArgs *> *handler, [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT PresentationModeChanged([in] EventRegistrationToken token);
+        HRESULT GetPresentationMode([in] UINT32 index, [out, retval] Windows.Media.Playback.TimedMetadataTrackPresentationMode *value);
+        HRESULT SetPresentationMode([in] UINT32 index, [in] Windows.Media.Playback.TimedMetadataTrackPresentationMode value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Media.Playback.TimedMetadataPresentationModeChangedEventArgs),
+        uuid(d1636099-65df-45ae-8cef-dc0b53fdc2bb)
+    ]
+    interface ITimedMetadataPresentationModeChangedEventArgs : IInspectable
+    {
+        [propget] HRESULT Track([out, retval] Windows.Media.Core.TimedMetadataTrack * *value);
+        [propget] HRESULT OldPresentationMode([out, retval] Windows.Media.Playback.TimedMetadataTrackPresentationMode *value);
+        [propget] HRESULT NewPresentationMode([out, retval] Windows.Media.Playback.TimedMetadataTrackPresentationMode *value);
     }
 
     [
@@ -377,7 +494,30 @@ namespace Windows.Media.Playback {
     ]
     interface IMediaPlaybackItemFactory : IInspectable
     {
-        HRESULT Create([in] IInspectable *source, [out, retval] Windows.Media.Playback.MediaPlaybackItem **value);
+        HRESULT Create([in] Windows.Media.Core.MediaSource *source, [out, retval] Windows.Media.Playback.MediaPlaybackItem **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.Media.Playback.MediaPlaybackItem),
+        uuid(d77cdf3a-b947-4972-b35d-adfb931a71e6)
+    ]
+    interface IMediaPlaybackItemFactory2 : IInspectable
+        requires
+            Windows.Media.Playback.IMediaPlaybackItemFactory
+    {
+        HRESULT CreateWithStartTime([in] Windows.Media.Core.MediaSource *source, [in] Windows.Foundation.TimeSpan start_time, [out, retval] Windows.Media.Playback.MediaPlaybackItem **value);
+        HRESULT CreateWithStartTimeAndDurationLimit([in] Windows.Media.Core.MediaSource *source, [in] Windows.Foundation.TimeSpan start_time, [in] Windows.Foundation.TimeSpan duration_limit, [out, retval] Windows.Media.Playback.MediaPlaybackItem **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 2.0),
+        exclusiveto(Windows.Media.Playback.MediaPlaybackItem),
+        uuid(4b1be7f4-4345-403c-8a67-f5de91df4c86)
+    ]
+    interface IMediaPlaybackItemStatics : IInspectable
+    {
+        HRESULT FindFromMediaSource([in] Windows.Media.Core.MediaSource *source, [out, retval] Windows.Media.Playback.MediaPlaybackItem **value);
     }
 
     [
@@ -1137,7 +1277,60 @@ namespace Windows.Media.Playback {
     }
 
     [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass MediaItemDisplayProperties
+    {
+        [default] interface Windows.Media.Playback.IMediaItemDisplayProperties;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass MediaPlaybackAudioTrackList
+    {
+        [default] interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.AudioTrack *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.AudioTrack *>;
+        interface Windows.Media.Core.ISingleSelectMediaTrackList;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass MediaPlaybackTimedMetadataTrackList
+    {
+        [default] interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.TimedMetadataTrack *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.TimedMetadataTrack *>;
+        interface Windows.Media.Playback.IMediaPlaybackTimedMetadataTrackList;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass MediaPlaybackVideoTrackList
+    {
+        [default] interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.VideoTrack *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.VideoTrack *>;
+        interface Windows.Media.Core.ISingleSelectMediaTrackList;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass TimedMetadataPresentationModeChangedEventArgs
+    {
+        [default] interface Windows.Media.Playback.ITimedMetadataPresentationModeChangedEventArgs;
+    }
+
+    [
         activatable(Windows.Media.Playback.IMediaPlaybackItemFactory, Windows.Foundation.UniversalApiContract, 1.0),
+        activatable(Windows.Media.Playback.IMediaPlaybackItemFactory2, Windows.Foundation.UniversalApiContract, 3.0),
+        static(Windows.Media.Playback.IMediaPlaybackItemStatics, Windows.Foundation.UniversalApiContract, 2.0),
         contract(Windows.Foundation.UniversalApiContract, 1.0),
         marshaling_behavior(agile)
     ]
@@ -1145,6 +1338,8 @@ namespace Windows.Media.Playback {
     {
         [default] interface Windows.Media.Playback.IMediaPlaybackItem;
         interface Windows.Media.Playback.IMediaPlaybackSource;
+        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.Media.Playback.IMediaPlaybackItem2;
+        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.Media.Playback.IMediaPlaybackItem3;
     }
 
     [

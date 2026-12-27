@@ -26,7 +26,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 struct analytics_version_info
 {
     IAnalyticsVersionInfo IAnalyticsVersionInfo_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 };
 
 static inline struct analytics_version_info *impl_from_IAnalyticsVersionInfo( IAnalyticsVersionInfo *iface )
@@ -48,6 +48,12 @@ static HRESULT WINAPI analytics_version_info_QueryInterface( IAnalyticsVersionIn
         IAnalyticsVersionInfo_AddRef( (*out = &impl->IAnalyticsVersionInfo_iface) );
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IAnalyticsVersionInfo_AddRef( iface );
+        return S_OK;
+    }
 
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
@@ -57,7 +63,7 @@ static HRESULT WINAPI analytics_version_info_QueryInterface( IAnalyticsVersionIn
 static ULONG WINAPI analytics_version_info_AddRef( IAnalyticsVersionInfo *iface )
 {
     struct analytics_version_info *impl = impl_from_IAnalyticsVersionInfo( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p, ref %lu.\n", iface, ref );
     return ref;
 }
@@ -65,7 +71,7 @@ static ULONG WINAPI analytics_version_info_AddRef( IAnalyticsVersionInfo *iface 
 static ULONG WINAPI analytics_version_info_Release( IAnalyticsVersionInfo *iface )
 {
     struct analytics_version_info *impl = impl_from_IAnalyticsVersionInfo( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
     TRACE( "iface %p, ref %lu.\n", iface, ref );
     if (!ref) free( impl );
     return ref;
@@ -226,12 +232,17 @@ DEFINE_IINSPECTABLE( statics, IAnalyticsInfoStatics, struct analytics_info_facto
 static HRESULT WINAPI statics_get_VersionInfo( IAnalyticsInfoStatics *iface, IAnalyticsVersionInfo **value )
 {
     struct analytics_version_info *info;
+    HRESULT hr;
 
     TRACE( "iface %p, out %p.\n", iface, value );
 
     if (!(info = calloc( 1, sizeof(*info) ))) return E_OUTOFMEMORY;
     info->IAnalyticsVersionInfo_iface.lpVtbl = &analytics_version_info_vtbl;
-    info->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &info->weak_reference_source, (IUnknown *)&info->IAnalyticsVersionInfo_iface )))
+    {
+        free( info );
+        return hr;
+    }
 
     *value = &info->IAnalyticsVersionInfo_iface;
     return S_OK;

@@ -234,6 +234,17 @@ namespace Windows.Media
     }
 
     [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.Media.MusicDisplayProperties),
+        uuid(4db51ac1-0681-4e8c-9401-b8159d9eefc7)
+    ]
+    interface IMusicDisplayProperties3 : IInspectable
+    {
+        [propget] HRESULT AlbumTrackCount([out, retval] UINT32 *value);
+        [propput] HRESULT AlbumTrackCount([in] UINT32 value);
+    }
+
+    [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
         exclusiveto(Windows.Media.PlaybackPositionChangeRequestedEventArgs),
         uuid(b4493f88-eb28-4961-9c14-335e44f3e125)
@@ -454,7 +465,7 @@ namespace Windows.Media
     {
         [default] interface Windows.Media.IMusicDisplayProperties;
         [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Media.IMusicDisplayProperties2;
-        /* [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.Media.IMusicDisplayProperties3; */
+        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.Media.IMusicDisplayProperties3;
     }
 
     [

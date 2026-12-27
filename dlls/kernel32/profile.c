@@ -707,34 +707,12 @@ static BOOL is_not_current(FILETIME *ft)
 }
 
 /***********************************************************************
- *           PROFILE_Open
+ *           PROFILE_OpenHandle
  *
- * Open a profile file, checking the cached file first.
+ * Get the full path of a profile file, and open it if it exists.
  */
-static BOOL PROFILE_Open( LPCWSTR filename, BOOL write_access )
+static BOOL PROFILE_OpenHandle( const WCHAR *filename, BOOL write_access, WCHAR buffer[MAX_PATH], HANDLE *hFile )
 {
-    WCHAR buffer[MAX_PATH];
-    HANDLE hFile = INVALID_HANDLE_VALUE;
-    FILETIME LastWriteTime;
-    int i,j;
-    PROFILE *tempProfile;
-    
-    ZeroMemory(&LastWriteTime, sizeof(LastWriteTime));
-
-    /* First time around */
-
-    if(!CurProfile)
-       for(i=0;i<N_CACHED_PROFILES;i++)
-       {
-          MRUProfile[i]=HeapAlloc( GetProcessHeap(), 0, sizeof(PROFILE) );
-          if(MRUProfile[i] == NULL) break;
-          MRUProfile[i]->changed=FALSE;
-          MRUProfile[i]->section=NULL;
-          MRUProfile[i]->filename=NULL;
-          MRUProfile[i]->encoding=ENCODING_ANSI;
-          ZeroMemory(&MRUProfile[i]->LastWriteTime, sizeof(FILETIME));
-       }
-
     if (!filename)
         filename = L"win.ini";
 
@@ -756,20 +734,50 @@ static BOOL PROFILE_Open( LPCWSTR filename, BOOL write_access )
     else
     {
         LPWSTR dummy;
-        GetFullPathNameW(filename, ARRAY_SIZE(buffer), buffer, &dummy);
+        GetFullPathNameW(filename, MAX_PATH, buffer, &dummy);
     }
 
     TRACE("path: %s\n", debugstr_w(buffer));
 
-    hFile = CreateFileW(buffer, GENERIC_READ | (write_access ? GENERIC_WRITE : 0),
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    *hFile = CreateFileW(buffer, GENERIC_READ | (write_access ? GENERIC_WRITE : 0),
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 
-    if ((hFile == INVALID_HANDLE_VALUE) && (GetLastError() != ERROR_FILE_NOT_FOUND))
+    if ((*hFile == INVALID_HANDLE_VALUE) && (GetLastError() != ERROR_FILE_NOT_FOUND))
     {
         WARN("Error %ld opening file %s\n", GetLastError(), debugstr_w(buffer));
         return FALSE;
     }
+
+    return TRUE;
+}
+
+/***********************************************************************
+ *           PROFILE_SetCurrent
+ *
+ * Make a profile the current one, checking the cached files first. Closes the file.
+ */
+static void PROFILE_SetCurrent( const WCHAR *buffer, HANDLE hFile )
+{
+    FILETIME LastWriteTime;
+    int i,j;
+    PROFILE *tempProfile;
+
+    ZeroMemory(&LastWriteTime, sizeof(LastWriteTime));
+
+    /* First time around */
+
+    if(!CurProfile)
+       for(i=0;i<N_CACHED_PROFILES;i++)
+       {
+          MRUProfile[i]=HeapAlloc( GetProcessHeap(), 0, sizeof(PROFILE) );
+          if(MRUProfile[i] == NULL) break;
+          MRUProfile[i]->changed=FALSE;
+          MRUProfile[i]->section=NULL;
+          MRUProfile[i]->filename=NULL;
+          MRUProfile[i]->encoding=ENCODING_ANSI;
+          ZeroMemory(&MRUProfile[i]->LastWriteTime, sizeof(FILETIME));
+       }
 
     for(i=0;i<N_CACHED_PROFILES;i++)
     {
@@ -801,7 +809,7 @@ static BOOL PROFILE_Open( LPCWSTR filename, BOOL write_access )
                     CurProfile->LastWriteTime = LastWriteTime;
                 }
                 CloseHandle(hFile);
-                return TRUE;
+                return;
             }
             else TRACE("(%s): already opened, not yet created (mru=%d)\n",
                        debugstr_w(buffer), i);
@@ -836,6 +844,38 @@ static BOOL PROFILE_Open( LPCWSTR filename, BOOL write_access )
         /* Does not exist yet, we will create it in PROFILE_FlushFile */
         WARN("profile file %s not found\n", debugstr_w(buffer) );
     }
+}
+
+/***********************************************************************
+ *           PROFILE_Open
+ *
+ * Open a profile file for a change. The lock must be held, so that two threads creating
+ * the same file don't lose each other's entries.
+ */
+static BOOL PROFILE_Open( const WCHAR *filename )
+{
+    WCHAR buffer[MAX_PATH];
+    HANDLE hFile;
+
+    if (!PROFILE_OpenHandle( filename, TRUE, buffer, &hFile )) return FALSE;
+    PROFILE_SetCurrent( buffer, hFile );
+    return TRUE;
+}
+
+/***********************************************************************
+ *           PROFILE_LockForReading
+ *
+ * Open a profile file for reading, and take the lock if that succeeds. Opening a file on a
+ * share that doesn't answer can take minutes; the other files must stay usable meanwhile.
+ */
+static BOOL PROFILE_LockForReading( const WCHAR *filename )
+{
+    WCHAR buffer[MAX_PATH];
+    HANDLE hFile;
+
+    if (!PROFILE_OpenHandle( filename, FALSE, buffer, &hFile )) return FALSE;
+    EnterCriticalSection( &PROFILE_CritSect );
+    PROFILE_SetCurrent( buffer, hFile );
     return TRUE;
 }
 
@@ -856,11 +896,8 @@ static INT PROFILE_GetSection( const WCHAR *filename, LPCWSTR section_name,
 
     TRACE("%s,%p,%u\n", debugstr_w(section_name), buffer, len);
 
-    EnterCriticalSection( &PROFILE_CritSect );
-
-    if (!PROFILE_Open( filename, FALSE ))
+    if (!PROFILE_LockForReading( filename ))
     {
-        LeaveCriticalSection( &PROFILE_CritSect );
         buffer[0] = 0;
         return 0;
     }
@@ -918,7 +955,7 @@ static BOOL PROFILE_DeleteSection( const WCHAR *filename, const WCHAR *name )
 
     EnterCriticalSection( &PROFILE_CritSect );
 
-    if (!PROFILE_Open( filename, TRUE ))
+    if (!PROFILE_Open( filename ))
     {
         LeaveCriticalSection( &PROFILE_CritSect );
         return FALSE;
@@ -1417,22 +1454,19 @@ INT WINAPI GetPrivateProfileStringW( LPCWSTR section, LPCWSTR entry,
     }
     else
     {
-        EnterCriticalSection( &PROFILE_CritSect );
-
-        if (PROFILE_Open( filename, FALSE ))
+        if (PROFILE_LockForReading( filename ))
         {
             PROFILEKEY *key = PROFILE_Find( &CurProfile->section, section, entry, FALSE, FALSE );
             PROFILE_CopyEntry( buffer, (key && key->value) ? key->value : def_val, len );
             TRACE("-> %s\n", debugstr_w( buffer ));
             ret = lstrlenW( buffer );
+            LeaveCriticalSection( &PROFILE_CritSect );
         }
         else
         {
            lstrcpynW( buffer, def_val, len );
            ret = lstrlenW( buffer );
         }
-
-        LeaveCriticalSection( &PROFILE_CritSect );
     }
 
     HeapFree(GetProcessHeap(), 0, defval_tmp);
@@ -1665,7 +1699,7 @@ BOOL WINAPI WritePrivateProfileStringW( LPCWSTR section, LPCWSTR entry,
     if (!section && !entry && !string) /* documented "file flush" case */
     {
         EnterCriticalSection( &PROFILE_CritSect );
-        if (!filename || PROFILE_Open( filename, TRUE ))
+        if (!filename || PROFILE_Open( filename ))
         {
             if (CurProfile) PROFILE_ReleaseFile();
         }
@@ -1690,7 +1724,7 @@ BOOL WINAPI WritePrivateProfileStringW( LPCWSTR section, LPCWSTR entry,
 
     EnterCriticalSection( &PROFILE_CritSect );
 
-    if (PROFILE_Open( filename, TRUE ))
+    if (PROFILE_Open( filename ))
     {
         if (!section)
             SetLastError(ERROR_FILE_NOT_FOUND);
@@ -1743,7 +1777,7 @@ BOOL WINAPI WritePrivateProfileSectionW( LPCWSTR section,
     if (!section && !string)
     {
         EnterCriticalSection( &PROFILE_CritSect );
-        if (!filename || PROFILE_Open( filename, TRUE ))
+        if (!filename || PROFILE_Open( filename ))
         {
             if (CurProfile) PROFILE_ReleaseFile();
         }
@@ -1794,7 +1828,7 @@ BOOL WINAPI WritePrivateProfileSectionW( LPCWSTR section,
 
     EnterCriticalSection( &PROFILE_CritSect );
 
-    if (PROFILE_Open( filename, TRUE ))
+    if (PROFILE_Open( filename ))
     {
         PROFILE_DeleteAllKeys(section);
         ret = TRUE;
@@ -1929,12 +1963,11 @@ DWORD WINAPI GetPrivateProfileSectionNamesW( LPWSTR buffer, DWORD size,
         RegCloseKey( key );
     }
 
-    RtlEnterCriticalSection( &PROFILE_CritSect );
-
-    if (PROFILE_Open( filename, FALSE ))
+    if (PROFILE_LockForReading( filename ))
+    {
         ret += PROFILE_GetSectionNames( buffer + ret, size - ret );
-
-    RtlLeaveCriticalSection( &PROFILE_CritSect );
+        LeaveCriticalSection( &PROFILE_CritSect );
+    }
 
     return ret;
 }

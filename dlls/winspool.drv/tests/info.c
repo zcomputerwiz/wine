@@ -3093,6 +3093,68 @@ static void test_IsValidDevmodeW(void)
     }
 }
 
+static void test_EnumJobs(void)
+{
+    DWORD needed = 0xdeadbeef, returned = 0xdeadbeef;
+    HANDLE hprinter = NULL;
+    BOOL ret;
+
+    SetLastError(0xdeadbeef);
+    ret = EnumJobsW(NULL, 0, 10, 1, NULL, 0, &needed, &returned);
+    ok(!ret, "EnumJobsW(NULL) succeeded\n");
+    ok(GetLastError() == ERROR_INVALID_HANDLE || broken(GetLastError() == ERROR_INVALID_PARAMETER),
+       "got error %lu\n", GetLastError());
+    ok(needed == 0, "got needed %lu\n", needed);
+    ok(returned == 0, "got returned %lu\n", returned);
+
+    SetLastError(0xdeadbeef);
+    ret = SetPrinterW(NULL, 0, NULL, PRINTER_CONTROL_PAUSE);
+    ok(!ret, "SetPrinterW(NULL) succeeded\n");
+    ok(GetLastError() == ERROR_INVALID_HANDLE, "got error %lu\n", GetLastError());
+
+    SetLastError(0xdeadbeef);
+    ret = SetJobW(NULL, 1, 0, NULL, JOB_CONTROL_CANCEL);
+    ok(!ret, "SetJobW(NULL) succeeded\n");
+    ok(GetLastError() == ERROR_INVALID_HANDLE, "got error %lu\n", GetLastError());
+
+    if (!default_printer)
+    {
+        skip("No default printer available for live EnumJobsW test\n");
+        return;
+    }
+
+    if (!OpenPrinterA(default_printer, &hprinter, NULL))
+    {
+        skip("Could not open default printer %s (error %lu)\n", default_printer, GetLastError());
+        return;
+    }
+
+    needed = 0;
+    returned = 0;
+    SetLastError(0xdeadbeef);
+    ret = EnumJobsW(hprinter, 0, 10, 99, NULL, 0, &needed, &returned);
+    ok(!ret, "EnumJobsW invalid level succeeded\n");
+    ok(GetLastError() == ERROR_INVALID_LEVEL, "got error %lu\n", GetLastError());
+
+    needed = 0;
+    returned = 0;
+    ret = EnumJobsW(hprinter, 0, 10, 2, NULL, 0, &needed, &returned);
+    ok(ret || GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+       "EnumJobsW level 2 failed with error %lu\n", GetLastError());
+    if (!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER && needed > 0)
+    {
+        BYTE *buf = HeapAlloc(GetProcessHeap(), 0, needed);
+        if (buf)
+        {
+            ret = EnumJobsW(hprinter, 0, 10, 2, buf, needed, &needed, &returned);
+            ok(ret, "EnumJobsW level 2 buffer failed with error %lu\n", GetLastError());
+            HeapFree(GetProcessHeap(), 0, buf);
+        }
+    }
+
+    ClosePrinter(hprinter);
+}
+
 START_TEST(info)
 {
     hwinspool = LoadLibraryA("winspool.drv");
@@ -3120,6 +3182,7 @@ START_TEST(info)
     test_DocumentProperties();
     test_EnumForms(NULL);
     if (default_printer) test_EnumForms(default_printer);
+    test_EnumJobs();
     test_EnumMonitors();
     test_EnumPorts();
     test_EnumPrinterDrivers();
