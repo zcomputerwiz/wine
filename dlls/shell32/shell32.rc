@@ -202,6 +202,7 @@ the folder?"
         IDS_RUNDLG_BROWSE_CAPTION  "Browse"
         IDS_RUNDLG_BROWSE_FILTER_EXE "Executable files (*.exe)"
         IDS_RUNDLG_BROWSE_FILTER_ALL "All files (*.*)"
+        IDS_RUNDLG_NOT_FOUND       "Windows cannot find '%s'. Make sure you typed the name correctly, and then try again."
 
         /* shell folder path default values */
 	/* FIXME: Some will be unused until desktop.ini support is implemented */

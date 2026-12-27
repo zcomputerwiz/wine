@@ -240,12 +240,21 @@ static BOOL RunDlg_SplitCommand(LPCWSTR cmdline, LPCWSTR dir, WCHAR **program, W
 }
 
 /* The error ShellExecuteEx shows (do_error_dialog) for a call made without its UI. The call is not made again to
- * show it: a call that failed may still have done something (a folder opened before its DDE conversation failed). */
-static void RunDlg_ReportError(HWND hwnd, UINT_PTR err, DWORD last_error)
+ * show it: a call that failed may still have done something (a folder opened before its DDE conversation failed).
+ * What is not found is named, in the message and as its title, as on Windows: it is mostly a typing error. */
+static void RunDlg_ReportError(HWND hwnd, const WCHAR *line, UINT_PTR err, DWORD last_error)
 {
-    WCHAR msg[2048];
+    WCHAR msg[2048], format[512];
 
     msg[0] = 0;
+    if ((err == SE_ERR_FNF || err == SE_ERR_PNF) &&
+        LoadStringW(shell32_hInstance, IDS_RUNDLG_NOT_FOUND, format, ARRAY_SIZE(format)))
+    {
+        _snwprintf(msg, ARRAY_SIZE(msg), format, line);
+        msg[ARRAY_SIZE(msg) - 1] = 0;
+        MessageBoxW(hwnd, msg, line, MB_ICONERROR);
+        return;
+    }
     if (err == SE_ERR_NOASSOC)
         LoadStringW(shell32_hInstance, IDS_SHLEXEC_NOASSOC, msg, ARRAY_SIZE(msg));
     else
@@ -337,7 +346,7 @@ static INT_PTR CALLBACK RunDlgProc (HWND hwnd, UINT message, WPARAM wParam, LPAR
                             ok = ShellExecuteExW( &sei );
                         }
                         else if (!ok)
-                            RunDlg_ReportError(hwnd, err, last_error);
+                            RunDlg_ReportError(hwnd, psz, err, last_error);
                         free(program);
                         free(params);
                         if (!ok)
