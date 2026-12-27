@@ -692,26 +692,42 @@ int sysrun_is_trusted_owner( uid_t uid )
  * that are mounted with set-user-id programs, since there the kernel itself goes by root's name on a file (a user's volume is mounted
  * without). In memory (tmpfs, /dev) and in /sys nobody brings anything along. In /proc only the links at the top are the kernel's ("self",
  * "mounts"): a process's "cwd", "root" and open files lead where that process likes. fd: the link, dir: its folder */
+/* the file system of an open descriptor (statfs's f_type; 0 if unknown), and its flags: the one question for session 0's links
+ * (is_owner_known) and for a confined token's opens in /proc (fd.c, confined_special_file) */
+unsigned int sysrun_fs_type( int fd, unsigned long *flags )
+{
+#ifdef __linux__
+    struct statfs fs;
+
+    if (fstatfs( fd, &fs )) return 0;
+    if (flags) *flags = fs.f_flags;
+    return (unsigned int)fs.f_type;
+#else
+    return 0;
+#endif
+}
+
 static int is_owner_known( int fd, int dir )
 {
     struct stat st, st_link;
 #ifdef __linux__
-    struct statfs fs;
+    unsigned long flags = 0;
+    unsigned int type;
 #endif
 
     if (fstat( fd, &st_link )) return 0;
     if ((!stat( machine_root, &st ) && st.st_dev == st_link.st_dev) || (!stat( "/", &st ) && st.st_dev == st_link.st_dev)) return 1;
 #ifdef __linux__
-    if (!session0_server || fstatfs( fd, &fs )) return 0;
-    switch ((unsigned int)fs.f_type)
+    if (!session0_server || !(type = sysrun_fs_type( fd, &flags ))) return 0;
+    switch (type)
     {
-    case 0x62656572: /* SYSFS_MAGIC */
-    case 0x01021994: /* TMPFS_MAGIC */
+    case SYSRUN_FS_SYSFS:
+    case SYSRUN_FS_TMPFS:
         return 1;
-    case 0x9fa0: /* PROC_SUPER_MAGIC */
+    case SYSRUN_FS_PROC:
         return !fstat( dir, &st ) && st.st_ino == 1; /* PROC_ROOT_INO */
     }
-    return (fs.f_flags & 0x20 /* ST_VALID */) && !(fs.f_flags & 0x02 /* ST_NOSUID */);
+    return (flags & 0x20 /* ST_VALID */) && !(flags & 0x02 /* ST_NOSUID */);
 #else
     return 0;
 #endif

@@ -2309,6 +2309,60 @@ static void confined_open_done( struct confined_open *c )
     c->leaf = NULL;
 }
 
+#if defined(__linux__) && !defined(SYS_openat2)
+#define SYS_openat2 437  /* the same number on every architecture (S17) */
+#endif
+
+/* what a confined token never opens through the server, whatever mode and label say (reviewer's C6, S15; step b):
+ * - a file of procfs: there the kernel asks who opens it, and that is the server ("self" is the wineserver; another process's
+ *   environ, maps or mem as far as the server may), and any name that passes one of procfs's magic links (fd/N, map_files,
+ *   root, cwd, exe, also in the middle, also behind an ordinary link somebody left): that is how another process's deleted
+ *   file, memfd or section is reached. By the file system and by the kernel's own resolution, not by the name;
+ * - a device, but the four that give nothing away: a terminal or a camera the user may read is not the program's */
+static int confined_special_file( int pin, const struct stat *st, const char *name )
+{
+    const char *leaf;
+    char *copy;
+    int parent, ret = 0;
+
+    if (sysrun_fs_type( pin, NULL ) == SYSRUN_FS_PROC) return 1;
+    if (S_ISCHR( st->st_mode ) || S_ISBLK( st->st_mode ))
+    {
+        if (!S_ISCHR( st->st_mode ) || major( st->st_rdev ) != 1) return 1;
+        switch (minor( st->st_rdev ))
+        {
+        case 3: case 5: case 8: case 9: break;  /* null, zero, random, urandom */
+        default: return 1;
+        }
+    }
+#ifdef __linux__
+    {
+        /* the same name once more, with the kernel refusing every magic link on the way: it must lead to the pin. Every
+         * failure refuses (reviewer's C7: a link taken away for this lookup only and put back for the open is ENOENT here),
+         * but ENOSYS (before 5.6), and in session 0, whose server opens by another way (sysrun_open), the errors of rights
+         * that way does not have; never ENOENT */
+        struct { unsigned long long flags, mode, resolve; } how = { O_PATH | O_CLOEXEC, 0, 0x02 /* RESOLVE_NO_MAGICLINKS */ };
+        struct stat again;
+        int fd = syscall( SYS_openat2, AT_FDCWD, name, &how, sizeof(how) );
+
+        if (fd != -1)
+        {
+            ret = fstat( fd, &again ) || again.st_dev != st->st_dev || again.st_ino != st->st_ino;
+            close( fd );
+            return ret;
+        }
+        if (errno != ENOSYS && !(session0_server && (errno == EACCES || errno == EPERM))) return 1;
+    }
+#endif
+    if ((parent = confined_open_parent( name, &copy, &leaf )) != -1)
+    {
+        ret = sysrun_fs_type( parent, NULL ) == SYSRUN_FS_PROC;
+        close( parent );
+    }
+    free( copy );
+    return ret;
+}
+
 /* before open_fd opens anything for a confined token: pin what name leads to, check what the request needs, and give
  * the disposition to open with: an existing object is opened (never created), a missing one is created with O_EXCL
  * below its checked parent. 0 with an error when refused; errors of the lookup are left to the open itself */
@@ -2323,6 +2377,11 @@ static int confined_open_prepare( struct confined_open *c, const char *name, uns
         if (fstat( c->pin, &c->st ))
         {
             file_set_error();
+            return 0;
+        }
+        if (confined_special_file( c->pin, &c->st, name ))
+        {
+            set_error( STATUS_ACCESS_DENIED );
             return 0;
         }
         if (disposition == FILE_CREATE)  /* what O_EXCL and mkdir report */
@@ -2645,6 +2704,13 @@ again:
     fd->unix_name = NULL;
     fstat( fd->unix_fd, &st );
     *mode = st.st_mode;
+    /* a socket file is no file: an O_PATH descriptor of it (B369's query-only open) would let a confined holder connect to it
+     * through /proc/self/fd, past the name's permissions and past the walls that come later (sandbox step c, reviewer's C5) */
+    if (is_confined && S_ISSOCK( st.st_mode ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        goto error;
+    }
 
     /* S13: enforce the registered descriptor before truncation, disposition
      * or returning a Unix fd. Same-UID native opens remain outside Wine. */
