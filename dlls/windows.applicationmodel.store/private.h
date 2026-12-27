@@ -27,9 +27,11 @@
 #define COBJMACROS
 #include "windef.h"
 #include "winbase.h"
+#include "winreg.h"
 #include "winstring.h"
 
 #include "activation.h"
+#include "roapi.h"
 
 #define WIDL_using_Windows_System
 #define WIDL_using_Windows_Foundation
@@ -40,6 +42,9 @@
 #include "windows.system.h"
 #define WIDL_using_Windows_ApplicationModel_Store_Preview
 #include "windows.applicationmodel.store.preview.h"
+
+extern HRESULT filter_system_features_async( IIterable_StoreSystemFeature *features,
+                                             IAsyncOperation_IVectorView_StoreSystemFeature **operation );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \

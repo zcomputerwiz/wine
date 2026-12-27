@@ -1594,6 +1594,7 @@ enable_windows_applicationmodel
 enable_windows_devices_bluetooth
 enable_windows_devices_enumeration
 enable_windows_devices_radios
+enable_windows_devices_sensors
 enable_windows_devices_usb
 enable_windows_gaming_input
 enable_windows_gaming_ui_gamebar
@@ -1607,6 +1608,7 @@ enable_windows_media_speech
 enable_windows_media
 enable_windows_networking_connectivity
 enable_windows_networking_hostname
+enable_windows_networking_proximity
 enable_windows_networking
 enable_windows_perception_stub
 enable_windows_security_authentication_onlineid
@@ -22949,6 +22951,8 @@ wine_fn_config_makefile dlls/windows.devices.enumeration enable_windows_devices_
 wine_fn_config_makefile dlls/windows.devices.enumeration/tests enable_tests
 wine_fn_config_makefile dlls/windows.devices.radios enable_windows_devices_radios
 wine_fn_config_makefile dlls/windows.devices.radios/tests enable_tests
+wine_fn_config_makefile dlls/windows.devices.sensors enable_windows_devices_sensors
+wine_fn_config_makefile dlls/windows.devices.sensors/tests enable_tests
 wine_fn_config_makefile dlls/windows.devices.usb enable_windows_devices_usb
 wine_fn_config_makefile dlls/windows.devices.usb/tests enable_tests
 wine_fn_config_makefile dlls/windows.gaming.input enable_windows_gaming_input
@@ -22975,6 +22979,8 @@ wine_fn_config_makefile dlls/windows.networking.connectivity enable_windows_netw
 wine_fn_config_makefile dlls/windows.networking.connectivity/tests enable_tests
 wine_fn_config_makefile dlls/windows.networking.hostname enable_windows_networking_hostname
 wine_fn_config_makefile dlls/windows.networking.hostname/tests enable_tests
+wine_fn_config_makefile dlls/windows.networking.proximity enable_windows_networking_proximity
+wine_fn_config_makefile dlls/windows.networking.proximity/tests enable_tests
 wine_fn_config_makefile dlls/windows.networking enable_windows_networking
 wine_fn_config_makefile dlls/windows.perception.stub enable_windows_perception_stub
 wine_fn_config_makefile dlls/windows.perception.stub/tests enable_tests

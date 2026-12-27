@@ -771,6 +771,39 @@ static void test_IApiInformationStatics(void)
     WindowsDeleteString(str2);
     WindowsDeleteString(str);
 
+    /* the case of the names counts */
+    {
+        static const struct { const WCHAR *type, *value; BOOLEAN present; } tests[] =
+        {
+            { L"Windows.ApplicationModel.Store.Preview.StoreSystemFeature", L"ArchitectureX86", TRUE },
+            { L"Windows.ApplicationModel.Store.Preview.StoreSystemFeature", L"Memory20GB", TRUE },
+            { L"Windows.ApplicationModel.Store.Preview.StoreSystemFeature", L"ResolutionWxgaOr720P", TRUE },
+            { L"Windows.ApplicationModel.Store.Preview.StoreSystemFeature", L"memory20gb", FALSE },
+            { L"Windows.ApplicationModel.Store.Preview.StoreSystemFeature", L"Memory20G", FALSE },
+            { L"Windows.ApplicationModel.Store.Preview.StoreConfiguration", L"Memory20GB", FALSE },
+            { L"Windows.No.Such", L"Low", FALSE },
+        };
+        unsigned int i;
+
+        for (i = 0; i < ARRAY_SIZE(tests); ++i)
+        {
+            WindowsCreateString(tests[i].type, wcslen(tests[i].type), &str);
+            WindowsCreateString(tests[i].value, wcslen(tests[i].value), &str2);
+            ret = !tests[i].present;
+            hr = IApiInformationStatics_IsEnumNamedValuePresent(statics, str, str2, &ret);
+            ok(hr == S_OK, "%u: got hr %#lx.\n", i, hr);
+            ok(ret == tests[i].present, "%u: got %d.\n", i, ret);
+            if (!i)
+            {
+                ret = FALSE;
+                hr = IApiInformationStatics_IsTypePresent(statics, str, &ret);
+                ok(hr == S_OK && ret, "got hr %#lx, %d.\n", hr, ret);
+            }
+            WindowsDeleteString(str2);
+            WindowsDeleteString(str);
+        }
+    }
+
     /* IsApiContractPresentByMajor */
     hr = WindowsCreateString(L"Windows.Foundation.FoundationContract",
             wcslen(L"Windows.Foundation.FoundationContract"), &str);

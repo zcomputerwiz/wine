@@ -1052,6 +1052,7 @@ SOURCES = \
 	windows.devices.input.idl \
 	windows.devices.power.idl \
 	windows.devices.radios.idl \
+	windows.devices.sensors.idl \
 	windows.devices.usb.idl \
 	windows.foundation.collections.idl \
 	windows.foundation.diagnostics.idl \
@@ -1098,6 +1099,7 @@ SOURCES = \
 	windows.media.transcoding.idl \
 	windows.networking.connectivity.idl \
 	windows.networking.idl \
+	windows.networking.proximity.idl \
 	windows.networking.sockets.idl \
 	windows.perception.idl \
 	windows.perception.spatial.idl \

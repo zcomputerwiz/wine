@@ -165,6 +165,26 @@ static void test_MediaDeviceStatics(void)
     IInspectable_Release(inspectable);
     IActivationFactory_Release(factory);
 
+    hr = IMediaDeviceStatics_GetAudioCaptureSelector(media_device_statics, &str);
+    ok(hr == S_OK, "GetAudioCaptureSelector failed: %08lx\n", hr);
+    ok(!wcscmp(WindowsGetStringRawBuffer(str, NULL), L"System.Devices.InterfaceClassGuid:=\"{2eef81be-33fa-4800-9670-1cd474972c3f}\""
+            L" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True"),
+            "Got %s\n", wine_dbgstr_w(WindowsGetStringRawBuffer(str, NULL)));
+    WindowsDeleteString(str);
+    hr = IMediaDeviceStatics_GetAudioRenderSelector(media_device_statics, &str);
+    ok(hr == S_OK, "GetAudioRenderSelector failed: %08lx\n", hr);
+    ok(!wcscmp(WindowsGetStringRawBuffer(str, NULL), L"System.Devices.InterfaceClassGuid:=\"{e6327cad-dcec-4949-ae8a-991e976a79d2}\""
+            L" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True"),
+            "Got %s\n", wine_dbgstr_w(WindowsGetStringRawBuffer(str, NULL)));
+    WindowsDeleteString(str);
+    hr = IMediaDeviceStatics_GetVideoCaptureSelector(media_device_statics, &str);
+    ok(hr == S_OK, "GetVideoCaptureSelector failed: %08lx\n", hr);
+    ok(!wcscmp(WindowsGetStringRawBuffer(str, NULL), L"System.Devices.InterfaceClassGuid:=\"{e5323777-f976-4f5b-9b55-b94699c46e44}\""
+            L" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True"
+            L" AND (System.Devices.WinPhone8CameraFlags:=[] OR System.Devices.WinPhone8CameraFlags:<4096)"),
+            "Got %s\n", wine_dbgstr_w(WindowsGetStringRawBuffer(str, NULL)));
+    WindowsDeleteString(str);
+
     InitializeCriticalSection(&async_activate_test.lock);
 
     /* test default capture device creation */
