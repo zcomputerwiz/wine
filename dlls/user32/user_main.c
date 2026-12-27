@@ -24,6 +24,7 @@
 #include "imm.h"
 #include "immdev.h"
 #include "wine/debug.h"
+#include "wine/compat_layer.h"
 
 
 WINE_DEFAULT_DEBUG_CHANNEL(graphics);
@@ -237,6 +238,17 @@ static BOOL process_attach(void)
 }
 
 
+/* "Run in 640x480 screen resolution" on the Compatibility page of this program: the mode is there before the program asks for the
+ * size of the screen. It is one for this program only (CDS_FULLSCREEN): explorer puts the old one back when the process ends. */
+static void set_compat_display_mode(void)
+{
+    DEVMODEW mode = { .dmSize = sizeof(mode), .dmFields = DM_PELSWIDTH | DM_PELSHEIGHT,
+                      .dmPelsWidth = 640, .dmPelsHeight = 480 };
+
+    if (!wine_has_compat_layer( L"640X480" )) return;
+    if (ChangeDisplaySettingsW( &mode, CDS_FULLSCREEN )) WARN( "no mode of 640x480\n" );
+}
+
 /**********************************************************************
  *           thread_detach
  */
@@ -269,7 +281,10 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
         user32_module = inst;
         ret = process_attach();
         if(ret)
+        {
             imm32_module = LoadLibraryW(L"imm32.dll");
+            set_compat_display_mode();
+        }
         break;
     case DLL_THREAD_DETACH:
         thread_detach();
