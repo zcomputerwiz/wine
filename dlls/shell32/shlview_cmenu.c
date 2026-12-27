@@ -1709,21 +1709,27 @@ static BOOL verb_is_hidden(HKEY key, const WCHAR *verb, UINT count)
         policy && SHRestricted(policy);
 }
 
-/* The menu's first item is what a double click does: the class's default verb, or "open", wherever its name sorts. */
+/* The menu's first item is what a double click does: the class's default verb (the first one that is there of a list,
+ * "open,explore"), or "open", wherever its name sorts. */
 static void put_default_verb_first(ContextMenu *menu, HKEY shell_key)
 {
-    WCHAR name[MAX_PATH];
-    DWORD size = sizeof(name);
+    WCHAR names[MAX_PATH + 6], *name, *next = NULL;
+    DWORD size = MAX_PATH * sizeof(WCHAR);
     struct verb verb;
 
-    if (RegGetValueW(shell_key, NULL, NULL, RRF_RT_REG_SZ, NULL, name, &size) || !name[0]) wcscpy(name, L"open");
-    for (size_t i = 1; i < menu->verb_count; ++i)
+    if (RegGetValueW(shell_key, NULL, NULL, RRF_RT_REG_SZ, NULL, names, &size)) names[0] = 0;
+    wcscat(names, L",open");
+    for (name = wcstok_s(names, L",", &next); name; name = wcstok_s(NULL, L",", &next))
     {
-        if (wcsicmp(menu->verbs[i].verb, name)) continue;
-        verb = menu->verbs[i];
-        memmove(menu->verbs + 1, menu->verbs, i * sizeof(verb));
-        menu->verbs[0] = verb;
-        break;
+        while (*name == ' ') name++;
+        for (size_t i = 0; i < menu->verb_count; ++i)
+        {
+            if (wcsicmp(menu->verbs[i].verb, name)) continue;
+            verb = menu->verbs[i];
+            memmove(menu->verbs + 1, menu->verbs, i * sizeof(verb));
+            menu->verbs[0] = verb;
+            return;
+        }
     }
 }
 
