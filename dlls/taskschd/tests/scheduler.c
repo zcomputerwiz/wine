@@ -1777,6 +1777,8 @@ static void test_TaskDefinition(void)
     ok(hr == S_OK, "put_XmlText error %#lx\n", hr);
     SysFreeString(xml);
 
+    /* Windows 10 fails here in seven values: it leaves those that version 1 does not have out of a version 1.1
+     * text, so they are the defaults after reading. We keep them, as this test has it. */
     test_settings_v1(taskdef, &new_settings, &new_settings);
 
     hr = ITaskDefinition_put_XmlText(taskdef, NULL);
