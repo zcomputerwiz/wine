@@ -33,6 +33,7 @@
 #include "lmcons.h"
 
 #include "wine/debug.h"
+#include "wine/server.h"
 #include "wine/wex_profile.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL( userenv );
@@ -1375,6 +1376,28 @@ HRESULT WINAPI CreateAppContainerProfile(PCWSTR container_name, PCWSTR display_n
     if (!ensure_directory( path ))
         goto err_fs;
 
+    /* WineExplorer B369 step 3: AC and AC\Temp carry the Low label, as on Windows 11 (measured); the server sets it,
+     * walking from the package's folder (docs/STORED_FILE_DESCRIPTORS.md, known folders) */
+    if (swprintf( path, ARRAY_SIZE(path), L"%s\\Packages\\%s\\AC\\Temp", local_app_data, container_name ) > 0)
+        ensure_directory( path );
+    if (swprintf( path, ARRAY_SIZE(path), L"%s\\Packages\\%s", local_app_data, container_name ) > 0)
+    {
+        HANDLE dir = CreateFileW( path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
+
+        if (dir != INVALID_HANDLE_VALUE)
+        {
+            SERVER_START_REQ( set_low_folders )
+            {
+                req->handle = wine_server_obj_handle( dir );
+                req->package = 1;
+                wine_server_call( req );
+            }
+            SERVER_END_REQ;
+            CloseHandle( dir );
+        }
+    }
+
     *container_sid = sid;
     return S_OK;
 
@@ -1424,6 +1447,9 @@ HRESULT WINAPI DeleteAppContainerProfile(PCWSTR container_name)
         if (len && len < ARRAY_SIZE(local_app_data))
         {
             WCHAR path[MAX_PATH];
+            /* WineExplorer B369: CreateAppContainerProfile makes AC\Temp too */
+            if (swprintf( path, ARRAY_SIZE(path), L"%s\\Packages\\%s\\AC\\Temp", local_app_data, container_name ) > 0)
+                RemoveDirectoryW( path );
             if (swprintf( path, ARRAY_SIZE(path), L"%s\\Packages\\%s\\AC", local_app_data, container_name ) > 0)
                 RemoveDirectoryW( path );
             if (swprintf( path, ARRAY_SIZE(path), L"%s\\Packages\\%s", local_app_data, container_name ) > 0)

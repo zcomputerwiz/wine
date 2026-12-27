@@ -125,6 +125,8 @@ struct process
     unsigned int         e1s6_broker_image:1; /* lab only: mapped machine-root wexelevate image */
     unsigned int         e1s6_image_seen:1;
     struct process      *initial_creator;      /* B245: the process that created it, until its initial thread exists */
+    struct token        *startup_token;        /* B369: the token its creator made it with, while it starts */
+    struct process      *startup_creator;      /* B369: its creator, as long as startup_token is kept */
     unsigned char        protection;           /* B238: PS_PROTECTION byte, 0 for an unprotected process (protection.c) */
     struct process      *pp_creator;           /* B238: the process that created a protected process (retained) */
     unsigned long long   e1s6_broker_generation; /* fresh for each registration; server-issued */
@@ -179,6 +181,7 @@ extern void resume_process( struct process *process );
 extern void kill_process( struct process *process, int violent_death );
 extern int is_process_token( struct token *token );
 extern void processes_lose_system_group( struct token *token );
+extern void process_startup_handle_given( struct object *obj, struct process *holder, unsigned int access );  /* B369 */
 extern void kill_console_processes( struct thread *renderer, int exit_code );
 extern void detach_debugged_processes( struct debug_obj *debug_obj, int exit_code );
 extern void enum_processes( int (*cb)(struct process*, void*), void *user);

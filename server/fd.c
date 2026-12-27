@@ -103,6 +103,7 @@
 #include "sysrun.h"
 #include "session0.h"
 #include "e1s_profile.h"
+#include "security.h"
 
 #include "winternl.h"
 #include "winioctl.h"
@@ -155,6 +156,7 @@ struct fd
     unsigned int         options;     /* file options (FILE_DELETE_ON_CLOSE, FILE_SYNCHRONOUS...) */
     unsigned int         sharing;     /* file sharing mode */
     unsigned int         owner_limit; /* B300: opened for the owner's rights only: these */
+    unsigned int         confined_access;/* B369: what a confined token's open was granted, with MAXIMUM_ALLOWED as mark; 0: not one */
     char                *unix_name;   /* unix file name */
     WCHAR               *nt_name;     /* NT file name */
     data_size_t          nt_namelen;  /* length of NT file name */
@@ -1757,6 +1759,7 @@ static struct fd *alloc_fd_object(void)
     fd->options    = 0;
     fd->sharing    = 0;
     fd->owner_limit = 0;
+    fd->confined_access = 0;
     fd->unix_fd    = -1;
     fd->unix_name  = NULL;
     fd->nt_name    = NULL;
@@ -1804,6 +1807,7 @@ struct fd *alloc_pseudo_fd( const struct fd_ops *fd_user_ops, struct object *use
     fd->options    = options;
     fd->sharing    = 0;
     fd->owner_limit = 0;
+    fd->confined_access = 0;
     fd->unix_name  = NULL;
     fd->nt_name    = NULL;
     fd->nt_namelen = 0;
@@ -2086,6 +2090,340 @@ unsigned int fd_owner_limit( struct fd *fd )
     return fd->owner_limit;
 }
 
+/* B369: what open_fd granted a confined token, including what the folder added (DELETE, FILE_READ_ATTRIBUTES) and all
+ * that was asked for on an entry this open made; create_file gives the first handle that. MAXIMUM_ALLOWED marks a confined
+ * open (the rights may be 0); 0 for everybody else */
+unsigned int fd_confined_access( struct fd *fd )
+{
+    return fd->confined_access;
+}
+
+/* WineExplorer B369 (docs/SANDBOX_STEP_B.md): what a confined token (current_is_confined) may do to a file or directory
+ * is judged before the server changes or hands out anything, against the descriptor of the object found (as file_get_sd
+ * makes it), never against the name it was asked by. The check is token_access_check's, unchanged. Everybody else never
+ * comes here. */
+
+static unsigned int current_integrity(void)
+{
+    return token_get_integrity( current->token ? current->token : current->process->token );
+}
+
+/* step 3: the rights that the mandatory label of the object pinned as unix_fd (its own stored descriptor's, else what it
+ * inherits, else Medium) refuses the current thread; 0 at Medium and above, which never look */
+static unsigned int confined_label_denied( int unix_fd, const struct stat *st )
+{
+    unsigned int integrity = current_integrity();
+    const struct security_descriptor *sd;
+    struct stat st_now = *st;
+
+    if (integrity >= SECURITY_MANDATORY_MEDIUM_RID) return 0;
+    if (!(sd = stored_sd_get( unix_fd, &st_now ))) sd = stored_sd_inherited( unix_fd, st );
+    return stored_sd_label_denied( sd, integrity );
+}
+
+/* the rights of *access that the current thread gets on the object pinned as unix_fd; *access becomes the granted mask
+ * for MAXIMUM_ALLOWED. 0 with STATUS_ACCESS_DENIED */
+static int confined_granted( int unix_fd, const struct stat *st, unsigned int *access )
+{
+    static const struct object_ops ops = { .type = &file_type, .map_access = default_map_access };
+    struct object obj = { .ops = &ops };
+    struct security_descriptor *made = NULL;
+    unsigned int denied, want;
+    int managed, ok;
+
+    if (stored_sd_is_key( st ))  /* step 3: never, by any right */
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
+
+    /* the order of file_get_sd and dir_get_sd, so that check_object_access judges a handle to it the same way: the
+     * managed profile's (files only: for a folder open_fd's own e1s check stands beside this one), a stored one (session
+     * 0; both read through the O_PATH pin), else the mode's */
+    managed = 0;
+    obj.sd = S_ISDIR( st->st_mode ) ? NULL : e1s_profile_file_sd( unix_fd, &managed );
+    if (!managed)
+    {
+        struct stat st_now = *st;
+
+        if (!(obj.sd = (struct security_descriptor *)stored_sd_get( unix_fd, &st_now )) &&
+            !(obj.sd = (struct security_descriptor *)stored_sd_inherited( unix_fd, st )))  /* step 3 */
+            obj.sd = made = mode_to_sd( st->st_mode, security_unix_uid_to_sid( st->st_uid ),
+                                        token_get_primary_group( current->process->token ));
+    }
+    if (!obj.sd)
+    {
+        set_error( STATUS_NO_MEMORY );
+        return 0;
+    }
+    /* step 3: below Medium, the label refuses writing up; no label counts as Medium (stored_sd_label_denied) */
+    denied = stored_sd_label_denied( obj.sd, current_integrity() );
+    if (map_access( *access, &file_type.mapping ) & denied & ~MAXIMUM_ALLOWED)
+    {
+        free( made );
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
+    want = *access;
+    ok = check_object_access( NULL, &obj, access );
+    if (ok && (want & MAXIMUM_ALLOWED)) *access &= ~denied;
+    free( made );
+    return ok;
+}
+
+/* the directory that holds the last component of name, pinned with O_PATH, or -1 with errno; *leaf is that component,
+ * in *copy, which the caller frees */
+static int confined_open_parent( const char *name, char **copy, const char **leaf )
+{
+    size_t end;
+    char *slash;
+    int fd;
+
+    if (!(*copy = strdup( name ))) return -1;
+    end = strlen( *copy );
+    while (end > 1 && (*copy)[end - 1] == '/') (*copy)[--end] = 0;  /* "dir/" names dir */
+    if (!(slash = strrchr( *copy, '/' )))
+    {
+        *leaf = *copy;
+        return sysrun_open( ".", O_PATH | O_DIRECTORY, 0 );
+    }
+    *leaf = slash + 1;
+    if (slash == *copy) return sysrun_open( "/", O_PATH | O_DIRECTORY, 0 );
+    *slash = 0;
+    fd = sysrun_open( *copy, O_PATH | O_DIRECTORY, 0 );
+    *slash = '/';
+    return fd;
+}
+
+/* the directory pinned as dir_fd grants want (FILE_ADD_FILE, FILE_DELETE_CHILD and the like) */
+static int confined_dir_grants( int dir_fd, unsigned int want )
+{
+    struct stat st;
+
+    if (fstat( dir_fd, &st ))
+    {
+        file_set_error();
+        return 0;
+    }
+    return confined_granted( dir_fd, &st, &want );
+}
+
+/* a leaf below a pinned directory is still the inode it was (st), or still absent (st NULL) */
+static int confined_leaf_is( int dir, const char *leaf, const struct stat *st )
+{
+    struct stat now;
+
+    if (fstatat( dir, leaf, &now, AT_SYMLINK_NOFOLLOW )) return !st && errno == ENOENT;
+    return st && now.st_dev == st->st_dev && now.st_ino == st->st_ino;
+}
+
+/* the rights of want on the object pinned as pin, an entry leaf of the folder pinned as parent (-1: none known). As on
+ * Windows, DELETE is also granted when that folder grants FILE_DELETE_CHILD, and FILE_READ_ATTRIBUTES when it grants
+ * FILE_LIST_DIRECTORY; only if the folder holds this very entry by that last component, never for a name like "W/..",
+ * "F/.", "/" or a link in W. *granted is what was granted (for MAXIMUM_ALLOWED: all of it) */
+static int confined_entry_access( int pin, const struct stat *st, int parent, const char *leaf, unsigned int want,
+                                  unsigned int *granted )
+{
+    static const unsigned int implied[][2] =
+    {
+        { DELETE,               FILE_DELETE_CHILD },
+        { FILE_READ_ATTRIBUTES, FILE_LIST_DIRECTORY },
+    };
+    const unsigned int by_parent = DELETE | FILE_READ_ATTRIBUTES, maximum = want & MAXIMUM_ALLOWED;
+    unsigned int missing, rest, i;
+
+    if (stored_sd_is_key( st ))  /* step 3: nor DELETE through its folder */
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
+    *granted = want;
+    if (confined_granted( pin, st, granted ))
+    {
+        if (!maximum || !(missing = by_parent & ~*granted)) return 1;
+    }
+    else
+    {
+        if (!maximum && !(want & by_parent)) return 0;
+        clear_error();
+        if (maximum) *granted = 0;
+        else if ((rest = want & ~by_parent))
+        {
+            *granted = rest;
+            if (!confined_granted( pin, st, granted )) return 0;
+        }
+        else *granted = 0;
+        missing = maximum ? by_parent & ~*granted : want & by_parent;
+    }
+
+    /* never what the object's own label refuses (Windows 11, measured: a Low program may not delete a Medium file, whatever
+     * its folder grants) */
+    missing &= ~confined_label_denied( pin, st );
+    if (missing && parent != -1 && leaf && *leaf && strcmp( leaf, "." ) && strcmp( leaf, ".." ) &&
+        confined_leaf_is( parent, leaf, st ))
+    {
+        for (i = 0; i < ARRAY_SIZE(implied); i++)
+        {
+            if (!(missing & implied[i][0])) continue;
+            if (confined_dir_grants( parent, implied[i][1] )) *granted |= implied[i][0];
+            clear_error();
+        }
+    }
+    if (maximum ? *granted : !(want & ~*granted)) return 1;
+    set_error( STATUS_ACCESS_DENIED );
+    return 0;
+}
+
+/* the same for the object pinned as pin that name led to */
+static int confined_file_access( int pin, const struct stat *st, const char *name, unsigned int want,
+                                 unsigned int *granted )
+{
+    const char *leaf = NULL;
+    char *copy = NULL;
+    int parent = confined_open_parent( name, &copy, &leaf ), ret;
+
+    ret = confined_entry_access( pin, st, parent, leaf, want, granted );
+    if (parent != -1) close( parent );
+    free( copy );
+    return ret;
+}
+
+/* the pins of one confined open */
+struct confined_open
+{
+    int          pin;     /* the object found, with O_PATH, or -1 */
+    struct stat  st;      /* its fstat */
+    int          parent;  /* the directory a new entry goes into, with O_PATH, or -1 */
+    const char  *leaf;    /* the new entry's name in it */
+    char        *copy;    /* holds leaf */
+    unsigned int tries;   /* times started again because somebody else was faster */
+};
+
+static void confined_open_done( struct confined_open *c )
+{
+    if (c->pin != -1) close( c->pin );
+    if (c->parent != -1) close( c->parent );
+    free( c->copy );
+    c->pin = c->parent = -1;
+    c->copy = NULL;
+    c->leaf = NULL;
+}
+
+/* before open_fd opens anything for a confined token: pin what name leads to, check what the request needs, and give
+ * the disposition to open with: an existing object is opened (never created), a missing one is created with O_EXCL
+ * below its checked parent. 0 with an error when refused; errors of the lookup are left to the open itself */
+static int confined_open_prepare( struct confined_open *c, const char *name, unsigned int *access,
+                                  unsigned int disposition, unsigned int options, unsigned int *open_disp )
+{
+    unsigned int want = *access, granted;
+
+    *open_disp = disposition;
+    if ((c->pin = sysrun_open( name, O_PATH, 0 )) != -1)  /* links are followed, as by the open */
+    {
+        if (fstat( c->pin, &c->st ))
+        {
+            file_set_error();
+            return 0;
+        }
+        if (disposition == FILE_CREATE)  /* what O_EXCL and mkdir report */
+        {
+            set_error( STATUS_OBJECT_NAME_COLLISION );
+            return 0;
+        }
+        if (disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF) want |= FILE_WRITE_DATA;
+        if (disposition == FILE_SUPERSEDE) want |= FILE_WRITE_DATA | DELETE;
+        if (!confined_file_access( c->pin, &c->st, name, want, &granted )) return 0;
+        if (*access & MAXIMUM_ALLOWED) *access = granted;
+        if (disposition == FILE_OPEN_IF) *open_disp = FILE_OPEN;
+        else if (disposition == FILE_OVERWRITE_IF || disposition == FILE_SUPERSEDE) *open_disp = FILE_OVERWRITE;
+        return 1;
+    }
+    /* never create without a checked parent: the open without O_CREAT fails as the pin did (the same lookup), and if
+     * somebody made the entry in between, confined_open_is_checked refuses it */
+    if (disposition != FILE_OPEN && disposition != FILE_OVERWRITE) *open_disp = FILE_OPEN;
+    if (errno != ENOENT || disposition == FILE_OPEN || disposition == FILE_OVERWRITE) return 1;
+
+    /* a new entry: its folder must let this token add one; it gets all that was asked for, but the SACL only with the
+     * privilege, as check_object_access asks it also without a descriptor */
+    if ((*access & ACCESS_SYSTEM_SECURITY) &&
+        !token_system_security_enabled( current->token ? current->token : current->process->token ))
+    {
+        set_error( STATUS_PRIVILEGE_NOT_HELD );
+        return 0;
+    }
+    if ((c->parent = confined_open_parent( name, &c->copy, &c->leaf )) == -1) return 1;
+    if (stored_sd_is_key_name( c->parent, c->leaf ))  /* step 3: a key of its own */
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return 0;
+    }
+    if (!confined_dir_grants( c->parent, (options & FILE_DIRECTORY_FILE) ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE ))
+        return 0;
+    *open_disp = FILE_CREATE;
+    return 1;
+}
+
+/* until a process has started (init_process_done), its opens for reading or running are its loader's: the image, ntdll
+ * and the like, which the Windows kernel maps for the creator, before any of the program's code runs. They are judged as
+ * the creator's token (new_process keeps it): a creator that is not confined is not checked, as for its own opens; a
+ * confined one gets nothing here, and the new process's own token decides */
+static int confined_startup_open( unsigned int access, unsigned int disposition )
+{
+    const struct process *process = current->process;
+
+    return process->startup_state == STARTUP_IN_PROGRESS && process->startup_token &&
+           !token_is_confined( process->startup_token ) && disposition == FILE_OPEN &&
+           !(access & ~(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE));
+}
+
+/* a confined token's handle with none of these rights gets an O_PATH descriptor (fstat works on it, read does not): a
+ * readable one would let the client read what the handle may not (get_handle_fd hands the descriptor out whatever the
+ * handle's rights are) */
+static int confined_query_only( unsigned int access )
+{
+    return !(access & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE | FILE_READ_EA | FILE_WRITE_EA |
+                       FILE_WRITE_ATTRIBUTES));
+}
+
+/* a new file below the checked parent, as open_file_or_dir would open it */
+static int confined_create_file( const struct confined_open *c, unsigned int access, mode_t mode )
+{
+    int rw_mode = O_RDONLY, fd;
+
+    if (access & (FILE_WRITE_DATA | FILE_APPEND_DATA))
+        rw_mode = (access & FILE_READ_DATA) ? O_RDWR : O_WRONLY;
+    fd = openat( c->parent, c->leaf, rw_mode | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, mode );
+
+    if (fd != -1) sysrun_note_fd( fd, 0 );  /* the notes are kept by number: never an earlier descriptor's */
+    return fd;
+}
+
+/* a new directory below the checked parent, opened as open_fd opens one */
+static int confined_create_dir( const struct confined_open *c, mode_t mode )
+{
+    int fd;
+
+    if (mkdirat( c->parent, c->leaf, mode | S_IRUSR ) == -1) return -1;
+    fd = openat( c->parent, c->leaf, O_RDONLY | O_NONBLOCK | O_DIRECTORY | O_NOFOLLOW );
+    if (fd != -1) sysrun_note_fd( fd, 0 );  /* the notes are kept by number: never an earlier descriptor's */
+    if (fd != -1 && !(mode & S_IRUSR)) fchmod( fd, mode & 07777 );
+    return fd;
+}
+
+/* after the open: the descriptor is the object that was checked (an existing one), or the entry made below the checked
+ * parent (a new one) */
+static int confined_open_is_checked( const struct confined_open *c, int unix_fd )
+{
+    struct stat st, st_entry;
+
+    if (fstat( unix_fd, &st )) return 0;
+    if (c->pin != -1) return st.st_dev == c->st.st_dev && st.st_ino == c->st.st_ino;
+    if (c->parent != -1)
+        return !fstatat( c->parent, c->leaf, &st_entry, AT_SYMLINK_NOFOLLOW ) &&
+               st.st_dev == st_entry.st_dev && st.st_ino == st_entry.st_ino;
+    return 0;  /* nothing was pinned, so the pin's lookup failed: what the open found appeared since */
+}
+
 /* The name that is kept of an open file: the real one, but of a link its own, in the real folder */
 static char *get_unix_name( const char *path, int *is_link )
 {
@@ -2125,6 +2463,10 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     struct fd *fd;
     int root_fd = -1, locked_dir = 0, name_note, is_link;
     struct e1s_profile_parent e1s_parent = { -1, NULL };
+    struct confined_open confined = { -1, { 0 }, -1, NULL, NULL, 0 };
+    int is_confined = current_is_confined();  /* B369: the only cost for everybody else */
+    const int startup_open = is_confined && confined_startup_open( access, disposition );
+    unsigned int open_disp = disposition;
     char *path;
 
     if ((options & FILE_DELETE_ON_CLOSE) && !(access & DELETE))
@@ -2133,6 +2475,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         return NULL;
     }
 
+    if (startup_open) is_confined = 0;  /* as the creator's own open */
     if (!(fd = alloc_fd_object())) return NULL;
 
     fd->options = options;
@@ -2163,22 +2506,39 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     if (!e1s_profile_check_parent( name, access, disposition != FILE_OPEN && disposition != FILE_OVERWRITE,
                                    mode, &e1s_parent )) goto error;
 
+retry:
+    if (is_confined && !confined_open_prepare( &confined, name, &access, disposition, options, &open_disp )) goto error;
+
     if (options & FILE_DIRECTORY_FILE)
     {
-        switch (disposition)
+        switch (open_disp)
         {
         case FILE_CREATE:
         case FILE_OPEN_IF:
             if (e1s_parent.fd >= 0) *mode = 0700;
+            if (confined.parent != -1 && !session0_server)
+            {
+                fd->unix_fd = confined_create_dir( &confined, *mode );
+                if (fd->unix_fd != -1) goto opened;
+                if (errno == EEXIST && disposition == FILE_OPEN_IF) goto again;  /* made by somebody else meanwhile */
+                file_set_error();
+                goto error;
+            }
             if (sysrun_mkdir( name, *mode | S_IRUSR ) != -1)
             {
                 locked_dir = !(*mode & S_IRUSR);
                 break;
             }
+            if (errno == EEXIST && confined.parent != -1 && disposition == FILE_OPEN_IF) goto again;
             if (errno == EEXIST && disposition == FILE_OPEN_IF) break;
             file_set_error();
             goto error;
         case FILE_OPEN:
+            if (confined.pin != -1 && confined_query_only( access ))
+            {
+                fd->unix_fd = sysrun_open( name, O_PATH, 0 );
+                goto opened_dir;
+            }
             break;
         case FILE_SUPERSEDE:
         case FILE_OVERWRITE:
@@ -2187,16 +2547,25 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             goto error;
         }
         fd->unix_fd = locked_dir ? open_new_locked_dir( name, *mode ) : sysrun_open( name, O_RDONLY | O_NONBLOCK, *mode );
+opened_dir:;
     }
     else
     {
-        switch (disposition)
+        switch (open_disp)
         {
         case FILE_OPEN:
-            fd->unix_fd = open_file_or_dir( name, access, 0, *mode );
+            if (confined.pin != -1 && confined_query_only( access ))
+                fd->unix_fd = sysrun_open( name, O_PATH, 0 );  /* B369: no readable descriptor for a handle that may not read */
+            else
+                fd->unix_fd = open_file_or_dir( name, access, 0, *mode );
             break;
         case FILE_CREATE:
-            fd->unix_fd = open_file_or_dir( name, access, O_CREAT | O_EXCL, *mode );
+            if (confined.parent != -1 && !session0_server)
+                fd->unix_fd = confined_create_file( &confined, access, *mode );
+            else
+                fd->unix_fd = open_file_or_dir( name, access, O_CREAT | O_EXCL, *mode );
+            if (fd->unix_fd == -1 && errno == EEXIST && confined.parent != -1 && disposition != FILE_CREATE)
+                goto again;  /* made by somebody else meanwhile: look again */
             break;
         case FILE_OVERWRITE:
             fd->unix_fd = open_file_or_dir( name, access | FILE_WRITE_DATA, 0, *mode );
@@ -2212,9 +2581,9 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
 
         /* a link to a file this process may not write (a font that the system setup links into the Fonts
          * directory) is replaced when the file is to be overwritten, as an existing file is on Windows */
-        if (fd->unix_fd == -1 && errno == EACCES &&
-            (disposition == FILE_OVERWRITE_IF ||
-             (disposition == FILE_SUPERSEDE && (access & (FILE_WRITE_DATA | FILE_APPEND_DATA)))))
+        if (fd->unix_fd == -1 && errno == EACCES && !is_confined &&
+            (open_disp == FILE_OVERWRITE_IF ||
+             (open_disp == FILE_SUPERSEDE && (access & (FILE_WRITE_DATA | FILE_APPEND_DATA)))))
         {
             char *link_path = dup_fd_name( root, name );
             struct stat st_link;
@@ -2229,11 +2598,11 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     }
 
     /* BXSRV-38: session 0's programs are not led over a user's link, but they can remove it: an open for that alone gets the link itself */
-    if (fd->unix_fd == -1 && errno == EACCES && disposition == FILE_OPEN && (access & DELETE) &&
+    if (fd->unix_fd == -1 && errno == EACCES && !is_confined && disposition == FILE_OPEN && (access & DELETE) &&
         !(access & ~(DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES)))
         fd->unix_fd = sysrun_open_link( name );
 
-    if (fd->unix_fd == -1 && errno == EACCES)
+    if (fd->unix_fd == -1 && errno == EACCES && !is_confined)  /* B369: no second chance for a confined token */
     {
         fd->unix_fd = open_for_owner( name, access, disposition, &fd->owner_limit );
         if (fd->owner_limit && (access & MAXIMUM_ALLOWED)) access = fd->owner_limit;
@@ -2248,6 +2617,29 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
             file_set_error();
         goto error;
     }
+
+opened:
+    /* B369: the descriptor must be the object checked; if another writer changed the name meanwhile, look again */
+    if (is_confined && !confined_open_is_checked( &confined, fd->unix_fd ))
+    {
+again:
+        if (fd->unix_fd != -1) close( fd->unix_fd );
+        fd->unix_fd = -1;
+        fd->owner_limit = 0;
+        fd->confined_access = 0;
+        confined_open_done( &confined );
+        if (++confined.tries < 4) goto retry;
+        set_error( STATUS_ACCESS_DENIED );
+        goto error;
+    }
+    if (is_confined)
+    {
+        /* an entry this open made: all that was asked for; else what the check granted */
+        fd->confined_access = confined.parent != -1 && (access & MAXIMUM_ALLOWED) ? FILE_ALL_ACCESS : access;
+        fd->confined_access |= MAXIMUM_ALLOWED;  /* the mark: a confined open (never a granted right) */
+    }
+    else if (startup_open) fd->confined_access = access | MAXIMUM_ALLOWED;  /* the handle: what the creator was given */
+    confined_open_done( &confined );
 
     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
     fd->unix_name = NULL;
@@ -2367,6 +2759,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     return fd;
 
 error:
+    confined_open_done( &confined );
     e1s_profile_close_parent( &e1s_parent );
     release_object( fd );
     free( closed_fd );
@@ -2608,13 +3001,27 @@ static int is_dir_empty( int fd )
     int empty;
     struct dirent *de;
 
+    int orig = fd;
+
     if ((fd = dup( fd )) == -1)
         return -1;
 
     if (!(dir = fdopendir( fd )))
     {
+        int err = errno;  /* before close() */
+
         close( fd );
-        return -1;
+        /* B369: a confined token's handle without reading rights holds an O_PATH descriptor, which cannot be listed */
+        if (err != EBADF || (fd = openat( orig, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+        {
+            if (err != EBADF) errno = err;
+            return -1;
+        }
+        if (!(dir = fdopendir( fd )))
+        {
+            close( fd );
+            return -1;
+        }
     }
 
     rewinddir( dir );
@@ -2745,6 +3152,36 @@ int xattr_fremove( int filedes, const char *name )
 #endif
 }
 
+/* the rename of a reparse point's file to or from "name?". For a confined token (B369) the name must still lead to this
+ * very file (another program may have put a new one there), and the rename never replaces an entry that is there, which
+ * would delete another file by its name. Fails with errno set; the callers set the status */
+static int reparse_rename( struct fd *fd, const char *new_name )
+{
+    const int machine = fd->closed->sysrun == SYSRUN_FD_MACHINE;
+    const char *leaf;
+    struct stat st;
+    char *copy = NULL;
+    int dir, ret = -1;
+
+    if (!current_is_confined()) return sysrun_rename( fd->unix_name, machine, new_name, machine );
+    if (fstat( fd->unix_fd, &st )) return -1;
+    if ((dir = confined_open_parent( fd->unix_name, &copy, &leaf )) == -1)
+    {
+        free( copy );
+        return -1;
+    }
+    if (!confined_leaf_is( dir, leaf, &st )) errno = EACCES;
+#if defined(__linux__) && defined(SYS_renameat2)
+    else if (!session0_server)
+        ret = syscall( SYS_renameat2, AT_FDCWD, fd->unix_name, AT_FDCWD, new_name, 1 /* RENAME_NOREPLACE */ ) ? -1 : 0;
+#endif
+    else if (!sysrun_lstat( new_name, &(struct stat){ 0 } ) || errno != ENOENT) errno = EEXIST;
+    else ret = sysrun_rename( fd->unix_name, machine, new_name, machine );
+    close( dir );
+    free( copy );
+    return ret;
+}
+
 static void set_reparse_point( struct fd *fd, struct async *async )
 {
     char *reparse_name;
@@ -2788,8 +3225,9 @@ static void set_reparse_point( struct fd *fd, struct async *async )
         memcpy( reparse_name, fd->unix_name, len );
         strcpy( reparse_name + len, "?" );
 
-        if (sysrun_rename( fd->unix_name, fd->closed->sysrun == SYSRUN_FD_MACHINE, reparse_name, fd->closed->sysrun == SYSRUN_FD_MACHINE ))
+        if (reparse_rename( fd, reparse_name ))
         {
+            file_set_error();
             free( reparse_name );
             return;
         }
@@ -2886,7 +3324,7 @@ static void delete_reparse_point( struct fd *fd, struct async *async )
     memcpy( base_name, fd->unix_name, len - 1 );
     base_name[len - 1] = 0;
 
-    if (sysrun_rename( fd->unix_name, fd->closed->sysrun == SYSRUN_FD_MACHINE, base_name, fd->closed->sysrun == SYSRUN_FD_MACHINE ) < 0)
+    if (reparse_rename( fd, base_name ) < 0)
     {
         file_set_error();
         free( base_name );
@@ -3185,6 +3623,145 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
         ((fd->options & FILE_DELETE_ON_CLOSE) ? FILE_DISPOSITION_DELETE : 0);
 }
 
+/* WineExplorer B369: a rename or hard link for a confined token (set_fd_name's rules, judged for this token). The source
+ * handle's rights were checked by the request; here the new name's folder must let it add an entry and a replaced entry
+ * must let it delete that one. The source and destination folders are pinned, both leaves are compared once more
+ * directly before renameat/linkat (which do not follow the leaf), and a new name that is expected absent is never
+ * replaced (RENAME_NOREPLACE). What remains is the time between that comparison and the system call: only another
+ * writer to these folders can use it (requests are handled one at a time), docs/SANDBOX_STEP_B.md. Returns 1 when done,
+ * 2 when there was nothing to do (the name already is this file), 3 when allowed and left to set_fd_name (session 0),
+ * 0 with an error */
+static int confined_set_fd_name( struct fd *fd, const char *name, int create_link, unsigned int flags )
+{
+    const unsigned int replace = flags & FILE_RENAME_REPLACE_IF_EXISTS;
+    const char *src_leaf, *dst_leaf;
+    char *src_copy = NULL, *dst_copy = NULL;
+    int src_dir = -1, dst_dir = -1, old = -1, exists, ret = 0;
+    struct stat st_src, st_old, st_target;
+    unsigned int granted;
+    struct inode *inode;
+
+    if (fstat( fd->unix_fd, &st_src ))
+    {
+        file_set_error();
+        goto done;
+    }
+    if ((src_dir = confined_open_parent( fd->unix_name, &src_copy, &src_leaf )) == -1 ||
+        (dst_dir = confined_open_parent( name, &dst_copy, &dst_leaf )) == -1)
+    {
+        file_set_error();
+        goto done;
+    }
+    /* the source is still where its kept name says; never the key, nor onto its name (step 3) */
+    if (!confined_leaf_is( src_dir, src_leaf, &st_src ) || stored_sd_is_key( &st_src ) ||
+        stored_sd_is_key_name( dst_dir, dst_leaf ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        goto done;
+    }
+    if (!confined_dir_grants( dst_dir, S_ISDIR( st_src.st_mode ) ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE )) goto done;
+
+    if ((exists = !fstatat( dst_dir, dst_leaf, &st_old, AT_SYMLINK_NOFOLLOW )))
+    {
+        /* the same rules as set_fd_name, on the entry itself */
+        if (st_old.st_dev == st_src.st_dev && st_old.st_ino == st_src.st_ino)
+        {
+            if (create_link && !replace) set_error( STATUS_OBJECT_NAME_COLLISION );
+            ret = 2;
+            goto done;
+        }
+        if (!replace)
+        {
+            set_error( STATUS_OBJECT_NAME_COLLISION );
+            goto done;
+        }
+        if (!S_ISREG( st_old.st_mode ) || session0_hive_file_in_use( &st_old, ~0u ) ||
+            (!(st_old.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)) && !(flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE)))
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            goto done;
+        }
+        if ((inode = get_inode( st_old.st_dev, st_old.st_ino, -1 )))
+        {
+            int is_empty = list_empty( &inode->open );
+            release_object( inode );
+            if (!is_empty)
+            {
+                set_error( STATUS_ACCESS_DENIED );
+                goto done;
+            }
+        }
+        /* replacing it deletes it */
+        if ((old = openat( dst_dir, dst_leaf, O_PATH | O_NOFOLLOW )) == -1 || fstat( old, &st_target ) ||
+            st_target.st_ino != st_old.st_ino || st_target.st_dev != st_old.st_dev)
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            goto done;
+        }
+        if (!confined_entry_access( old, &st_target, dst_dir, dst_leaf, DELETE, &granted )) goto done;  /* the pinned folder */
+    }
+    else if (errno != ENOENT)
+    {
+        file_set_error();
+        goto done;
+    }
+
+    /* directly before the change: both leaves are still what was checked */
+    if (!confined_leaf_is( src_dir, src_leaf, &st_src ) || !confined_leaf_is( dst_dir, dst_leaf, exists ? &st_old : NULL ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        goto done;
+    }
+    /* session 0 keeps its own rules for the change itself (sysrun.c): set_fd_name does it by name */
+    if (session0_server)
+    {
+        ret = 3;
+        goto done;
+    }
+    if (exists && (create_link || S_ISDIR( st_src.st_mode )) && unlinkat( dst_dir, dst_leaf, 0 ))
+    {
+        file_set_error();
+        goto done;
+    }
+    if (create_link)
+    {
+        if (linkat( src_dir, src_leaf, dst_dir, dst_leaf, 0 )) file_set_error();
+        else ret = 1;
+        goto done;
+    }
+#if defined(__linux__) && defined(SYS_renameat2)
+    if (!exists)
+    {
+        if (!syscall( SYS_renameat2, src_dir, src_leaf, dst_dir, dst_leaf, 1 /* RENAME_NOREPLACE */ ))
+        {
+            ret = 1;
+            goto done;
+        }
+        if (errno == EEXIST)  /* made by somebody else meanwhile */
+        {
+            set_error( STATUS_OBJECT_NAME_COLLISION );
+            goto done;
+        }
+        if (errno != EINVAL && errno != ENOSYS)
+        {
+            file_set_error();
+            goto done;
+        }
+        /* a file system without RENAME_NOREPLACE: the absent leaf was compared above */
+    }
+#endif
+    if (renameat( src_dir, src_leaf, dst_dir, dst_leaf )) file_set_error();
+    else ret = 1;
+
+done:
+    if (old != -1) close( old );
+    if (src_dir != -1) close( src_dir );
+    if (dst_dir != -1) close( dst_dir );
+    free( src_copy );
+    free( dst_copy );
+    return ret;
+}
+
 /* set new name for the fd */
 static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, data_size_t len,
                          struct unicode_str nt_name, int create_link, unsigned int flags )
@@ -3235,6 +3812,26 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     {
         set_error( STATUS_FILE_IS_A_DIRECTORY );
         goto failed;
+    }
+
+    /* step 3: an entry without a stored descriptor keeps what it has when it goes into a folder with one */
+    stored_sd_before_move( fd->unix_fd, name );
+
+    /* B369: a confined token's rename or link is judged, and outside session 0 done, for it */
+    if (current_is_confined())
+    {
+        switch (confined_set_fd_name( fd, name, create_link, flags ))
+        {
+        case 0:
+            goto failed;
+        case 1:
+            if (!create_link) goto renamed;
+            if (!fstat( fd->unix_fd, &st )) sysrun_log_user_file( &st, name, 1 );
+            /* fall through */
+        case 2:
+            free( name );
+            return;
+        }
     }
 
     if (!sysrun_stat( name, &st ))
@@ -3307,6 +3904,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
         goto failed;
     }
 
+renamed:
     if (!fstat( fd->unix_fd, &st )) sysrun_log_user_file( &st, name, 0 );
 
     if (is_file_executable( fd->unix_name ) != is_file_executable( name ) && !fstat( fd->unix_fd, &st ))
@@ -3554,10 +4152,17 @@ DECL_HANDLER(write)
 DECL_HANDLER(ioctl)
 {
     unsigned int access = (req->code >> 14) & (FILE_READ_DATA|FILE_WRITE_DATA);
-    struct fd *fd = get_unlimited_fd_obj( current->process, req->async.handle, access );
+    struct fd *fd;
     struct async *async;
 
-    if (!fd) return;
+    /* B369: these codes carry no access bits, but change the file's name; a confined token needs a right to change it */
+    if ((req->code == FSCTL_SET_REPARSE_POINT || req->code == FSCTL_DELETE_REPARSE_POINT) && current_is_confined() &&
+        !(get_handle_access( current->process, req->async.handle ) & (FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES)))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!(fd = get_unlimited_fd_obj( current->process, req->async.handle, access ))) return;
 
     if ((async = create_request_async( fd, &req->async, 0 )))
     {
@@ -3667,10 +4272,20 @@ DECL_HANDLER(set_fd_name_info)
         if (!root_fd) return;
     }
 
-    if ((fd = get_unlimited_fd_obj( current->process, req->handle, 0 )))
+    /* B369: a rename needs DELETE on the handle, as on Windows; for a confined token so far (docs/SANDBOX_STEP_B.md) */
+    if (!req->link && current_is_confined() && !(get_handle_access( current->process, req->handle ) & DELETE))
+        set_error( STATUS_ACCESS_DENIED );
+    else if ((fd = get_unlimited_fd_obj( current->process, req->handle, 0 )))
     {
-        set_fd_name( fd, root_fd, (const char *)get_req_data() + req->namelen,
-                     get_req_data_size() - req->namelen, nt_name, req->link, req->flags );
+        struct stat st;
+
+        /* step 3: a hard link by a program of low integrity to a file whose label it may not write: refused, as on Windows
+         * 11 (measured), since by its new name in a Low folder the file would seem to be the folder's */
+        if (req->link && current_is_confined() && fd->unix_fd != -1 && !fstat( fd->unix_fd, &st ) &&
+            (confined_label_denied( fd->unix_fd, &st ) & FILE_WRITE_ATTRIBUTES))
+            set_error( STATUS_ACCESS_DENIED );
+        else set_fd_name( fd, root_fd, (const char *)get_req_data() + req->namelen,
+                          get_req_data_size() - req->namelen, nt_name, req->link, req->flags );
         release_object( fd );
     }
     if (root_fd) release_object( root_fd );
@@ -3679,4 +4294,28 @@ DECL_HANDLER(set_fd_name_info)
 DECL_HANDLER(unmount_device)
 {
     unmount_device( req->dev );
+}
+
+/* WineExplorer B369 step 3 (docs/STORED_FILE_DESCRIPTORS.md, known folders): wineboot at each logon for the profile,
+ * CreateAppContainerProfile for a new package. Labels only folders of this server's user that it reaches without links
+ * (stored_sd_low_folders), what any unconfined program of the user may do with SetSecurity; never for a confined token */
+DECL_HANDLER(set_low_folders)
+{
+    struct fd *fd;
+    int dir;
+
+    if (current_is_confined())
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
+    if (!(fd = get_handle_fd_obj( current->process, req->handle, 0 ))) return;
+    if (fd->unix_fd == -1 || (dir = openat( fd->unix_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+        set_error( STATUS_OBJECT_TYPE_MISMATCH );
+    else
+    {
+        stored_sd_low_folders( dir, req->package );
+        close( dir );
+    }
+    release_object( fd );
 }

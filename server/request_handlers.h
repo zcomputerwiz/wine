@@ -370,6 +370,7 @@ DECL_HANDLER(lookup_account_sid);
 DECL_HANDLER(set_owned_file_info);
 DECL_HANDLER(get_protect_key);
 DECL_HANDLER(get_protect_key_result);
+DECL_HANDLER(set_low_folders);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -737,6 +738,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_set_owned_file_info,
     (req_handler)req_get_protect_key,
     (req_handler)req_get_protect_key_result,
+    (req_handler)req_set_low_folders,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2830,3 +2832,6 @@ C_ASSERT( sizeof(struct get_protect_key_reply) == 16 );
 C_ASSERT( offsetof(struct get_protect_key_result_request, wait) == 12 );
 C_ASSERT( sizeof(struct get_protect_key_result_request) == 16 );
 C_ASSERT( sizeof(struct get_protect_key_result_reply) == 8 );
+C_ASSERT( offsetof(struct set_low_folders_request, handle) == 12 );
+C_ASSERT( offsetof(struct set_low_folders_request, package) == 16 );
+C_ASSERT( sizeof(struct set_low_folders_request) == 24 );

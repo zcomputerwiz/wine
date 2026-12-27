@@ -748,10 +748,36 @@ struct thread *get_process_first_thread( struct process *process )
     return NULL;
 }
 
+/* B369: a starting process's loader opens are judged as its creator's token (confined_startup_open) only while no other
+ * process can change it. A handle that may do more than query it (write its memory, make threads in it, change its
+ * state), held by any process but itself and its creator, ends that: from then on its own token decides, so it may fail
+ * to start, never read more than that token may. The creator holds a full handle from the start anyway (the reply of
+ * new_process), so its further handles change nothing: a debugger, a launcher or a broker that starts a program and
+ * opens it again keeps the rule. A handle the creator gives to another process (a duplicate) ends it. */
+static void startup_rule_end( struct process *process )
+{
+    if (process->startup_token) release_object( process->startup_token );
+    if (process->startup_creator) release_object( process->startup_creator );
+    process->startup_token = NULL;
+    process->startup_creator = NULL;
+}
+
+void process_startup_handle_given( struct object *obj, struct process *holder, unsigned int access )
+{
+    static const unsigned int harmless = PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+                                         READ_CONTROL;
+    struct process *process = (struct process *)obj;
+
+    if (obj->ops != &process_ops || !process->startup_token || !(access & ~harmless)) return;
+    if (holder == process || holder == process->startup_creator) return;
+    startup_rule_end( process );
+}
+
 /* set the state of the process startup info */
 static void set_process_startup_state( struct process *process, enum startup_state state )
 {
     if (process->startup_state == STARTUP_IN_PROGRESS) process->startup_state = state;
+    startup_rule_end( process );
     if (process->startup_info)
     {
         signal_sync( process->startup_info->sync );
@@ -927,6 +953,8 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->e1s6_broker_image = 0;
     process->e1s6_image_seen = 0;
     process->initial_creator = NULL;
+    process->startup_token = NULL;
+    process->startup_creator = NULL;
     process->e1s6_broker_generation = 0;
     process->e1s6_primary = NULL;
     memset( &process->e1s6_token_id, 0, sizeof(process->e1s6_token_id) );
@@ -1164,6 +1192,8 @@ static void process_destroy( struct object *obj )
     if (process->token) release_object( process->token );
     if (process->e1s_profile_issued) release_object( process->e1s_profile_issued );
     if (process->initial_creator) release_object( process->initial_creator );
+    if (process->startup_token) release_object( process->startup_token );
+    if (process->startup_creator) release_object( process->startup_creator );
     if (process->e1s6_primary) release_object( process->e1s6_primary );
     if (process->pp_creator) release_object( process->pp_creator );
     session0_relay_release( process );
@@ -1855,6 +1885,10 @@ DECL_HANDLER(new_process)
     /* B245: its creator may create its initial thread whatever access it asked for on the process handle, as
      * NtCreateUserProcess does on Windows; anyone else needs PROCESS_CREATE_THREAD (new_thread) */
     process->initial_creator = (struct process *)grab_object( current->process );
+    /* B369: the Windows kernel maps the image and ntdll for the creator; Wine's loader opens them in the new process
+     * before it has started, and open_fd judges those opens as this token's (confined_startup_open) */
+    process->startup_token = (struct token *)grab_object( current->token ? current->token : current->process->token );
+    process->startup_creator = (struct process *)grab_object( current->process );
 
     if (dialog)
     {
@@ -2043,7 +2077,12 @@ DECL_HANDLER(get_next_process)
     while (ptr)
     {
         process = LIST_ENTRY( ptr, struct process, entry );
-        if ((reply->handle = alloc_handle( current->process, process, req->access, req->attributes ))) return;
+        if ((reply->handle = alloc_handle( current->process, process, req->access, req->attributes )))
+        {
+            process_startup_handle_given( &process->obj, current->process,
+                                          get_handle_access( current->process, reply->handle ));
+            return;
+        }
         ptr = req->flags ? list_prev( &process_list, &process->entry )
                          : list_next( &process_list, &process->entry );
     }
@@ -2116,6 +2155,9 @@ DECL_HANDLER(open_process)
     if (process)
     {
         reply->handle = alloc_handle( current->process, process, req->access, req->attributes );
+        if (reply->handle)
+            process_startup_handle_given( &process->obj, current->process,
+                                          get_handle_access( current->process, reply->handle ));
         release_object( process );
     }
 }

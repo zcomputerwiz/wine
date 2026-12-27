@@ -5037,3 +5037,12 @@ struct wex_protect_key
 @REPLY
     VARARG(out,bytes);            /* struct wex_protect_key */
 @END
+
+
+/* WineExplorer B369 step 3 (docs/STORED_FILE_DESCRIPTORS.md): give the folders that Windows labels Low below a profile
+ * folder (AppData\LocalLow, Local\Temp\Low, Local\Microsoft\Windows\INetCache\Low, each package's AC and AC\Temp)
+ * or below one package's folder (AC, AC\Temp) the Low label that what is in them inherits, unless they have their own */
+@REQ(set_low_folders)
+    obj_handle_t handle;          /* the profile folder, or a package's folder (Packages\NAME) */
+    int          package;         /* handle is a package's folder */
+@END

@@ -754,6 +754,26 @@ static void test_appcontainer_profile(void)
         attr = GetFileAttributesW( expected_folder );
         ok(attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY),
            "Expected folder does not exist: %s (attr=%lx)\n", wine_dbgstr_w(expected_folder), attr);
+
+        /* AC carries a Low label that what is in it inherits (measured on Windows 11) */
+        {
+            union { SECURITY_DESCRIPTOR_RELATIVE sd; char buf[512]; } u;
+            SYSTEM_MANDATORY_LABEL_ACE *ace = NULL;
+            BOOL present = FALSE, defaulted;
+            DWORD needed, rid = 0;
+            PACL sacl = NULL;
+            HANDLE dir = CreateFileW( expected_folder, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
+
+            if (dir != INVALID_HANDLE_VALUE &&
+                GetKernelObjectSecurity( dir, LABEL_SECURITY_INFORMATION, &u, sizeof(u), &needed ) &&
+                GetSecurityDescriptorSacl( &u, &present, &sacl, &defaulted ) && present && sacl && sacl->AceCount &&
+                GetAce( sacl, 0, (void **)&ace ) && ace->Header.AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE)
+                rid = *GetSidSubAuthority( &ace->SidStart, *GetSidSubAuthorityCount( &ace->SidStart ) - 1 );
+            if (dir != INVALID_HANDLE_VALUE) CloseHandle( dir );
+            ok(rid == SECURITY_MANDATORY_LOW_RID && (ace->Header.AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) ==
+               (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE), "AC: label %#lx flags %#x\n", rid, ace ? ace->Header.AceFlags : 0);
+        }
     }
 
     /* Duplicate creation must fail with ERROR_ALREADY_EXISTS */

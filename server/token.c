@@ -1644,6 +1644,34 @@ static int token_is_unrestricted_primary( const struct token *token )
            !token->app_container && !token->user_deny_only && token->integrity_rid >= SECURITY_MANDATORY_MEDIUM_RID;
 }
 
+/* WineExplorer B369 (docs/SANDBOX_STEP_B.md): a token whose file and socket requests the server checks for it, as
+ * Windows does: one with restricting SIDs (a write-restricted one too), a user that filtering left for deny only, or
+ * below Medium (step 3: such a token may not write what has no label), whether or not it is also a container's. What a
+ * container's token alone may do is later work */
+int token_is_confined( const struct token *token )
+{
+    return token && (token->is_restricted || !list_empty( &token->restricted_sids ) || token->user_deny_only ||
+                     token->integrity_rid < SECURITY_MANDATORY_MEDIUM_RID);
+}
+
+unsigned int token_get_integrity( const struct token *token )
+{
+    return token->integrity_rid;
+}
+
+/* may token set a mandatory label of level rid on an object it holds with WRITE_OWNER: at most its own, unless
+ * SeRelabelPrivilege is enabled */
+int token_may_label( struct token *token, unsigned int rid )
+{
+    return rid <= token->integrity_rid || token_has_privilege( token, SeRelabelPrivilege );
+}
+
+/* the current thread's effective token (its own, else its process's) is confined; 0 for the server's own work */
+int current_is_confined(void)
+{
+    return current && token_is_confined( current->token ? current->token : current->process->token );
+}
+
 /* a token of a process that was elevated, which keeps the system group's raised file access: the full half of a
  * split administrator token, with Administrators enabled and nothing narrowing it. A token an elevated process
  * derives from its own for a sandbox (Administrators deny-only, restricting SIDs, Low integrity) stays Full and
@@ -1947,7 +1975,7 @@ int token_check_privileges( struct token *token, int all_required, const struct 
 }
 
 /* SeSecurityPrivilege enabled: what ACCESS_SYSTEM_SECURITY needs on any object */
-static int token_system_security_enabled( struct token *token )
+int token_system_security_enabled( struct token *token )
 {
     const struct luid_attr security_priv = { SeSecurityPrivilege, 0 };
 
@@ -2011,6 +2039,47 @@ int token_sid_present( struct token *token, const struct sid *sid, int deny )
     return FALSE;
 }
 
+/* the mandatory label of sd that applies to the object itself (not inherit-only; Windows honours the first): 1 with
+ * *rid, *policy and *flags (each may be NULL). The one reader of labels, for objects and for files */
+int sd_get_label( const struct security_descriptor *sd, unsigned int *rid, unsigned int *policy, unsigned char *flags )
+{
+    const struct acl *sacl;
+    const struct ace *ace;
+    unsigned int i;
+    int present;
+
+    if (!sd || !(sacl = sd_get_sacl( sd, &present )) || !present || !sacl) return 0;
+    for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
+    {
+        const struct sid *sid = (const struct sid *)(ace + 1);
+
+        /* an inherit-only label is for children, not this object (B158) */
+        if (ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE || (ace->flags & INHERIT_ONLY_ACE) || sid->sub_count != 1)
+            continue;
+        if (rid) *rid = sid->sub_auth[0];
+        if (policy) *policy = ace->mask;
+        if (flags) *flags = ace->flags;
+        return 1;
+    }
+    return 0;
+}
+
+/* the rights a label of policy refuses a token below its level (B94): the type's own generic rights (label_mapping), as
+ * Windows does; an object's mapped rights can add more (a process's and a thread's add the limited query right, which
+ * Windows 11 grants a Low process on a Medium one). The one rule, for objects and for files (stored_sd_label_denied) */
+unsigned int label_policy_denied( unsigned int policy, const struct generic_map *label_mapping )
+{
+    unsigned int denied = 0;
+
+    if (!policy || (policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP))
+        denied |= (label_mapping->write & ~(READ_CONTROL | SYNCHRONIZE)) | WRITE_DAC | WRITE_OWNER | DELETE;
+    if (policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP)
+        denied |= label_mapping->read & ~SYNCHRONIZE;
+    if (policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP)
+        denied |= label_mapping->exec & ~(READ_CONTROL | SYNCHRONIZE);
+    return denied;
+}
+
 /* Checks access to a security descriptor. 'sd' must have been validated by
  * caller. It returns STATUS_SUCCESS if call succeeded or an error indicating
  * the reason. 'status' parameter will indicate if access is granted or denied.
@@ -2058,40 +2127,12 @@ static unsigned int token_access_check( struct token *token,
         return STATUS_INVALID_SECURITY_DESCR;
     }
 
-    /* Mandatory integrity check: check if object has a mandatory label in SACL */
+    /* Mandatory integrity check: the object's mandatory label (sd_get_label, label_policy_denied) */
     {
-        const struct acl *sacl;
-        int sacl_present;
-        sacl = sd_get_sacl( sd, &sacl_present );
-        if (sacl_present && sacl)
-        {
-            const struct ace *m_ace;
-            const struct sid *m_sid;
-            unsigned int m_idx;
-            for (m_idx = 0, m_ace = ace_first( sacl ); m_idx < sacl->count; m_idx++, m_ace = ace_next( m_ace ))
-            {
-                /* an inherit-only label is for children, not this object (B158) */
-                if (m_ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE || (m_ace->flags & INHERIT_ONLY_ACE)) continue;
-                m_sid = (const struct sid *)(m_ace + 1);
-                if (m_sid->sub_count > 0)
-                {
-                    unsigned int obj_integrity = m_sid->sub_auth[m_sid->sub_count - 1];
-                    if (token->integrity_rid < obj_integrity)
-                    {
-                        unsigned int policy = m_ace->mask;
-                        /* B94: the label refuses the type's own generic rights (label_mapping), as Windows does:
-                         * an object's mapped rights can add more (a process's and a thread's add the limited query
-                         * right, which Windows 11 grants a Low process on a Medium one) */
-                        if (!policy || (policy & 1 /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */))
-                            denied_access |= (label_mapping->write & ~(READ_CONTROL | SYNCHRONIZE)) | WRITE_DAC | WRITE_OWNER | DELETE;
-                        if (policy & 2 /* SYSTEM_MANDATORY_LABEL_NO_READ_UP */)
-                            denied_access |= label_mapping->read & ~SYNCHRONIZE;
-                        if (policy & 4 /* SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP */)
-                            denied_access |= label_mapping->exec & ~(READ_CONTROL | SYNCHRONIZE);
-                    }
-                }
-            }
-        }
+        unsigned int obj_integrity, policy;
+
+        if (sd_get_label( sd, &obj_integrity, &policy, NULL ) && token->integrity_rid < obj_integrity)
+            denied_access |= label_policy_denied( policy, label_mapping );
     }
 
     if (!(desired_access & MAXIMUM_ALLOWED) && (desired_access & denied_access))
@@ -2488,7 +2529,7 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
 {
     struct generic_map mapping;
     struct security_descriptor *sd;
-    unsigned int status, limit, pipe_instance = 0;
+    unsigned int status, limit, pipe_instance = 0, label_denied = 0, maximum = 0;
     int res;
 
     if (!token)
@@ -2528,6 +2569,32 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
     /* a key without a descriptor is checked against its default one while elevation is enforced */
     sd = obj->sd;
     if (!sd && elevation_enforced() && object_is_registry_key( obj )) sd = obj->ops->get_sd( obj );
+    /* B369 (docs/SANDBOX_STEP_B.md): a file or folder has no descriptor until somebody asks for it, and none grants
+     * everything. A confined token is judged against the one get_sd makes (the managed profile's, a stored one, else
+     * the mode's), for the first handle, a duplicate with more rights and MAXIMUM_ALLOWED alike */
+    if (token_is_confined( token ) && object_is_disk_file( obj ))
+    {
+        const struct security_descriptor *inherited;
+
+        if (!(sd = obj->ops->get_sd( obj )))
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            return FALSE;
+        }
+        /* step 3 (stored_sd_inherited): the made one, of an entry without a descriptor of its own below a folder with one */
+        if (sd == obj->sd && (inherited = stored_sd_object_inherited( obj )))
+            sd = (struct security_descriptor *)inherited;
+        /* step 3: below Medium, a file without a label counts as Medium with no write up (stored_sd_label_denied) */
+        if ((label_denied = stored_sd_label_denied( sd, token->integrity_rid )))
+        {
+            if (map_access( *access, &obj->ops->type->mapping ) & label_denied & ~MAXIMUM_ALLOWED)
+            {
+                set_error( STATUS_ACCESS_DENIED );
+                return FALSE;
+            }
+            maximum = *access & MAXIMUM_ALLOWED;
+        }
+    }
     /* a local pipe client end is checked against its pipe's descriptor (B159), by Windows' client rules (B179):
      * FILE_CREATE_PIPE_INSTANCE is not checked but granted, SYNCHRONIZE | FILE_READ_ATTRIBUTES always are */
     if (!sd && (sd = pipe_client_sd( obj ))) *access = pipe_client_request( obj, *access, &pipe_instance );
@@ -2588,6 +2655,7 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
 
     if (!res) set_error( STATUS_ACCESS_DENIED );
     else *access |= pipe_instance;
+    if (res && maximum) *access &= ~label_denied;
     return res;
 }
 
@@ -4417,7 +4485,7 @@ unsigned int sd_check_new_object( struct token *token, const struct security_des
         /* a label's SID is under the mandatory label authority (16); anything else is no integrity level */
         if (sid->id_auth[0] || sid->id_auth[1] || sid->id_auth[2] || sid->id_auth[3] || sid->id_auth[4] ||
             sid->id_auth[5] != 16 || sid->sub_count != 1) return STATUS_INVALID_LABEL;
-        if (sid->sub_auth[0] > token->integrity_rid && !token_has_privilege( token, SeRelabelPrivilege ))
+        if (!token_may_label( token, sid->sub_auth[0] ))
             return token_find_privilege( token, SeRelabelPrivilege, FALSE ) ? STATUS_INVALID_LABEL
                                                                            : STATUS_PRIVILEGE_NOT_HELD;
     }

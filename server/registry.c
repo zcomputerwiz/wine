@@ -386,8 +386,6 @@ int user_is_administrator(void)
     struct passwd *pw;
     struct group *gr;
     const char *group;
-    gid_t *gids;
-    int i, count = 32;
 
     if (is_admin != -1) return is_admin;
     is_admin = 0;
@@ -397,17 +395,7 @@ int user_is_administrator(void)
     if (!(group = admin_group_name())) return 0;
     if (security_server_user_in_domain_group( 512 )) return is_admin = 1;
     if (!(pw = getpwuid( getuid() )) || !(gr = getgrnam( group ))) return 0;
-    for (;;)
-    {
-        int n = count;
-        if (!(gids = malloc( count * sizeof(*gids) ))) return 0;
-        if (getgrouplist( pw->pw_name, pw->pw_gid, gids, &n ) != -1) { count = n; break; }
-        free( gids );
-        if (n <= count) return 0;
-        count = n;
-    }
-    for (i = 0; i < count; i++) if (gids[i] == gr->gr_gid) is_admin = 1;
-    free( gids );
+    is_admin = account_in_group( pw->pw_name, pw->pw_gid, gr->gr_gid ) > 0;
     return is_admin;
 }
 
