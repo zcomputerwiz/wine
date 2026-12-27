@@ -36,6 +36,7 @@
 
 #include "msipriv.h"
 #include "winemsi.h"
+#include "resource.h"
 #include "wine/wex_msisys.h"
 #include "wine/asm.h"
 #include "wine/debug.h"
@@ -722,6 +723,51 @@ static WCHAR *path_for_broker(const WCHAR *path)
     return ret;
 }
 
+#define BROKER_WAIT 15000
+
+/* The broker refuses every request with ERROR_NOT_SUPPORTED when it has not got the system role, which can be so for a while after
+ * a logon (B51). It says that before it asks for consent, so the request is made again for a short time. A refusal after a
+ * consent has taken longer (only the first request may, when it starts the service): repeated, it would ask again. */
+static DWORD run_through_broker(WEXELEVATERUN run, const WCHAR *image, const WCHAR *cmd, const WCHAR *cwd, HANDLE *process, DWORD *pid)
+{
+    ULONGLONG start = GetTickCount64(), before;
+    DWORD err;
+
+    for (before = start;; before = GetTickCount64())
+    {
+        err = run(image, cmd, cwd, NULL, 0, SW_SHOWNORMAL, 1 /* WEXELEVATE_WANT_HANDLE */, process, pid);
+        if (err != ERROR_NOT_SUPPORTED || GetTickCount64() - start >= BROKER_WAIT) return err;
+        if (before != start && GetTickCount64() - before > 1000) return err;
+        WARN("the elevation broker is not ready, trying again\n");
+        Sleep(1000);
+    }
+}
+
+/* Says in the log and, where the user interface shows messages, in a message box that the broker cannot be used. */
+static void report_broker_refusal(const WCHAR *package, DWORD level)
+{
+    char line[3 * MAX_PATH + 128], name[3 * MAX_PATH];
+    WCHAR text[512], title[64];
+    DWORD len, written;
+    HANDLE log;
+
+    WARN("the elevation broker cannot be used, %s is not installed\n", debugstr_w(package));
+    if (gszLogFile && (log = CreateFileW(gszLogFile, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)) != INVALID_HANDLE_VALUE)
+    {
+        if (!WideCharToMultiByte(CP_ACP, 0, package, -1, name, sizeof(name), NULL, NULL)) name[0] = 0;
+        len = snprintf(line, sizeof(line), "MSI (c): the elevation broker is not ready (error %u); %s was not installed\n",
+                       ERROR_NOT_SUPPORTED, name);
+        WriteFile(log, line, min(len, sizeof(line) - 1), &written, NULL);
+        CloseHandle(log);
+    }
+    /* /qn, and /qb- which shows no modal dialogs */
+    if ((level & INSTALLUILEVEL_MASK) == INSTALLUILEVEL_NONE || (level & INSTALLUILEVEL_PROGRESSONLY)) return;
+    LoadStringW(msi_hInstance, IDS_BROKER_REFUSED, text, ARRAY_SIZE(text));
+    LoadStringW(msi_hInstance, IDS_WINDOWS_INSTALLER, title, ARRAY_SIZE(title));
+    MessageBoxW(gUIhwnd, text, title, MB_OK | MB_ICONERROR);
+}
+
 /* A per-machine install by a limited administrator, while elevation is enforced (the caller decides that it is
  * per-machine): start the same msiexec command line once through the elevation broker (one consent). The elevated msiexec runs the whole install, deferred
  * custom actions included, with the full token. Returns FALSE when this is not such an install (the caller goes
@@ -775,7 +821,6 @@ BOOL msi_install_through_broker(const WCHAR *package, const WCHAR *props, DWORD 
     if (!(cmd = malloc(size * sizeof(WCHAR)))) { free(log); free(pkg); *result = ERROR_OUTOFMEMORY; return TRUE; }
     swprintf(cmd, size, L"\"%s\" /i \"%s\"%s%s %s", image, package, ui, log ? log : L"", props ? props : L"");
     free(log);
-    free(pkg);
 
     if (!GetCurrentDirectoryW(ARRAY_SIZE(cwd), cwd)) cwd[0] = 0;
     else if ((dir = path_for_broker(cwd)))
@@ -795,7 +840,7 @@ BOOL msi_install_through_broker(const WCHAR *package, const WCHAR *props, DWORD 
     }
     else
     {
-        err = run(image, cmd, cwd, NULL, 0, SW_SHOWNORMAL, 1 /* WEXELEVATE_WANT_HANDLE */, &process, &pid);
+        err = run_through_broker(run, image, cmd, cwd, &process, &pid);
         FreeLibrary(wexhost);
     }
     if (!err)
@@ -807,7 +852,9 @@ BOOL msi_install_through_broker(const WCHAR *package, const WCHAR *props, DWORD 
     else if (err == ERROR_CANCELLED) code = ERROR_INSTALL_USEREXIT;
     else if (err == WEXELEVATE_E_NO_IMAGE_LEASE) code = ERROR_NOT_SUPPORTED;
     else code = err;
+    if (err == ERROR_NOT_SUPPORTED) report_broker_refusal(package, level);
 
+    free(pkg);
     free(cmd);
     *result = code;
     return TRUE;
