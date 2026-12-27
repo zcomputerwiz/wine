@@ -306,7 +306,7 @@ static HRESULT WINAPI BackgroundCopyJob_AddFileSet(IBackgroundCopyJob4 *iface, U
         if (hr != S_OK) break;
 
         /* Add a reference to the file to file list */
-        list_add_head(&job->files, &file->entryFromJob);
+        list_add_tail(&job->files, &file->entryFromJob);
         job->jobProgress.BytesTotal = BG_SIZE_UNKNOWN;
         ++job->jobProgress.FilesTotal;
     }
@@ -401,16 +401,12 @@ static HRESULT WINAPI BackgroundCopyJob_Cancel(IBackgroundCopyJob4 *iface)
             EnterCriticalSection(&job->cs);
         }
 
+        /* Only what the job made. A file with the local name is the user's: the job writes there in Complete. */
         LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
         {
             if (file->tempFileName[0] && !DeleteFileW(file->tempFileName))
             {
                 WARN("Couldn't delete %s (%lu)\n", debugstr_w(file->tempFileName), GetLastError());
-                hr = BG_S_UNABLE_TO_DELETE_FILES;
-            }
-            if (file->info.LocalName && !DeleteFileW(file->info.LocalName))
-            {
-                WARN("Couldn't delete %s (%lu)\n", debugstr_w(file->info.LocalName), GetLastError());
                 hr = BG_S_UNABLE_TO_DELETE_FILES;
             }
         }
@@ -455,9 +451,9 @@ static HRESULT WINAPI BackgroundCopyJob_Complete(IBackgroundCopyJob4 *iface)
             else
                 hr = BG_S_PARTIAL_COMPLETE;
         }
+        job->state = BG_JOB_STATE_ACKNOWLEDGED;
     }
 
-    job->state = BG_JOB_STATE_ACKNOWLEDGED;
     LeaveCriticalSection(&job->cs);
 
     return hr;
