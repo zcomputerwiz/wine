@@ -591,6 +591,18 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_context *xkb_conte
         WORD vkey = wex_layout_vkey(layout_keys, len);
         if (vkey) scan2vk[len] = vkey;
     }
+    /* Windows has none like it (a Dvorak layout of another country than the US, Neo, Bepo): each letter is its own virtual key, and the
+     * key that had it in the US layout gets the other one, so that none is there twice */
+    for (len = 0; !layout_keys && len < ARRAY_SIZE(letters); len++)
+    {
+        unsigned int other;
+
+        if (!letters[len] || scan2vk[len] == letters[len]) continue;
+        for (other = 0; other < ARRAY_SIZE(letters) && scan2vk[other] != letters[len]; other++) {}
+        if (other == ARRAY_SIZE(letters) || letters[other] == letters[len]) continue;
+        scan2vk[other] = scan2vk[len];
+        scan2vk[len] = letters[len];
+    }
 
     layout->tables.pKeyNames = layout->key_names;
     layout->tables.pKeyNamesExt = layout->key_names_ext;
