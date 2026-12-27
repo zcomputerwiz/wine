@@ -167,7 +167,8 @@ static DWORD process_create(const WCHAR *name, const WCHAR *sddl, struct process
         goto error;
     if (sddl && !ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL))
         goto error;
-    (*entry)->control_pipe = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+    /* the first instance, or none (ERROR_ACCESS_DENIED): our service must not find somebody else's */
+    (*entry)->control_pipe = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                                               PIPE_TYPE_BYTE|PIPE_WAIT, 1, 256, 256, 10000, sddl ? &sa : NULL);
     if (sddl) LocalFree(sa.lpSecurityDescriptor);
     if ((*entry)->control_pipe == INVALID_HANDLE_VALUE)
@@ -1698,6 +1699,7 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
     DWORD launch_protected;
     WCHAR *path, *service_env;
     DWORD err;
+    int tries;
     BOOL r;
 
     service_lock(service_entry);
@@ -1824,7 +1826,15 @@ found:
         service_environment = NULL;
     }
 
-    if ((err = process_create(service_get_pipe_name(), sddl, &process)))
+    for (tries = 0; tries < 100; tries++)
+    {
+        const WCHAR *pipe_name = service_get_pipe_name();
+
+        err = process_create(pipe_name, sddl, &process);
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_PIPE_BUSY) break;
+        WINE_ERR("the pipe %s is there already, error = %lu: taking the next name\n", wine_dbgstr_w(pipe_name), err);
+    }
+    if (err)
     {
         WINE_ERR("failed to create process object for %s, error = %lu\n",
                  wine_dbgstr_w(service_entry->name), err);

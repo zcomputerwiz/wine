@@ -1677,8 +1677,9 @@ static HANDLE service_open_pipe(void)
 
     do
     {
-        handle = CreateFileW( pipe_name, GENERIC_READ|GENERIC_WRITE,
-                              0, NULL, OPEN_ALWAYS, 0, NULL );
+        /* the other end may know who we are, and not act as us */
+        handle = CreateFileW( pipe_name, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_ALWAYS,
+                              SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL );
         if (handle != INVALID_HANDLE_VALUE)
             break;
         if (GetLastError() != ERROR_PIPE_BUSY)
