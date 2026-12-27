@@ -146,7 +146,7 @@ static void raise_callback( void *context )
     }
 }
 
-/* a threadpool thread */
+/* the thread that reads from the broker: it must not wait */
 static void CALLBACK activation_callback( UINT32 id, UINT32 kind, const WCHAR *caller, UINT32 caller_len, const WCHAR *text,
                                           UINT32 text_len )
 {
@@ -172,8 +172,24 @@ static void CALLBACK activation_callback( UINT32 id, UINT32 kind, const WCHAR *c
     list_add_tail( &activations, &activation->entry );
     dispatcher = activation_dispatcher;     /* it stays: the view's process ends with its view */
     LeaveCriticalSection( &activation_cs );
-    if (dispatcher) dispatch_callback( dispatcher, raise_callback, NULL );
-    else if (first_event) SetEvent( first_event );
+    if (!dispatcher)
+    {
+        if (first_event) SetEvent( first_event );
+        return;
+    }
+    if (FAILED(dispatch_callback( dispatcher, raise_callback, NULL )))
+    {
+        struct activation *queued, *found = NULL;
+
+        /* the view is closing: the caller hears it now, unless the view's thread has taken this one already */
+        EnterCriticalSection( &activation_cs );
+        LIST_FOR_EACH_ENTRY( queued, &activations, struct activation, entry ) if (queued->id == id) found = queued;
+        if (found) list_remove( &found->entry );
+        LeaveCriticalSection( &activation_cs );
+        if (!found) return;
+        done( id, E_APPLICATION_ACTIVATION_EXEC_FAILURE );
+        free( found );
+    }
 }
 
 /* On the view's thread, after Load: the arguments of the activation this process was started for, or a launch. */

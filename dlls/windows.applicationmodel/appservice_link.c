@@ -90,6 +90,7 @@ static CRITICAL_SECTION connect_cs = { &connect_cs_debug, -1, 0, 0, 0, 0 };
 #define LINK_WRITE_TIMEOUT_MS   30000
 #define LINK_START_WAIT_MS      10000   /* a broker the session starter starts is a new Wine process */
 #define LINK_CONTROL_WAIT_MS    75000   /* an open waits up to 60 s at the broker for its provider to accept */
+#define LINK_ACTIVATE_WAIT_MS   120000  /* an activation 10 s for its text, 60 s for the application to ask, 30 s for its answer, and the start */
 
 /* an OPEN or HOST waiting for its answer */
 struct ctl_wait
@@ -967,8 +968,8 @@ static DWORD WINAPI reader_thread( void *arg )
         }
         dispatch( hdr, buffer + sizeof(*hdr), size - sizeof(*hdr) );
     }
+    as_activation_broken();     /* first: after link_broken another thread may connect again, and its reader uses the same buffer */
     link_broken();
-    as_activation_broken();
     EnterCriticalSection( &write_cs );
     if (link_pipe == pipe) link_pipe = NULL;
     LeaveCriticalSection( &write_cs );
@@ -1105,7 +1106,7 @@ static BOOL control_ex( UINT16 kind, UINT16 answer, const void *payload, UINT32 
     LeaveCriticalSection( &as_cs );
     ok = (kind == APPSERVICE_ACTIVATE ? write_chunks( kind, wait.request_id, payload, len )
                                       : link_write( kind, 0, wait.request_id, 0, 0, total, payload, len )) &&
-         WaitForSingleObject( wait.event, LINK_CONTROL_WAIT_MS ) == WAIT_OBJECT_0;
+         WaitForSingleObject( wait.event, kind == APPSERVICE_ACTIVATE ? LINK_ACTIVATE_WAIT_MS : LINK_CONTROL_WAIT_MS ) == WAIT_OBJECT_0;
     EnterCriticalSection( &as_cs );
     list_remove( &wait.entry );
     if (wait.done) *status = wait.status;

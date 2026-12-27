@@ -43,30 +43,12 @@ static unsigned int listen_tries;
 static BYTE *in_data;
 static UINT32 in_total, in_got, in_id;
 
-struct delivery
-{
-    WEX_ACTIVATION_CALLBACK callback;
-    UINT32 id;
-    BYTE *data;
-};
-
-static void CALLBACK delivery_proc( TP_CALLBACK_INSTANCE *instance, void *arg )
-{
-    struct delivery *delivery = arg;
-    const struct appservice_activation *activation = (const struct appservice_activation *)delivery->data;
-    const WCHAR *caller = (const WCHAR *)(activation + 1);
-
-    delivery->callback( delivery->id, activation->kind, caller, activation->id_len, caller + activation->id_len,
-                        activation->text_len );
-    free( delivery->data );
-    free( delivery );
-}
-
 /* the reader thread, as_cs not held: a chunk of an ACTIVATION */
 void as_activation_chunk( const struct appservice_header *hdr, const BYTE *payload, UINT32 len )
 {
     const struct appservice_activation *activation;
-    struct delivery *delivery;
+    WEX_ACTIVATION_CALLBACK callback;
+    const WCHAR *caller;
 
     if (hdr->flags & APPSERVICE_FLAG_FIRST)
     {
@@ -88,16 +70,17 @@ void as_activation_chunk( const struct appservice_header *hdr, const BYTE *paylo
     if (in_got != in_total || activation->id_len > APPSERVICE_FAMILY_MAX || activation->text_len > WEX_LINK_MAX ||
         in_total != sizeof(*activation) + (activation->id_len + activation->text_len) * sizeof(WCHAR))
         goto failed;
-    if (!(delivery = malloc( sizeof(*delivery) ))) goto failed;
     EnterCriticalSection( &as_cs );
-    delivery->callback = listen_callback;
+    callback = listen_callback;
     LeaveCriticalSection( &as_cs );
-    delivery->id = in_id;
-    delivery->data = in_data;
+    if (!callback) goto failed;
+    /* on this thread, so that links keep their order; it only copies them */
+    caller = (const WCHAR *)(activation + 1);
+    callback( in_id, activation->kind, caller, activation->id_len, caller + activation->id_len, activation->text_len );
+    free( in_data );
     in_data = NULL;
-    if (delivery->callback && TrySubmitThreadpoolCallback( delivery_proc, delivery, NULL )) return;
-    free( delivery->data );
-    free( delivery );
+    return;
+
 failed:
     WARN( "activation %u cannot be taken\n", hdr->request_id );
     free( in_data );

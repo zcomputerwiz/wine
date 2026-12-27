@@ -30,8 +30,8 @@
  * WexActivationRequest asks the broker to activate the application aumid with text (kind: APPSERVICE_ACTIVATION_PROTOCOL, a link).
  * It returns when the application has taken it, or could not. *pid is the application's process.
  *
- * WexActivationListen: this process, a view application, takes activations from now on; each comes to callback on a threadpool
- * thread and is answered with WexActivationDone( id, hr ). With WEX_ACTIVATION_IF_DECLARED only when the application's own catalog
+ * WexActivationListen: this process, a view application, takes activations from now on; each comes to callback, in their order, on the
+ * thread that reads from the broker, so callback must not wait, and is answered with WexActivationDone( id, hr ). With WEX_ACTIVATION_IF_DECLARED only when the application's own catalog
  * record names a protocol (S_FALSE otherwise, and no broker is asked or started), and on a threadpool thread; started must be NULL
  * then. *started: the broker started this process for an activation, which comes to callback at once. After the broker's pipe broke the
  * process listens again by itself.

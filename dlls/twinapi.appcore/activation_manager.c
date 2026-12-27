@@ -270,15 +270,17 @@ static ULONG WINAPI manager_Release( IApplicationActivationManager *iface )
     return ref;
 }
 
-/* A program of the desktop world: no EntryPoint, or this one. It gets a file or a link on its command line. */
-static BOOL is_full_trust( const WINE_TOKEN_PACKAGE_INFORMATION *info )
+/* A program of the desktop world: no EntryPoint, or one of these. It has no view and gets a file or a link on its command line. */
+static BOOL is_desktop_program( const WINE_TOKEN_PACKAGE_INFORMATION *info )
 {
-    static const WCHAR name[] = L"Windows.FullTrustApplication";
+    static const WCHAR full_trust[] = L"Windows.FullTrustApplication", partial_trust[] = L"Windows.PartialTrustApplication";
     const WCHAR *entry = info->data + (info->full_name_len + info->family_name_len + info->app_id_len + info->root_len +
                                        info->executable_len) / sizeof(WCHAR);
+    UINT32 len = info->entry_point_len / sizeof(WCHAR);
 
-    if (!info->entry_point_len) return TRUE;
-    return info->entry_point_len == sizeof(name) - sizeof(WCHAR) && !wcsnicmp( entry, name, ARRAY_SIZE(name) - 1 );
+    if (!len) return TRUE;
+    return (len == ARRAY_SIZE(full_trust) - 1 && !wcsnicmp( entry, full_trust, len )) ||
+           (len == ARRAY_SIZE(partial_trust) - 1 && !wcsnicmp( entry, partial_trust, len ));
 }
 
 /* Start the application aumid with a duplicate of this process's token, its package context from the server's
@@ -365,9 +367,9 @@ static HRESULT activate_application( const WCHAR *aumid, const WCHAR *group, con
         hr = HRESULT_FROM_NT( status );
         goto done;
     }
-    if (marker && is_variable( marker, APPSERVICE_ACTIVATION_VARIABLE ) && is_full_trust( info ))
+    if (marker && is_variable( marker, APPSERVICE_ACTIVATION_VARIABLE ) && is_desktop_program( info ))
     {
-        WARN( "%s is a full-trust program.\n", debugstr_w( aumid ) );
+        WARN( "%s is a desktop program.\n", debugstr_w( aumid ) );
         hr = E_APPLICATION_NOT_REGISTERED;
         goto done;
     }
