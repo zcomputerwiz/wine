@@ -34,6 +34,7 @@
 #include "kernelbase.h"
 #include "wine/debug.h"
 #include "wine/condrv.h"
+#include "wine/compat_layer.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
@@ -577,6 +578,9 @@ static BOOL is_elevation_required( HANDLE token, const WCHAR *filename )
     if (GetTokenInformation( token_to_check, TokenElevation, &elevation, sizeof(elevation), &size ) &&
         elevation.TokenIsElevated)
         return FALSE;
+
+    /* "Run this program as an administrator" on its Compatibility page */
+    if (wine_program_has_compat_layer( filename, L"RUNASADMIN" )) return TRUE;
 
     /* Check target image manifest for requested execution level */
     memset( &actctx_req, 0, sizeof(actctx_req) );
