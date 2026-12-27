@@ -239,8 +239,14 @@ static HRESULT WINAPI statics_get_VersionInfo( IAnalyticsInfoStatics *iface, IAn
 
 static HRESULT WINAPI statics_get_DeviceForm( IAnalyticsInfoStatics *iface, HSTRING *value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    WCHAR family[64], form[64];
+    DWORD family_size = sizeof(family), form_size = sizeof(form);
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    *value = NULL;
+    if (RtlConvertDeviceFamilyInfoToString( &family_size, &form_size, family, form )) return E_UNEXPECTED;
+    return WindowsCreateString( form, wcslen( form ), value );
 }
 
 static const struct IAnalyticsInfoStaticsVtbl statics_vtbl =

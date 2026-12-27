@@ -178,6 +178,15 @@ static void test_AnalyticsVersionInfo(void)
     hr = IActivationFactory_QueryInterface( factory, &IID_IAnalyticsInfoStatics, (void **)&analytics_info_statics );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
+    /* "Unknown" unless the manufacturer has set a form */
+    str = NULL;
+    hr = IAnalyticsInfoStatics_get_DeviceForm( analytics_info_statics, &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( WindowsGetStringLen( str ), "got an empty form.\n" );
+    if (winetest_platform_is_wine)
+        ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Unknown" ), "got %s.\n", debugstr_hstring( str ) );
+    WindowsDeleteString( str );
+
     hr = IAnalyticsInfoStatics_get_VersionInfo( analytics_info_statics, &analytics_version_info );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
