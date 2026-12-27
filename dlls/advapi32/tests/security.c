@@ -13217,7 +13217,9 @@ static DWORD label_of( const WCHAR *path, BYTE *flags )
 }
 
 /* the folders that Windows labels Low (measured on Windows 11): LocalLow, and Local\Temp\Low where it exists, carry a Low
- * label that what is in them inherits; Documents has none. In Wine the server sets them at each logon (wineboot) */
+ * label that what is in them inherits; Documents has none. In Wine the server sets them at each logon (wineboot), with the
+ * stored descriptors' key: root's server never has one (stored_sd.c, load_key), so these rows and the others on labelled
+ * folders fail when the test runs as root, with or without enforcement; run it as an ordinary user (the harness's "user") */
 static void test_low_known_folders(void)
 {
     WCHAR profile[MAX_PATH], local[MAX_PATH], path[MAX_PATH];
