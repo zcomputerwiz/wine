@@ -1856,10 +1856,7 @@ static HRESULT WINAPI Actions_get_Count(IActionCollection *iface, LONG *count)
 {
     TRACE("%p,%p\n", iface, count);
 
-    if (!count) return E_POINTER;
-
-    *count = impl_from_IActionCollection(iface)->list.count;
-    return S_OK;
+    return object_list_count(&impl_from_IActionCollection(iface)->list, count);
 }
 
 static HRESULT WINAPI Actions_get_Item(IActionCollection *iface, LONG index, IAction **action)
@@ -1972,6 +1969,12 @@ static const IActionCollectionVtbl Actions_vtbl =
     Actions_put_Context
 };
 
+/* NULL when the collection is an object of the program's own */
+static struct object_list *Actions_get_list(IActionCollection *iface)
+{
+    return iface->lpVtbl == &Actions_vtbl ? &impl_from_IActionCollection(iface)->list : NULL;
+}
+
 static HRESULT Actions_create(IActionCollection **obj)
 {
     Actions *actions;
@@ -2002,6 +2005,7 @@ typedef struct
     WCHAR *given_xml;   /* the text it was read from, and what it made of that then */
     WCHAR *made_xml;
     BOOL incomplete;    /* the given text has parts that the objects do not keep */
+    BOOL changed;       /* one of the objects was replaced since */
 } TaskDefinition;
 
 static inline TaskDefinition *impl_from_ITaskDefinition(ITaskDefinition *iface)
@@ -2121,6 +2125,8 @@ static HRESULT WINAPI TaskDefinition_put_RegistrationInfo(ITaskDefinition *iface
 
     if (!info) return E_POINTER;
 
+    if (taskdef->reginfo != info) taskdef->changed = TRUE;
+
     if (taskdef->reginfo)
         IRegistrationInfo_Release(taskdef->reginfo);
 
@@ -2152,6 +2158,8 @@ static HRESULT WINAPI TaskDefinition_put_Triggers(ITaskDefinition *iface, ITrigg
     TRACE("%p,%p\n", iface, triggers);
 
     if (!triggers) return E_POINTER;
+
+    if (taskdef->triggers != triggers) taskdef->changed = TRUE;
 
     if (taskdef->triggers)
         ITriggerCollection_Release(taskdef->triggers);
@@ -2190,6 +2198,8 @@ static HRESULT WINAPI TaskDefinition_put_Settings(ITaskDefinition *iface, ITaskS
     TRACE("%p,%p\n", iface, settings);
 
     if (!settings) return E_POINTER;
+
+    if (taskdef->taskset != settings) taskdef->changed = TRUE;
 
     if (taskdef->taskset)
         ITaskSettings_Release(taskdef->taskset);
@@ -2268,6 +2278,8 @@ static HRESULT WINAPI TaskDefinition_put_Principal(ITaskDefinition *iface, IPrin
 
     if (!principal) return E_POINTER;
 
+    if (taskdef->principal != principal) taskdef->changed = TRUE;
+
     if (taskdef->principal)
         IPrincipal_Release(taskdef->principal);
 
@@ -2306,6 +2318,8 @@ static HRESULT WINAPI TaskDefinition_put_Actions(ITaskDefinition *iface, IAction
 
     if (!actions) return E_POINTER;
 
+    if (taskdef->actions != actions) taskdef->changed = TRUE;
+
     if (taskdef->actions)
         IActionCollection_Release(taskdef->actions);
 
@@ -2323,6 +2337,7 @@ struct xml_writer
     size_t len, size;
     size_t opened;      /* where the text ended after the last start tag */
     int indent;
+    BOOL all;           /* for comparing: also the values that Windows leaves out of the text */
     HRESULT hr;
 };
 
@@ -2435,6 +2450,18 @@ static BOOL check_read(struct xml_writer *w, HRESULT hr)
     return SUCCEEDED(w->hr);
 }
 
+/* a value that the text does not have, but a comparison needs */
+static void write_hidden_value(struct xml_writer *w, int value, const WCHAR *str)
+{
+    WCHAR s[32];
+
+    if (!w->all) return;
+    swprintf(s, ARRAY_SIZE(s), L"<!-- %d ", value);
+    write_string(w, s);
+    if (str) write_escaped(w, str, FALSE);
+    write_string(w, L" -->");
+}
+
 /* what a getter gave: written when it is set and not empty; freed */
 static void write_string_property(struct xml_writer *w, const WCHAR *name, HRESULT hr, BSTR *str)
 {
@@ -2501,6 +2528,14 @@ static void write_repetition(struct xml_writer *w, ITrigger *trigger)
 
     if (!check_read(w, ITrigger_get_Repetition(trigger, &repetition))) return;
 
+    if (w->all)
+    {
+        if (check_read(w, IRepetitionPattern_get_Duration(repetition, &str)) &&
+            check_read(w, IRepetitionPattern_get_StopAtDurationEnd(repetition, &stop)))
+            write_hidden_value(w, stop, str);
+        SysFreeString(str);
+        str = NULL;
+    }
     /* a repetition is there when it has an interval, whatever else is set */
     hr = IRepetitionPattern_get_Interval(repetition, &str);
     if (check_read(w, hr) && str && *str)
@@ -2620,11 +2655,14 @@ static void write_trigger(struct xml_writer *w, ITrigger *trigger)
 
 static void write_triggers(struct xml_writer *w, ITriggerCollection *triggers)
 {
+    /* our own collection by its list: one that is incomplete does not answer a program */
+    struct object_list *list = triggers ? TriggerCollection_get_list(triggers) : NULL;
     LONG i, count = 0;
     ITrigger *trigger;
 
     open_element(w, L"Triggers", NULL, NULL);
-    if (triggers) check_read(w, ITriggerCollection_get_Count(triggers, &count));
+    if (list) for (i = 0; i < list->count; i++) write_trigger(w, (ITrigger *)list->items[i]);
+    else if (triggers) check_read(w, ITriggerCollection_get_Count(triggers, &count));
     for (i = 1; i <= count && SUCCEEDED(w->hr); i++)
     {
         if (!check_read(w, ITriggerCollection_get_Item(triggers, i, &trigger))) break;
@@ -2667,7 +2705,13 @@ static void write_principal(struct xml_writer *w, IPrincipal *principal)
     TASK_LOGON_TYPE logon = TASK_LOGON_NONE;
     TASK_RUNLEVEL_TYPE level = TASK_RUNLEVEL_LUA;
 
-    if (!principal) return;
+    if (!principal)
+    {
+        write_hidden_value(w, TASK_LOGON_INTERACTIVE_TOKEN, NULL);     /* what a new one has */
+        return;
+    }
+
+    if (check_read(w, IPrincipal_get_LogonType(principal, &logon))) write_hidden_value(w, logon, NULL);
 
     if (check_read(w, IPrincipal_get_Id(principal, &id)) &&
         check_read(w, IPrincipal_get_DisplayName(principal, &name)) &&
@@ -2775,6 +2819,7 @@ static void write_settings(struct xml_writer *w, ITaskSettings *settings, TASK_C
     write_string_property(w, L"DeleteExpiredTaskAfter", hr, &str);
     hr = ITaskSettings_get_Priority(settings, &priority);
     write_int_property(w, L"Priority", hr, priority);
+    if (check_read(w, ITaskSettings_get_RestartCount(settings, &count))) write_hidden_value(w, count, NULL);
     hr = ITaskSettings_get_RestartInterval(settings, &str);
     if (check_read(w, hr) && str && *str)
     {
@@ -2839,17 +2884,19 @@ static void write_action(struct xml_writer *w, IAction *action)
 
 static void write_actions(struct xml_writer *w, IActionCollection *actions)
 {
+    struct object_list *list = actions ? Actions_get_list(actions) : NULL;
     LONG i, count = 0;
     BSTR context = NULL;
     IAction *action;
 
     if (actions)
     {
-        check_read(w, IActionCollection_get_Count(actions, &count));
+        if (!list) check_read(w, IActionCollection_get_Count(actions, &count));
         if (!check_read(w, IActionCollection_get_Context(actions, &context))) context = NULL;
     }
     open_element(w, L"Actions", L"Context", context);
     SysFreeString(context);
+    if (list) for (i = 0; i < list->count; i++) write_action(w, (IAction *)list->items[i]);
     for (i = 1; i <= count && SUCCEEDED(w->hr); i++)
     {
         if (!check_read(w, IActionCollection_get_Item(actions, i, &action))) break;
@@ -2862,10 +2909,10 @@ static void write_actions(struct xml_writer *w, IActionCollection *actions)
 /* The version is 1.N, with the same N as TASK_COMPATIBILITY. */
 #define MAX_COMPATIBILITY 6
 
-/* the definition's own text, without what its reader could not keep */
-static HRESULT make_xml(TaskDefinition *taskdef, WCHAR **xml)
+/* The definition's own text, without what its reader could not keep. ALL: a text for comparing. */
+static HRESULT make_xml(TaskDefinition *taskdef, BOOL all, WCHAR **xml)
 {
-    struct xml_writer w = { NULL };
+    struct xml_writer w = { .all = all };
     TASK_COMPATIBILITY level = TASK_COMPATIBILITY_V2;
     ITaskSettings *settings;
     WCHAR version[16];
@@ -2898,27 +2945,43 @@ static HRESULT make_xml(TaskDefinition *taskdef, WCHAR **xml)
     return S_OK;
 }
 
-/* A definition read from a text knows that text and what it made of it then. As long as it still makes the same,
- * nothing was changed, and the given text says everything. */
+/* A definition read from a text knows that text and what it made of it then. As long as it makes the same and no
+ * collection was cleared or object replaced, nothing was changed, and the given text says everything. */
+static HRESULT is_unchanged(TaskDefinition *taskdef, BOOL *unchanged, BOOL *incomplete)
+{
+    struct object_list *triggers = taskdef->triggers ? TriggerCollection_get_list(taskdef->triggers) : NULL;
+    struct object_list *actions = taskdef->actions ? Actions_get_list(taskdef->actions) : NULL;
+    WCHAR *xml;
+    HRESULT hr;
+
+    /* (a collection may come from another definition) */
+    *incomplete = taskdef->incomplete || (triggers && triggers->incomplete) || (actions && actions->incomplete);
+    *unchanged = FALSE;
+    if (!taskdef->given_xml || taskdef->changed) return S_OK;
+    if ((triggers && triggers->changed) || (actions && actions->changed)) return S_OK;
+    if (FAILED(hr = make_xml(taskdef, TRUE, &xml))) return hr;
+    *unchanged = !wcscmp(taskdef->made_xml, xml);
+    free(xml);
+    return S_OK;
+}
+
 static HRESULT get_xml(TaskDefinition *taskdef, BOOL prefer_given, BSTR *ret)
 {
-    BOOL unchanged;
+    BOOL unchanged, incomplete;
     WCHAR *xml;
     HRESULT hr;
 
     *ret = NULL;
-    if (FAILED(hr = make_xml(taskdef, &xml))) return hr;
-    unchanged = taskdef->given_xml && !wcscmp(taskdef->made_xml, xml);
-    if (taskdef->incomplete && !unchanged)
+    if (FAILED(hr = is_unchanged(taskdef, &unchanged, &incomplete))) return hr;
+    if (unchanged && (prefer_given || incomplete))
+        return (*ret = SysAllocString(taskdef->given_xml)) ? S_OK : E_OUTOFMEMORY;
+    if (incomplete)
     {
         FIXME("the definition was changed and has parts that are not supported\n");
-        hr = E_NOTIMPL;
+        return E_NOTIMPL;
     }
-    else
-    {
-        BOOL given = unchanged && (prefer_given || taskdef->incomplete);
-        if (!(*ret = SysAllocString(given ? taskdef->given_xml : xml))) hr = E_OUTOFMEMORY;
-    }
+    if (FAILED(hr = make_xml(taskdef, FALSE, &xml))) return hr;
+    if (!(*ret = SysAllocString(xml))) hr = E_OUTOFMEMORY;
     free(xml);
     return hr;
 }
@@ -3293,6 +3356,7 @@ static HRESULT read_trigger(struct xml_input *in, TASK_TRIGGER_TYPE2 type, ITrig
         hr = set_trigger_values(trigger, type, &v);
         ITrigger_Release(trigger);
     }
+    if (SUCCEEDED(hr) && v.by_other) TriggerCollection_get_list(triggers)->incomplete = TRUE;
     free_trigger_values(&v);
     return FAILED(hr) ? hr : S_OK;
 }
@@ -3323,7 +3387,11 @@ static HRESULT read_triggers(struct xml_input *in, ITaskDefinition *taskdef)
         else if (!wcscmp(name, L"CalendarTrigger")) hr = read_trigger(in, TASK_TRIGGER_DAILY, triggers);
         else if (!wcscmp(name, L"RegistrationTrigger")) hr = read_trigger(in, TASK_TRIGGER_REGISTRATION, triggers);
         else if (!wcscmp(name, L"LogonTrigger")) hr = read_trigger(in, TASK_TRIGGER_LOGON, triggers);
-        else if (is_one_of(name, unsupported, ARRAY_SIZE(unsupported))) hr = skip_element(in, name);
+        else if (is_one_of(name, unsupported, ARRAY_SIZE(unsupported)))
+        {
+            TriggerCollection_get_list(triggers)->incomplete = TRUE;
+            hr = skip_element(in, name);
+        }
         else hr = SCHED_E_UNEXPECTEDNODE;
         if (FAILED(hr)) break;
     }
@@ -3617,7 +3685,11 @@ static HRESULT read_actions(struct xml_input *in, ITaskDefinition *taskdef)
         {
             have_one = TRUE;
             if (!wcscmp(name, L"Exec")) hr = read_exec_action(in, actions);
-            else if (is_one_of(name, unsupported, ARRAY_SIZE(unsupported))) hr = skip_element(in, name);
+            else if (is_one_of(name, unsupported, ARRAY_SIZE(unsupported)))
+            {
+                Actions_get_list(actions)->incomplete = TRUE;
+                hr = skip_element(in, name);
+            }
             else hr = SCHED_E_UNEXPECTEDNODE;
             if (FAILED(hr)) break;
         }
@@ -3747,7 +3819,7 @@ static void forget_given_xml(TaskDefinition *taskdef)
     free(taskdef->given_xml);
     free(taskdef->made_xml);
     taskdef->given_xml = taskdef->made_xml = NULL;
-    taskdef->incomplete = FALSE;
+    taskdef->incomplete = taskdef->changed = FALSE;
 }
 
 static HRESULT put_xml(TaskDefinition *taskdef, const WCHAR *xml, BOOL stored)
@@ -3821,7 +3893,7 @@ static HRESULT put_xml(TaskDefinition *taskdef, const WCHAR *xml, BOOL stored)
         {
             taskdef->incomplete = in.incomplete;
             if (!(taskdef->given_xml = wcsdup(xml))) hr = E_OUTOFMEMORY;
-            else hr = make_xml(taskdef, &taskdef->made_xml);
+            else hr = make_xml(taskdef, TRUE, &taskdef->made_xml);
             if (FAILED(hr)) forget_given_xml(taskdef);
         }
     }

@@ -25,6 +25,7 @@ HRESULT TaskDefinition_get_registration_xml(ITaskDefinition *definition, BSTR *x
 HRESULT TaskDefinition_load(ITaskDefinition *definition, const WCHAR *xml);
 HRESULT RepetitionPattern_create(IRepetitionPattern **obj);
 HRESULT TriggerCollection_create(ITriggerCollection **obj);
+struct object_list *TriggerCollection_get_list(ITriggerCollection *iface);
 HRESULT IdleSettings_create(IIdleSettings **obj);
 HRESULT TaskFolder_create(const WCHAR *parent, const WCHAR *path, ITaskFolder **obj, BOOL create);
 HRESULT TaskFolderCollection_create(const WCHAR *path, ITaskFolderCollection **obj);
@@ -39,9 +40,12 @@ struct object_list
 {
     IDispatch **items;
     LONG count;
+    BOOL incomplete;    /* the text had more of them, of kinds that are not supported */
+    BOOL changed;       /* cleared or replaced: the text does not show it for those */
 };
 
 HRESULT object_list_add(struct object_list *list, IDispatch *obj);
+HRESULT object_list_count(const struct object_list *list, LONG *count);
 HRESULT object_list_get(const struct object_list *list, LONG index, void **obj);
 HRESULT object_list_remove(struct object_list *list, VARIANT *index);
 void object_list_clear(struct object_list *list);

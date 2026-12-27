@@ -2689,6 +2689,25 @@ static void test_xml_text(void)
     IPrincipal_Release(principal);
     ITaskDefinition_Release(taskdef);
 
+    /* a change that the text does not show: the logon type without a user */
+    taskdef = new_task(service);
+    hr = ITaskDefinition_put_XmlText(taskdef, (BSTR)weekly_xml);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    hr = ITaskDefinition_get_Principal(taskdef, &principal);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    hr = ITaskDefinition_get_XmlText(taskdef, &str);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    SysFreeString(str);
+    hr = IPrincipal_put_LogonType(principal, TASK_LOGON_PASSWORD);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    IPrincipal_Release(principal);
+    str = NULL;
+    hr = ITaskDefinition_get_XmlText(taskdef, &str);
+    todo_wine
+    ok(hr == S_OK, "got %#lx\n", hr);
+    SysFreeString(str);
+    ITaskDefinition_Release(taskdef);
+
     /* a schedule that we do not have is not lost: its text stays, or there is an error */
     taskdef = new_task(service);
     hr = ITaskDefinition_put_XmlText(taskdef, (BSTR)weekly_xml);
@@ -2882,9 +2901,9 @@ static void check_stored_task(ITaskFolder *root, const WCHAR *name, const WCHAR 
     hr = ITaskDefinition_get_Triggers(taskdef, &triggers);
     ok(hr == S_OK, "got %#lx\n", hr);
     hr = ITriggerCollection_get_Count(triggers, &count);
-    ok(hr == S_OK, "got %#lx\n", hr);
     todo_wine_if(todo_trigger)
-    ok(count == 1, "got %ld\n", count);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (hr == S_OK) ok(count == 1, "got %ld\n", count);
     ITriggerCollection_Release(triggers);
     hr = ITaskDefinition_get_Actions(taskdef, &actions);
     ok(hr == S_OK, "got %#lx\n", hr);
@@ -2906,6 +2925,138 @@ static void check_stored_task(ITaskFolder *root, const WCHAR *name, const WCHAR 
     IRegisteredTask_Release(task);
 }
 
+/* What was there and could not be shown must not come back after a program removed or replaced it. */
+static void test_unsupported_parts(void)
+{
+    static const struct
+    {
+        const WCHAR *xml;
+        const WCHAR *part;
+        BOOL action;
+    }
+    tests[] =
+    {
+        { L"<Triggers><CalendarTrigger>" START_TIME L"<ScheduleByWeek><WeeksInterval>2</WeeksInterval><DaysOfWeek><Monday />"
+          "</DaysOfWeek></ScheduleByWeek></CalendarTrigger></Triggers>" ONE_ACTION, L"WeeksInterval" },
+        { L"<Triggers><BootTrigger/></Triggers>" ONE_ACTION, L"BootTrigger" },
+        { L"<Actions><ComHandler><ClassId>{11111111-2222-3333-4444-555555555555}</ClassId></ComHandler></Actions>",
+          L"ComHandler", TRUE },
+    };
+    ITriggerCollection *triggers;
+    IActionCollection *actions;
+    ITaskDefinition *taskdef, *other;
+    ITaskService *service;
+    IEnumVARIANT *enumvar;
+    IUnknown *unk;
+    ITrigger *trigger;
+    IAction *action;
+    WCHAR xml[1024];
+    LONG count;
+    HRESULT hr;
+    BSTR str;
+    int i, j;
+
+    hr = CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskService, (void **)&service);
+    ok(hr == S_OK, "CoCreateInstance error %#lx\n", hr);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s", wine_dbgstr_w(tests[i].part));
+        swprintf(xml, ARRAY_SIZE(xml), L"<Task version=\"1.2\" " TASK_NS L">%s</Task>", tests[i].xml);
+
+        /* 0: as it is; 1: cleared; 2: another definition's empty collection; 3: put in another definition */
+        for (j = 0; j < 4; j++)
+        {
+            winetest_push_context("%d", j);
+            taskdef = new_task(service);
+            other = new_task(service);
+            hr = ITaskDefinition_put_XmlText(taskdef, xml);
+            ok(hr == S_OK, "got %#lx\n", hr);
+
+            if (tests[i].action)
+            {
+                hr = ITaskDefinition_get_Actions(j == 2 ? other : taskdef, &actions);
+                ok(hr == S_OK, "got %#lx\n", hr);
+                if (!j)
+                {
+                    count = 0;
+                    hr = IActionCollection_get_Count(actions, &count);
+                    todo_wine
+                    ok(hr == S_OK && count == 1, "got %#lx, %ld\n", hr, count);
+                    hr = IActionCollection_get_Item(actions, 1, &action);
+                    todo_wine
+                    ok(hr == S_OK, "got %#lx\n", hr);
+                    if (hr == S_OK) IAction_Release(action);
+                }
+                if (j == 1)
+                {
+                    hr = IActionCollection_Clear(actions);
+                    ok(hr == S_OK, "got %#lx\n", hr);
+                    hr = IActionCollection_get_Count(actions, &count);
+                    ok(hr == S_OK, "got %#lx\n", hr);
+                    ok(!count, "got %ld\n", count);
+                }
+                if (j > 1) hr = ITaskDefinition_put_Actions(j == 2 ? taskdef : other, actions);
+                ok(hr == S_OK || !j, "got %#lx\n", hr);
+                IActionCollection_Release(actions);
+            }
+            else
+            {
+                hr = ITaskDefinition_get_Triggers(j == 2 ? other : taskdef, &triggers);
+                ok(hr == S_OK, "got %#lx\n", hr);
+                if (!j)
+                {
+                    count = 0;
+                    hr = ITriggerCollection_get_Count(triggers, &count);
+                    todo_wine
+                    ok(hr == S_OK && count == 1, "got %#lx, %ld\n", hr, count);
+                    hr = ITriggerCollection_get_Item(triggers, 1, &trigger);
+                    todo_wine
+                    ok(hr == S_OK, "got %#lx\n", hr);
+                    if (hr == S_OK) ITrigger_Release(trigger);
+                    hr = ITriggerCollection_get__NewEnum(triggers, &unk);
+                    todo_wine
+                    ok(hr == S_OK, "got %#lx\n", hr);
+                    if (hr == S_OK)
+                    {
+                        hr = IUnknown_QueryInterface(unk, &IID_IEnumVARIANT, (void **)&enumvar);
+                        ok(hr == S_OK, "got %#lx\n", hr);
+                        IEnumVARIANT_Release(enumvar);
+                        IUnknown_Release(unk);
+                    }
+                }
+                if (j == 1)
+                {
+                    hr = ITriggerCollection_Clear(triggers);
+                    ok(hr == S_OK, "got %#lx\n", hr);
+                    hr = ITriggerCollection_get_Count(triggers, &count);
+                    ok(hr == S_OK, "got %#lx\n", hr);
+                    ok(!count, "got %ld\n", count);
+                }
+                if (j > 1) hr = ITaskDefinition_put_Triggers(j == 2 ? taskdef : other, triggers);
+                ok(hr == S_OK || !j, "got %#lx\n", hr);
+                ITriggerCollection_Release(triggers);
+            }
+
+            str = NULL;
+            hr = ITaskDefinition_get_XmlText(j == 3 ? other : taskdef, &str);
+            todo_wine_if(j)
+            ok(hr == S_OK, "got %#lx\n", hr);
+            if (hr == S_OK)
+            {
+                if (j == 1 || j == 2) ok(!wcsstr(str, tests[i].part), "it is still in %s\n", wine_dbgstr_w(str));
+                else ok(!!wcsstr(str, tests[i].part), "it is not in %s\n", wine_dbgstr_w(str));
+            }
+            SysFreeString(str);
+            ITaskDefinition_Release(other);
+            ITaskDefinition_Release(taskdef);
+            winetest_pop_context();
+        }
+        winetest_pop_context();
+    }
+    ITaskService_Release(service);
+}
+
 /* A registered task is what the program registered, also where its text has parts that the objects do not have. */
 static void test_stored_task(void)
 {
@@ -2919,6 +3070,7 @@ static void test_stored_task(void)
     ITaskFolder *root;
     VARIANT v_null;
     HRESULT hr;
+    BSTR str;
 
     hr = CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskService, (void **)&service);
     ok(hr == S_OK, "CoCreateInstance error %#lx\n", hr);
@@ -2958,6 +3110,37 @@ static void test_stored_task(void)
     if (hr == S_OK) IRegisteredTask_Release(task);
     check_stored_task(root, name, L"c", TRUE, L"<WeeksInterval>2</WeeksInterval>");
 
+    /* registered again without its trigger: not with the text that still has it */
+    hr = ITaskFolder_GetTask(root, name, &task);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    hr = IRegisteredTask_get_Definition(task, &taskdef);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    IRegisteredTask_Release(task);
+    hr = ITaskDefinition_get_Triggers(taskdef, &triggers);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    hr = ITriggerCollection_Clear(triggers);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    ITriggerCollection_Release(triggers);
+    hr = ITaskFolder_RegisterTaskDefinition(root, (BSTR)L"Wine stored task 2", taskdef, TASK_CREATE_OR_UPDATE, v_null, v_null,
+                                            TASK_LOGON_INTERACTIVE_TOKEN, v_null, &task);
+    todo_wine
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (hr == S_OK)
+    {
+        hr = IRegisteredTask_get_Xml(task, &str);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        ok(!wcsstr(str, L"WeeksInterval"), "got %s\n", wine_dbgstr_w(str));
+        SysFreeString(str);
+        IRegisteredTask_Release(task);
+        ITaskFolder_DeleteTask(root, (BSTR)L"Wine stored task 2", 0);
+    }
+    else
+    {
+        hr = ITaskFolder_GetTask(root, (BSTR)L"Wine stored task 2", &task);
+        ok(hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), "got %#lx\n", hr);
+    }
+    ITaskDefinition_Release(taskdef);
+
     /* one without an action is refused, and the one before it stays */
     hr = ITaskFolder_RegisterTask(root, name, no_action_xml, TASK_CREATE_OR_UPDATE, v_null, v_null,
                                   TASK_LOGON_INTERACTIVE_TOKEN, v_null, &task);
@@ -2981,6 +3164,7 @@ START_TEST(scheduler)
     test_TaskDefinition();
     test_xml_text();
     test_collections();
+    test_unsupported_parts();
     test_stored_task();
     test_get_Count_and_Item();
 

@@ -203,11 +203,27 @@ HRESULT object_list_add(struct object_list *list, IDispatch *obj)
     return S_OK;
 }
 
+/* A list that lacks something says so, instead of "there is none". */
+static BOOL is_incomplete(const struct object_list *list)
+{
+    if (list->incomplete) FIXME("the collection has parts that are not supported\n");
+    return list->incomplete;
+}
+
+HRESULT object_list_count(const struct object_list *list, LONG *count)
+{
+    if (!count) return E_POINTER;
+    if (is_incomplete(list)) return E_NOTIMPL;
+    *count = list->count;
+    return S_OK;
+}
+
 /* Collections count from 1. */
 HRESULT object_list_get(const struct object_list *list, LONG index, void **obj)
 {
     if (!obj) return E_POINTER;
     *obj = NULL;
+    if (is_incomplete(list)) return E_NOTIMPL;
     if (index < 1) return E_INVALIDARG;
     if (index > list->count) return E_FAIL;
     IDispatch_AddRef(list->items[index - 1]);
@@ -220,6 +236,7 @@ HRESULT object_list_remove(struct object_list *list, VARIANT *index)
     VARIANT number;
     LONG i;
 
+    if (is_incomplete(list)) return E_NOTIMPL;
     VariantInit(&number);
     if (FAILED(VariantChangeType(&number, index, 0, VT_I4))) return E_INVALIDARG;
     i = V_I4(&number);
@@ -227,6 +244,7 @@ HRESULT object_list_remove(struct object_list *list, VARIANT *index)
     IDispatch_Release(list->items[i - 1]);
     memmove(&list->items[i - 1], &list->items[i], (list->count - i) * sizeof(*list->items));
     list->count--;
+    list->changed = TRUE;
     return S_OK;
 }
 
@@ -235,11 +253,14 @@ void object_list_clear(struct object_list *list)
     while (list->count) IDispatch_Release(list->items[--list->count]);
     free(list->items);
     list->items = NULL;
+    list->incomplete = FALSE;
+    list->changed = TRUE;
 }
 
 HRESULT object_list_enum(const struct object_list *list, IUnknown **obj)
 {
     if (!obj) return E_POINTER;
+    if (is_incomplete(list)) return E_NOTIMPL;
     return list_enum_create(list, 0, obj);
 }
 
@@ -558,9 +579,7 @@ static HRESULT WINAPI triggers_get_Count(ITriggerCollection *iface, LONG *count)
 {
     TRACE("%p,%p\n", iface, count);
 
-    if (!count) return E_POINTER;
-    *count = impl_from_ITriggerCollection(iface)->list.count;
-    return S_OK;
+    return object_list_count(&impl_from_ITriggerCollection(iface)->list, count);
 }
 
 static HRESULT WINAPI triggers_get_Item(ITriggerCollection *iface, LONG index, ITrigger **trigger)
@@ -622,6 +641,12 @@ static const ITriggerCollectionVtbl triggers_vtbl =
     triggers_Remove,
     triggers_Clear
 };
+
+/* NULL when the collection is an object of the program's own */
+struct object_list *TriggerCollection_get_list(ITriggerCollection *iface)
+{
+    return iface->lpVtbl == &triggers_vtbl ? &impl_from_ITriggerCollection(iface)->list : NULL;
+}
 
 HRESULT TriggerCollection_create(ITriggerCollection **obj)
 {
