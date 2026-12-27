@@ -518,32 +518,44 @@ static UINT kbd_tables_get_mod_num( const KBDTABLES *tables, const BYTE *state, 
     return mods->ModNumber[bits];
 }
 
-/* the key of a character with as few of Shift, Ctrl and Alt as possible */
+/* Several keys can have a character. As with the tables of Windows, those that all keyboards have come first, then the one
+ * beside the left Shift key, then characters with AltGr or Ctrl, and last the number pad and the Brazilian keys. */
+static UINT get_key_rank( BYTE vkey, WORD mod_bits )
+{
+    if ((vkey >= VK_NUMPAD0 && vkey <= VK_DIVIDE) || vkey == VK_ABNT_C1 || vkey == VK_ABNT_C2) return 3;
+    if (mod_bits & ~KBDSHIFT) return 2;
+    return vkey == VK_OEM_102;
+}
+
 static WORD kbd_tables_wchar_to_vkey( const KBDTABLES *tables, WCHAR wch )
 {
     const VK_TO_WCHAR_TABLE *table;
     const VK_TO_WCHARS1 *entry;
+    UINT order, best = ~0u;
+    WORD bits, ret = 0;
     BOOL dead;
-    WORD bits;
     BYTE mod;
 
     if (wch == '\x001b') return VK_ESCAPE;
 
-    for (mod = 0; mod < 8; ++mod)
+    for (table = tables->pVkToWcharTable; table->pVkToWchars; table++)
     {
-        for (table = tables->pVkToWcharTable; table->pVkToWchars; table++)
+        for (entry = table->pVkToWchars; entry->VirtualKey; entry = NEXT_ENTRY(table, entry))
         {
-            if (mod >= table->nModifications) continue;
-            for (entry = table->pVkToWchars; entry->VirtualKey; entry = NEXT_ENTRY(table, entry))
+            /* neither the accents of dead keys, which their keys find, nor the characters with Caps Lock */
+            if (entry->VirtualKey == VK__none_ || (entry->Attributes & SGCAPS)) continue;
+            for (mod = 0; mod < table->nModifications; ++mod)
             {
-                /* neither the accents of dead keys, which their keys find, nor the characters with Caps Lock */
-                if (entry->VirtualKey == VK__none_ || (entry->Attributes & SGCAPS)) continue;
                 if (entry->wch[mod] == WCH_NONE || kbd_tables_get_wchar( table, entry, mod, &dead ) != wch) continue;
                 bits = kbd_tables_get_mod_bits( tables, mod );
-                return (bits << 8) | entry->VirtualKey;
+                order = MAKELONG( mod, get_key_rank( entry->VirtualKey, bits ) );
+                if (order >= best) continue;
+                best = order;
+                ret = (bits << 8) | entry->VirtualKey;
             }
         }
     }
+    if (best != ~0u) return ret;
 
     if (wch >= 0x0001 && wch <= 0x001a) return (0x200) | ('A' + wch - 1);  /* CTRL + A-Z */
     return wch >= 0x0080 ? -1 : 0;

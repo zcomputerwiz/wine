@@ -238,11 +238,11 @@ static WORD key2scan(UINT key)
     case KEY_F23: return 0x006e; /* T6E / VK_F23 */
     /* FIXME: map a KEY to T6F / VK_OEM_PA3 */
     case KEY_COMPUTER: return 0x0071; /* T71 / VK_OEM_RESET */
-    /* FIXME: map a KEY to T73 / VK_ABNT_C1 */
+    case KEY_RO: return 0x0073; /* T73 / VK_ABNT_C1 */
     case KEY_F24: return 0x0076; /* T76 / VK_F24 */
     case KEY_KPPLUSMINUS: return 0x007b; /* T7B / VK_OEM_PA1 */
     /* FIXME: map a KEY to T7C / VK_TAB */
-    /* FIXME: map a KEY to T7E / VK_ABNT_C2 */
+    case KEY_KPCOMMA: return 0x007e; /* T7E / VK_ABNT_C2 */
     /* FIXME: map a KEY to T7F / VK_OEM_PA2 */
     case KEY_PREVIOUSSONG: return 0x0110; /* X10 / VK_MEDIA_PREV_TRACK */
     case KEY_NEXTSONG: return 0x0119; /* X19 / VK_MEDIA_NEXT_TRACK */
@@ -714,6 +714,10 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_context *xkb_conte
         BOOL found = FALSE, caps_found = FALSE;
         uint32_t caps_ret, shift_ret;
         unsigned int mod;
+
+        /* an entry without a virtual key would end the table */
+        if (!(vkey & 0xff) || (vkey & 0xff) == VK__none_) continue;
+        if (vk2wchars_entry + 5 >= layout->vk_to_wchars8 + ARRAY_SIZE(layout->vk_to_wchars8)) break;
 
         if ((vkey & KBDNUMPAD) && (vkey & 0xff) == VK_DELETE)
         {
