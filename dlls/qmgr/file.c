@@ -319,13 +319,20 @@ static void CALLBACK progress_callback_http(HINTERNET handle, DWORD_PTR context,
     SetEvent(request->wait);
 }
 
+/* The service stops: no error of the job, and nobody is to be told of one. */
+static void leave_job(BackgroundCopyJobImpl *job)
+{
+    if (!transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_QUEUED))
+        transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_QUEUED);
+}
+
 /* Returns FALSE when the request has failed, with the error set, or when the job was taken away. */
 static BOOL wait_for_completion(BackgroundCopyFileImpl *file, struct request *request)
 {
     BackgroundCopyJobImpl *job = file->owner;
-    HANDLE handles[2] = {request->wait, job->cancel};
+    HANDLE handles[3] = {request->wait, job->cancel, stop_event};
 
-    switch (WaitForMultipleObjects(2, handles, FALSE, INFINITE))
+    switch (WaitForMultipleObjects(3, handles, FALSE, INFINITE))
     {
     case WAIT_OBJECT_0:
         if (SUCCEEDED(request->error)) return TRUE;
@@ -334,6 +341,10 @@ static BOOL wait_for_completion(BackgroundCopyFileImpl *file, struct request *re
 
     case WAIT_OBJECT_0 + 1:
         SetLastError(ERROR_CANCELLED);
+        return FALSE;
+
+    case WAIT_OBJECT_0 + 2:
+        leave_job(job);
         return FALSE;
 
     default:
@@ -557,6 +568,11 @@ static BOOL transfer_file_local(BackgroundCopyFileImpl *file)
     for (;;)
     {
         if (job->state != BG_JOB_STATE_TRANSFERRING) goto closed;
+        if (!WaitForSingleObject(stop_event, 0))
+        {
+            leave_job(job);
+            goto closed;
+        }
         if (!ReadFile(source, buf, LOCAL_BUFFER_SIZE, &size, NULL)) goto done;
         if (!size) break;
         if (!WriteFile(handle, buf, size, &written, NULL)) goto done;

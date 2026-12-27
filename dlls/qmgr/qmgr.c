@@ -163,6 +163,8 @@ DWORD WINAPI fileTransfer(void *param)
         {
             LIST_FOR_EACH_ENTRY_SAFE(job, jobCur, &qmgr->jobs, BackgroundCopyJobImpl, entryFromQmgr)
             {
+                /* jobs are not kept, so nobody could delete their temporary files later */
+                IBackgroundCopyJob4_Cancel(&job->IBackgroundCopyJob4_iface);
                 list_remove(&job->entryFromQmgr);
                 IBackgroundCopyJob4_Release(&job->IBackgroundCopyJob4_iface);
             }
