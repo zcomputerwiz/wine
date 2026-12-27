@@ -2087,8 +2087,21 @@ static void put_idle_settings(ITaskDefinition *taskdef)
 
     hr = ITaskDefinition_get_Settings(taskdef, &settings);
     ok(hr == S_OK, "got %#lx\n", hr);
+    /* none: the defaults again */
+    hr = ITaskSettings_get_IdleSettings(settings, &idle);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    hr = IIdleSettings_put_IdleDuration(idle, (BSTR)L"PT1M");
+    ok(hr == S_OK, "got %#lx\n", hr);
+    IIdleSettings_Release(idle);
     hr = ITaskSettings_put_IdleSettings(settings, NULL);
-    ok(hr == E_POINTER, "got %#lx\n", hr);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    hr = ITaskSettings_get_IdleSettings(settings, &idle);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    hr = IIdleSettings_get_IdleDuration(idle, &str);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    ok(!lstrcmpW(str, L"PT10M"), "got %s\n", wine_dbgstr_w(str));
+    SysFreeString(str);
+    IIdleSettings_Release(idle);
     hr = ITaskSettings_get_IdleSettings(settings, &idle);
     ok(hr == S_OK, "got %#lx\n", hr);
 
@@ -2563,10 +2576,10 @@ static void test_xml_text(void)
         { L"", TASK_LOGON_INTERACTIVE_TOKEN },
         { L"<UserId>u</UserId>", TASK_LOGON_INTERACTIVE_TOKEN, L"u" },
         { L"<UserId>u</UserId><LogonType>Password</LogonType>", TASK_LOGON_PASSWORD, L"u" },
-        { L"<UserId>S-1-5-18</UserId>", TASK_LOGON_SERVICE_ACCOUNT, L"S-1-5-18" },
-        { L"<UserId>S-1-5-19</UserId>", TASK_LOGON_SERVICE_ACCOUNT, L"S-1-5-19" },
-        { L"<UserId>SYSTEM</UserId>", TASK_LOGON_SERVICE_ACCOUNT, L"S-1-5-18" },
-        { L"<UserId>S-1-5-18</UserId><LogonType>InteractiveToken</LogonType>", TASK_LOGON_SERVICE_ACCOUNT, L"S-1-5-18" },
+        { L"<UserId>S-1-5-18</UserId>", TASK_LOGON_SERVICE_ACCOUNT, L"SYSTEM" },
+        { L"<UserId>S-1-5-19</UserId>", TASK_LOGON_SERVICE_ACCOUNT, L"LOCAL SERVICE" },
+        { L"<UserId>SYSTEM</UserId>", TASK_LOGON_SERVICE_ACCOUNT, L"SYSTEM" },
+        { L"<UserId>S-1-5-18</UserId><LogonType>InteractiveToken</LogonType>", TASK_LOGON_SERVICE_ACCOUNT, L"SYSTEM" },
         { L"<GroupId>S-1-5-32-545</GroupId>", TASK_LOGON_GROUP },
     };
     WCHAR xml[2048];
@@ -2951,7 +2964,8 @@ static void test_wrong_texts(void)
         { TASK(L"", L"<Settings xmlns=\"urn:a\"/>" ONE_ACTION), SCHED_E_NAMESPACE },
         { TASK(L"zz=\"1\" ", ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
         { TASK(L"xml:lang=\"en\" ", ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
-        { TASK(L"xmlns:a=\"urn:a\" a:version=\"1\" ", ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"xmlns:a=\"urn:a\" a:version=\"1\" ", ONE_ACTION), SCHED_E_NAMESPACE },
+        { TASK(L"xmlns:a=\"urn:a\" a:b=\"1\" ", ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
         { TASK(L"", L"<Settings zz=\"1\"/>" ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
         { TASK(L"", L"<Settings><IdleSettings zz=\"1\"/></Settings>" ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
         { TASK(L"", L"<RegistrationInfo zz=\"1\"/>" ONE_ACTION), SCHED_E_UNEXPECTEDNODE },

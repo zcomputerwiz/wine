@@ -1130,12 +1130,13 @@ static HRESULT WINAPI TaskSettings_get_IdleSettings(ITaskSettings *iface, IIdleS
 static HRESULT WINAPI TaskSettings_put_IdleSettings(ITaskSettings *iface, IIdleSettings *settings)
 {
     TaskSettings *taskset = impl_from_ITaskSettings(iface);
+    HRESULT hr;
 
     TRACE("%p,%p\n", iface, settings);
 
-    if (!settings) return E_POINTER;
-
-    IIdleSettings_AddRef(settings);
+    /* none: the defaults again */
+    if (settings) IIdleSettings_AddRef(settings);
+    else if (FAILED(hr = IdleSettings_create(&settings))) return hr;
     IIdleSettings_Release(taskset->idle_settings);
     taskset->idle_settings = settings;
     return S_OK;
@@ -1410,6 +1411,33 @@ static HRESULT WINAPI Principal_put_DisplayName(IPrincipal *iface, BSTR name)
     return put_string_property(&impl_from_IPrincipal(iface)->display_name, name);
 }
 
+struct service_account
+{
+    const WCHAR *sid, *name, *other_name;
+};
+
+/* The object shows a service account's name, the text has its SID. Windows knows these names and no others
+ * ("LocalSystem" is not one), so no name is looked up: that can take long in a domain. */
+static const struct service_account *find_service_account(const WCHAR *user)
+{
+    static const struct service_account accounts[] =
+    {
+        { L"S-1-5-18", L"SYSTEM", L"SYSTEM" },
+        { L"S-1-5-19", L"LOCAL SERVICE", L"LocalService" },
+        { L"S-1-5-20", L"NETWORK SERVICE", L"NetworkService" },
+    };
+    static const WCHAR authority[] = L"NT AUTHORITY\\";
+    const WCHAR *name = user;
+    unsigned int i;
+
+    if (!user) return NULL;
+    if (!wcsnicmp(name, authority, ARRAY_SIZE(authority) - 1)) name += ARRAY_SIZE(authority) - 1;
+    for (i = 0; i < ARRAY_SIZE(accounts); i++)
+        if (!wcsicmp(user, accounts[i].sid) || !wcsicmp(name, accounts[i].name) || !wcsicmp(name, accounts[i].other_name))
+            return &accounts[i];
+    return NULL;
+}
+
 static HRESULT WINAPI Principal_get_UserId(IPrincipal *iface, BSTR *user_id)
 {
     TRACE("%p,%p\n", iface, user_id);
@@ -1419,8 +1447,11 @@ static HRESULT WINAPI Principal_get_UserId(IPrincipal *iface, BSTR *user_id)
 
 static HRESULT WINAPI Principal_put_UserId(IPrincipal *iface, BSTR user_id)
 {
+    const struct service_account *account;
+
     TRACE("%p,%s\n", iface, debugstr_w(user_id));
 
+    if ((account = find_service_account(user_id))) return put_string_property(&impl_from_IPrincipal(iface)->user_id, account->name);
     return put_string_property(&impl_from_IPrincipal(iface)->user_id, user_id);
 }
 
@@ -2737,6 +2768,7 @@ static void write_principal(struct xml_writer *w, IPrincipal *principal)
     BSTR id = NULL, name = NULL, user = NULL, group = NULL;
     TASK_LOGON_TYPE logon = TASK_LOGON_NONE;
     TASK_RUNLEVEL_TYPE level = TASK_RUNLEVEL_LUA;
+    const struct service_account *account;
 
     if (!principal)
     {
@@ -2762,7 +2794,7 @@ static void write_principal(struct xml_writer *w, IPrincipal *principal)
             if (user && *user) check_read(w, E_INVALIDARG);
             write_text_value(w, L"GroupId", group);
         }
-        if (user && *user) write_text_value(w, L"UserId", user);
+        if (user && *user) write_text_value(w, L"UserId", (account = find_service_account(user)) ? account->sid : user);
         if (user && *user && logon != TASK_LOGON_SERVICE_ACCOUNT)
         {
             if ((unsigned int)logon < ARRAY_SIZE(logon_types) && logon_types[logon])
@@ -3073,7 +3105,9 @@ static HRESULT check_attributes(struct xml_input *in)
             hr = SCHED_E_NAMESPACE;
             break;
         }
-        if (FAILED(hr = unknown_attribute(in, name))) break;
+        if (!wcscmp(name, allowed) && !in->stored) hr = SCHED_E_NAMESPACE;
+        else hr = unknown_attribute(in, name);
+        if (FAILED(hr)) break;
     }
     IXmlReader_MoveToElement(in->reader);
     return FAILED(hr) ? hr : S_OK;
@@ -3473,41 +3507,16 @@ static HRESULT read_triggers(struct xml_input *in, ITaskDefinition *taskdef)
     return FAILED(hr) ? hr : S_OK;
 }
 
-/* A service account has a logon type of its own, whatever the text says, and is kept by its SID. Windows knows
- * these names and no others ("LocalSystem" is not one), so no name is looked up: that can take long in a domain. */
+/* A service account has a logon type of its own, whatever the text says. */
 static HRESULT set_account_logon_type(Principal *principal)
 {
-    static const struct
-    {
-        const WCHAR *sid, *name, *other_name;
-    }
-    accounts[] =
-    {
-        { L"S-1-5-18", L"SYSTEM", L"SYSTEM" },
-        { L"S-1-5-19", L"LOCAL SERVICE", L"LocalService" },
-        { L"S-1-5-20", L"NETWORK SERVICE", L"NetworkService" },
-    };
-    static const WCHAR authority[] = L"NT AUTHORITY\\";
-    const WCHAR *name = principal->user_id;
-    unsigned int i;
-
     if (principal->group_id)
     {
         /* a task runs as a user or for a group */
         if (principal->user_id) return SCHED_E_UNEXPECTEDNODE;
         principal->logon_type = TASK_LOGON_GROUP;
-        return S_OK;
     }
-    if (!name) return S_OK;
-
-    if (!wcsnicmp(name, authority, ARRAY_SIZE(authority) - 1)) name += ARRAY_SIZE(authority) - 1;
-    for (i = 0; i < ARRAY_SIZE(accounts); i++)
-    {
-        if (wcsicmp(principal->user_id, accounts[i].sid) && wcsicmp(name, accounts[i].name) &&
-            wcsicmp(name, accounts[i].other_name)) continue;
-        principal->logon_type = TASK_LOGON_SERVICE_ACCOUNT;
-        return put_string_property(&principal->user_id, accounts[i].sid);
-    }
+    else if (find_service_account(principal->user_id)) principal->logon_type = TASK_LOGON_SERVICE_ACCOUNT;
     return S_OK;
 }
 
@@ -3810,7 +3819,7 @@ static HRESULT read_task_attributes(struct xml_input *in, ITaskSettings *taskset
         TRACE("%s=%s\n", debugstr_w(name), debugstr_w(value));
 
         if (!wcscmp(prefix, L"xmlns")) continue;
-        if (*prefix) hr = unknown_attribute(in, name);
+        if (*prefix) hr = !wcscmp(name, L"version") && !in->stored ? SCHED_E_NAMESPACE : unknown_attribute(in, name);
         else if (!wcscmp(name, L"version"))
         {
             if (!wcsncmp(value, L"1.", 2) && value[2] >= '0' && value[2] <= '0' + MAX_COMPATIBILITY && !value[3])
