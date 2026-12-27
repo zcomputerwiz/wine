@@ -916,7 +916,8 @@ static HRESULT WINAPI view_GetTrustLevel( IFrameworkView *iface, TrustLevel *lev
     return E_NOTIMPL;
 }
 
-/* the view's own bag: WinUI 2 keeps an object in it, without a check that the view has the interface */
+/* the view's own bag: WinUI 2 keeps an object in it, without a check that the view has the interface. That it is empty
+ * at first and the same object each time is not measured on Windows. */
 static void test_view_properties( ICoreApplicationView *view )
 {
     IPropertySet *set = NULL, *again = NULL;

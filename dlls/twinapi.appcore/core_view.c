@@ -669,7 +669,10 @@ struct core_view
     ICoreWindow *window;
     ICoreDispatcher *dispatcher;
     ICoreApplicationViewTitleBar *title_bar;   /* made on first use, the same object after */
-    IPropertySet *properties;                  /* as well */
+    /* As well. An object in the set may hold the view, and then neither ever goes. With one view for the life of the
+     * process that costs nothing; once CreateNewView works, core_view_detach() has to break it: take the pointer out
+     * under views_cs, release it after the lock. */
+    IPropertySet *properties;
     LONG token;
 
     CRITICAL_SECTION cs;
