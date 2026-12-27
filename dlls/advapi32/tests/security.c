@@ -1185,8 +1185,8 @@ static void test_accesscheck_inherit_only_label(void)
     {
         /* Wine has no default Medium label for an unlabelled object */
         {L"O:BAG:BAD:(A;;FA;;;WD)", FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, TRUE},
-        /* Wine's no-write-up leaves FILE_DELETE_CHILD */
-        {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;HI)", FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, TRUE},
+        /* the label refuses FILE_DELETE_CHILD too: it is no read or execute right (test_label_policy) */
+        {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;HI)", FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, FALSE},
         {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;LW)", FILE_ALL_ACCESS, FALSE},
         /* the High label is inherit-only: the object's label is the Low one */
         {L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;NW;;;LW)(ML;OICIIO;NW;;;HI)", FILE_ALL_ACCESS, FALSE},
@@ -1233,6 +1233,156 @@ static void test_accesscheck_inherit_only_label(void)
         LocalFree(sd);
     }
     FreeSid(low);
+    CloseHandle(token);
+}
+
+/* what a label lets through to a token below it (Windows 11, measured): its type's read rights unless "no read up", those
+ * execute rights that are no read right (SYNCHRONIZE counts as execute) unless "no execute up"; nothing else, writing never,
+ * whether "no write up" is set or not */
+static DWORD label_allows(DWORD bits, const GENERIC_MAPPING *mapping)
+{
+    DWORD allowed = 0;
+
+    if (!(bits & SYSTEM_MANDATORY_LABEL_NO_READ_UP)) allowed |= mapping->GenericRead;
+    if (!(bits & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP))
+        allowed |= mapping->GenericExecute & ~(mapping->GenericRead & ~SYNCHRONIZE);
+    return allowed;
+}
+
+/* each bit of a label's policy, in AccessCheck and on an open */
+static void test_label_policy(void)
+{
+    static const struct
+    {
+        const WCHAR *policy;
+        DWORD bits;
+        DWORD file_max, event_max;  /* AccessCheck's MAXIMUM_ALLOWED on Windows 11 */
+    }
+    policies[] =
+    {
+        {L"NW", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, 0x1200a9, 0x120001},
+        {L"NR", SYSTEM_MANDATORY_LABEL_NO_READ_UP, 0x100020, 0x100000},
+        {L"NX", SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, 0x120089, 0x020001},
+        {L"NWNR", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP | SYSTEM_MANDATORY_LABEL_NO_READ_UP, 0x100020, 0x100000},
+        {L"NRNX", SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, 0, 0},
+        {L"NWNRNX", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP | SYSTEM_MANDATORY_LABEL_NO_READ_UP |
+                    SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, 0, 0},
+    };
+    static const DWORD file_rights[] =
+    {
+        FILE_READ_DATA, FILE_READ_ATTRIBUTES, READ_CONTROL, FILE_WRITE_DATA, WRITE_DAC, DELETE, FILE_DELETE_CHILD,
+        FILE_EXECUTE, SYNCHRONIZE,
+    },
+    event_rights[] =
+    {
+        EVENT_QUERY_STATE, READ_CONTROL, EVENT_MODIFY_STATE, WRITE_DAC, SYNCHRONIZE,
+    };
+    GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    GENERIC_MAPPING event_mapping = {STANDARD_RIGHTS_READ | EVENT_QUERY_STATE, STANDARD_RIGHTS_WRITE | EVENT_MODIFY_STATE,
+                                     STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE, EVENT_ALL_ACCESS};
+    SID_IDENTIFIER_AUTHORITY authority = {SECURITY_MANDATORY_LABEL_AUTHORITY};
+    TOKEN_MANDATORY_LABEL label = {{0}};
+    HANDLE primary, token, imp;
+    PSID low = NULL;
+    WCHAR sddl[128], name[64];
+    DWORD i, j;
+    BOOL ret;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &primary);
+    ok(ret, "Failed to open token, error %lu.\n", GetLastError());
+    if (!ret) return;
+    ret = DuplicateTokenEx(primary, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, NULL, SecurityIdentification,
+                           TokenImpersonation, &token);
+    ok(ret, "Failed to duplicate token, error %lu.\n", GetLastError());
+    ret = ret && DuplicateTokenEx(primary, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_IMPERSONATE, NULL,
+                                  SecurityImpersonation, TokenImpersonation, &imp);
+    ok(ret, "Failed to duplicate token, error %lu.\n", GetLastError());
+    CloseHandle(primary);
+    if (!ret) return;
+    AllocateAndInitializeSid(&authority, 1, SECURITY_MANDATORY_LOW_RID, 0, 0, 0, 0, 0, 0, 0, &low);
+    label.Label.Attributes = SE_GROUP_INTEGRITY;
+    label.Label.Sid = low;
+    ret = SetTokenInformation(token, TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid(low)) &&
+          SetTokenInformation(imp, TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid(low));
+    ok(ret, "Failed to set the integrity level, error %lu.\n", GetLastError());
+
+    for (i = 0; ret && i < ARRAY_SIZE(policies); ++i)
+    {
+        PRIVILEGE_SET privileges;
+        SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, FALSE};
+        HANDLE event, opened;
+        DWORD granted, size;
+        BOOL allowed, res;
+
+        /* AccessCheck maps no generic right in an ACE: FA, not GA */
+        swprintf(sddl, ARRAY_SIZE(sddl), L"O:BAG:BAD:(A;;FA;;;WD)S:(ML;;%s;;;ME)", policies[i].policy);
+        res = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL);
+        ok(res, "%s: failed to create security descriptor, error %lu.\n", debugstr_w(policies[i].policy), GetLastError());
+        if (!res) continue;
+
+        /* AccessCheck, as NtAccessCheck */
+        for (j = 0; j < ARRAY_SIZE(file_rights); ++j)
+        {
+            BOOL expect = !(file_rights[j] & ~label_allows(policies[i].bits, &mapping));
+
+            size = sizeof(privileges);
+            res = AccessCheck(sa.lpSecurityDescriptor, token, file_rights[j], &mapping, &privileges, &size,
+                              &granted, &allowed);
+            ok(res, "%s %#lx: AccessCheck failed, error %lu.\n", debugstr_w(policies[i].policy),
+               file_rights[j], GetLastError());
+            ok(res && allowed == expect, "%s %#lx: AccessCheck allowed %d, expected %d.\n",
+               debugstr_w(policies[i].policy), file_rights[j], allowed, expect);
+        }
+        size = sizeof(privileges);
+        granted = 0xdeadbeef;
+        res = AccessCheck(sa.lpSecurityDescriptor, token, MAXIMUM_ALLOWED, &mapping, &privileges, &size, &granted, &allowed);
+        ok(res && granted == (allowed ? policies[i].file_max : 0) && allowed == !!policies[i].file_max,
+           "%s: file maximum %#lx (allowed %d), expected %#lx.\n", debugstr_w(policies[i].policy), granted, allowed,
+           policies[i].file_max);
+        size = sizeof(privileges);
+        granted = 0xdeadbeef;
+        res = AccessCheck(sa.lpSecurityDescriptor, token, MAXIMUM_ALLOWED, &event_mapping, &privileges, &size, &granted,
+                          &allowed);
+        ok(res && (granted & event_mapping.GenericAll) == policies[i].event_max,
+           "%s: event maximum %#lx, expected %#lx.\n", debugstr_w(policies[i].policy), granted, policies[i].event_max);
+        /* Windows limits MAXIMUM_ALLOWED to the mapping's GenericAll, also without a label; Wine gives what the DACL grants */
+        todo_wine
+        ok(res && granted == (allowed ? policies[i].event_max : 0) && allowed == !!policies[i].event_max,
+           "%s: event maximum %#lx (allowed %d), expected %#lx.\n", debugstr_w(policies[i].policy), granted, allowed,
+           policies[i].event_max);
+
+        /* the open of an object, by the thread's (Low) impersonation token; the creator's own owner (an unelevated one may
+         * not set BA) */
+        LocalFree(sa.lpSecurityDescriptor);
+        swprintf(sddl, ARRAY_SIZE(sddl), L"D:(A;;GA;;;WD)S:(ML;;%s;;;ME)", policies[i].policy);
+        res = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL);
+        ok(res, "%s: failed to create security descriptor, error %lu.\n", debugstr_w(policies[i].policy), GetLastError());
+        if (!res) continue;
+        swprintf(name, ARRAY_SIZE(name), L"wine_test_label_policy_%lu_%lu", GetCurrentProcessId(), i);
+        event = CreateEventW(&sa, TRUE, FALSE, name);
+        ok(event != NULL, "%s: CreateEvent failed, error %lu.\n", debugstr_w(policies[i].policy), GetLastError());
+        for (j = 0; event && j < ARRAY_SIZE(event_rights); ++j)
+        {
+            BOOL expect = !(event_rights[j] & ~label_allows(policies[i].bits, &event_mapping));
+            DWORD error;
+
+            res = SetThreadToken(NULL, imp);
+            ok(res, "SetThreadToken failed, error %lu.\n", GetLastError());
+            SetLastError(0xdeadbeef);
+            opened = OpenEventW(event_rights[j], FALSE, name);
+            error = GetLastError();
+            RevertToSelf();
+            ok(!opened == !expect, "%s %#lx: OpenEvent gave %p, error %lu, expected %s.\n",
+               debugstr_w(policies[i].policy), event_rights[j], opened, error, expect ? "a handle" : "none");
+            if (!opened) ok(error == ERROR_ACCESS_DENIED, "%s %#lx: got error %lu.\n",
+                            debugstr_w(policies[i].policy), event_rights[j], error);
+            else CloseHandle(opened);
+        }
+        if (event) CloseHandle(event);
+        LocalFree(sa.lpSecurityDescriptor);
+    }
+    FreeSid(low);
+    CloseHandle(imp);
     CloseHandle(token);
 }
 
@@ -13958,6 +14108,7 @@ START_TEST(security)
     test_AccessCheck();
     test_accesscheck_owner_rights();
     test_accesscheck_inherit_only_label();
+    test_label_policy();
     test_token_attr();
     test_GetTokenInformation();
     test_LookupAccountSid();

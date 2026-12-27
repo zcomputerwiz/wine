@@ -2064,20 +2064,22 @@ int sd_get_label( const struct security_descriptor *sd, unsigned int *rid, unsig
     return 0;
 }
 
-/* the rights a label of policy refuses a token below its level (B94): the type's own generic rights (label_mapping), as
+/* the rights a label of policy refuses a token below its level (B94), from the type's own generic rights (label_mapping), as
  * Windows does; an object's mapped rights can add more (a process's and a thread's add the limited query right, which
- * Windows 11 grants a Low process on a Medium one). The one rule, for objects and for files (stored_sd_label_denied) */
+ * Windows 11 grants a Low process on a Medium one). The one rule, for objects and for files (stored_sd_label_denied).
+ * Measured on Windows 11 (AccessCheck's maximum for a Low token, a Medium label, file and event mappings): the label lets
+ * through only its type's read rights unless "no read up", and those execute rights that are no read right (SYNCHRONIZE
+ * counts as execute) unless "no execute up"; everything else of the type is refused, writing always, whether "no write up"
+ * is set or not */
 unsigned int label_policy_denied( unsigned int policy, const struct generic_map *label_mapping )
 {
-    unsigned int denied = 0;
+    const unsigned int type_rights = label_mapping->read | label_mapping->write | label_mapping->exec | label_mapping->all |
+                                     WRITE_DAC | WRITE_OWNER | DELETE;
+    unsigned int allowed = 0;
 
-    if (!policy || (policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP))
-        denied |= (label_mapping->write & ~(READ_CONTROL | SYNCHRONIZE)) | WRITE_DAC | WRITE_OWNER | DELETE;
-    if (policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP)
-        denied |= label_mapping->read & ~SYNCHRONIZE;
-    if (policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP)
-        denied |= label_mapping->exec & ~(READ_CONTROL | SYNCHRONIZE);
-    return denied;
+    if (!(policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP)) allowed |= label_mapping->read;
+    if (!(policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP)) allowed |= label_mapping->exec & ~(label_mapping->read & ~SYNCHRONIZE);
+    return type_rights & ~allowed;
 }
 
 /* Checks access to a security descriptor. 'sd' must have been validated by
@@ -2614,41 +2616,7 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
     mapping.write = map_request_access( obj, GENERIC_WRITE );
     mapping.exec  = map_request_access( obj, GENERIC_EXECUTE );
 
-    /* Mandatory integrity check: check if object has a mandatory label */
-    {
-        const struct acl *sacl;
-        int sacl_present;
-        sacl = sd_get_sacl( sd, &sacl_present );
-        if (sacl_present && sacl)
-        {
-            const struct ace *ace;
-            const struct sid *sid;
-            unsigned int i;
-            for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
-            {
-                /* an inherit-only label is for children, not this object (B158) */
-                if (ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE || (ace->flags & INHERIT_ONLY_ACE)) continue;
-                sid = (const struct sid *)(ace + 1);
-                if (sid->sub_count > 0)
-                {
-                    unsigned int obj_integrity = sid->sub_auth[sid->sub_count - 1];
-                    if (token->integrity_rid < obj_integrity)
-                    {
-                        /* the type's own generic mapping (B94): a process's mapped rights add
-                         * PROCESS_QUERY_LIMITED_INFORMATION to its read and write ones, which no label refuses */
-                        const struct generic_map *raw = &obj->ops->type->mapping;
-                        unsigned int write_mask = (raw->write & ~(READ_CONTROL | SYNCHRONIZE)) | WRITE_DAC | WRITE_OWNER | DELETE;
-                        if (*access & write_mask)
-                        {
-                            set_error( STATUS_ACCESS_DENIED );
-                            return FALSE;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    /* the mandatory label: token_access_check (sd_get_label, label_policy_denied), with the type's own mapping */
     res = token_access_check( token, sd, *access, NULL, NULL,
                               &mapping, &obj->ops->type->mapping, access, &status ) == STATUS_SUCCESS &&
           status == STATUS_SUCCESS;
