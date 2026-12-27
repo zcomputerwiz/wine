@@ -293,10 +293,26 @@ static void item_position(void *data, struct xx_zone_item_v1 *item, int32_t x, i
      * asks for the same place (it is what marks the window as placed by Wine). */
     win->wayland_surface->zone_reported.x = x;
     win->wayland_surface->zone_reported.y = y;
-    win->wayland_surface->zone_has_reported = TRUE;
+    /* The place of a maximized, full-screen or minimized window says nothing about where it goes when it is restored: that is
+     * asked for even if it is the same place. */
+    win->wayland_surface->zone_has_reported = !win->wayland_surface->window.minimized &&
+        !((win->wayland_surface->window.state | win->wayland_surface->current.state) &
+        (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN));
     /* Hosted proxies reconcile actual native geometry through the bridge.
-     * An older zone placement echo must not undo a newer Win32 move/cancel. */
-    if (win->wayland_surface->wex_window && NtUserGetProp(data, WEX_WAYLAND_HOST_PROP))
+     * An older zone placement echo must not undo a newer Win32 move/cancel.
+     * Only those with the Windows frame, which the shell marks for as long as they live (their caption goes in full
+     * screen). A native that draws its own frame is moved and sized by the compositor with its host when it asks for that.
+     * A resize by the left edge brings the size with a configure and the place with this event; taking the size only, the
+     * next one asked for the old place again (BINT-123). Older echoes are told apart below. */
+    if (win->wayland_surface->wex_window && NtUserGetProp(data, WEX_WAYLAND_HOST_PROP) &&
+        NtUserGetProp(data, WEX_WAYLAND_RESIZE_ENABLE_PROP))
+    {
+        wayland_win_data_release(win);
+        return;
+    }
+    /* Where the compositor keeps a minimized window is not a place on Win32's desktop. Taking it moved a window that was
+     * started minimized to another monitor, and it was maximized there. */
+    if (win->wayland_surface->window.minimized)
     {
         wayland_win_data_release(win);
         return;
@@ -402,12 +418,76 @@ void wayland_zone_create_item(struct wayland_surface *surface)
     surface->zone_item = xx_zone_manager_v1_get_zone_item(process_wayland.zone_manager, surface->xdg_toplevel);
     surface->zone_initial_position = TRUE;
     surface->zone_has_reported = surface->zone_following = FALSE;
+    surface->zone_output_id = 0;
     xx_zone_item_v1_add_listener(surface->zone_item, &item_listener, surface->hwnd);
     xx_zone_v1_add_item(process_wayland.zone, surface->zone_item);
 }
 
+/* Asks for a position, and keeps it to know its echo (item_position). */
+static void request_position(struct wayland_surface *surface, POINT point)
+{
+    if (!surface->zone_request_count || surface->zone_requests[surface->zone_request_count - 1].x != point.x ||
+        surface->zone_requests[surface->zone_request_count - 1].y != point.y)
+    {
+        if (surface->zone_request_count == ARRAY_SIZE(surface->zone_requests))
+        {
+            memmove(surface->zone_requests, surface->zone_requests + 1,
+                    (ARRAY_SIZE(surface->zone_requests) - 1) * sizeof(*surface->zone_requests));
+            surface->zone_request_count--;
+        }
+        surface->zone_requests[surface->zone_request_count++] = point;
+    }
+    xx_zone_item_v1_set_position(surface->zone_item, point.x, point.y);
+}
+
+/* Before a window is maximized, and when a maximized one has been moved to another monitor: there the compositor only takes the
+ * output, for which the request's corner counts.
+ * xdg_toplevel.set_maximized has no output: the compositor maximizes a window on the output it is on, and takes one of its own
+ * choice (the one with the pointer) for a window that it has not shown yet. Win32 has chosen the monitor already: put the
+ * window on it first. Where on it does not matter, Win32 asks for the window's place when it is restored. The compositor
+ * takes the output that the window's middle is on: a window wider or higher than the output is centred on it. */
+void wayland_zone_choose_output(struct wayland_surface *surface)
+{
+    struct wayland_output *output;
+    uint32_t id = surface->zone_output_id;
+    int width = 0, height = 0;
+    BOOL found = FALSE;
+    POINT point;
+    UINT scale;
+
+    if (!surface->zone_item || surface->window.minimized) return;
+    if (surface->wex_window && NtUserGetProp(surface->hwnd, WEX_WAYLAND_HOST_PROP)) return;
+    if (!wayland_output_scale_for_rect(&surface->window.rect, TRUE, &id, &scale)) return;
+    /* a window without a picture may be placed, but its size is not known to the compositor, and so not its middle */
+    if (id == surface->zone_output_id && surface->content_width) return;
+    /* a maximized window's present size is not the one it is placed with */
+    if (!((surface->current.state | (surface->state_asked ? surface->asked_state : 0)) &
+          (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
+    {
+        width = surface->content_width / surface->window.scale;
+        height = surface->content_height / surface->window.scale;
+    }
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    wl_list_for_each(output, &process_wayland.output_list, link)
+        if (output->global_id == id)
+        {
+            point.x = output->current.logical_x + min(0, (output->current.logical_w - width) / 2);
+            point.y = output->current.logical_y + min(0, (output->current.logical_h - height) / 2);
+            found = TRUE;
+            break;
+        }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    if (!found) return;
+    TRACE("hwnd %p to output %u at %d,%d to be maximized there\n", surface->hwnd, id, point.x, point.y);
+    surface->zone_output_id = id;
+    surface->zone_has_reported = surface->zone_following = FALSE;
+    request_position(surface, point);
+}
+
 void wayland_zone_place(struct wayland_surface *surface)
 {
+    uint32_t id;
+    UINT scale;
     POINT point;
     if (!surface->zone_item || surface->window.minimized) return;
     /* The compositor places a maximized or fullscreen toplevel (window.rect may also still be the old state's
@@ -415,6 +495,8 @@ void wayland_zone_place(struct wayland_surface *surface)
     if ((surface->window.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED | WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) &&
         !(surface->wex_window && NtUserGetProp(surface->hwnd, WEX_WAYLAND_HOST_PROP)))
         return;
+    id = surface->zone_output_id;
+    if (wayland_output_scale_for_rect(&surface->window.rect, TRUE, &id, &scale)) surface->zone_output_id = id;
     point.x = surface->window.rect.left;
     point.y = surface->window.rect.top;
     /* Where the compositor has put it: asking for that place in turn sent a step of a drag back that was over by then
@@ -445,16 +527,5 @@ void wayland_zone_place(struct wayland_surface *surface)
         TRACE("hwnd %p already at zone position %d,%d\n", surface->hwnd, point.x, point.y);
         return;
     }
-    if (!surface->zone_request_count || surface->zone_requests[surface->zone_request_count - 1].x != point.x ||
-        surface->zone_requests[surface->zone_request_count - 1].y != point.y)
-    {
-        if (surface->zone_request_count == ARRAY_SIZE(surface->zone_requests))
-        {
-            memmove(surface->zone_requests, surface->zone_requests + 1,
-                    (ARRAY_SIZE(surface->zone_requests) - 1) * sizeof(*surface->zone_requests));
-            surface->zone_request_count--;
-        }
-        surface->zone_requests[surface->zone_request_count++] = point;
-    }
-    xx_zone_item_v1_set_position(surface->zone_item, point.x, point.y);
+    request_position(surface, point);
 }
