@@ -12442,6 +12442,36 @@ static void reset_window_state(HWND *state, int n)
     }
 }
 
+/* an owner below its own topmost popup is topmost, also when no other topmost window is behind it */
+static void test_topmost_owner(void)
+{
+    HWND owner, popup;
+
+    owner = create_tool_window(WS_POPUP, 0);
+    ok(owner != 0, "Failed to create owner window (%ld)\n", GetLastError());
+    popup = create_tool_window(WS_POPUP, owner);
+    ok(popup != 0, "Failed to create popup window (%ld)\n", GetLastError());
+
+    SetWindowPos(owner, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE);
+    ok(is_topmost(owner), "owner should be topmost\n");
+    ok(is_topmost(popup), "popup should be topmost\n");
+    check_z_order(popup, owner, 0, owner, TRUE);
+
+    SetWindowPos(owner, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE);
+    ok(!is_topmost(owner), "owner should NOT be topmost\n");
+    todo_wine
+    ok(!is_topmost(popup), "popup should NOT be topmost\n");
+
+    SetWindowPos(popup, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE);
+    ok(!is_topmost(owner), "owner should NOT be topmost\n");
+    ok(is_topmost(popup), "popup should be topmost\n");
+    SetWindowPos(owner, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE);
+    ok(!is_topmost(owner), "owner should NOT be topmost\n");
+    ok(is_topmost(popup), "popup should be topmost\n");
+
+    DestroyWindow(owner);
+}
+
 static void test_topmost(void)
 {
     HWND owner, hwnd, hwnd2, hwnd_child, hwnd_child2, hwnd_grandchild, state[6] = { 0 };
@@ -12599,7 +12629,6 @@ static void test_topmost(void)
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     todo_wine
     ok(is_topmost(hwnd), "hwnd should be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd_child), "child should be topmost\n");
     todo_wine
     ok(is_topmost(hwnd_child2), "child2 should be topmost\n");
@@ -12611,20 +12640,21 @@ static void test_topmost(void)
     swp_after(hwnd, HWND_NOTOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
+    todo_wine
     ok(!is_topmost(hwnd_child), "child should NOT be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
     todo_wine
     ok(!is_topmost(hwnd_grandchild), "grandchild should NOT be topmost\n");
     if (!is_wine) /* FIXME: remove once Wine is fixed */
     check_z_order(hwnd, hwnd2, 0, owner, FALSE);
-    check_z_order(hwnd_child, hwnd_child2, 0, hwnd, FALSE);
+    if (!is_wine) /* FIXME: remove once Wine is fixed */
+        check_z_order(hwnd_child, hwnd_child2, 0, hwnd, FALSE);
     reset_window_state(state, ARRAY_SIZE(state));
 
     swp_after(hwnd, HWND_TOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     todo_wine
     ok(is_topmost(hwnd), "hwnd should be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd_child), "child should be topmost\n");
     todo_wine
     ok(is_topmost(hwnd_child2), "child2 should be topmost\n");
@@ -12648,7 +12678,6 @@ static void test_topmost(void)
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     todo_wine
     ok(is_topmost(hwnd), "hwnd should be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd_child), "child should be topmost\n");
     todo_wine
     ok(is_topmost(hwnd_child2), "child2 should be topmost\n");
@@ -12660,18 +12689,19 @@ static void test_topmost(void)
     swp_after(hwnd_grandchild, HWND_NOTOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
+    todo_wine
     ok(!is_topmost(hwnd_child), "child should NOT be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
     todo_wine
     ok(!is_topmost(hwnd_grandchild), "grandchild should NOT be topmost\n");
     check_z_order(hwnd, hwnd2, 0, owner, FALSE);
-    check_z_order(hwnd_child, hwnd_child2, 0, hwnd, FALSE);
+    if (!is_wine) /* FIXME: remove once Wine is fixed */
+        check_z_order(hwnd_child, hwnd_child2, 0, hwnd, FALSE);
     reset_window_state(state, ARRAY_SIZE(state));
 
     swp_after(hwnd_child, HWND_TOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd_child), "child should be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
     ok(is_topmost(hwnd_grandchild), "grandchild should be topmost\n");
@@ -12682,7 +12712,6 @@ static void test_topmost(void)
     swp_after(hwnd_child, HWND_TOP);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd_child), "child should be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
     ok(is_topmost(hwnd_grandchild), "grandchild should be topmost\n");
@@ -12693,19 +12722,20 @@ static void test_topmost(void)
     swp_after(hwnd, HWND_NOTOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
+    todo_wine
     ok(!is_topmost(hwnd_child), "child should NOT be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
     todo_wine
     ok(!is_topmost(hwnd_grandchild) || broken(is_topmost(hwnd_grandchild))/*win2008 64-bit*/, "grandchild should NOT be topmost\n");
     if (!is_wine) /* FIXME: remove once Wine is fixed */
         check_z_order(hwnd, hwnd2, 0, owner, FALSE);
-    check_z_order(hwnd_child, hwnd_child2, 0, hwnd, FALSE);
+    if (!is_wine) /* FIXME: remove once Wine is fixed */
+        check_z_order(hwnd_child, hwnd_child2, 0, hwnd, FALSE);
     reset_window_state(state, ARRAY_SIZE(state));
 
     swp_after(hwnd_child, HWND_TOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd_child), "child should be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
     ok(is_topmost(hwnd_grandchild), "grandchild should be topmost\n");
@@ -12716,13 +12746,15 @@ static void test_topmost(void)
     swp_after(hwnd, HWND_NOTOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
+    todo_wine
     ok(!is_topmost(hwnd_child), "child should NOT be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
     todo_wine
     ok(!is_topmost(hwnd_grandchild), "grandchild should NOT be topmost\n");
     if (!is_wine) /* FIXME: remove once Wine is fixed */
         check_z_order(hwnd, hwnd2, 0, owner, FALSE);
-    check_z_order(hwnd_child, hwnd_child2, 0, hwnd, FALSE);
+    if (!is_wine) /* FIXME: remove once Wine is fixed */
+        check_z_order(hwnd_child, hwnd_child2, 0, hwnd, FALSE);
     reset_window_state(state, ARRAY_SIZE(state));
 
     swp_after(hwnd_grandchild, HWND_TOPMOST);
@@ -12749,7 +12781,6 @@ static void test_topmost(void)
     swp_after(hwnd_child, HWND_TOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd_child), "child should be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
     ok(is_topmost(hwnd_grandchild), "grandchild should be topmost\n");
@@ -12760,6 +12791,7 @@ static void test_topmost(void)
     swp_after(hwnd_child, HWND_BOTTOM);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
+    todo_wine
     ok(!is_topmost(hwnd_child), "child should NOT be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
     todo_wine
@@ -12773,7 +12805,6 @@ static void test_topmost(void)
     swp_after(hwnd_child, HWND_TOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd_child), "child should be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
     ok(is_topmost(hwnd_grandchild), "grandchild should be topmost\n");
@@ -12784,6 +12815,7 @@ static void test_topmost(void)
     swp_after(hwnd_child, hwnd_child2);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
+    todo_wine
     ok(!is_topmost(hwnd_child), "child should NOT be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
     todo_wine
@@ -16716,6 +16748,7 @@ START_TEST(win)
      * tend to break the tests which are sensitive to z-order and activation
      * state of hwndMain and hwndMain2 windows.
      */
+    test_topmost_owner();
     test_topmost();
 
     test_shell_window();
