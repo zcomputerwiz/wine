@@ -1622,6 +1622,7 @@ devmgmt.msc,"@%11%\mmc.exe,-1"
 gpedit.msc,"@%11%\mmc.exe,-2"
 secpol.msc,"@%11%\mmc.exe,-3"
 compmgmt.msc,"@%11%\mmc.exe,-4"
+eventvwr.msc,"@%11%\mmc.exe,-5"
 
 [NlsFiles]
 c_037.nls

@@ -56,6 +56,7 @@ enum sysrun_conf
 };
 extern enum sysrun_conf sysrun_conf_get( const char *key, char *value, size_t size );
 extern gid_t sysrun_group(void);
+extern void sysrun_protect_server(void);  /* session 0's server: not dumpable */
 
 /* raise the effective group to the system group; returns 1 if it was raised, to be passed to sysrun_drop() */
 extern int sysrun_raise(void);
