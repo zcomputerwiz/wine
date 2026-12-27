@@ -1429,20 +1429,43 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
 }
 
 
+static int fd_store_dos_attrib( int fd, UINT attr, BOOL set )
+{
+    /* encode the attributes in Samba 3 ASCII format. Samba 4 has extended
+     * this format with more features, but retains compatibility with the
+     * earlier format. */
+    char data[11];
+    int len = snprintf( data, sizeof(data), "0x%x", attr );
+
+    if (set) return xattr_fset( fd, SAMBA_XATTR_DOS_ATTRIB, data, len );
+    return xattr_fremove( fd, SAMBA_XATTR_DOS_ATTRIB );
+}
+
+
 static int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set, BOOL is_dir )
 {
+    char data[64];
+    struct stat st;
+    int ret, err;
+
     /* we only store the HIDDEN and SYSTEM attributes, and READONLY of a directory */
     attr &= is_dir ? XATTR_DIR_ATTRIBS_MASK : XATTR_ATTRIBS_MASK;
-    if (force_set || attr != 0)
+    force_set = force_set || attr != 0;
+
+    if ((ret = fd_store_dos_attrib( fd, attr, force_set )) != -1 || errno != EACCES || is_dir) return ret;
+
+    /* a read-only file does not take an extended attribute, not even from its owner, except root */
+    if (!force_set && xattr_fget( fd, SAMBA_XATTR_DOS_ATTRIB, data, sizeof(data) ) == -1) return 0;
+    if (fstat( fd, &st ) == -1 || (st.st_mode & S_IWUSR) || fchmod( fd, st.st_mode | S_IWUSR ) == -1)
     {
-        /* encode the attributes in Samba 3 ASCII format. Samba 4 has extended
-         * this format with more features, but retains compatibility with the
-         * earlier format. */
-        char data[11];
-        int len = snprintf( data, sizeof(data), "0x%x", attr );
-        return xattr_fset( fd, SAMBA_XATTR_DOS_ATTRIB, data, len );
+        errno = EACCES;
+        return -1;
     }
-    else return xattr_fremove( fd, SAMBA_XATTR_DOS_ATTRIB );
+    ret = fd_store_dos_attrib( fd, attr, force_set );
+    err = errno;
+    fchmod( fd, st.st_mode );
+    errno = err;
+    return ret;
 }
 
 
