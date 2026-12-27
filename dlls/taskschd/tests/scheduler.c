@@ -2924,6 +2924,247 @@ static void check_stored_task(ITaskFolder *root, const WCHAR *name, const WCHAR 
     IRegisteredTask_Release(task);
 }
 
+/* the answers of Windows 11 to texts that something is wrong with */
+static void test_wrong_texts(void)
+{
+#define TASK(attr, xml) L"<Task version=\"1.2\" " attr TASK_NS L">" xml L"</Task>"
+#define DECLARATION L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>"
+#define TIME_TRIGGER(attr, xml) L"<Triggers><TimeTrigger" attr L">" xml START_TIME L"</TimeTrigger></Triggers>"
+    static const struct
+    {
+        const WCHAR *xml;
+        HRESULT hr;
+        BOOL todo;
+    }
+    tests[] =
+    {
+        { L"\xfeff" DECLARATION TASK(L"", ONE_ACTION), S_OK },
+        { L"\xfeff" TASK(L"", ONE_ACTION), S_OK },
+        { L"\r\n" TASK(L"", ONE_ACTION), S_OK },
+        { L"\xfeff\xfeff" TASK(L"", ONE_ACTION), SCHED_E_MALFORMEDXML },
+        { L" " DECLARATION TASK(L"", ONE_ACTION), SCHED_E_MALFORMEDXML },
+        { L"<?xml version=\"1.0\" encoding=\"UTF-8\"?>" TASK(L"", ONE_ACTION), SCHED_E_MALFORMEDXML, TRUE },
+        /* attributes */
+        { TASK(L"xmlns:a=\"urn:a\" ", ONE_ACTION), S_OK },
+        { TASK(L"", L"<Settings xmlns:a=\"urn:a\"/>" ONE_ACTION), S_OK },
+        { TASK(L"", L"<Settings " TASK_NS L"/>" ONE_ACTION), S_OK },
+        { TASK(L"", L"<Settings xmlns=\"urn:a\"/>" ONE_ACTION), SCHED_E_NAMESPACE },
+        { TASK(L"zz=\"1\" ", ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"xml:lang=\"en\" ", ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"xmlns:a=\"urn:a\" a:version=\"1\" ", ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", L"<Settings zz=\"1\"/>" ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", L"<Settings><IdleSettings zz=\"1\"/></Settings>" ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", L"<RegistrationInfo zz=\"1\"/>" ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", L"<RegistrationInfo><Description zz=\"1\">a</Description></RegistrationInfo>" ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", L"<Triggers zz=\"1\"/>" ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", TIME_TRIGGER(L" zz=\"1\"", L"") ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", TIME_TRIGGER(L" id=\"1\"", L"") ONE_ACTION), S_OK },
+        { TASK(L"", TIME_TRIGGER(L"", L"<Repetition zz=\"1\"><Interval>PT5M</Interval></Repetition>") ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", L"<Principals zz=\"1\"/>" ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", L"<Principals><Principal zz=\"1\"/></Principals>" ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", L"<Data zz=\"1\">a</Data>" ONE_ACTION), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", L"<Actions zz=\"1\"><Exec><Command>c</Command></Exec></Actions>"), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", L"<Actions><Exec zz=\"1\"><Command>c</Command></Exec></Actions>"), SCHED_E_UNEXPECTEDNODE },
+        { TASK(L"", L"<Actions><Exec><Command zz=\"1\">c</Command></Exec></Actions>"), SCHED_E_UNEXPECTEDNODE },
+        /* values that need each other */
+        { TASK(L"", TIME_TRIGGER(L"", L"<Repetition><Interval>PT5M</Interval></Repetition>") ONE_ACTION), S_OK },
+        { TASK(L"", TIME_TRIGGER(L"", L"<Repetition/>") ONE_ACTION), SCHED_E_MISSINGNODE },
+        { TASK(L"", TIME_TRIGGER(L"", L"<Repetition><Duration>PT1H</Duration></Repetition>") ONE_ACTION), SCHED_E_MISSINGNODE },
+        { TASK(L"", TIME_TRIGGER(L"", L"<Repetition><StopAtDurationEnd>true</StopAtDurationEnd></Repetition>") ONE_ACTION),
+          SCHED_E_MISSINGNODE },
+        { TASK(L"", TIME_TRIGGER(L"", L"<Repetition><Interval/><Duration>PT1H</Duration></Repetition>") ONE_ACTION), SCHED_E_INVALIDVALUE },
+        { TASK(L"", L"<Settings><RestartOnFailure/></Settings>" ONE_ACTION), SCHED_E_MISSINGNODE },
+        { TASK(L"", L"<Settings><RestartOnFailure><Count>3</Count></RestartOnFailure></Settings>" ONE_ACTION), SCHED_E_MISSINGNODE },
+        { TASK(L"", L"<Settings><RestartOnFailure><Interval>PT5M</Interval></RestartOnFailure></Settings>" ONE_ACTION),
+          SCHED_E_MISSINGNODE },
+        { TASK(L"", L"<Actions/>"), SCHED_E_MISSINGNODE },
+    };
+    static const WCHAR bad_action[] =
+        TASK(L"", L"<RegistrationInfo><Description>new</Description></RegistrationInfo><Actions><Bad/></Actions>");
+    ITaskDefinition *taskdef;
+    ITaskService *service;
+    ITaskFolder *root;
+    VARIANT v_null;
+    HRESULT hr;
+    BSTR str;
+    int i;
+
+    hr = CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskService, (void **)&service);
+    ok(hr == S_OK, "CoCreateInstance error %#lx\n", hr);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%d", i);
+        taskdef = new_task(service);
+        hr = ITaskDefinition_put_XmlText(taskdef, (BSTR)tests[i].xml);
+        todo_wine_if(tests[i].todo)
+        ok(hr == tests[i].hr, "got %#lx for %s\n", hr, wine_dbgstr_w(tests[i].xml));
+        if (hr == S_OK)
+        {
+            hr = ITaskDefinition_get_XmlText(taskdef, &str);
+            ok(hr == S_OK, "got %#lx\n", hr);
+            ok(!wcsncmp(str, L"<?xml", 5), "got %s\n", wine_dbgstr_w(str));
+            SysFreeString(str);
+        }
+        ITaskDefinition_Release(taskdef);
+        winetest_pop_context();
+    }
+
+    /* a definition without an action has a text, but is not registered; neither is what is left after an error */
+    V_VT(&v_null) = VT_NULL;
+    hr = ITaskService_Connect(service, v_null, v_null, v_null, v_null);
+    ok(hr == S_OK, "Connect error %#lx\n", hr);
+    hr = ITaskService_GetFolder(service, (BSTR)L"\\", &root);
+    ok(hr == S_OK, "GetFolder error %#lx\n", hr);
+    for (i = 0; i < 2; i++)
+    {
+        winetest_push_context("%d", i);
+        taskdef = new_task(service);
+        if (i)
+        {
+            add_action(taskdef, NULL, L"before", NULL, NULL);
+            hr = ITaskDefinition_put_XmlText(taskdef, (BSTR)bad_action);
+            ok(hr == SCHED_E_UNEXPECTEDNODE, "got %#lx\n", hr);
+        }
+        hr = ITaskDefinition_get_XmlText(taskdef, &str);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        ok(!!wcsstr(str, L"<Actions />"), "got %s\n", wine_dbgstr_w(str));
+        SysFreeString(str);
+        hr = ITaskFolder_RegisterTaskDefinition(root, (BSTR)L"Wine", taskdef, TASK_VALIDATE_ONLY, v_null, v_null,
+                                                TASK_LOGON_INTERACTIVE_TOKEN, v_null, NULL);
+        ok(hr == SCHED_E_MISSINGNODE, "got %#lx\n", hr);
+        ITaskDefinition_Release(taskdef);
+        winetest_pop_context();
+    }
+    ITaskFolder_Release(root);
+    ITaskService_Release(service);
+#undef TIME_TRIGGER
+#undef TASK
+}
+
+static void test_characters(void)
+{
+    static const struct
+    {
+        const WCHAR *value, *text, *attribute;
+        HRESULT hr;
+    }
+    tests[] =
+    {
+        { L"a\rb", L"a\r\nb", L"a&#xD;b" },
+        { L"a\nb", L"a\r\nb", L"a&#xA;b" },
+        { L"a\r\nb", L"a\r\nb", L"a&#xD;&#xA;b" },
+        { L"a\n\rb", L"a\r\n\r\nb", L"a&#xA;&#xD;b" },
+        { L"a\tb", L"a\tb", L"a&#x9;b" },
+        { L"  a  ", L"  a  ", L"  a  " },
+        { L"a\xd83d\xde00", L"a\xd83d\xde00", L"a\xd83d\xde00" },
+        { L"a\x01", NULL, NULL, 0xc00cee2b /* WC_E_XMLCHARACTER */ },
+        { L"a\xfffe", NULL, NULL, 0xc00cee2b },
+        { L"a\xd83d", NULL, NULL, 0xc00cef0c /* WR_E_INVALIDSURROGATEPAIR */ },
+    };
+    IRegistrationInfo *info;
+    ITaskDefinition *taskdef;
+    ITaskService *service;
+    WCHAR expect[64];
+    HRESULT hr;
+    BSTR str;
+    int i, j;
+
+    hr = CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskService, (void **)&service);
+    ok(hr == S_OK, "CoCreateInstance error %#lx\n", hr);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        for (j = 0; j < 3; j++)
+        {
+            winetest_push_context("%d, %d", i, j);
+            taskdef = new_task(service);
+            add_action(taskdef, j == 0 ? tests[i].value : NULL, L"c", NULL, NULL);
+            if (j == 1)
+            {
+                hr = ITaskDefinition_get_RegistrationInfo(taskdef, &info);
+                ok(hr == S_OK, "got %#lx\n", hr);
+                hr = IRegistrationInfo_put_Description(info, (BSTR)tests[i].value);
+                ok(hr == S_OK, "got %#lx\n", hr);
+                IRegistrationInfo_Release(info);
+            }
+            if (j == 2)
+            {
+                hr = ITaskDefinition_put_Data(taskdef, (BSTR)tests[i].value);
+                ok(hr == S_OK, "got %#lx\n", hr);
+            }
+            str = NULL;
+            hr = ITaskDefinition_get_XmlText(taskdef, &str);
+            ok(hr == tests[i].hr, "got %#lx\n", hr);
+            if (hr == S_OK)
+            {
+                swprintf(expect, ARRAY_SIZE(expect), j == 0 ? L"<Exec id=\"%s\">" : j == 1 ? L"<Description>%s</Description>" :
+                         L"<Data><![CDATA[%s]]></Data>", j ? tests[i].text : tests[i].attribute);
+                ok(!!wcsstr(str, expect), "%s is not in %s\n", wine_dbgstr_w(expect), wine_dbgstr_w(str));
+            }
+            SysFreeString(str);
+            ITaskDefinition_Release(taskdef);
+            winetest_pop_context();
+        }
+    }
+    ITaskService_Release(service);
+}
+
+static void test_account_names(void)
+{
+    static const struct
+    {
+        const WCHAR *name;
+        const WCHAR *sid;
+    }
+    tests[] =
+    {
+        { L"system", L"S-1-5-18" },
+        { L"NT AUTHORITY\\SYSTEM", L"S-1-5-18" },
+        { L"LocalService", L"S-1-5-19" },
+        { L"NT AUTHORITY\\LOCAL SERVICE", L"S-1-5-19" },
+        { L"NETWORK SERVICE", L"S-1-5-20" },
+        { L"NT AUTHORITY\\NetworkService", L"S-1-5-20" },
+        { L"LocalSystem" },
+        { L".\\SYSTEM" },
+        { L"XX\\SYSTEM" },
+    };
+    ITaskDefinition *taskdef;
+    ITaskService *service;
+    IPrincipal *principal;
+    TASK_LOGON_TYPE logon;
+    WCHAR xml[512];
+    HRESULT hr;
+    BSTR str;
+    int i;
+
+    hr = CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskService, (void **)&service);
+    ok(hr == S_OK, "CoCreateInstance error %#lx\n", hr);
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s", wine_dbgstr_w(tests[i].name));
+        swprintf(xml, ARRAY_SIZE(xml), L"<Task version=\"1.2\" " TASK_NS L"><Principals><Principal><UserId>%s</UserId></Principal>"
+                 "</Principals>" ONE_ACTION L"</Task>", tests[i].name);
+        taskdef = new_task(service);
+        hr = ITaskDefinition_put_XmlText(taskdef, xml);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        hr = ITaskDefinition_get_Principal(taskdef, &principal);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        logon = 0;
+        hr = IPrincipal_get_LogonType(principal, &logon);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        ok(logon == (tests[i].sid ? TASK_LOGON_SERVICE_ACCOUNT : TASK_LOGON_INTERACTIVE_TOKEN), "got %d\n", logon);
+        IPrincipal_Release(principal);
+        hr = ITaskDefinition_get_XmlText(taskdef, &str);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        ok(!!wcsstr(str, tests[i].sid ? tests[i].sid : tests[i].name), "got %s\n", wine_dbgstr_w(str));
+        SysFreeString(str);
+        ITaskDefinition_Release(taskdef);
+        winetest_pop_context();
+    }
+    ITaskService_Release(service);
+}
+
 /* What was there and could not be shown must not come back after a program removed or replaced it. */
 static void test_unsupported_parts(void)
 {
@@ -3109,6 +3350,31 @@ static void test_stored_task(void)
     if (hr == S_OK) IRegisteredTask_Release(task);
     check_stored_task(root, name, L"c", TRUE, L"<WeeksInterval>2</WeeksInterval>");
 
+    /* a text as it is in an exported file; and again what was opened, unchanged */
+    hr = ITaskFolder_RegisterTask(root, (BSTR)L"Wine stored task 2", (BSTR)L"\xfeff" DECLARATION L"\r\n<Task version=\"1.2\" "
+                                  TASK_NS L">" ONE_ACTION L"</Task>", TASK_CREATE_OR_UPDATE, v_null, v_null,
+                                  TASK_LOGON_INTERACTIVE_TOKEN, v_null, &task);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (hr == S_OK) IRegisteredTask_Release(task);
+    hr = ITaskFolder_GetTask(root, (BSTR)L"Wine stored task 2", &task);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (hr == S_OK)
+    {
+        hr = IRegisteredTask_get_Definition(task, &taskdef);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        IRegisteredTask_Release(task);
+        hr = ITaskFolder_RegisterTaskDefinition(root, (BSTR)L"Wine stored task 2", taskdef, TASK_CREATE_OR_UPDATE, v_null, v_null,
+                                                TASK_LOGON_INTERACTIVE_TOKEN, v_null, &task);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        if (hr == S_OK) IRegisteredTask_Release(task);
+        ITaskDefinition_Release(taskdef);
+        hr = ITaskFolder_GetTask(root, (BSTR)L"Wine stored task 2", &task);
+        ok(hr == S_OK, "got %#lx\n", hr);
+        if (hr == S_OK) IRegisteredTask_Release(task);
+    }
+    hr = ITaskFolder_DeleteTask(root, (BSTR)L"Wine stored task 2", 0);
+    ok(hr == S_OK, "got %#lx\n", hr);
+
     /* registered again without its trigger: not with the text that still has it */
     hr = ITaskFolder_GetTask(root, name, &task);
     ok(hr == S_OK, "got %#lx\n", hr);
@@ -3163,6 +3429,9 @@ START_TEST(scheduler)
     test_TaskDefinition();
     test_xml_text();
     test_collections();
+    test_wrong_texts();
+    test_characters();
+    test_account_names();
     test_unsupported_parts();
     test_stored_task();
     test_get_Count_and_Item();

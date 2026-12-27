@@ -27,7 +27,6 @@
 #include "xmllite.h"
 #include "taskschd.h"
 #include "winsvc.h"
-#include "sddl.h"
 #include "schrpc.h"
 #include "taskschd_private.h"
 
@@ -2368,23 +2367,57 @@ static void write_string(struct xml_writer *w, const WCHAR *str)
 }
 
 /* every text and attribute that comes from outside goes through here */
-static void write_escaped(struct xml_writer *w, const WCHAR *str, BOOL attribute)
+enum text_kind { TEXT_CONTENT, TEXT_ATTRIBUTE, TEXT_CDATA };
+
+/* As Windows writes it: a line end is CR LF, except in an attribute; what XML cannot hold is an error, because no
+ * reader opens a task with it again. */
+static void write_escaped(struct xml_writer *w, const WCHAR *str, enum text_kind kind)
 {
-    const WCHAR *stop = attribute ? L"&<\"" : L"&<>";
+    const WCHAR *p;
 
-    while (*str)
+    for (p = str; *p && SUCCEEDED(w->hr); p++)
     {
-        size_t len = wcscspn(str, stop);
-
-        write_chars(w, str, len);
-        str += len;
-        if (!*str) break;
-        switch (*str++)
+        if (IS_HIGH_SURROGATE(*p) && IS_LOW_SURROGATE(p[1]))
         {
-        case '&': write_string(w, L"&amp;"); break;
-        case '<': write_string(w, L"&lt;"); break;
-        case '>': write_string(w, L"&gt;"); break;
-        case '"': write_string(w, L"&quot;"); break;
+            write_chars(w, p++, 2);
+            continue;
+        }
+        if (IS_HIGH_SURROGATE(*p) || IS_LOW_SURROGATE(*p))
+        {
+            w->hr = WR_E_INVALIDSURROGATEPAIR;
+            break;
+        }
+        switch (*p)
+        {
+        case '\t':
+            if (kind == TEXT_ATTRIBUTE) write_string(w, L"&#x9;");
+            else write_chars(w, p, 1);
+            break;
+        case '\r':
+            if (kind == TEXT_ATTRIBUTE) write_string(w, L"&#xD;");
+            else if (p[1] != '\n') write_string(w, L"\r\n");
+            break;
+        case '\n':
+            write_string(w, kind == TEXT_ATTRIBUTE ? L"&#xA;" : L"\r\n");
+            break;
+        case '&':
+            write_string(w, kind == TEXT_CDATA ? L"&" : L"&amp;");
+            break;
+        case '<':
+            write_string(w, kind == TEXT_CDATA ? L"<" : L"&lt;");
+            break;
+        case '>':
+            /* the end of a CDATA section cannot stand inside one: it is divided between two */
+            if (kind == TEXT_CDATA && p - str >= 2 && p[-1] == ']' && p[-2] == ']') write_string(w, L"]]><![CDATA[");
+            write_string(w, kind == TEXT_CONTENT ? L"&gt;" : L">");
+            break;
+        case '"':
+            write_string(w, kind == TEXT_ATTRIBUTE ? L"&quot;" : L"\"");
+            break;
+        default:
+            if (*p < ' ' || *p >= 0xfffe) w->hr = WC_E_XMLCHARACTER;
+            else write_chars(w, p, 1);
+            break;
         }
     }
 }
@@ -2407,7 +2440,7 @@ static void open_element(struct xml_writer *w, const WCHAR *name, const WCHAR *a
         write_string(w, L" ");
         write_string(w, attr);
         write_string(w, L"=\"");
-        write_escaped(w, value, TRUE);
+        write_escaped(w, value, TEXT_ATTRIBUTE);
         write_string(w, L"\"");
     }
     write_string(w, L">\r\n");
@@ -2436,7 +2469,7 @@ static void write_text_value(struct xml_writer *w, const WCHAR *name, const WCHA
     write_string(w, L"<");
     write_string(w, name);
     write_string(w, L">");
-    write_escaped(w, value, FALSE);
+    write_escaped(w, value, TEXT_CONTENT);
     write_string(w, L"</");
     write_string(w, name);
     write_string(w, L">\r\n");
@@ -2458,7 +2491,7 @@ static void write_hidden_value(struct xml_writer *w, int value, const WCHAR *str
     if (!w->all) return;
     swprintf(s, ARRAY_SIZE(s), L"<!-- %d ", value);
     write_string(w, s);
-    if (str) write_escaped(w, str, FALSE);
+    if (str) write_escaped(w, str, TEXT_CONTENT);
     write_string(w, L" -->");
 }
 
@@ -2835,19 +2868,10 @@ static void write_settings(struct xml_writer *w, ITaskSettings *settings, TASK_C
 
 static void write_data(struct xml_writer *w, const WCHAR *data)
 {
-    const WCHAR *end;
-
     if (!data || !*data) return;
     write_indent(w);
     write_string(w, L"<Data><![CDATA[");
-    /* the end of a section cannot stand inside one: it is divided between two */
-    while ((end = wcsstr(data, L"]]>")))
-    {
-        write_chars(w, data, end + 2 - data);
-        write_string(w, L"]]><![CDATA[");
-        data = end + 2;
-    }
-    write_string(w, data);
+    write_escaped(w, data, TEXT_CDATA);
     write_string(w, L"]]></Data>\r\n");
 }
 
@@ -3003,16 +3027,70 @@ struct xml_input
     BOOL stored;        /* a task of the store: may lack what a new one must have */
 };
 
+static const WCHAR task_namespace[] = L"http://schemas.microsoft.com/windows/2004/02/mit/task";
+
+/* An attribute that its element does not have: an error as on Windows, but a task of the store stays readable. */
+static HRESULT unknown_attribute(struct xml_input *in, const WCHAR *name)
+{
+    if (!in->stored)
+    {
+        WARN("unexpected attribute %s\n", debugstr_w(name));
+        return SCHED_E_UNEXPECTEDNODE;
+    }
+    FIXME("attribute %s is not supported\n", debugstr_w(name));
+    in->incomplete = TRUE;
+    return S_OK;
+}
+
+/* Every element comes through here (next_element), so none can have an attribute that is passed over. The ones
+ * that are allowed are read by read_attribute(). */
+static HRESULT check_attributes(struct xml_input *in)
+{
+    static const WCHAR * const with_id[] =
+    {
+        L"Principal", L"Exec", L"ComHandler", L"SendEmail", L"ShowMessage", L"TimeTrigger", L"CalendarTrigger",
+        L"RegistrationTrigger", L"LogonTrigger", L"BootTrigger", L"IdleTrigger", L"EventTrigger",
+        L"SessionStateChangeTrigger", L"WnfStateChangeTrigger",
+    };
+    const WCHAR *name, *prefix, *value, *allowed = L"";
+    HRESULT hr, next;
+    unsigned int i;
+
+    if (FAILED(hr = IXmlReader_GetLocalName(in->reader, &name, NULL))) return hr;
+    if (!wcscmp(name, L"Actions")) allowed = L"Context";
+    for (i = 0; i < ARRAY_SIZE(with_id); i++) if (!wcscmp(name, with_id[i])) allowed = L"id";
+
+    for (next = IXmlReader_MoveToFirstAttribute(in->reader); next == S_OK; next = IXmlReader_MoveToNextAttribute(in->reader))
+    {
+        if (FAILED(hr = IXmlReader_GetLocalName(in->reader, &name, NULL))) break;
+        if (FAILED(hr = IXmlReader_GetPrefix(in->reader, &prefix, NULL))) break;
+        if (!wcscmp(prefix, L"xmlns")) continue;    /* (what uses it is refused) */
+        if (!*prefix && !wcscmp(name, allowed)) continue;
+        if (!*prefix && !wcscmp(name, L"xmlns"))
+        {
+            if (FAILED(hr = IXmlReader_GetValue(in->reader, &value, NULL))) break;
+            if (!wcscmp(value, task_namespace)) continue;
+            hr = SCHED_E_NAMESPACE;
+            break;
+        }
+        if (FAILED(hr = unknown_attribute(in, name))) break;
+    }
+    IXmlReader_MoveToElement(in->reader);
+    return FAILED(hr) ? hr : S_OK;
+}
+
 /* the next element inside the current one: S_OK, or S_FALSE at its end */
 static HRESULT next_element(struct xml_input *in, const WCHAR **name)
 {
     XmlNodeType type;
+    HRESULT hr;
 
     while (IXmlReader_Read(in->reader, &type) == S_OK)
     {
         switch (type)
         {
         case XmlNodeType_Element:
+            if (FAILED(hr = check_attributes(in))) return hr;
             return IXmlReader_GetLocalName(in->reader, name, NULL);
         case XmlNodeType_EndElement:
             return S_FALSE;
@@ -3046,13 +3124,8 @@ static HRESULT skip_element(struct xml_input *in, const WCHAR *name)
     return SCHED_E_MALFORMEDXML;
 }
 
-static void skip_attribute(struct xml_input *in, const WCHAR *name)
-{
-    FIXME("attribute %s is not supported\n", debugstr_w(name));
-    in->incomplete = TRUE;
-}
-
-/* The one attribute that an element may have; NULL when it is not there. The reader is back at the element. */
+/* The one attribute that an element may have (check_attributes() saw them all); NULL when it is not there. The
+ * reader is back at the element. */
 static HRESULT read_attribute(struct xml_input *in, const WCHAR *wanted, BSTR *ret)
 {
     const WCHAR *name, *value;
@@ -3062,11 +3135,7 @@ static HRESULT read_attribute(struct xml_input *in, const WCHAR *wanted, BSTR *r
     for (next = IXmlReader_MoveToFirstAttribute(in->reader); next == S_OK; next = IXmlReader_MoveToNextAttribute(in->reader))
     {
         if (FAILED(hr = IXmlReader_GetLocalName(in->reader, &name, NULL))) break;
-        if (wcscmp(name, wanted))
-        {
-            skip_attribute(in, name);
-            continue;
-        }
+        if (wcscmp(name, wanted)) continue;
         if (FAILED(hr = IXmlReader_GetValue(in->reader, &value, NULL))) break;
         SysFreeString(*ret);
         if (!(*ret = SysAllocString(value)))
@@ -3085,7 +3154,7 @@ static HRESULT read_attribute(struct xml_input *in, const WCHAR *wanted, BSTR *r
     return S_OK;
 }
 
-/* the current element's text without the space around it */
+/* the current element's text without the space around it, as on Windows (Description, Arguments and all others) */
 static HRESULT read_text(struct xml_input *in, BSTR *ret)
 {
     WCHAR *text = NULL, *start, *new_text;
@@ -3238,10 +3307,10 @@ static HRESULT read_value(struct xml_input *in, BSTR *value)
 static HRESULT read_repetition(struct xml_input *in, struct trigger_values *v)
 {
     const WCHAR *name;
-    HRESULT hr;
+    HRESULT hr = S_FALSE;
+    BOOL empty = IXmlReader_IsEmptyElement(in->reader);
 
-    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
-    while ((hr = next_element(in, &name)) == S_OK)
+    while (!empty && (hr = next_element(in, &name)) == S_OK)
     {
         if (!wcscmp(name, L"Interval")) hr = read_value(in, &v->interval);
         else if (!wcscmp(name, L"Duration")) hr = read_value(in, &v->duration);
@@ -3249,7 +3318,12 @@ static HRESULT read_repetition(struct xml_input *in, struct trigger_values *v)
         else hr = SCHED_E_UNEXPECTEDNODE;
         if (FAILED(hr)) return hr;
     }
-    return hr;
+    if (FAILED(hr)) return hr;
+    if (v->interval && *v->interval) return S_OK;
+    /* the writer leaves out a repetition without an interval */
+    in->incomplete = TRUE;
+    if (in->stored) return S_OK;
+    return v->interval ? SCHED_E_INVALIDVALUE : SCHED_E_MISSINGNODE;
 }
 
 static HRESULT read_schedule_by_day(struct xml_input *in, struct trigger_values *v)
@@ -3399,15 +3473,23 @@ static HRESULT read_triggers(struct xml_input *in, ITaskDefinition *taskdef)
     return FAILED(hr) ? hr : S_OK;
 }
 
-/* A service account has a logon type of its own, whatever the text says, and is kept by its SID. */
+/* A service account has a logon type of its own, whatever the text says, and is kept by its SID. Windows knows
+ * these names and no others ("LocalSystem" is not one), so no name is looked up: that can take long in a domain. */
 static HRESULT set_account_logon_type(Principal *principal)
 {
-    BYTE buffer[SECURITY_MAX_SID_SIZE];
-    PSID sid = buffer, str_sid = NULL;
-    DWORD size = sizeof(buffer), domain_len = 256;
-    WCHAR domain[256], *str;
-    SID_NAME_USE use;
-    HRESULT hr = S_OK;
+    static const struct
+    {
+        const WCHAR *sid, *name, *other_name;
+    }
+    accounts[] =
+    {
+        { L"S-1-5-18", L"SYSTEM", L"SYSTEM" },
+        { L"S-1-5-19", L"LOCAL SERVICE", L"LocalService" },
+        { L"S-1-5-20", L"NETWORK SERVICE", L"NetworkService" },
+    };
+    static const WCHAR authority[] = L"NT AUTHORITY\\";
+    const WCHAR *name = principal->user_id;
+    unsigned int i;
 
     if (principal->group_id)
     {
@@ -3416,24 +3498,17 @@ static HRESULT set_account_logon_type(Principal *principal)
         principal->logon_type = TASK_LOGON_GROUP;
         return S_OK;
     }
-    if (!principal->user_id) return S_OK;
+    if (!name) return S_OK;
 
-    if (ConvertStringSidToSidW(principal->user_id, &str_sid)) sid = str_sid;
-    else if (!LookupAccountNameW(NULL, principal->user_id, sid, &size, domain, &domain_len, &use)) return S_OK;
-
-    if (IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinLocalServiceSid) ||
-        IsWellKnownSid(sid, WinNetworkServiceSid))
+    if (!wcsnicmp(name, authority, ARRAY_SIZE(authority) - 1)) name += ARRAY_SIZE(authority) - 1;
+    for (i = 0; i < ARRAY_SIZE(accounts); i++)
     {
+        if (wcsicmp(principal->user_id, accounts[i].sid) && wcsicmp(name, accounts[i].name) &&
+            wcsicmp(name, accounts[i].other_name)) continue;
         principal->logon_type = TASK_LOGON_SERVICE_ACCOUNT;
-        if (ConvertSidToStringSidW(sid, &str))
-        {
-            hr = put_string_property(&principal->user_id, str);
-            LocalFree(str);
-        }
-        else hr = HRESULT_FROM_WIN32(GetLastError());
+        return put_string_property(&principal->user_id, accounts[i].sid);
     }
-    LocalFree(str_sid);
-    return hr;
+    return S_OK;
 }
 
 static HRESULT read_principal(struct xml_input *in, ITaskDefinition *taskdef)
@@ -3519,23 +3594,32 @@ static HRESULT read_idle_settings(struct xml_input *in, ITaskSettings *taskset)
 
 static HRESULT read_restart_on_failure(struct xml_input *in, ITaskSettings *taskset)
 {
+    BOOL have_interval = FALSE, have_count = FALSE;
     const WCHAR *name;
-    HRESULT hr;
+    HRESULT hr = S_FALSE;
+    BOOL empty = IXmlReader_IsEmptyElement(in->reader);
     BSTR text;
     int count;
 
-    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
-    while ((hr = next_element(in, &name)) == S_OK)
+    while (!empty && (hr = next_element(in, &name)) == S_OK)
     {
-        if (!wcscmp(name, L"Interval")) PUT_TEXT(ITaskSettings_put_RestartInterval, taskset);
+        if (!wcscmp(name, L"Interval"))
+        {
+            have_interval = TRUE;
+            PUT_TEXT(ITaskSettings_put_RestartInterval, taskset);
+        }
         else if (!wcscmp(name, L"Count"))
         {
+            have_count = TRUE;
             if (SUCCEEDED(hr = read_int(in, &count))) hr = ITaskSettings_put_RestartCount(taskset, count);
         }
         else hr = skip_element(in, name);
         if (FAILED(hr)) return hr;
     }
-    return hr;
+    if (FAILED(hr) || (have_interval && have_count)) return hr;
+    /* the writer needs both */
+    in->incomplete = TRUE;
+    return in->stored ? S_OK : SCHED_E_MISSINGNODE;
 }
 
 static HRESULT read_settings(struct xml_input *in, ITaskSettings *taskset)
@@ -3713,18 +3797,21 @@ static HRESULT read_data(struct xml_input *in, ITaskDefinition *taskdef)
 
 static HRESULT read_task_attributes(struct xml_input *in, ITaskSettings *taskset)
 {
-    const WCHAR *name, *value;
+    const WCHAR *name, *prefix, *value;
     BOOL xmlns_ok = FALSE;
     HRESULT hr, next;
 
     for (next = IXmlReader_MoveToFirstAttribute(in->reader); next == S_OK; next = IXmlReader_MoveToNextAttribute(in->reader))
     {
         if (FAILED(hr = IXmlReader_GetLocalName(in->reader, &name, NULL))) return hr;
+        if (FAILED(hr = IXmlReader_GetPrefix(in->reader, &prefix, NULL))) return hr;
         if (FAILED(hr = IXmlReader_GetValue(in->reader, &value, NULL))) return hr;
 
         TRACE("%s=%s\n", debugstr_w(name), debugstr_w(value));
 
-        if (!wcscmp(name, L"version"))
+        if (!wcscmp(prefix, L"xmlns")) continue;
+        if (*prefix) hr = unknown_attribute(in, name);
+        else if (!wcscmp(name, L"version"))
         {
             if (!wcsncmp(value, L"1.", 2) && value[2] >= '0' && value[2] <= '0' + MAX_COMPATIBILITY && !value[3])
             {
@@ -3737,9 +3824,10 @@ static HRESULT read_task_attributes(struct xml_input *in, ITaskSettings *taskset
             }
         }
         else if (!wcscmp(name, L"xmlns"))
-            xmlns_ok = !wcscmp(value, L"http://schemas.microsoft.com/windows/2004/02/mit/task");
+            xmlns_ok = !wcscmp(value, task_namespace);
         else
-            skip_attribute(in, name);
+            hr = unknown_attribute(in, name);
+        if (FAILED(hr)) return hr;
     }
     IXmlReader_MoveToElement(in->reader);
     return xmlns_ok ? S_OK : SCHED_E_NAMESPACE;
@@ -3822,21 +3910,66 @@ static void forget_given_xml(TaskDefinition *taskdef)
     taskdef->incomplete = taskdef->changed = FALSE;
 }
 
+static void clear_definition(TaskDefinition *taskdef)
+{
+    forget_given_xml(taskdef);
+    if (taskdef->reginfo)
+    {
+        IRegistrationInfo_Release(taskdef->reginfo);
+        taskdef->reginfo = NULL;
+    }
+    if (taskdef->taskset)
+    {
+        ITaskSettings_Release(taskdef->taskset);
+        taskdef->taskset = NULL;
+    }
+    if (taskdef->triggers)
+    {
+        ITriggerCollection_Release(taskdef->triggers);
+        taskdef->triggers = NULL;
+    }
+    if (taskdef->principal)
+    {
+        IPrincipal_Release(taskdef->principal);
+        taskdef->principal = NULL;
+    }
+    if (taskdef->actions)
+    {
+        IActionCollection_Release(taskdef->actions);
+        taskdef->actions = NULL;
+    }
+    if (taskdef->data)
+    {
+        SysFreeString(taskdef->data);
+        taskdef->data = NULL;
+    }
+}
+
 static HRESULT put_xml(TaskDefinition *taskdef, const WCHAR *xml, BOOL stored)
 {
     struct xml_input in = { .stored = stored };
     HRESULT hr;
     IStream *stream;
     HGLOBAL hmem;
-    void *buf;
+    WCHAR *buf;
 
     if (!xml) return E_INVALIDARG;
 
-    hmem = GlobalAlloc(0, lstrlenW(xml) * sizeof(WCHAR));
+    /* One byte order mark, what a program has that read an exported file as it is. It does not belong to the text
+     * that is kept: the service would store it before the declaration, and then nothing reads the file again. */
+    if (*xml == 0xfeff && *++xml == 0xfeff)
+    {
+        clear_definition(taskdef);
+        return SCHED_E_MALFORMEDXML;
+    }
+
+    hmem = GlobalAlloc(0, (lstrlenW(xml) + 1) * sizeof(WCHAR));
     if (!hmem) return E_OUTOFMEMORY;
 
+    /* the reader does have the mark: without it, it takes a text that begins with a line end for UTF-8 */
     buf = GlobalLock(hmem);
-    memcpy(buf, xml, lstrlenW(xml) * sizeof(WCHAR));
+    buf[0] = 0xfeff;
+    memcpy(buf + 1, xml, lstrlenW(xml) * sizeof(WCHAR));
     GlobalUnlock(hmem);
 
     hr = CreateStreamOnHGlobal(hmem, TRUE, &stream);
@@ -3856,46 +3989,17 @@ static HRESULT put_xml(TaskDefinition *taskdef, const WCHAR *xml, BOOL stored)
     hr = IXmlReader_SetInput(in.reader, (IUnknown *)stream);
     if (hr == S_OK)
     {
-        forget_given_xml(taskdef);
-        if (taskdef->reginfo)
-        {
-            IRegistrationInfo_Release(taskdef->reginfo);
-            taskdef->reginfo = NULL;
-        }
-        if (taskdef->taskset)
-        {
-            ITaskSettings_Release(taskdef->taskset);
-            taskdef->taskset = NULL;
-        }
-        if (taskdef->triggers)
-        {
-            ITriggerCollection_Release(taskdef->triggers);
-            taskdef->triggers = NULL;
-        }
-        if (taskdef->principal)
-        {
-            IPrincipal_Release(taskdef->principal);
-            taskdef->principal = NULL;
-        }
-        if (taskdef->actions)
-        {
-            IActionCollection_Release(taskdef->actions);
-            taskdef->actions = NULL;
-        }
-        if (taskdef->data)
-        {
-            SysFreeString(taskdef->data);
-            taskdef->data = NULL;
-        }
-
+        clear_definition(taskdef);
         hr = read_xml(&in, &taskdef->ITaskDefinition_iface);
         if (SUCCEEDED(hr))
         {
             taskdef->incomplete = in.incomplete;
             if (!(taskdef->given_xml = wcsdup(xml))) hr = E_OUTOFMEMORY;
             else hr = make_xml(taskdef, TRUE, &taskdef->made_xml);
-            if (FAILED(hr)) forget_given_xml(taskdef);
         }
+        /* Windows leaves the parts that it has read. We refuse texts that Windows takes, and a program that does
+         * not look at the error must not register a part of its task. */
+        if (FAILED(hr)) clear_definition(taskdef);
     }
 
     IXmlReader_Release(in.reader);
@@ -3946,8 +4050,13 @@ static TaskDefinition *unsafe_impl_from_ITaskDefinition(ITaskDefinition *definit
 HRESULT TaskDefinition_get_registration_xml(ITaskDefinition *definition, BSTR *xml)
 {
     TaskDefinition *taskdef = unsafe_impl_from_ITaskDefinition(definition);
+    struct object_list *actions;
 
-    return taskdef ? get_xml(taskdef, TRUE, xml) : ITaskDefinition_get_XmlText(definition, xml);
+    if (!taskdef) return ITaskDefinition_get_XmlText(definition, xml);
+    /* a task without an action can be read as a text, but not registered */
+    if (!taskdef->actions) return SCHED_E_MISSINGNODE;
+    if ((actions = Actions_get_list(taskdef->actions)) && !actions->count && !actions->incomplete) return SCHED_E_MISSINGNODE;
+    return get_xml(taskdef, TRUE, xml);
 }
 
 /* A task from the store. Earlier versions stored tasks without an action: these can be opened too. */
