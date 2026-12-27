@@ -31,6 +31,7 @@
 #include "wine/debug.h"
 
 #include "schedsvc_private.h"
+#include "wine/wex_rpc_caller.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(schedsvc);
 
@@ -238,6 +239,9 @@ HRESULT __cdecl SchRpcRegisterTask(const WCHAR *path, const WCHAR *xml, DWORD fl
 
     /* FIXME: assume that validation is performed on the client side */
     if (flags & TASK_VALIDATE_ONLY) return S_OK;
+
+    /* the service writes with its own rights: administrators only, until a task records whose it is (B413) */
+    if (!wex_rpc_caller_is_administrator()) return E_ACCESSDENIED;
 
     if (path)
     {
@@ -601,6 +605,7 @@ HRESULT __cdecl SchRpcCreateFolder(const WCHAR *path, const WCHAR *sddl, DWORD f
     TRACE("%s,%s,%#lx\n", debugstr_w(path), debugstr_w(sddl), flags);
 
     if (flags) return E_INVALIDARG;
+    if (!wex_rpc_caller_is_administrator()) return E_ACCESSDENIED;
 
     full_name = get_full_name(path, NULL);
     if (!full_name) return GetLastError() == ERROR_INVALID_NAME ? HRESULT_FROM_WIN32(ERROR_INVALID_NAME) : E_OUTOFMEMORY;
@@ -910,6 +915,7 @@ HRESULT __cdecl SchRpcDelete(const WCHAR *path, DWORD flags)
     TRACE("%s,%#lx\n", debugstr_w(path), flags);
 
     if (flags) return E_INVALIDARG;
+    if (!wex_rpc_caller_is_administrator()) return E_ACCESSDENIED;
 
     while (*path == '\\' || *path == '/') path++;
     if (!*path) return E_ACCESSDENIED;
