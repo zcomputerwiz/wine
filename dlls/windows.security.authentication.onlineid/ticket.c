@@ -114,20 +114,134 @@ static const struct IActivationFactoryVtbl factory_vtbl =
     factory_ActivateInstance,
 };
 
+struct ticket_request
+{
+    IOnlineIdServiceTicketRequest IOnlineIdServiceTicketRequest_iface;
+    LONG ref;
+    HSTRING service;
+    HSTRING policy;
+};
+
+static inline struct ticket_request *impl_from_IOnlineIdServiceTicketRequest( IOnlineIdServiceTicketRequest *iface )
+{
+    return CONTAINING_RECORD( iface, struct ticket_request, IOnlineIdServiceTicketRequest_iface );
+}
+
+static HRESULT WINAPI ticket_request_QueryInterface( IOnlineIdServiceTicketRequest *iface, REFIID iid, void **out )
+{
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+        IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IOnlineIdServiceTicketRequest ))
+    {
+        IOnlineIdServiceTicketRequest_AddRef( (*out = iface) );
+        return S_OK;
+    }
+
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI ticket_request_AddRef( IOnlineIdServiceTicketRequest *iface )
+{
+    return InterlockedIncrement( &impl_from_IOnlineIdServiceTicketRequest( iface )->ref );
+}
+
+static ULONG WINAPI ticket_request_Release( IOnlineIdServiceTicketRequest *iface )
+{
+    struct ticket_request *impl = impl_from_IOnlineIdServiceTicketRequest( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        WindowsDeleteString( impl->service );
+        WindowsDeleteString( impl->policy );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI ticket_request_GetIids( IOnlineIdServiceTicketRequest *iface, ULONG *iid_count, IID **iids )
+{
+    if (!(*iids = CoTaskMemAlloc( sizeof(**iids) ))) return E_OUTOFMEMORY;
+    **iids = IID_IOnlineIdServiceTicketRequest;
+    *iid_count = 1;
+    return S_OK;
+}
+
+static HRESULT WINAPI ticket_request_GetRuntimeClassName( IOnlineIdServiceTicketRequest *iface, HSTRING *class_name )
+{
+    static const WCHAR *name = RuntimeClass_Windows_Security_Authentication_OnlineId_OnlineIdServiceTicketRequest;
+    return WindowsCreateString( name, wcslen( name ), class_name );
+}
+
+static HRESULT WINAPI ticket_request_GetTrustLevel( IOnlineIdServiceTicketRequest *iface, TrustLevel *trust_level )
+{
+    *trust_level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI ticket_request_get_Service( IOnlineIdServiceTicketRequest *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return WindowsDuplicateString( impl_from_IOnlineIdServiceTicketRequest( iface )->service, value );
+}
+
+static HRESULT WINAPI ticket_request_get_Policy( IOnlineIdServiceTicketRequest *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return WindowsDuplicateString( impl_from_IOnlineIdServiceTicketRequest( iface )->policy, value );
+}
+
+static const struct IOnlineIdServiceTicketRequestVtbl ticket_request_vtbl =
+{
+    ticket_request_QueryInterface,
+    ticket_request_AddRef,
+    ticket_request_Release,
+    /* IInspectable methods */
+    ticket_request_GetIids,
+    ticket_request_GetRuntimeClassName,
+    ticket_request_GetTrustLevel,
+    /* IOnlineIdServiceTicketRequest methods */
+    ticket_request_get_Service,
+    ticket_request_get_Policy,
+};
+
+static HRESULT ticket_request_create( HSTRING service, HSTRING policy, IOnlineIdServiceTicketRequest **request )
+{
+    struct ticket_request *impl;
+    HRESULT hr;
+
+    *request = NULL;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    impl->IOnlineIdServiceTicketRequest_iface.lpVtbl = &ticket_request_vtbl;
+    impl->ref = 1;
+    if (FAILED(hr = WindowsDuplicateString( service, &impl->service )) ||
+        FAILED(hr = WindowsDuplicateString( policy, &impl->policy )))
+    {
+        ticket_request_Release( &impl->IOnlineIdServiceTicketRequest_iface );
+        return hr;
+    }
+    *request = &impl->IOnlineIdServiceTicketRequest_iface;
+    return S_OK;
+}
+
 DEFINE_IINSPECTABLE( ticket_request_factory_statics, IOnlineIdServiceTicketRequestFactory, struct ticket_request_factory_statics, IActivationFactory_iface )
 
 static HRESULT WINAPI ticket_request_factory_statics_CreateOnlineIdServiceTicketRequest( IOnlineIdServiceTicketRequestFactory *iface, HSTRING service,
                                                                                          HSTRING policy, IOnlineIdServiceTicketRequest **request )
 {
-    FIXME( "iface %p, service %s, policy %s, request %p stub!\n", iface, debugstr_hstring( service ), debugstr_hstring( policy ), request );
-    return E_NOTIMPL;
+    TRACE( "iface %p, service %s, policy %s, request %p.\n", iface, debugstr_hstring( service ), debugstr_hstring( policy ), request );
+    return ticket_request_create( service, policy, request );
 }
 
 static HRESULT WINAPI ticket_request_factory_statics_CreateOnlineIdServiceTicketRequestAdvanced( IOnlineIdServiceTicketRequestFactory *iface, HSTRING service,
                                                                                                  IOnlineIdServiceTicketRequest **request )
 {
-    FIXME( "iface %p, service %s, request %p stub!\n", iface, debugstr_hstring( service ), request );
-    return E_NOTIMPL;
+    TRACE( "iface %p, service %s, request %p.\n", iface, debugstr_hstring( service ), request );
+    return ticket_request_create( service, NULL, request );
 }
 
 static const struct IOnlineIdServiceTicketRequestFactoryVtbl ticket_request_factory_statics_vtbl =
