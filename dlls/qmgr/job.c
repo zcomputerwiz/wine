@@ -401,16 +401,12 @@ static HRESULT WINAPI BackgroundCopyJob_Cancel(IBackgroundCopyJob4 *iface)
             EnterCriticalSection(&job->cs);
         }
 
+        /* Only what the job made. A file with the local name is the user's: the job writes there in Complete. */
         LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
         {
             if (file->tempFileName[0] && !DeleteFileW(file->tempFileName))
             {
                 WARN("Couldn't delete %s (%lu)\n", debugstr_w(file->tempFileName), GetLastError());
-                hr = BG_S_UNABLE_TO_DELETE_FILES;
-            }
-            if (file->info.LocalName && !DeleteFileW(file->info.LocalName))
-            {
-                WARN("Couldn't delete %s (%lu)\n", debugstr_w(file->info.LocalName), GetLastError());
                 hr = BG_S_UNABLE_TO_DELETE_FILES;
             }
         }
