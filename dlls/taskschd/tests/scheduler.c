@@ -202,7 +202,6 @@ static void test_GetFolder(void)
     ok(hr == HRESULT_FROM_WIN32(ERROR_INVALID_NAME), "expected ERROR_INVALID_NAME, got %#lx\n", hr);
 
     hr = ITaskService_GetFolder(service, dot, &folder);
-    todo_wine
     ok(hr == HRESULT_FROM_WIN32(ERROR_INVALID_NAME) || hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) /* win7 */,
        "expected ERROR_INVALID_NAME, got %#lx\n", hr);
 
