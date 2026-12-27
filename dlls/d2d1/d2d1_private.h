@@ -1010,6 +1010,10 @@ void d2d_command_list_pop_layer(struct d2d_command_list *command_list);
 
 HRESULT d2d_geometry_combine(ID2D1Geometry *geometry1, ID2D1Geometry *geometry2, D2D1_COMBINE_MODE mode,
         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink);
+HRESULT d2d_geometry_widen(ID2D1Geometry *geometry, float stroke_width, ID2D1StrokeStyle *stroke_style,
+        const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink);
+HRESULT d2d_rounded_rect_widen(const D2D1_ROUNDED_RECT *rounded_rect, float stroke_width, ID2D1StrokeStyle *stroke_style,
+        const D2D1_MATRIX_3X2_F *transform, ID2D1SimplifiedGeometrySink *sink);
 
 static inline BOOL d2d_array_reserve(void **elements, size_t *capacity, size_t count, size_t size)
 {

@@ -20179,6 +20179,436 @@ static void test_geometry_outline(BOOL d3d11)
     ID2D1Factory_Release(factory);
 }
 
+/* the area that the stroke of a geometry covers, with its bounds and fill mode */
+struct widen_test_sink
+{
+    ID2D1SimplifiedGeometrySink ID2D1SimplifiedGeometrySink_iface;
+    ID2D1GeometrySink *path;
+    D2D1_FILL_MODE mode;
+    unsigned int figures, beziers;
+};
+
+static HRESULT STDMETHODCALLTYPE widen_test_sink_QueryInterface(ID2D1SimplifiedGeometrySink *iface, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_ID2D1SimplifiedGeometrySink) || IsEqualGUID(iid, &IID_IUnknown))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE widen_test_sink_AddRef(ID2D1SimplifiedGeometrySink *iface)
+{
+    return 2;
+}
+
+static ULONG STDMETHODCALLTYPE widen_test_sink_Release(ID2D1SimplifiedGeometrySink *iface)
+{
+    return 1;
+}
+
+static void STDMETHODCALLTYPE widen_test_sink_SetFillMode(ID2D1SimplifiedGeometrySink *iface, D2D1_FILL_MODE mode)
+{
+    struct widen_test_sink *sink = CONTAINING_RECORD(iface, struct widen_test_sink, ID2D1SimplifiedGeometrySink_iface);
+
+    sink->mode = mode;
+    ID2D1GeometrySink_SetFillMode(sink->path, mode);
+}
+
+static void STDMETHODCALLTYPE widen_test_sink_SetSegmentFlags(ID2D1SimplifiedGeometrySink *iface, D2D1_PATH_SEGMENT flags)
+{
+}
+
+static void STDMETHODCALLTYPE widen_test_sink_BeginFigure(ID2D1SimplifiedGeometrySink *iface, D2D1_POINT_2F p, D2D1_FIGURE_BEGIN begin)
+{
+    struct widen_test_sink *sink = CONTAINING_RECORD(iface, struct widen_test_sink, ID2D1SimplifiedGeometrySink_iface);
+
+    ok(begin == D2D1_FIGURE_BEGIN_FILLED, "Got a hollow figure.\n");
+    ++sink->figures;
+    ID2D1GeometrySink_BeginFigure(sink->path, p, begin);
+}
+
+static void STDMETHODCALLTYPE widen_test_sink_AddLines(ID2D1SimplifiedGeometrySink *iface, const D2D1_POINT_2F *points, UINT32 count)
+{
+    struct widen_test_sink *sink = CONTAINING_RECORD(iface, struct widen_test_sink, ID2D1SimplifiedGeometrySink_iface);
+
+    ID2D1GeometrySink_AddLines(sink->path, points, count);
+}
+
+static void STDMETHODCALLTYPE widen_test_sink_AddBeziers(ID2D1SimplifiedGeometrySink *iface, const D2D1_BEZIER_SEGMENT *beziers, UINT32 count)
+{
+    struct widen_test_sink *sink = CONTAINING_RECORD(iface, struct widen_test_sink, ID2D1SimplifiedGeometrySink_iface);
+
+    sink->beziers += count;
+    ID2D1GeometrySink_AddBeziers(sink->path, beziers, count);
+}
+
+static void STDMETHODCALLTYPE widen_test_sink_EndFigure(ID2D1SimplifiedGeometrySink *iface, D2D1_FIGURE_END end)
+{
+    struct widen_test_sink *sink = CONTAINING_RECORD(iface, struct widen_test_sink, ID2D1SimplifiedGeometrySink_iface);
+
+    ID2D1GeometrySink_EndFigure(sink->path, end);
+}
+
+static HRESULT STDMETHODCALLTYPE widen_test_sink_Close(ID2D1SimplifiedGeometrySink *iface)
+{
+    ok(0, "Unexpected call.\n");
+    return S_OK;
+}
+
+static const ID2D1SimplifiedGeometrySinkVtbl widen_test_sink_vtbl =
+{
+    widen_test_sink_QueryInterface,
+    widen_test_sink_AddRef,
+    widen_test_sink_Release,
+    widen_test_sink_SetFillMode,
+    widen_test_sink_SetSegmentFlags,
+    widen_test_sink_BeginFigure,
+    widen_test_sink_AddLines,
+    widen_test_sink_AddBeziers,
+    widen_test_sink_EndFigure,
+    widen_test_sink_Close,
+};
+
+/* figures 0: overlapping pieces with fill mode winding, whose number is not told */
+#define check_widen(a, b, c, d, e, f, g, h, i, j, k, l) check_widen_(__LINE__, FALSE, a, b, c, d, e, f, g, h, i, j, k, l)
+static void check_widen_(unsigned int line, BOOL todo, ID2D1Factory *factory, ID2D1Geometry *geometry, float width, ID2D1StrokeStyle *style,
+        const D2D1_MATRIX_3X2_F *transform, unsigned int figures, unsigned int beziers, float area, float left, float top, float right, float bottom)
+{
+    struct widen_test_sink sink = {{&widen_test_sink_vtbl}};
+    ID2D1PathGeometry *path;
+    D2D1_RECT_F bounds;
+    float got = -1.0f;
+    HRESULT hr;
+
+    ID2D1Factory_CreatePathGeometry(factory, &path);
+    ID2D1PathGeometry_Open(path, &sink.path);
+    hr = ID2D1Geometry_Widen(geometry, width, style, transform, 0.005f, &sink.ID2D1SimplifiedGeometrySink_iface);
+    ok_(__FILE__, line)(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID2D1GeometrySink_Close(sink.path);
+    ok_(__FILE__, line)(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1GeometrySink_Release(sink.path);
+    if (figures)
+    {
+        ok_(__FILE__, line)(sink.mode == D2D1_FILL_MODE_ALTERNATE, "Got fill mode %#x.\n", sink.mode);
+        ok_(__FILE__, line)(sink.figures == figures, "Got %u figures.\n", sink.figures);
+        ok_(__FILE__, line)(sink.beziers == beziers, "Got %u curves.\n", sink.beziers);
+    }
+    else
+    {
+        ok_(__FILE__, line)(sink.mode == D2D1_FILL_MODE_WINDING, "Got fill mode %#x.\n", sink.mode);
+    }
+    hr = ID2D1PathGeometry_ComputeArea(path, NULL, 0.01f, &got);
+    ok_(__FILE__, line)(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    todo_wine_if(todo) ok_(__FILE__, line)(fabsf(got - area) < 0.1f + 0.005f * area, "Got area %.2f, expected %.2f.\n", got, area);
+    hr = ID2D1PathGeometry_GetBounds(path, NULL, &bounds);
+    ok_(__FILE__, line)(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    todo_wine_if(todo) ok_(__FILE__, line)(fabsf(bounds.left - left) < 0.06f && fabsf(bounds.top - top) < 0.06f && fabsf(bounds.right - right) < 0.06f
+            && fabsf(bounds.bottom - bottom) < 0.06f, "Got bounds {%.2f, %.2f, %.2f, %.2f}, expected {%.2f, %.2f, %.2f, %.2f}.\n",
+            bounds.left, bounds.top, bounds.right, bounds.bottom, left, top, right, bottom);
+    ID2D1PathGeometry_Release(path);
+}
+
+static ID2D1PathGeometry *create_lines_path(ID2D1Factory *factory, const D2D1_POINT_2F *points, unsigned int count, D2D1_FIGURE_END end)
+{
+    ID2D1PathGeometry *path;
+    ID2D1GeometrySink *sink;
+    HRESULT hr;
+
+    ID2D1Factory_CreatePathGeometry(factory, &path);
+    ID2D1PathGeometry_Open(path, &sink);
+    ID2D1GeometrySink_BeginFigure(sink, points[0], D2D1_FIGURE_BEGIN_HOLLOW);
+    ID2D1GeometrySink_AddLines(sink, &points[1], count - 1);
+    ID2D1GeometrySink_EndFigure(sink, end);
+    hr = ID2D1GeometrySink_Close(sink);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID2D1GeometrySink_Release(sink);
+    return path;
+}
+
+/* values measured on Windows 11 */
+static void test_geometry_widen(BOOL d3d11)
+{
+    static const D2D1_POINT_2F lines[][3] =
+    {
+        {{0.0f, 0.0f}, {20.0f, 0.0f}, {20.0f, 20.0f}},
+        {{0.0f, 0.0f}, {40.0f, 0.0f}, {0.0f, 4.0f}},
+        {{0.0f, 0.0f}, {20.0f, 0.0f}, {5.0f, 0.0f}},
+        {{0.0f, 0.0f}, {30.0f, 0.0f}, {0.0f, 30.0f}},
+        {{0.0f, 0.0f}, {20.0f, 0.0f}},
+        {{5.0f, 5.0f}, {5.0f, 5.0f}},
+    };
+    enum {ANGLE, SHARP, BACK, TRIANGLE, LINE, NOTHING};
+    static const struct
+    {
+        unsigned int line, count;
+        float width;
+        D2D1_STROKE_STYLE_PROPERTIES style;
+        float area;
+        D2D1_RECT_F bounds;
+    }
+    tests[] =
+    {
+        {ANGLE,    3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_MITER, 10.0f},          160.00f, {0.0f, -2.0f, 22.0f, 20.0f}},
+        {ANGLE,    3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_MITER, 1.0f},           159.31f, {0.0f, -2.0f, 22.0f, 20.0f}},
+        {ANGLE,    3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_BEVEL, 10.0f},          158.00f, {0.0f, -2.0f, 22.0f, 20.0f}},
+        {ANGLE,    3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_ROUND, 10.0f},          159.13f, {0.0f, -2.0f, 22.0f, 20.0f}},
+        {ANGLE,    3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_MITER_OR_BEVEL, 10.0f}, 160.00f, {0.0f, -2.0f, 22.0f, 20.0f}},
+        {ANGLE,    3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_MITER_OR_BEVEL, 1.0f},  158.00f, {0.0f, -2.0f, 22.0f, 20.0f}},
+        {SHARP,    3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_MITER, 10.0f},          300.55f, {-0.2f, -2.0f, 60.03f, 5.99f}},
+        {SHARP,    3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_BEVEL, 10.0f},          240.80f, {-0.2f, -2.0f, 40.2f, 5.99f}},
+        {SHARP,    3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_ROUND, 10.0f},          246.67f, {-0.2f, -2.0f, 42.0f, 5.99f}},
+        {SHARP,    3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_MITER_OR_BEVEL, 10.0f}, 240.80f, {-0.2f, -2.0f, 40.2f, 5.99f}},
+        {BACK,     3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_MITER, 10.0f},          160.00f, {0.0f, -2.0f, 40.0f, 2.0f}},
+        {BACK,     3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_BEVEL, 10.0f},           80.00f, {0.0f, -2.0f, 20.0f, 2.0f}},
+        {BACK,     3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_ROUND, 10.0f},           86.27f, {0.0f, -2.0f, 22.0f, 2.0f}},
+        {TRIANGLE, 3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_MITER, 10.0f},          409.71f, {-2.0f, -2.0f, 34.83f, 34.83f}},
+        {TRIANGLE, 3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_BEVEL, 10.0f},          391.22f, {-2.0f, -2.0f, 31.41f, 31.41f}},
+        {TRIANGLE, 3, 4.0f, {0, 0, 0, D2D1_LINE_JOIN_ROUND, 10.0f},          398.92f, {-2.0f, -2.0f, 32.0f, 32.0f}},
+        {LINE,     2, 4.0f, {D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT},       80.00f, {0.0f, -2.0f, 20.0f, 2.0f}},
+        {LINE,     2, 4.0f, {D2D1_CAP_STYLE_SQUARE, D2D1_CAP_STYLE_SQUARE},   96.00f, {-2.0f, -2.0f, 22.0f, 2.0f}},
+        {LINE,     2, 4.0f, {D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND},     92.54f, {-2.0f, -2.0f, 22.0f, 2.0f}},
+        {LINE,     2, 4.0f, {D2D1_CAP_STYLE_TRIANGLE, D2D1_CAP_STYLE_TRIANGLE}, 88.00f, {-2.0f, -2.0f, 22.0f, 2.0f}},
+        {NOTHING,  2, 4.0f, {D2D1_CAP_STYLE_SQUARE, D2D1_CAP_STYLE_SQUARE},   16.00f, {3.0f, 3.0f, 7.0f, 7.0f}},
+        {NOTHING,  2, 4.0f, {D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND},     12.54f, {3.0f, 3.0f, 7.0f, 7.0f}},
+        {NOTHING,  2, 4.0f, {D2D1_CAP_STYLE_TRIANGLE, D2D1_CAP_STYLE_TRIANGLE}, 8.00f, {3.0f, 3.0f, 7.0f, 7.0f}},
+        {LINE,     2, 2.0f, {0, 0, 0, 0, 10.0f, D2D1_DASH_STYLE_DASH, 0.0f},  24.00f, {0.0f, -1.0f, 20.0f, 1.0f}},
+        {LINE,     2, 2.0f, {0, 0, 0, 0, 10.0f, D2D1_DASH_STYLE_DASH, 1.0f},  20.00f, {0.0f, -1.0f, 18.0f, 1.0f}},
+    };
+    D2D1_MATRIX_3X2_F scale = {{{2.0f, 0.0f, 0.0f, 3.0f, 0.0f, 0.0f}}}, turn = {{{0.0f, 1.0f, -1.0f, 0.0f, 5.0f, 0.0f}}};
+    D2D1_ROUNDED_RECT rounded = {{0.0f, 0.0f, 100.0f, 60.0f}, 10.0f, 10.0f}, card = {{-36.0f, -36.0f, 236.0f, 136.0f}, 44.0f, 44.0f};
+    D2D1_ELLIPSE circle = {{0.0f, 0.0f}, 10.0f, 10.0f}, ellipse = {{0.0f, 0.0f}, 20.0f, 10.0f};
+    D2D1_RECT_F rect = {0.0f, 0.0f, 10.0f, 10.0f};
+    ID2D1TransformedGeometry *transformed;
+    ID2D1RoundedRectangleGeometry *rr;
+    ID2D1RectangleGeometry *r;
+    ID2D1GeometrySink *sink;
+    ID2D1StrokeStyle *style;
+    ID2D1EllipseGeometry *e;
+    ID2D1PathGeometry *path;
+    ID2D1Factory *factory;
+    unsigned int i;
+    HRESULT hr;
+
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory, NULL, (void **)&factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    ID2D1Factory_CreateRectangleGeometry(factory, &rect, &r);
+    check_widen(factory, (ID2D1Geometry *)r, 2.0f, NULL, NULL, 2, 0, 80.0f, -1.0f, -1.0f, 11.0f, 11.0f);
+    check_widen(factory, (ID2D1Geometry *)r, -2.0f, NULL, NULL, 2, 0, 80.0f, -1.0f, -1.0f, 11.0f, 11.0f);
+    check_widen(factory, (ID2D1Geometry *)r, 2.0f, NULL, &scale, 2, 0, 480.0f, -2.0f, -3.0f, 22.0f, 33.0f);
+    check_widen(factory, (ID2D1Geometry *)r, 2.0f, NULL, &turn, 2, 0, 80.0f, -6.0f, -1.0f, 6.0f, 11.0f);
+    check_widen(factory, (ID2D1Geometry *)r, 10.0f, NULL, NULL, 1, 0, 400.0f, -5.0f, -5.0f, 15.0f, 15.0f);
+    check_widen(factory, (ID2D1Geometry *)r, 0.0f, NULL, NULL, 2, 0, 0.0f, 0.0f, 0.0f, 10.0f, 10.0f);
+    for (i = 0; i < 2; ++i)
+    {
+        D2D1_STROKE_STYLE_PROPERTIES desc = {0, 0, 0, i ? D2D1_LINE_JOIN_ROUND : D2D1_LINE_JOIN_BEVEL, 10.0f};
+
+        hr = ID2D1Factory_CreateStrokeStyle(factory, &desc, NULL, 0, &style);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        check_widen(factory, (ID2D1Geometry *)r, 2.0f, style, NULL, 2, i ? 4 : 0, i ? 79.12f : 78.0f, -1.0f, -1.0f, 11.0f, 11.0f);
+        ID2D1StrokeStyle_Release(style);
+    }
+
+    ID2D1Factory_CreateRoundedRectangleGeometry(factory, &rounded, &rr);
+    check_widen(factory, (ID2D1Geometry *)rr, 4.0f, NULL, NULL, 2, 8, 1211.35f, -2.0f, -2.0f, 102.0f, 62.0f);
+    check_widen(factory, (ID2D1Geometry *)rr, 30.0f, NULL, NULL, 2, 4, 9063.42f, -15.0f, -15.0f, 115.0f, 75.0f);
+    ID2D1RoundedRectangleGeometry_Release(rr);
+    rounded.radiusX = 20.0f;
+    ID2D1Factory_CreateRoundedRectangleGeometry(factory, &rounded, &rr);
+    check_widen(factory, (ID2D1Geometry *)rr, 4.0f, NULL, NULL, 0, 0, 1185.08f, -2.0f, -2.0f, 102.0f, 62.0f);
+    ID2D1RoundedRectangleGeometry_Release(rr);
+    /* the shadow of a card in the Windows Community Toolkit is clipped with this */
+    ID2D1Factory_CreateRoundedRectangleGeometry(factory, &card, &rr);
+    check_widen(factory, (ID2D1Geometry *)rr, 72.0f, NULL, NULL, 2, 8, 58500.82f, -72.0f, -72.0f, 272.0f, 172.0f);
+    ID2D1RoundedRectangleGeometry_Release(rr);
+    card.rect.right = card.rect.bottom = 36.0f;
+    ID2D1Factory_CreateRoundedRectangleGeometry(factory, &card, &rr);
+    check_widen(factory, (ID2D1Geometry *)rr, 72.0f, NULL, NULL, 1, 4, 16288.94f, -72.0f, -72.0f, 72.0f, 72.0f);
+    ID2D1RoundedRectangleGeometry_Release(rr);
+
+    ID2D1Factory_CreateEllipseGeometry(factory, &circle, &e);
+    check_widen(factory, (ID2D1Geometry *)e, 4.0f, NULL, NULL, 2, 8, 251.35f, -12.0f, -12.0f, 12.0f, 12.0f);
+    check_widen(factory, (ID2D1Geometry *)e, 30.0f, NULL, NULL, 1, 4, 1963.42f, -25.0f, -25.0f, 25.0f, 25.0f);
+    ID2D1Factory_CreateTransformedGeometry(factory, (ID2D1Geometry *)e, &scale, &transformed);
+    check_widen(factory, (ID2D1Geometry *)transformed, 4.0f, NULL, NULL, 0, 0, 632.0f, -22.0f, -32.0f, 22.0f, 32.0f);
+    ID2D1TransformedGeometry_Release(transformed);
+    ID2D1EllipseGeometry_Release(e);
+    ID2D1Factory_CreateEllipseGeometry(factory, &ellipse, &e);
+    check_widen(factory, (ID2D1Geometry *)e, 4.0f, NULL, NULL, 0, 0, 386.0f, -22.0f, -12.0f, 22.0f, 12.0f);
+    ID2D1EllipseGeometry_Release(e);
+    ID2D1RectangleGeometry_Release(r);
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("Test %u", i);
+        path = create_lines_path(factory, lines[tests[i].line], tests[i].count, tests[i].line == TRIANGLE ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+        hr = ID2D1Factory_CreateStrokeStyle(factory, &tests[i].style, NULL, 0, &style);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        /* a path geometry of Wine has no line without length */
+        check_widen_(__LINE__, tests[i].line == NOTHING, factory, (ID2D1Geometry *)path, tests[i].width, style, NULL, 0, 0, tests[i].area,
+                tests[i].bounds.left, tests[i].bounds.top, tests[i].bounds.right, tests[i].bounds.bottom);
+        ID2D1StrokeStyle_Release(style);
+        ID2D1PathGeometry_Release(path);
+        winetest_pop_context();
+    }
+    path = create_lines_path(factory, lines[LINE], 2, D2D1_FIGURE_END_OPEN);
+    check_widen(factory, (ID2D1Geometry *)path, 2.0f, NULL, &scale, 0, 0, 240.0f, 0.0f, -3.0f, 40.0f, 3.0f);
+    ID2D1Factory_CreatePathGeometry(factory, (ID2D1PathGeometry **)&transformed);
+    ID2D1PathGeometry_Open((ID2D1PathGeometry *)transformed, &sink);
+    hr = ID2D1PathGeometry_Widen((ID2D1PathGeometry *)transformed, 2.0f, NULL, NULL, 0.25f, (ID2D1SimplifiedGeometrySink *)sink);
+    ok(hr == D2DERR_WRONG_STATE, "Got unexpected hr %#lx.\n", hr);
+    ID2D1GeometrySink_Release(sink);
+    ID2D1PathGeometry_Release((ID2D1PathGeometry *)transformed);
+    ID2D1PathGeometry_Release(path);
+    ID2D1Factory_Release(factory);
+}
+
+/* Dashes, with values measured on Windows 11: which cap an end gets, dashes of no length, and the corner where a closed figure begins. */
+static void test_geometry_widen_dashes(BOOL d3d11)
+{
+    enum shape {RECT, CLOSED, LINE20, LINE19, LINE18};
+    static const struct
+    {
+        enum shape shape;
+        D2D1_STROKE_STYLE_PROPERTIES style;
+        float dashes[3];
+        unsigned int dash_count;
+        float area;
+        D2D1_RECT_F bounds;
+        const char *inside;     /* for each of the points below */
+    }
+    tests[] =
+    {
+        {RECT, {0, 0, 0, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 60.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111110"},
+        {CLOSED, {0, 0, 0, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 60.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111110"},
+        {RECT, {0, 0, 0, 1, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 58.50f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {CLOSED, {0, 0, 0, 1, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 58.50f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {RECT, {0, 0, 0, 2, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 59.34f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {CLOSED, {0, 0, 0, 2, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 59.34f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {RECT, {0, 0, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 79.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111110"},
+        {CLOSED, {0, 0, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 79.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111110"},
+        {RECT, {0, 0, 1, 1, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 77.50f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {CLOSED, {0, 0, 1, 1, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 77.50f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {RECT, {0, 0, 1, 2, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 78.34f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {CLOSED, {0, 0, 1, 2, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 78.34f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {RECT, {0, 0, 2, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 75.05f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111110"},
+        {CLOSED, {0, 0, 2, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 75.05f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111110"},
+        {RECT, {0, 0, 2, 1, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 73.55f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {CLOSED, {0, 0, 2, 1, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 73.55f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {RECT, {0, 0, 2, 2, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 74.39f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {CLOSED, {0, 0, 2, 2, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 74.39f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {RECT, {0, 0, 3, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 70.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111110"},
+        {CLOSED, {0, 0, 3, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 70.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111110"},
+        {RECT, {0, 0, 3, 1, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 68.50f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {CLOSED, {0, 0, 3, 1, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 68.50f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {RECT, {0, 0, 3, 2, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 69.34f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {CLOSED, {0, 0, 3, 2, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 69.34f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011110"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {3.0f, 1.0f}, 2, 42.56f, {-1.00f, -1.00f, 21.00f, 1.00f}, "010011"},
+        {LINE18, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {3.0f, 1.0f}, 2, 38.56f, {-1.00f, -1.00f, 19.00f, 1.00f}, "010000"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {1.0f, 3.0f}, 2, 23.56f, {-1.00f, -1.00f, 19.00f, 1.00f}, "010000"},
+        {LINE18, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {1.0f, 3.0f}, 2, 22.56f, {-1.00f, -1.00f, 19.00f, 1.00f}, "010000"},
+        {LINE19, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {1.0f, 3.0f}, 2, 23.56f, {-1.00f, -1.00f, 19.00f, 1.00f}, "010000"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_DASH, 0.0f}, {0.0f}, 0, 34.56f, {-1.00f, -1.00f, 21.00f, 1.00f}, "010011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_DOT, 0.0f}, {0.0f}, 0, 22.56f, {-1.00f, -1.00f, 21.00f, 1.00f}, "010011"},
+        {LINE20, {0, 0, 1, 0, 10.0f, D2D1_DASH_STYLE_DOT, 0.0f}, {0.0f}, 0, 20.00f, {0.00f, -1.00f, 20.00f, 1.00f}, "000000"},
+        {LINE20, {0, 0, 1, 0, 10.0f, D2D1_DASH_STYLE_DASH, 0.0f}, {0.0f}, 0, 32.00f, {0.00f, -1.00f, 20.00f, 1.00f}, "000000"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_DASH, 4.0f}, {0.0f}, 0, 34.56f, {-1.00f, -1.00f, 21.00f, 1.00f}, "010011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_DASH, 2.0f}, {0.0f}, 0, 30.56f, {-1.00f, -1.00f, 21.00f, 1.00f}, "010011"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {3.0f, 1.0f}, 2, 80.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.5f}, {3.0f, 1.0f}, 2, 79.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.0f}, {3.0f, 1.0f}, 2, 80.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.5f}, {3.0f, 1.0f}, 2, 79.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111110"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 2.0f}, {3.0f, 1.0f}, 2, 80.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 2.5f}, {3.0f, 1.0f}, 2, 79.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 3.0f}, {3.0f, 1.0f}, 2, 80.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 3.5f}, {3.0f, 1.0f}, 2, 79.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "001111"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 4.0f}, {3.0f, 1.0f}, 2, 80.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_DOT, 0.0f}, {0.0f}, 0, 40.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_DOT, 1.0f}, {0.0f}, 0, 40.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "000000"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_DASH_DOT, 0.0f}, {0.0f}, 0, 30.56f, {-1.00f, -1.00f, 21.00f, 1.00f}, "010011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_DASH_DOT, 1.0f}, {0.0f}, 0, 27.56f, {-1.00f, -1.00f, 19.00f, 1.00f}, "010000"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_DASH_DOT, 2.0f}, {0.0f}, 0, 26.56f, {-1.00f, -1.00f, 21.00f, 1.00f}, "010011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_DASH_DOT, 3.0f}, {0.0f}, 0, 27.00f, {1.00f, -1.00f, 21.00f, 1.00f}, "000011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_DASH_DOT, 4.0f}, {0.0f}, 0, 31.00f, {-1.00f, -1.00f, 21.00f, 1.00f}, "110011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_DASH_DOT, 5.0f}, {0.0f}, 0, 28.00f, {1.00f, -1.00f, 19.00f, 1.00f}, "000000"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_DASH_DOT, 6.0f}, {0.0f}, 0, 30.56f, {-1.00f, -1.00f, 21.00f, 1.00f}, "010011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, -2.0f}, {1.0f, 2.0f, 3.0f}, 3, 31.00f, {3.00f, -1.00f, 21.00f, 1.00f}, "000011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, -1.0f}, {1.0f, 2.0f, 3.0f}, 3, 35.00f, {1.00f, -1.00f, 21.00f, 1.00f}, "000011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {1.0f, 2.0f, 3.0f}, 3, 35.56f, {-1.00f, -1.00f, 19.00f, 1.00f}, "010000"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.0f}, {1.0f, 2.0f, 3.0f}, 3, 31.56f, {-1.00f, -1.00f, 17.00f, 1.00f}, "010000"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 2.0f}, {1.0f, 2.0f, 3.0f}, 3, 31.00f, {1.00f, -1.00f, 21.00f, 1.00f}, "000011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 3.0f}, {1.0f, 2.0f, 3.0f}, 3, 35.00f, {-1.00f, -1.00f, 21.00f, 1.00f}, "110011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 4.0f}, {1.0f, 2.0f, 3.0f}, 3, 31.56f, {-1.00f, -1.00f, 19.00f, 1.00f}, "010000"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 5.0f}, {1.0f, 2.0f, 3.0f}, 3, 30.56f, {-1.00f, -1.00f, 21.00f, 1.00f}, "010011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 6.0f}, {1.0f, 2.0f, 3.0f}, 3, 30.56f, {-1.00f, -1.00f, 21.00f, 1.00f}, "010011"},
+        {LINE20, {2, 3, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 7.0f}, {1.0f, 2.0f, 3.0f}, 3, 31.00f, {-1.00f, -1.00f, 21.00f, 1.00f}, "110011"},
+        {CLOSED, {2, 2, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 1.0f}, {100.0f, 1.0f}, 2, 80.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {0, 0, 0, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {3.0f, 1.0f}, 2, 60.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "001011"},
+        {CLOSED, {0, 0, 0, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 3.0f}, {3.0f, 1.0f}, 2, 60.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "001101"},
+        {CLOSED, {0, 0, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {3.0f, 1.0f}, 2, 80.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {0, 0, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 3.0f}, {3.0f, 1.0f}, 2, 80.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {0, 0, 2, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {3.0f, 1.0f}, 2, 75.61f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011011"},
+        {CLOSED, {0, 0, 2, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 3.0f}, {3.0f, 1.0f}, 2, 75.61f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011101"},
+        {CLOSED, {0, 0, 3, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {3.0f, 1.0f}, 2, 70.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011011"},
+        {CLOSED, {0, 0, 3, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 3.0f}, {3.0f, 1.0f}, 2, 70.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011101"},
+    };
+    static const D2D1_POINT_2F corner[] = {{-0.9f, -0.9f}, {-0.5f, -0.5f}, {0.5f, 0.5f}, {-0.9f, 0.5f}, {0.5f, -0.9f}, {10.9f, 10.9f}};
+    static const D2D1_POINT_2F ends[] = {{-0.9f, 0.9f}, {-0.9f, 0.0f}, {20.9f, 0.9f}, {20.9f, 0.8f}, {20.5f, 0.0f}, {20.9f, 0.0f}};
+    static const D2D1_POINT_2F square[] = {{0.0f, 0.0f}, {10.0f, 0.0f}, {10.0f, 10.0f}, {0.0f, 10.0f}};
+    static const D2D1_POINT_2F lines[][2] = {{{0.0f, 0.0f}, {20.0f, 0.0f}}, {{0.0f, 0.0f}, {19.0f, 0.0f}}, {{0.0f, 0.0f}, {18.0f, 0.0f}}};
+    D2D1_RECT_F rect = {0.0f, 0.0f, 10.0f, 10.0f};
+    ID2D1PathGeometry *result;
+    ID2D1GeometrySink *sink;
+    ID2D1StrokeStyle *style;
+    ID2D1Geometry *geometry;
+    ID2D1Factory *factory;
+    unsigned int i, j;
+    char inside[7];
+    HRESULT hr;
+    BOOL in;
+
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory, NULL, (void **)&factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("Test %u", i);
+        if (tests[i].shape == RECT)
+            ID2D1Factory_CreateRectangleGeometry(factory, &rect, (ID2D1RectangleGeometry **)&geometry);
+        else if (tests[i].shape == CLOSED)
+            geometry = (ID2D1Geometry *)create_lines_path(factory, square, 4, D2D1_FIGURE_END_CLOSED);
+        else
+            geometry = (ID2D1Geometry *)create_lines_path(factory, lines[tests[i].shape - LINE20], 2, D2D1_FIGURE_END_OPEN);
+        hr = ID2D1Factory_CreateStrokeStyle(factory, &tests[i].style, tests[i].dash_count ? tests[i].dashes : NULL, tests[i].dash_count, &style);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        check_widen(factory, geometry, 2.0f, style, NULL, 0, 0, tests[i].area,
+                tests[i].bounds.left, tests[i].bounds.top, tests[i].bounds.right, tests[i].bounds.bottom);
+
+        ID2D1Factory_CreatePathGeometry(factory, &result);
+        ID2D1PathGeometry_Open(result, &sink);
+        hr = ID2D1Geometry_Widen(geometry, 2.0f, style, NULL, 0.05f, (ID2D1SimplifiedGeometrySink *)sink);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ID2D1GeometrySink_Close(sink);
+        ID2D1GeometrySink_Release(sink);
+        for (j = 0; j < 6; ++j)
+        {
+            in = FALSE;
+            hr = ID2D1PathGeometry_FillContainsPoint(result, tests[i].shape < LINE20 ? corner[j] : ends[j], NULL, 0.01f, &in);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            inside[j] = in ? '1' : '0';
+        }
+        inside[j] = 0;
+        ok(!strcmp(inside, tests[i].inside), "Got points %s, expected %s.\n", inside, tests[i].inside);
+        ID2D1PathGeometry_Release(result);
+        ID2D1StrokeStyle_Release(style);
+        ID2D1Geometry_Release(geometry);
+        winetest_pop_context();
+    }
+    ID2D1Factory_Release(factory);
+}
+
 /* Slot 4 of the private factory interface {6f72c0a2-6db7-46e9-9b62-b58a23f4928b} (the compositor of the Windows App SDK calls it):
  * it combines two geometries, each with its own transform, into a new path geometry (values measured on Windows 11). */
 typedef HRESULT (STDMETHODCALLTYPE *private_combine_func)(void *iface, UINT_PTR mode, ID2D1Geometry *geometry1,
@@ -20660,6 +21090,8 @@ START_TEST(d2d1)
     queue_test(test_radial_brush);
     queue_test(test_path_geometry);
     queue_test(test_geometry_outline);
+    queue_test(test_geometry_widen);
+    queue_test(test_geometry_widen_dashes);
     queue_test(test_private_combine);
     queue_d3d10_test(test_rectangle_geometry);
     queue_d3d10_test(test_rounded_rectangle_geometry);
