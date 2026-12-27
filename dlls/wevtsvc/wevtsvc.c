@@ -516,7 +516,7 @@ static BOOL is_log_name( const WCHAR *name )
 
     if (!wcsicmp( name, L"Application" ) || !wcsicmp( name, L"System" ) || !wcsicmp( name, L"Security" ))
         return TRUE;
-    if (wcslen( name ) > 200) return FALSE;
+    if (wcslen( name ) > 200 || !wcsicmp( name, L"Parameters" )) return FALSE;   /* (the service's own key) */
     swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Services\\EventLog\\%s", name );
     if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key )) return FALSE;
     RegCloseKey( key );
