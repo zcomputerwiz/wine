@@ -423,7 +423,8 @@ HKLM,System\CurrentControlSet\Control\Class\{6bdd1fc6-810f-11d0-bec7-08002be2092
 HKLM,System\CurrentControlSet\Control\Class\{745a17a0-74d3-11d0-b6fe-00a0c90f57da},,,"Human Interface Devices"
 HKLM,System\CurrentControlSet\Control\Class\{745a17a0-74d3-11d0-b6fe-00a0c90f57da},"Class",,"HIDClass"
 
-; not in BaseWow64Install: both views share the key, and the 64-bit programs are the ones to start
+; Not in BaseWow64Install: both views share the key, and the 64-bit programs are the ones to start. Windows 11 registers the 32-bit
+; Media Player, and no WordPad, which it no longer has.
 [AppPaths]
 HKLM,%CurrentVersion%\App Paths\wmplayer.exe,,,"%16422%\Windows Media Player\wmplayer.exe"
 HKLM,%CurrentVersion%\App Paths\wmplayer.exe,"Path",,"%16422%\Windows Media Player"
