@@ -1442,6 +1442,18 @@ static int fd_store_dos_attrib( int fd, UINT attr, BOOL set )
 }
 
 
+static BOOL is_no_xattr_error( int err )
+{
+#ifdef ENODATA
+    if (err == ENODATA) return TRUE;
+#endif
+#ifdef ENOATTR
+    if (err == ENOATTR) return TRUE;
+#endif
+    return FALSE;
+}
+
+
 static int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set, BOOL is_dir )
 {
     char data[64];
@@ -1455,7 +1467,8 @@ static int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set, BOOL is_dir )
     if ((ret = fd_store_dos_attrib( fd, attr, force_set )) != -1 || errno != EACCES || is_dir) return ret;
 
     /* a read-only file does not take an extended attribute, not even from its owner, except root */
-    if (!force_set && xattr_fget( fd, SAMBA_XATTR_DOS_ATTRIB, data, sizeof(data) ) == -1) return 0;
+    if (!force_set && xattr_fget( fd, SAMBA_XATTR_DOS_ATTRIB, data, sizeof(data) ) == -1 && is_no_xattr_error( errno ))
+        return 0;
     if (fstat( fd, &st ) == -1 || (st.st_mode & S_IWUSR) || fchmod( fd, st.st_mode | S_IWUSR ) == -1)
     {
         errno = EACCES;
@@ -1469,16 +1482,34 @@ static int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set, BOOL is_dir )
 }
 
 
+static void store_dos_attrib( int fd, UINT attr, BOOL force_set, BOOL is_dir )
+{
+    if (fd_set_dos_attrib( fd, attr, force_set, is_dir ) == -1 && errno != ENOTSUP)
+        WARN( "Failed to set extended attribute " SAMBA_XATTR_DOS_ATTRIB ". errno %d (%s)\n",
+              errno, strerror( errno ) );
+}
+
+
 /* set the stat info and file attributes for a file (by file descriptor) */
 static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
 {
     struct stat st;
+    BOOL is_dir, attr_first;
 
     /* none at all, not even NORMAL: they stay as they are */
     if (!attr) return STATUS_SUCCESS;
 
     if (fstat( fd, &st ) == -1) return errno_to_status( errno );
-    if (S_ISDIR( st.st_mode ))
+    is_dir = S_ISDIR( st.st_mode );
+
+    /* a file of ours that becomes read-only takes the extended attribute only before that */
+    attr_first = !is_dir && (attr & FILE_ATTRIBUTE_READONLY) && (st.st_mode & S_IWUSR) && st.st_uid == geteuid();
+
+    /* if the file has multiple names, we can't be sure that it is safe to not
+       set the extended attribute, since any of the names could start with a dot */
+    force_set_xattr = force_set_xattr || st.st_nlink > 1;
+
+    if (is_dir)
     {
         /* the read-only marker goes into the xattr; the mode keeps the directory writable */
         if (!(attr & FILE_ATTRIBUTE_READONLY))
@@ -1491,16 +1522,10 @@ static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
         /* add write permission only where we already have read permission */
         st.st_mode |= (0600 | ((st.st_mode & 044) >> 1)) & (~start_umask);
     }
+
+    if (attr_first) store_dos_attrib( fd, attr, force_set_xattr, is_dir );
     if (fchmod( fd, st.st_mode ) == -1) return errno_to_status( errno );
-
-    /* if the file has multiple names, we can't be sure that it is safe to not
-       set the extended attribute, since any of the names could start with a dot */
-    force_set_xattr = force_set_xattr || st.st_nlink > 1;
-
-    if (fd_set_dos_attrib( fd, attr, force_set_xattr, S_ISDIR( st.st_mode ) ) == -1 && errno != ENOTSUP)
-        WARN( "Failed to set extended attribute " SAMBA_XATTR_DOS_ATTRIB ". errno %d (%s)\n",
-              errno, strerror( errno ) );
-
+    if (!attr_first) store_dos_attrib( fd, attr, force_set_xattr, is_dir );
     return STATUS_SUCCESS;
 }
 
