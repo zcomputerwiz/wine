@@ -104,7 +104,7 @@ struct stored_sd_header
 };
 
 static unsigned char machine_key[32];
-static int key_state;  /* 0 not loaded yet, 1 loaded, -1 none (another server in the machine root, or no usable key) */
+static int key_state;  /* 0 not loaded yet, 1 loaded, -1 none (root's or another server in the machine root, or no usable key) */
 
 static void hmac_sha256( const void *a, size_t a_len, const void *b, size_t b_len, unsigned char out[32] )
 {
@@ -159,10 +159,13 @@ static int load_key(void)
     if (key_state) return key_state > 0;
     key_state = -1;
     if (config_dir_fd == -1) return 0;
-    /* the machine root's key is session 0's alone. Any other server there (the system role's, a wine that root or setup
-     * runs in it) would make it as its own account, and session 0 would then refuse it and store nothing (1276 suite:
-     * B292 and B300 failed so). Such a server goes without stored descriptors, as before step 3 */
-    if (!session0_server && config_is_machine_root()) return 0;
+    /* the machine root's key is session 0's alone. Any other server there would make it as its own account, and session 0
+     * would then refuse it and store nothing (1276 suite: B292 and B300 failed so). Root's server never has a key, whatever
+     * its prefix: setup runs wineboot as root in the machine root before sysrun.conf exists, so the prefix cannot tell it,
+     * and root's own prefix loses nothing anybody needs (no sandboxed program runs as root; root's files are judged by
+     * ownership). Another account's server in the machine root (the system role's) has none either. Both go without
+     * stored descriptors, as before step 3 */
+    if (!session0_server && (!getuid() || config_is_machine_root())) return 0;
 
     if (!(got = wex_secret_read( config_dir_fd, STORED_SD_KEY_FILE, machine_key, 0, sizeof(machine_key) )))
     {
