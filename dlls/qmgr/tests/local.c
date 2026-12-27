@@ -488,6 +488,7 @@ static void test_changes(void)
     WCHAR name[MAX_PATH];
     IBackgroundCopyJob *job;
     BG_JOB_STATE state;
+    unsigned int i;
     HRESULT hr;
 
     /* the temporary file is gone before the transfer: there is a new one */
@@ -507,22 +508,27 @@ static void test_changes(void)
     check_file( L"target", "old" );
 
     /* Another file has the name of the temporary one. Windows goes by the name, writes into that file, deletes it and gives it out
-     * as the target; we leave it alone. First before the transfer. */
-    if (!(job = create_job())) return;
-    add_file( job, L"source", L"target" );
-    swap_temp_file( name );
-    state = run_job( job );
-    ok( state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
-    ok( is_foreign( name ) || broken( !is_foreign( name ) ), "%s was written to\n", debugstr_w(name) );
-    hr = IBackgroundCopyJob_Cancel( job );
-    ok( hr == S_OK, "got %#lx\n", hr );
-    ok( is_foreign( name ) || broken( GetFileAttributesW( path_of( name ) ) == INVALID_FILE_ATTRIBUTES ),
-        "%s was changed\n", debugstr_w(name) );
-    DeleteFileW( path_of( name ) );
-    ok( !temp_files( L"", NULL, TRUE ), "got temporary files\n" );
-    IBackgroundCopyJob_Release( job );
+     * as the target; we leave it alone. Before the transfer the job takes another name, and the program sees no difference. */
+    for (i = 0; i < 2; i++)
+    {
+        if (!(job = create_job())) return;
+        add_file( job, L"source", L"target" );
+        swap_temp_file( name );
+        state = run_job( job );
+        ok( state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
+        ok( is_foreign( name ) || broken( !is_foreign( name ) ), "%s was written to\n", debugstr_w(name) );
+        hr = i ? IBackgroundCopyJob_Complete( job ) : IBackgroundCopyJob_Cancel( job );
+        ok( hr == S_OK, "%u: got %#lx\n", i, hr );
+        check_file( L"target", i ? "source" : "old" );
+        ok( is_foreign( name ) || broken( GetFileAttributesW( path_of( name ) ) == INVALID_FILE_ATTRIBUTES ),
+            "%s was changed\n", debugstr_w(name) );
+        DeleteFileW( path_of( name ) );
+        ok( !temp_files( L"", NULL, TRUE ), "got temporary files\n" );
+        IBackgroundCopyJob_Release( job );
+    }
+    write_file( L"target", "old" );
 
-    /* and after it */
+    /* After it the content is gone, and Complete answers as for a temporary file that is missing. */
     if (!(job = transferred_job( L"target" ))) return;
     swap_temp_file( name );
     hr = IBackgroundCopyJob_Complete( job );
