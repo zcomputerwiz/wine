@@ -6897,6 +6897,11 @@ void invalidate_font_smoothing( UINT action )
     case SPI_SETFONTSMOOTHINGORIENTATION:
         entry_FONTSMOOTHINGORIENTATION.hdr.loaded = FALSE;
         break;
+    /* (one of the many flags there, for programs that ask at each key) */
+    case SPI_SETMOUSESONAR:
+    case SPI_SETMOUSEVANISH:
+        entry_USERPREFERENCESMASK.hdr.loaded = FALSE;
+        break;
     }
 }
 
