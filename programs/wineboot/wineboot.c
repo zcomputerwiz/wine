@@ -963,8 +963,9 @@ static void apply_new_dpi(void)
         return;
     }
     if (RegGetValueW( HKEY_CURRENT_USER, shellW, L"NewLogPixels", RRF_RT_REG_DWORD, NULL, &dpi, &size )) return;
-    if (dpi >= 96 && dpi <= 480)
-        RegSetKeyValueW( HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"LogPixels", REG_DWORD, &dpi, sizeof(dpi) );
+    if (dpi >= 96 && dpi <= 480 &&
+        RegSetKeyValueW( HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"LogPixels", REG_DWORD, &dpi, sizeof(dpi) ))
+        return;  /* not written: it waits on */
     RegDeleteKeyValueW( HKEY_CURRENT_USER, shellW, L"NewLogPixels" );
 }
 
