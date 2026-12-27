@@ -41,7 +41,8 @@ static void send_answer( SOCKET s, const char *request )
 {
     BOOL body = strncmp( request, "HEAD ", 5 );
     const char *path = strchr( request, '/' ), *content = new_content;
-    char head[256], half[500];
+    char head[256], half[500], late[4096];
+    unsigned int i;
     ULONGLONG length;
     const char *extra = "";
     int status = 200;
@@ -91,6 +92,7 @@ static void send_answer( SOCKET s, const char *request )
     }
     length = strlen( content );
     if (!strncmp( path, "/short ", 7 ) || !strncmp( path, "/slow ", 6 )) length = 2 * sizeof(half);
+    if (!strncmp( path, "/late ", 6 )) length = 200 * sizeof(late);
     if (!strncmp( path, "/huge ", 6 )) length = 5 * (ULONGLONG)0x40000000;
 
     if (status == 204 || status == 304)
@@ -110,6 +112,11 @@ static void send_answer( SOCKET s, const char *request )
     }
     memset( half, 'x', sizeof(half) );
     send( s, half, sizeof(half), 0 );
+    if (!strncmp( path, "/late ", 6 ))
+    {
+        memset( late, 'x', sizeof(late) );
+        for (i = 0; i < 200 && send( s, late, sizeof(late) - (i ? 0 : sizeof(half)), 0 ) > 0; i++) Sleep( 1 );
+    }
     if (!strncmp( path, "/slow ", 6 ))
     {
         SetEvent( slow_started );
@@ -117,28 +124,31 @@ static void send_answer( SOCKET s, const char *request )
     }
 }
 
-static DWORD CALLBACK server_thread( void *arg )
+static DWORD CALLBACK connection_thread( void *arg )
 {
-    SOCKET s, server = (SOCKET)arg;
+    SOCKET s = (SOCKET)arg;
     char request[4096];
     int len, ret;
 
-    while ((s = accept( server, NULL, NULL )) != INVALID_SOCKET)
+    for (len = 0; len < sizeof(request) - 1; len += ret)
     {
-        for (len = 0; len < sizeof(request) - 1; len += ret)
-        {
-            if ((ret = recv( s, request + len, sizeof(request) - 1 - len, 0 )) <= 0) break;
-            request[len + ret] = 0;
-            if (strstr( request, "\r\n\r\n" ))
-            {
-                send_answer( s, request );
-                break;
-            }
-        }
-        shutdown( s, SD_SEND );
-        while (recv( s, request, sizeof(request), 0 ) > 0) /* nothing */;
-        closesocket( s );
+        if ((ret = recv( s, request + len, sizeof(request) - 1 - len, 0 )) <= 0) break;
+        request[len + ret] = 0;
+        if (strstr( request, "\r\n\r\n" )) break;
     }
+    if (len < sizeof(request) - 1 && ret > 0) send_answer( s, request );
+    shutdown( s, SD_SEND );
+    while (recv( s, request, sizeof(request), 0 ) > 0) /* nothing */;
+    closesocket( s );
+    return 0;
+}
+
+static DWORD CALLBACK server_thread( void *arg )
+{
+    SOCKET s, server = (SOCKET)arg;
+
+    while ((s = accept( server, NULL, NULL )) != INVALID_SOCKET)
+        CloseHandle( CreateThread( NULL, 0, connection_thread, (void *)s, 0, NULL ) );
     return 0;
 }
 
@@ -448,6 +458,39 @@ static void test_cancel(void)
     IBackgroundCopyJob_Release( job );
 }
 
+/* Content still arrives when the job is cancelled and the next one begins: the service must not take it into memory that is in use
+ * for something else by then. */
+static void test_cancel_late(void)
+{
+    IBackgroundCopyJob *job, *next;
+    BG_JOB_STATE state;
+    unsigned int i;
+    DWORD start;
+    HRESULT hr;
+
+    if (!(job = start_job( "/late" ))) return;
+    for (i = 0; i < 100; i++)
+    {
+        winetest_push_context( "%u", i );
+        if (!(next = start_job( "/late" ))) return;
+        start = GetTickCount();
+        do hr = IBackgroundCopyJob_GetState( job, &state );
+        while (hr == S_OK && state != BG_JOB_STATE_TRANSFERRING && GetTickCount() - start < 1000);
+        ok( hr == S_OK, "got %#lx\n", hr );
+        Sleep( i % 5 );
+        hr = IBackgroundCopyJob_Cancel( job );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        IBackgroundCopyJob_Release( job );
+        job = next;
+        winetest_pop_context();
+        if (hr != S_OK) break;
+    }
+    hr = IBackgroundCopyJob_Cancel( job );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    IBackgroundCopyJob_Release( job );
+    check_target( old_content );
+}
+
 /* every failure can be asked for: a source that is not there, and a server that is not there */
 static void test_other_errors(void)
 {
@@ -725,6 +768,7 @@ START_TEST(http)
     test_success( "/whole" );
     test_success( "/both" );
     test_cancel();
+    test_cancel_late();
     test_status();
     test_partial( "/part", BG_E_INVALID_SERVER_RESPONSE, FALSE );
     test_partial( "/part-unnamed", BG_E_INSUFFICIENT_RANGE_SUPPORT, FALSE );

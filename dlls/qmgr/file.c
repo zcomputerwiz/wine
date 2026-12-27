@@ -31,6 +31,24 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(qmgr);
 
+/* What an asynchronous request writes to. When a job is cancelled, the request may still be at work after the worker has left it,
+ * so this lives until WinHTTP says that the request is closed. */
+struct request
+{
+    LONG    ref;
+    HANDLE  wait;
+    HRESULT error;
+    DWORD   read_size;
+    char    buf[4096];
+};
+
+static void release_request(struct request *request)
+{
+    if (InterlockedDecrement(&request->ref)) return;
+    CloseHandle(request->wait);
+    free(request);
+}
+
 static inline BackgroundCopyFileImpl *impl_from_IBackgroundCopyFile2(
     IBackgroundCopyFile2 *iface)
 {
@@ -263,76 +281,86 @@ static HRESULT hresult_from_http_response(HINTERNET req, DWORD code, UINT64 *siz
     }
 }
 
+/* This is not called with the job, which may be gone or at another request by then. */
 static void CALLBACK progress_callback_http(HINTERNET handle, DWORD_PTR context, DWORD status,
                                             LPVOID buf, DWORD buflen)
 {
-    BackgroundCopyFileImpl *file = (BackgroundCopyFileImpl *)context;
-    BackgroundCopyJobImpl *job = file->owner;
+    struct request *request = (struct request *)context;
 
-    TRACE("%p, %p, %lx, %p, %lu\n", handle, file, status, buf, buflen);
+    TRACE("%p, %p, %lx, %p, %lu\n", handle, request, status, buf, buflen);
+
+    if (!request) return; /* the session or the connection */
 
     switch (status)
     {
-    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
-    {
-        DWORD code, size = sizeof(code);
-        UINT64 len = BG_SIZE_UNKNOWN;
-        HRESULT hr;
-
-        if (!WinHttpQueryHeaders(handle, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
-                                 NULL, &code, &size, NULL))
-            hr = HRESULT_FROM_WIN32(GetLastError());
-        else
-            hr = hresult_from_http_response(handle, code, &len);
-        if (FAILED(hr)) set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, hr);
-
-        size = sizeof(len);
-        if (len != BG_SIZE_UNKNOWN ||
-            WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64,
-                                NULL, &len, &size, NULL))
-        {
-            file->fileProgress.BytesTotal = len;
-        }
-        break;
-    }
     case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
-    {
-        file->read_size = buflen;
+        request->read_size = buflen;
         break;
-    }
+
     case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
-    {
-        WINHTTP_ASYNC_RESULT *result = (WINHTTP_ASYNC_RESULT *)buf;
-        set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, HRESULT_FROM_WIN32(result->dwError));
+        request->error = HRESULT_FROM_WIN32(((WINHTTP_ASYNC_RESULT *)buf)->dwError);
         break;
-    }
-    default: break;
+
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        break;
+
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+        release_request(request);
+        return;
+
+    default:
+        return;
     }
 
-    SetEvent(job->wait);
+    SetEvent(request->wait);
 }
 
-static DWORD wait_for_completion(BackgroundCopyJobImpl *job)
+/* Returns FALSE when the request has failed, with the error set, or when the job was taken away. */
+static BOOL wait_for_completion(BackgroundCopyFileImpl *file, struct request *request)
 {
-    HANDLE handles[2] = {job->wait, job->cancel};
-    DWORD error = ERROR_SUCCESS;
+    BackgroundCopyJobImpl *job = file->owner;
+    HANDLE handles[2] = {request->wait, job->cancel};
 
     switch (WaitForMultipleObjects(2, handles, FALSE, INFINITE))
     {
     case WAIT_OBJECT_0:
-        break;
+        if (SUCCEEDED(request->error)) return TRUE;
+        set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, request->error);
+        return FALSE;
 
     case WAIT_OBJECT_0 + 1:
-        error = ERROR_CANCELLED;
         transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_CANCELLED);
-        break;
+        SetLastError(ERROR_CANCELLED);
+        return FALSE;
 
     default:
-        error = GetLastError();
-        break;
+        return FALSE;
+    }
+}
+
+/* Is the answer the file, and how large is it? */
+static BOOL check_response(BackgroundCopyFileImpl *file, HINTERNET req)
+{
+    DWORD code, size = sizeof(code);
+    UINT64 len = BG_SIZE_UNKNOWN;
+    HRESULT hr;
+
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER, NULL, &code, &size, NULL))
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    else
+        hr = hresult_from_http_response(req, code, &len);
+    if (FAILED(hr))
+    {
+        set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, hr);
+        return FALSE;
     }
 
-    return error;
+    size = sizeof(len);
+    if (len != BG_SIZE_UNKNOWN ||
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64, NULL, &len, &size, NULL))
+        file->fileProgress.BytesTotal = len;
+    return TRUE;
 }
 
 static UINT target_from_index(UINT index)
@@ -391,25 +419,36 @@ static BOOL transfer_file_http(BackgroundCopyFileImpl *file, URL_COMPONENTSW *uc
     HANDLE handle;
     HINTERNET ses, con = NULL, req = NULL;
     DWORD flags = (uc->nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    char buf[4096];
+    struct request *request;
     BOOL ret = FALSE;
     DWORD written;
 
     transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_CONNECTING);
 
+    if (!(request = calloc(1, sizeof(*request))) || !(request->wait = CreateEventW(NULL, FALSE, FALSE, NULL)))
+    {
+        free(request);
+        set_error(file, BG_ERROR_CONTEXT_GENERAL_TRANSPORT, E_OUTOFMEMORY);
+        SetEvent(job->done);
+        return FALSE;
+    }
+    request->ref = 1;
+
     if (!(ses = WinHttpOpen(NULL, 0, NULL, NULL, WINHTTP_FLAG_ASYNC))) goto done;
-    WinHttpSetStatusCallback(ses, progress_callback_http, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0);
-    if (!WinHttpSetOption(ses, WINHTTP_OPTION_CONTEXT_VALUE, &file, sizeof(file))) goto done;
+    WinHttpSetStatusCallback(ses, progress_callback_http, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0);
 
     if (!(con = WinHttpConnect(ses, uc->lpszHostName, uc->nPort, 0))) goto done;
     if (!(req = WinHttpOpenRequest(con, NULL, uc->lpszUrlPath, NULL, NULL, NULL, flags))) goto done;
+    /* a second reference, which goes when the request is closed */
+    if (!WinHttpSetOption(req, WINHTTP_OPTION_CONTEXT_VALUE, &request, sizeof(request))) goto done;
+    InterlockedIncrement(&request->ref);
     if (!set_request_credentials(req, job)) goto done;
 
-    if (!(WinHttpSendRequest(req, job->http_options.headers, ~0u, NULL, 0, 0, (DWORD_PTR)file))) goto done;
-    if (wait_for_completion(job) || FAILED(job->error.code)) goto done;
+    if (!(WinHttpSendRequest(req, job->http_options.headers, ~0u, NULL, 0, 0, (DWORD_PTR)request))) goto done;
+    if (!wait_for_completion(file, request)) goto done;
 
     if (!(WinHttpReceiveResponse(req, NULL))) goto done;
-    if (wait_for_completion(job) || FAILED(job->error.code)) goto done;
+    if (!wait_for_completion(file, request) || !check_response(file, req)) goto done;
 
     transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_TRANSFERRING);
 
@@ -422,23 +461,19 @@ static BOOL transfer_file_http(BackgroundCopyFileImpl *file, URL_COMPONENTSW *uc
 
     for (;;)
     {
-        file->read_size = 0;
-        if (!(ret = WinHttpReadData(req, buf, sizeof(buf), NULL))) break;
-        if (wait_for_completion(job) || FAILED(job->error.code))
-        {
-            ret = FALSE;
-            break;
-        }
-        if (!file->read_size) break;
-        if (!(ret = WriteFile(handle, buf, file->read_size, &written, NULL)))
+        request->read_size = 0;
+        if (!(ret = WinHttpReadData(req, request->buf, sizeof(request->buf), NULL))) break;
+        if (!(ret = wait_for_completion(file, request))) break;
+        if (!request->read_size) break;
+        if (!(ret = WriteFile(handle, request->buf, request->read_size, &written, NULL)))
         {
             set_last_error(file, BG_ERROR_CONTEXT_LOCAL_FILE);
             break;
         }
 
         EnterCriticalSection(&job->cs);
-        file->fileProgress.BytesTransferred += file->read_size;
-        job->jobProgress.BytesTransferred += file->read_size;
+        file->fileProgress.BytesTransferred += request->read_size;
+        job->jobProgress.BytesTransferred += request->read_size;
         LeaveCriticalSection(&job->cs);
     }
 
@@ -458,6 +493,7 @@ done:
     WinHttpCloseHandle(req);
     WinHttpCloseHandle(con);
     WinHttpCloseHandle(ses);
+    release_request(request);
 
     SetEvent(job->done);
     return ret;

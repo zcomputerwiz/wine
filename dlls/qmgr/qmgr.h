@@ -63,7 +63,6 @@ typedef struct
         HRESULT               code;
         IBackgroundCopyFile2 *file;
     } error;
-    HANDLE wait;
     HANDLE cancel;
     HANDLE done;
 } BackgroundCopyJobImpl;
@@ -78,7 +77,6 @@ typedef struct
     WCHAR tempFileName[MAX_PATH];
     struct list entryFromJob;
     BackgroundCopyJobImpl *owner;
-    DWORD read_size;
 } BackgroundCopyFileImpl;
 
 /* Background copy manager vtbl and related data */

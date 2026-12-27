@@ -281,7 +281,6 @@ static ULONG WINAPI BackgroundCopyJob_Release(IBackgroundCopyJob4 *iface)
                 free(cred->Credentials.Basic.Password);
             }
         }
-        CloseHandle(job->wait);
         CloseHandle(job->cancel);
         CloseHandle(job->done);
         free(job);
@@ -1202,7 +1201,6 @@ HRESULT BackgroundCopyJobConstructor(LPCWSTR displayName, BG_JOB_TYPE type, GUID
 
     memset(&This->http_options, 0, sizeof(This->http_options));
 
-    This->wait   = CreateEventW(NULL, FALSE, FALSE, NULL);
     This->cancel = CreateEventW(NULL, FALSE, FALSE, NULL);
     This->done   = CreateEventW(NULL, FALSE, FALSE, NULL);
 
