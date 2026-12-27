@@ -4747,13 +4747,13 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input, 
         ULONG *state = output;
         NTSTATUS status;
 
-        if (input != NULL) return STATUS_INVALID_PARAMETER;
-        if (!output || out_size < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
+        if (input || !output) return STATUS_INVALID_PARAMETER;
+        if (out_size < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
         SERVER_START_REQ( get_session_execution_state )
         {
             req->open_event = 0;
-            /* S2: keep ES_USER_PRESENT set for .NET callers */
-            if (!(status = wine_server_call( req ))) *state = reply->state | ES_USER_PRESENT;
+            /* ES_USER_PRESENT stays set for .NET callers; Windows does not show the away mode */
+            if (!(status = wine_server_call( req ))) *state = (reply->state & ~ES_AWAYMODE_REQUIRED) | ES_USER_PRESENT;
         }
         SERVER_END_REQ;
         return status;

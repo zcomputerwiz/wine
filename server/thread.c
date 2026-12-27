@@ -2773,6 +2773,12 @@ struct power_request
 
 static struct list power_request_list = LIST_INIT( power_request_list );
 
+/* a request of a service, which runs in session 0, keeps the computer awake for every session */
+static int exec_state_counts_for( unsigned int requester, unsigned int session_id )
+{
+    return !requester || requester == session_id;
+}
+
 static unsigned int compute_session_exec_state( unsigned int session_id )
 {
     unsigned int state = 0;
@@ -2781,12 +2787,13 @@ static unsigned int compute_session_exec_state( unsigned int session_id )
 
     LIST_FOR_EACH_ENTRY( thread, &thread_list, struct thread, entry )
     {
-        if (thread->state == RUNNING && thread->process && thread->process->session_id == session_id)
+        if (thread->state == RUNNING && thread->process &&
+            exec_state_counts_for( thread->process->session_id, session_id ))
             state |= thread->exec_state & ES_HELD_MASK;
     }
     LIST_FOR_EACH_ENTRY( pr, &power_request_list, struct power_request, entry )
     {
-        if (pr->session_id != session_id) continue;
+        if (!exec_state_counts_for( pr->session_id, session_id )) continue;
         if (pr->counts[0]) state |= ES_DISPLAY_REQUIRED;
         if (pr->counts[1]) state |= ES_SYSTEM_REQUIRED;
         if (pr->counts[2]) state |= ES_AWAYMODE_REQUIRED;
@@ -2797,13 +2804,14 @@ static unsigned int compute_session_exec_state( unsigned int session_id )
 
 static void notify_session_exec_state( unsigned int session_id, int one_shot )
 {
-    struct session_exec_seq *seq = get_session_exec_seq( session_id, 0 );
+    struct session_exec_seq *seq;
     unsigned int held;
 
-    if (!seq || !seq->event) return;
-    held = compute_session_exec_state( session_id );
-    if (one_shot || held != seq->last_held)
+    LIST_FOR_EACH_ENTRY( seq, &session_exec_seqs, struct session_exec_seq, entry )
     {
+        if (!seq->event || !exec_state_counts_for( session_id, seq->session_id )) continue;
+        held = compute_session_exec_state( seq->session_id );
+        if (!one_shot && held == seq->last_held) continue;
         seq->last_held = held;
         set_event( seq->event );
     }
@@ -2838,7 +2846,8 @@ DECL_HANDLER(set_thread_execution_state)
 {
     unsigned int new_state = req->state;
 
-    if (!new_state || (new_state & ~ES_VALID_MASK) ||
+    /* 0 is valid: it changes nothing and tells the state */
+    if ((new_state & ~ES_VALID_MASK) ||
         ((new_state & ES_AWAYMODE_REQUIRED) && !(new_state & ES_CONTINUOUS)))
     {
         set_error( STATUS_INVALID_PARAMETER );
@@ -2853,15 +2862,19 @@ DECL_HANDLER(set_thread_execution_state)
             notify_session_exec_state( current->process->session_id, 0 );
         }
     }
-    else
+    else if (new_state)
     {
-        struct session_exec_seq *seq = get_session_exec_seq( current->process->session_id, 1 );
-        if (seq)
+        unsigned int session_id = current->process->session_id;
+        struct session_exec_seq *seq;
+
+        if (!get_session_exec_seq( session_id, 1 )) return;
+        LIST_FOR_EACH_ENTRY( seq, &session_exec_seqs, struct session_exec_seq, entry )
         {
+            if (!exec_state_counts_for( session_id, seq->session_id )) continue;
             if (new_state & ES_DISPLAY_REQUIRED) seq->display_seq++;
             if (new_state & ES_SYSTEM_REQUIRED) seq->system_seq++;
-            notify_session_exec_state( current->process->session_id, 1 );
         }
+        notify_session_exec_state( session_id, 1 );
     }
 }
 
@@ -2909,7 +2922,7 @@ DECL_HANDLER(set_power_request)
 
     if (req->type >= WEX_POWER_REQUEST_COUNT)
     {
-        set_error( STATUS_INVALID_PARAMETER );
+        set_error( STATUS_NOT_SUPPORTED );
         return;
     }
     if (!(pr = (struct power_request *)get_handle_obj( current->process, req->handle, 0, &power_request_ops )))
@@ -2925,7 +2938,7 @@ DECL_HANDLER(set_power_request)
     }
     else
     {
-        if (!pr->counts[req->type]) set_error( STATUS_INVALID_PARAMETER );
+        if (!pr->counts[req->type]) set_error( STATUS_NOT_SUPPORTED );
         else
         {
             pr->counts[req->type]--;

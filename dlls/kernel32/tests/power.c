@@ -103,11 +103,17 @@ static void test_SetThreadExecutionState(void)
     sys_state = get_system_exec_state();
     ok( (sys_state & (ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)) == 0, "expected cleared state, got %#lx\n", sys_state );
 
-    /* invalid values fail */
+    /* 0 changes nothing and tells the state */
     prev = SetThreadExecutionState( 0 );
-    ok( prev == 0, "expected 0 for state 0, got %#lx\n", prev );
+    ok( prev == ES_CONTINUOUS, "got %#lx\n", prev );
+
+    /* invalid values fail */
+    SetLastError( 0xdeadbeef );
     prev = SetThreadExecutionState( 0x100 );
     ok( prev == 0, "expected 0 for invalid bit, got %#lx\n", prev );
+    ok( GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu\n", GetLastError() );
+    prev = SetThreadExecutionState( ES_CONTINUOUS | ES_USER_PRESENT );
+    ok( prev == 0, "expected 0 for ES_USER_PRESENT, got %#lx\n", prev );
     prev = SetThreadExecutionState( ES_CONTINUOUS | 0x100 );
     ok( prev == 0, "expected 0 for continuous invalid bit, got %#lx\n", prev );
     prev = SetThreadExecutionState( ES_AWAYMODE_REQUIRED );
@@ -117,7 +123,8 @@ static void test_SetThreadExecutionState(void)
     {
         old = 0xdeadbeef;
         status = pNtSetThreadExecutionState( 0, &old );
-        ok( status == STATUS_INVALID_PARAMETER, "got %#lx\n", status );
+        ok( !status, "got %#lx\n", status );
+        ok( old == ES_CONTINUOUS, "got %#lx\n", old );
         status = pNtSetThreadExecutionState( 0x100, &old );
         ok( status == STATUS_INVALID_PARAMETER, "got %#lx\n", status );
         status = pNtSetThreadExecutionState( ES_CONTINUOUS, NULL );
@@ -145,12 +152,20 @@ static void test_SetThreadExecutionState(void)
     {
         memset( &ctx, 0, sizeof(ctx) );
         ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
+        SetLastError( 0xdeadbeef );
+        req = pPowerCreateRequest( &ctx );
+        ok( req == INVALID_HANDLE_VALUE, "got %p for a context without flags\n", req );
+        ok( GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu\n", GetLastError() );
         ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
         ctx.Reason.SimpleReasonString = (WCHAR *)L"test";
         req = pPowerCreateRequest( &ctx );
         ok( req != INVALID_HANDLE_VALUE && req != NULL, "PowerCreateRequest failed: %lu\n", GetLastError() );
         if (req && req != INVALID_HANDLE_VALUE)
         {
+            SetLastError( 0xdeadbeef );
+            ret = pPowerClearRequest( req, PowerRequestDisplayRequired );
+            ok( !ret, "cleared a request that was not set\n" );
+            ok( GetLastError() == ERROR_NOT_SUPPORTED, "got error %lu\n", GetLastError() );
             thread = CreateThread( NULL, 0, power_req_thread, req, 0, NULL );
             ok( thread != NULL, "CreateThread failed\n" );
             WaitForSingleObject( thread, 5000 );

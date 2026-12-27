@@ -133,9 +133,11 @@ BOOL WINAPI SetSystemPowerState(BOOL suspend_or_hibernate,
 EXECUTION_STATE WINAPI SetThreadExecutionState(EXECUTION_STATE flags)
 {
     EXECUTION_STATE old = 0;
+    NTSTATUS status = NtSetThreadExecutionState(flags, &old);
 
-    if (NtSetThreadExecutionState(flags, &old)) return 0;
-    return old;
+    if (!status) return old;
+    SetLastError(RtlNtStatusToDosError(status));
+    return 0;
 }
 
 /***********************************************************************
@@ -146,7 +148,9 @@ HANDLE WINAPI PowerCreateRequest(REASON_CONTEXT *context)
     HANDLE handle = INVALID_HANDLE_VALUE;
     NTSTATUS status;
 
-    if (context && context->Version != POWER_REQUEST_CONTEXT_VERSION)
+    if (context && (context->Version != POWER_REQUEST_CONTEXT_VERSION ||
+                    (context->Flags != POWER_REQUEST_CONTEXT_SIMPLE_STRING && context->Flags != POWER_REQUEST_CONTEXT_DETAILED_STRING) ||
+                    (context->Flags == POWER_REQUEST_CONTEXT_SIMPLE_STRING && !context->Reason.SimpleReasonString)))
     {
         SetLastError(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
