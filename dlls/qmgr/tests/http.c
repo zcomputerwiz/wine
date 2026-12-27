@@ -39,7 +39,7 @@ static LONG asked;
 
 static void send_answer( SOCKET s, const char *request )
 {
-    BOOL body = strncmp( request, "HEAD ", 5 );
+    BOOL body = strncmp( request, "HEAD ", 5 ), first = TRUE;
     const char *path = strchr( request, '/' ), *content = new_content;
     char head[256], half[500], late[4096];
     unsigned int i;
@@ -93,6 +93,7 @@ static void send_answer( SOCKET s, const char *request )
     }
     length = strlen( content );
     if (!strncmp( path, "/short ", 7 ) || !strncmp( path, "/slow ", 6 )) length = 2 * sizeof(half);
+    if (!strncmp( path, "/fast ", 6 )) length = 0x40000000;
     if (!strncmp( path, "/late ", 6 )) length = 200 * sizeof(late);
     if (!strncmp( path, "/huge ", 6 )) length = 5 * (ULONGLONG)0x40000000;
 
@@ -117,6 +118,18 @@ static void send_answer( SOCKET s, const char *request )
     {
         memset( late, 'x', sizeof(late) );
         for (i = 0; i < 200 && send( s, late, sizeof(late) - (i ? 0 : sizeof(half)), 0 ) > 0; i++) Sleep( 1 );
+    }
+    if (!strncmp( path, "/fast ", 6 ))
+    {
+        /* always more than the service can take */
+        char *data = malloc( 0x100000 );
+        memset( data, 'x', 0x100000 );
+        while (length && send( s, data, min( length, 0x100000 ) - (first ? sizeof(half) : 0), 0 ) > 0)
+        {
+            length -= min( length, 0x100000 );
+            first = FALSE;
+        }
+        free( data );
     }
     if (!strncmp( path, "/slow ", 6 ))
     {
@@ -492,6 +505,94 @@ static void test_cancel_late(void)
     check_target( old_content );
 }
 
+/* A server that sends without a pause: Cancel does not wait for the whole file. */
+static void test_cancel_fast(void)
+{
+    IBackgroundCopyJob *job;
+    BG_JOB_STATE state;
+    DWORD start;
+    unsigned int i;
+    HRESULT hr;
+
+    for (i = 0; i < 3; i++)
+    {
+        winetest_push_context( "%u", i );
+        if (!(job = start_job( "/fast" ))) return;
+        start = GetTickCount();
+        do hr = IBackgroundCopyJob_GetState( job, &state );
+        while (hr == S_OK && state != BG_JOB_STATE_TRANSFERRING && GetTickCount() - start < 5000);
+        ok( state == BG_JOB_STATE_TRANSFERRING, "got state %d\n", state );
+        Sleep( 100 );
+        start = GetTickCount();
+        hr = IBackgroundCopyJob_Cancel( job );
+        start = GetTickCount() - start;
+        ok( hr == S_OK, "got %#lx\n", hr );
+        ok( start < 1500, "Cancel took %lu ms\n", start );
+        check_target( old_content );
+        IBackgroundCopyJob_Release( job );
+        winetest_pop_context();
+    }
+}
+
+struct finish_params
+{
+    IBackgroundCopyJob *job;
+    BOOL                complete;
+    HRESULT             hr;
+};
+
+static DWORD CALLBACK finish_thread( void *arg )
+{
+    struct finish_params *params = arg;
+
+    CoInitializeEx( NULL, COINIT_MULTITHREADED );
+    params->hr = params->complete ? IBackgroundCopyJob_Complete( params->job ) : IBackgroundCopyJob_Cancel( params->job );
+    CoUninitialize();
+    return 0;
+}
+
+/* Cancel and Complete at the same moment, during a transfer: only one of them finishes the job */
+static void test_cancel_complete(void)
+{
+    struct finish_params params[2];
+    HANDLE threads[2];
+    BG_JOB_STATE state;
+    unsigned int i, j;
+    HRESULT hr;
+    DWORD ret;
+
+    for (i = 0; i < 30; i++)
+    {
+        winetest_push_context( "%u", i );
+        if (!(params[0].job = start_job( "/late" ))) return;
+        params[1].job = params[0].job;
+        Sleep( 20 + i % 7 );
+        for (j = 0; j < 2; j++)
+        {
+            params[j].complete = (i + j) % 2;
+            threads[j] = CreateThread( NULL, 0, finish_thread, &params[j], 0, NULL );
+        }
+        ret = WaitForMultipleObjects( 2, threads, TRUE, 20000 );
+        ok( !ret, "got %lu\n", ret );
+        if (params[0].complete)
+        {
+            struct finish_params tmp = params[0];
+            params[0] = params[1];
+            params[1] = tmp;
+        }
+        /* 0 is Cancel now */
+        hr = IBackgroundCopyJob_GetState( params[0].job, &state );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        ok( (params[0].hr == S_OK && params[1].hr == BG_E_INVALID_STATE && state == BG_JOB_STATE_CANCELLED) ||
+            (params[0].hr == BG_E_INVALID_STATE && SUCCEEDED(params[1].hr) && state == BG_JOB_STATE_ACKNOWLEDGED),
+            "Cancel %#lx, Complete %#lx, state %d\n", params[0].hr, params[1].hr, state );
+        CloseHandle( threads[0] );
+        CloseHandle( threads[1] );
+        IBackgroundCopyJob_Release( params[0].job );
+        winetest_pop_context();
+    }
+}
+
 /* the size of the only temporary file beside the target, or -1 */
 static LONGLONG temp_size(void)
 {
@@ -847,6 +948,8 @@ START_TEST(http)
     test_success( "/both" );
     test_cancel();
     test_cancel_late();
+    test_cancel_fast();
+    test_cancel_complete();
     test_temp_file();
     test_status();
     test_partial( "/part", BG_E_INVALID_SERVER_RESPONSE, FALSE );

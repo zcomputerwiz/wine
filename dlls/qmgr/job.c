@@ -397,12 +397,12 @@ static HRESULT WINAPI BackgroundCopyJob_Resume(IBackgroundCopyJob4 *iface)
 
 /* Takes the job away from the worker, with the lock of the job, which is free while this waits. Afterwards the worker does not
  * begin a file as long as the lock is held. */
-static void stop_transfer(BackgroundCopyJobImpl *job, BG_JOB_STATE state)
+static void stop_transfer(BackgroundCopyJobImpl *job)
 {
     while (job->active)
     {
-        if (transitionJobState(job, BG_JOB_STATE_CONNECTING, state) ||
-            transitionJobState(job, BG_JOB_STATE_TRANSFERRING, state)) SetEvent(job->cancel);
+        if (transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_SUSPENDED) ||
+            transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_SUSPENDED)) SetEvent(job->cancel);
         LeaveCriticalSection(&job->cs);
         WaitForSingleObject(job->done, INFINITE);
         EnterCriticalSection(&job->cs);
@@ -412,27 +412,21 @@ static void stop_transfer(BackgroundCopyJobImpl *job, BG_JOB_STATE state)
 static HRESULT WINAPI BackgroundCopyJob_Cancel(IBackgroundCopyJob4 *iface)
 {
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+    BackgroundCopyFileImpl *file;
     HRESULT hr = S_OK;
 
     TRACE("%p.\n", iface);
 
     EnterCriticalSection(&job->cs);
+    stop_transfer(job);
 
-    if (is_job_done(job))
-    {
-        hr = BG_E_INVALID_STATE;
-    }
+    /* now, and not before: another Complete or Cancel may have finished the job while this one waited */
+    if (is_job_done(job)) hr = BG_E_INVALID_STATE;
     else
     {
-        BackgroundCopyFileImpl *file;
-
-        stop_transfer(job, BG_JOB_STATE_CANCELLED);
-
         /* Only what the job made. A file with the local name is the user's: the job writes there in Complete. */
         LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
-        {
             if (FAILED(delete_temp_file(file))) hr = BG_S_UNABLE_TO_DELETE_FILES;
-        }
         set_job_state(job, BG_JOB_STATE_CANCELLED);
     }
 
@@ -450,7 +444,7 @@ static HRESULT WINAPI BackgroundCopyJob_Complete(IBackgroundCopyJob4 *iface)
     TRACE("%p.\n", iface);
 
     EnterCriticalSection(&job->cs);
-    stop_transfer(job, BG_JOB_STATE_SUSPENDED);
+    stop_transfer(job);
 
     if (is_job_done(job)) hr = BG_E_INVALID_STATE;
     else

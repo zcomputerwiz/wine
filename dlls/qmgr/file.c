@@ -330,21 +330,22 @@ static void leave_job(BackgroundCopyJobImpl *job)
 static BOOL wait_for_completion(BackgroundCopyFileImpl *file, struct request *request)
 {
     BackgroundCopyJobImpl *job = file->owner;
-    HANDLE handles[3] = {request->wait, job->cancel, stop_event};
+    /* in this order: with a fast server there is always a finished read, too */
+    HANDLE handles[3] = {job->cancel, stop_event, request->wait};
 
     switch (WaitForMultipleObjects(3, handles, FALSE, INFINITE))
     {
     case WAIT_OBJECT_0:
-        if (SUCCEEDED(request->error)) return TRUE;
-        set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, request->error);
-        return FALSE;
-
-    case WAIT_OBJECT_0 + 1:
         SetLastError(ERROR_CANCELLED);
         return FALSE;
 
-    case WAIT_OBJECT_0 + 2:
+    case WAIT_OBJECT_0 + 1:
         leave_job(job);
+        return FALSE;
+
+    case WAIT_OBJECT_0 + 2:
+        if (SUCCEEDED(request->error)) return TRUE;
+        set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, request->error);
         return FALSE;
 
     default:
