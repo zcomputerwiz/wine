@@ -456,9 +456,36 @@ static void test_add_to_transferred(void)
     DeleteFileW( path_of( L"target2" ) );
 }
 
+/* put a file of somebody else in the place of the only temporary one */
+static void swap_temp_file( WCHAR *name )
+{
+    WIN32_FIND_DATAW data;
+
+    ok( temp_files( L"", &data, FALSE ) == 1, "got no temporary file\n" );
+    lstrcpyW( name, data.cFileName );
+    write_file( L"other", "of somebody else" );
+    ok( DeleteFileW( path_of( name ) ), "got error %lu\n", GetLastError() );
+    ok( MoveFileW( path_of( L"other" ), path_of( name ) ), "got error %lu\n", GetLastError() );
+}
+
+static BOOL is_foreign( const WCHAR *name )
+{
+    char buffer[32] = {0};
+    DWORD size = 0;
+    HANDLE file;
+
+    file = CreateFileW( path_of( name ), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        OPEN_EXISTING, 0, 0 );
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    ReadFile( file, buffer, sizeof(buffer) - 1, &size, NULL );
+    CloseHandle( file );
+    return !strcmp( buffer, "of somebody else" );
+}
+
 /* somebody changes the folder below the job */
 static void test_changes(void)
 {
+    WCHAR name[MAX_PATH];
     IBackgroundCopyJob *job;
     BG_JOB_STATE state;
     HRESULT hr;
@@ -478,6 +505,39 @@ static void test_changes(void)
     check_file( L"target", "old" );
     finish_job( job );
     check_file( L"target", "old" );
+
+    /* Another file has the name of the temporary one. Windows goes by the name, writes into that file, deletes it and gives it out
+     * as the target; we leave it alone. First before the transfer. */
+    if (!(job = create_job())) return;
+    add_file( job, L"source", L"target" );
+    swap_temp_file( name );
+    state = run_job( job );
+    ok( state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
+    ok( is_foreign( name ) || broken( !is_foreign( name ) ), "%s was written to\n", debugstr_w(name) );
+    hr = IBackgroundCopyJob_Cancel( job );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( is_foreign( name ) || broken( GetFileAttributesW( path_of( name ) ) == INVALID_FILE_ATTRIBUTES ),
+        "%s was changed\n", debugstr_w(name) );
+    DeleteFileW( path_of( name ) );
+    ok( !temp_files( L"", NULL, TRUE ), "got temporary files\n" );
+    IBackgroundCopyJob_Release( job );
+
+    /* and after it */
+    if (!(job = transferred_job( L"target" ))) return;
+    swap_temp_file( name );
+    hr = IBackgroundCopyJob_Complete( job );
+    ok( hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || broken( hr == S_OK ), "got %#lx\n", hr );
+    if (hr != S_OK)
+    {
+        ok( get_state( job ) == BG_JOB_STATE_TRANSFERRED, "got state %d\n", get_state( job ) );
+        check_file( L"target", "old" );
+        hr = IBackgroundCopyJob_Cancel( job );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        ok( is_foreign( name ), "%s was changed\n", debugstr_w(name) );
+        DeleteFileW( path_of( name ) );
+    }
+    IBackgroundCopyJob_Release( job );
+    write_file( L"target", "old" );
 
     /* another folder of the same name */
     CreateDirectoryW( path_of( L"sub" ), NULL );

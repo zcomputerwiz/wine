@@ -28,6 +28,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winternl.h"
+#include "winioctl.h"
 #define COBJMACROS
 #include "qmgr.h"
 #include "wine/debug.h"
@@ -124,28 +125,41 @@ static HRESULT check_local_name(const WCHAR *name)
     return is_share_path(name) ? S_OK : E_INVALIDARG;
 }
 
+static HRESULT get_file_id(HANDLE handle, struct file_id *id)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+
+    if (!GetFileInformationByHandle(handle, &info)) return last_error();
+    id->volume = info.dwVolumeSerialNumber;
+    id->index_high = info.nFileIndexHigh;
+    id->index_low = info.nFileIndexLow;
+    return S_OK;
+}
+
+static BOOL is_same_file(const struct file_id *a, const struct file_id *b)
+{
+    return a->volume == b->volume && a->index_high == b->index_high && a->index_low == b->index_low;
+}
+
 /* While the folder is open, no other one can take its place. */
-static HRESULT open_folder(const BackgroundCopyFileImpl *file, BY_HANDLE_FILE_INFORMATION *info, HANDLE *folder)
+static HRESULT open_folder(const BackgroundCopyFileImpl *file, struct file_id *id, HANDLE *folder)
 {
     HRESULT hr;
 
     *folder = CreateFileW(file->folder, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (*folder == INVALID_HANDLE_VALUE) return last_error();
-    if (GetFileInformationByHandle(*folder, info)) return S_OK;
-    hr = last_error();
-    CloseHandle(*folder);
+    if (FAILED(hr = get_file_id(*folder, id))) CloseHandle(*folder);
     return hr;
 }
 
 static HRESULT open_same_folder(const BackgroundCopyFileImpl *file, HANDLE *folder)
 {
-    BY_HANDLE_FILE_INFORMATION info;
+    struct file_id id;
     HRESULT hr;
 
-    if (FAILED(hr = open_folder(file, &info, folder))) return hr;
-    if (info.dwVolumeSerialNumber == file->folder_id.volume && info.nFileIndexHigh == file->folder_id.index_high &&
-        info.nFileIndexLow == file->folder_id.index_low) return S_OK;
+    if (FAILED(hr = open_folder(file, &id, folder))) return hr;
+    if (is_same_file(&id, &file->folder_id)) return S_OK;
 
     WARN("%s is another folder now\n", debugstr_w(file->folder));
     CloseHandle(*folder);
@@ -153,7 +167,7 @@ static HRESULT open_same_folder(const BackgroundCopyFileImpl *file, HANDLE *fold
 }
 
 /* with a handle of the folder, not by the path */
-static HRESULT open_temp(const BackgroundCopyFileImpl *file, HANDLE folder, ACCESS_MASK access, HANDLE *handle)
+static HRESULT open_temp_name(const BackgroundCopyFileImpl *file, HANDLE folder, ACCESS_MASK access, HANDLE *handle)
 {
     OBJECT_ATTRIBUTES attr;
     UNICODE_STRING name;
@@ -165,6 +179,23 @@ static HRESULT open_temp(const BackgroundCopyFileImpl *file, HANDLE folder, ACCE
     return hresult_from_status(NtOpenFile(handle, access | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
                                           &attr, &io, FILE_SHARE_READ,
                                           FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT));
+}
+
+/* A file of somebody else that has the name now is not ours. */
+static HRESULT open_temp(const BackgroundCopyFileImpl *file, HANDLE folder, ACCESS_MASK access, HANDLE *handle)
+{
+    struct file_id id;
+    HRESULT hr;
+
+    if (FAILED(hr = open_temp_name(file, folder, access, handle))) return hr;
+    if (SUCCEEDED(hr = get_file_id(*handle, &id)))
+    {
+        if (is_same_file(&id, &file->temp_id)) return S_OK;
+        WARN("%s is another file now\n", debugstr_w(file->temp_name));
+        hr = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    }
+    CloseHandle(*handle);
+    return hr;
 }
 
 static BOOL set_attributes(HANDLE handle, DWORD attributes)
@@ -188,7 +219,9 @@ static HRESULT make_temp(BackgroundCopyFileImpl *file, HANDLE folder)
     HANDLE handle;
     HRESULT hr;
 
-    if (FAILED(hr = open_temp(file, folder, 0, &handle)))
+    if (SUCCEEDED(hr = open_temp_name(file, folder, 0, &handle)) && FAILED(hr = get_file_id(handle, &file->temp_id)))
+        CloseHandle(handle);
+    if (FAILED(hr))
     {
         file->temp_name[0] = 0;
         return hr;
@@ -219,7 +252,6 @@ static HRESULT get_temp_name(BackgroundCopyFileImpl *file)
 /* AddFile: check the target, and make the temporary file beside it */
 static HRESULT do_prepare(BackgroundCopyFileImpl *file, HANDLE *unused)
 {
-    BY_HANDLE_FILE_INFORMATION info;
     DWORD attributes;
     HANDLE handle;
     HRESULT hr;
@@ -235,10 +267,7 @@ static HRESULT do_prepare(BackgroundCopyFileImpl *file, HANDLE *unused)
     else if (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND) return last_error();
 
     if (FAILED(hr = get_temp_name(file))) return hr;
-    if (FAILED(hr = open_folder(file, &info, &handle))) return hr;
-    file->folder_id.volume = info.dwVolumeSerialNumber;
-    file->folder_id.index_high = info.nFileIndexHigh;
-    file->folder_id.index_low = info.nFileIndexLow;
+    if (FAILED(hr = open_folder(file, &file->folder_id, &handle))) return hr;
     hr = make_temp(file, handle);
     CloseHandle(handle);
     return hr;
@@ -394,13 +423,15 @@ HRESULT finish_temp_file(BackgroundCopyFileImpl *file, HANDLE handle)
 }
 
 /* The whole size from the start: a disk that is too small is found before the transfer. */
-HRESULT set_temp_file_size(BackgroundCopyFileImpl *file, HANDLE handle, UINT64 size)
+HRESULT set_temp_file_size(HANDLE handle, UINT64 size)
 {
     LARGE_INTEGER pos = {{0}}, end;
-    ULARGE_INTEGER available;
+    FILE_FS_FULL_SIZE_INFORMATION info;
+    IO_STATUS_BLOCK io;
 
     /* the size alone takes no room on the disk */
-    if (GetDiskFreeSpaceExW(file->folder, &available, NULL, NULL) && available.QuadPart < size)
+    if (!NtQueryVolumeInformationFile(handle, &io, &info, sizeof(info), FileFsFullSizeInformation) &&
+        (UINT64)info.CallerAvailableAllocationUnits.QuadPart * info.SectorsPerAllocationUnit * info.BytesPerSector < size)
         return HRESULT_FROM_WIN32(ERROR_DISK_FULL);
     end.QuadPart = size;
     if (!SetFilePointerEx(handle, end, NULL, FILE_BEGIN) || !SetEndOfFile(handle) ||

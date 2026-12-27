@@ -474,7 +474,7 @@ static BOOL transfer_file_http(BackgroundCopyFileImpl *file, URL_COMPONENTSW *uc
         goto done;
     }
     if (file->fileProgress.BytesTotal != BG_SIZE_UNKNOWN &&
-        FAILED(hr = set_temp_file_size(file, handle, file->fileProgress.BytesTotal)))
+        FAILED(hr = set_temp_file_size(handle, file->fileProgress.BytesTotal)))
     {
         set_error(file, BG_ERROR_CONTEXT_LOCAL_FILE, hr);
         CloseHandle(handle);
@@ -560,7 +560,7 @@ static BOOL transfer_file_local(BackgroundCopyFileImpl *file)
     EnterCriticalSection(&job->cs);
     file->fileProgress.BytesTotal = ((UINT64)info.nFileSizeHigh << 32) | info.nFileSizeLow;
     LeaveCriticalSection(&job->cs);
-    if (FAILED(hr = set_temp_file_size(file, handle, file->fileProgress.BytesTotal)))
+    if (FAILED(hr = set_temp_file_size(handle, file->fileProgress.BytesTotal)))
     {
         set_error(file, BG_ERROR_CONTEXT_LOCAL_FILE, hr);
         goto closed;
