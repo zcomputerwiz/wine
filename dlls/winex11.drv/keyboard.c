@@ -56,6 +56,7 @@
 #include "wine/server.h"
 #include "wine/debug.h"
 #include "wine/list.h"
+#include "wine/wex_layout_keys.h"
 
 #ifdef HAVE_LINUX_INPUT_H
 #include <linux/input.h>
@@ -184,7 +185,7 @@ static WORD keyc2scan( unsigned int keycode, unsigned int state )
     case KEY_F23: return 0x006e; /* T6E / VK_F23 */
     /* FIXME: map a KEY to T6F / VK_OEM_PA3 */
     case KEY_COMPUTER: return 0x0071; /* T71 / VK_OEM_RESET */
-    /* FIXME: map a KEY to T73 / VK_ABNT_C1 */
+    case KEY_RO: return 0x0073; /* T73 / VK_ABNT_C1 */
     case KEY_F24: return 0x0076; /* T76 / VK_F24 */
     case KEY_KPPLUSMINUS: return 0x007b; /* T7B / VK_OEM_PA1 */
     /* FIXME: map a KEY to T7C / VK_TAB */
@@ -1678,10 +1679,10 @@ static const struct layout_id_map_entry
     { "az", MAKELANGID(LANG_AZERBAIJANI, SUBLANG_DEFAULT) },
     { "au", MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_AUS) },
     { "ba", MAKELANGID(LANG_BOSNIAN, SUBLANG_BOSNIAN_BOSNIA_HERZEGOVINA_CYRILLIC) },
-    { "bd", MAKELANGID(LANG_BANGLA, SUBLANG_DEFAULT) },
+    { "bd", MAKELANGID(LANG_BANGLA, SUBLANG_BANGLA_BANGLADESH) },
     { "be", MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH_BELGIAN) },
     { "bg", MAKELANGID(LANG_BULGARIAN, SUBLANG_DEFAULT) },
-    { "br", MAKELANGID(LANG_PORTUGUESE, 2) },
+    { "br", MAKELANGID(LANG_PORTUGUESE, SUBLANG_PORTUGUESE_BRAZILIAN) },
     { "brai", MAKELANGID(LANG_NEUTRAL, SUBLANG_CUSTOM_DEFAULT) },
     { "bt", MAKELANGID(LANG_TIBETAN, 3) },
     { "bw", MAKELANGID(LANG_TSWANA, SUBLANG_TSWANA_BOTSWANA) },
@@ -1690,7 +1691,7 @@ static const struct layout_id_map_entry
     { "cd", MAKELANGID(LANG_FRENCH, SUBLANG_CUSTOM_UNSPECIFIED) },
     { "ch", MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS) },
     { "cm", MAKELANGID(LANG_FRENCH, 11) },
-    { "cn", MAKELANGID(LANG_CHINESE, SUBLANG_DEFAULT) },
+    { "cn", MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED) },
     { "cz", MAKELANGID(LANG_CZECH, SUBLANG_DEFAULT) },
     { "de", MAKELANGID(LANG_GERMAN, SUBLANG_DEFAULT) },
     { "dk", MAKELANGID(LANG_DANISH, SUBLANG_DEFAULT) },
@@ -1746,7 +1747,7 @@ static const struct layout_id_map_entry
     { "ph", MAKELANGID(LANG_FILIPINO, SUBLANG_DEFAULT) },
     { "pk", MAKELANGID(LANG_URDU, SUBLANG_DEFAULT) },
     { "pl", MAKELANGID(LANG_POLISH, SUBLANG_DEFAULT) },
-    { "pt", MAKELANGID(LANG_PORTUGUESE, SUBLANG_DEFAULT) },
+    { "pt", MAKELANGID(LANG_PORTUGUESE, SUBLANG_PORTUGUESE) },
     { "ro", MAKELANGID(LANG_ROMANIAN, SUBLANG_DEFAULT) },
     { "rs", MAKELANGID(LANG_SERBIAN, SUBLANG_SERBIAN_LATIN) },
     { "ru", MAKELANGID(LANG_RUSSIAN, SUBLANG_DEFAULT) },
@@ -1760,7 +1761,7 @@ static const struct layout_id_map_entry
     { "tj", MAKELANGID(LANG_TAJIK, SUBLANG_DEFAULT) },
     { "tm", MAKELANGID(LANG_TURKMEN, SUBLANG_DEFAULT) },
     { "tr", MAKELANGID(LANG_TURKISH, SUBLANG_DEFAULT) },
-    { "tw", MAKELANGID(LANG_CHINESE, SUBLANG_CUSTOM_UNSPECIFIED) },
+    { "tw", MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL) },
     { "tz", MAKELANGID(LANG_SWAHILI, SUBLANG_CUSTOM_UNSPECIFIED) },
     { "ua", MAKELANGID(LANG_UKRAINIAN, SUBLANG_DEFAULT) },
     { "us", MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT) },
@@ -1979,8 +1980,26 @@ static BOOL group_has_latin_letters( Display *display, int group )
     return FALSE;
 }
 
-/* initialize the virtual keys of a group; kbd_layout is its index in main_key_tab */
-static void init_keycode_mappings( Display *display, int group, unsigned int kbd_layout )
+/* The virtual keys that Windows has in the layout of a group, NULL if it has no such layout */
+static const char *get_group_layout_keys( Display *display, int group, const struct layout *layout )
+{
+    BYTE letters[WEX_LAYOUT_SCANS] = {0};
+    KeySym keysym;
+    WORD scan;
+    int keyc;
+
+    if (!use_xkb || !layout) return NULL;
+    for (keyc = min_keycode; keyc <= max_keycode; keyc++)
+    {
+        if ((scan = keyc2scan( keyc, 0 )) >= ARRAY_SIZE(letters)) continue;
+        if ((keysym = group_keysym( display, keyc, group, 0 )) >= XK_a && keysym <= XK_z) letters[scan] = keysym - XK_a + 'A';
+    }
+    return wex_layout_keys( layout->xkb_layout, letters );
+}
+
+/* initialize the virtual keys of a group; layout_keys are those of Windows' layout if there is one like it, kbd_layout is the
+ * index in main_key_tab, for the others */
+static void init_keycode_mappings( Display *display, int group, const char *layout_keys, unsigned int kbd_layout )
 {
     WORD *keyc2vkey = group_keyc2vkey[group];
     BOOL by_place = !group_has_latin_letters( display, group );
@@ -2043,6 +2062,8 @@ static void init_keycode_mappings( Display *display, int group, unsigned int kbd
 		vkey |= 0x100;
             } else if (keysym == 0x20) {                 /* Spacebar */
 	        vkey = VK_SPACE;
+            } else if (layout_keys && (vkey = wex_layout_vkey( layout_keys, keyc2scan( keyc, 0 ) ))) {
+                /* found */
             } else if (by_place && (vkey = scan_to_qwerty_vkey( keyc2scan( keyc, 0 ) ))) {
                 /* found */
 	    } else if (have_chars) {
@@ -2357,11 +2378,14 @@ void init_keyboard_layouts( Display *display )
     {
         int group = nb_groups > 1 ? i : xkb_group;
         unsigned int kbd_layout = detect_keyboard_layout( display, mmp, group );
+        const char *layout_keys;
 
         if (group == xkb_group && xkb_lang && xkb_lang != main_key_tab[kbd_layout].lcid)
             WARN( "Xkb langid %04x differs from detected langid %04x\n",
                   xkb_lang, main_key_tab[kbd_layout].lcid );
-        init_keycode_mappings( display, i, kbd_layout );
+        layout_keys = get_group_layout_keys( display, group, group < ARRAY_SIZE(layouts) ? layouts[group] : NULL );
+        TRACE( "group %d %s Windows' virtual keys\n", group, layout_keys ? "has" : "does not have" );
+        init_keycode_mappings( display, i, layout_keys, kbd_layout );
     }
     XFreeModifiermap( mmp );
     init_group_hkls( layouts );
@@ -2689,16 +2713,16 @@ xkbregistry_init_done:
 
 
 /* The key and shift level that type a keysym, as Windows' layout tables would give them: of the keys that have a virtual
- * key, the one on the lowest shift level; the pc105 extra key (VK_OEM_102) only when no other key has the keysym (US: '<'
- * is Shift+VK_OEM_COMMA, though the extra key has it unshifted). XKeysymToKeycode's first key can be one without a
+ * key, the one on the lowest shift level; the pc105 extra key (VK_OEM_102) only when no other key has the keysym without
+ * AltGr (US: '<' is Shift+VK_OEM_COMMA, though the extra key has it unshifted; Danish: it is the extra key, though there is an
+ * AltGr one), and the slash key of Brazil last, as win32u does with a layout's tables. XKeysymToKeycode's first key can be one without a
  * virtual key (the keypad parentheses of evdev, so '(' and ')' had no key). Called with kbd_mutex held; returns 0 if no
  * key has it. */
 static KeyCode find_keysym_key( Display *display, int group, KeySym keysym, int *level )
 {
     const WORD *keyc2vkey = group_keyc2vkey[group];
     KeyCode best = 0;
-    int best_level = 4, keyc, index;
-    BOOL best_extra = FALSE, extra;
+    int best_level = 4, best_rank = 0, rank, keyc, index;
 
     for (keyc = min_keycode; keyc <= max_keycode; keyc++)
     {
@@ -2706,11 +2730,13 @@ static KeyCode find_keysym_key( Display *display, int group, KeySym keysym, int 
         for (index = 0; index < 4; index++)
             if (group_keysym( display, keyc, group, index ) == keysym) break;
         if (index == 4) continue;
-        extra = (keyc2vkey[keyc] & 0xff) == VK_OEM_102;
-        if (best && (extra > best_extra || (extra == best_extra && index >= best_level))) continue;
+        if ((keyc2vkey[keyc] & 0xff) == VK_ABNT_C1) rank = 3;
+        else if (index > 1) rank = 2;
+        else rank = (keyc2vkey[keyc] & 0xff) == VK_OEM_102;
+        if (best && (rank > best_rank || (rank == best_rank && index >= best_level))) continue;
         best = keyc;
         best_level = index;
-        best_extra = extra;
+        best_rank = rank;
     }
     *level = best_level;
     return best;
