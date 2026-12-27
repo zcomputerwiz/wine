@@ -31,6 +31,8 @@ static const struct
 }
 present_contracts[] =
 {
+    /* FullTrustProcessLauncher; Windows 11 has version 2, whose methods with arguments are not here */
+    { L"Windows.ApplicationModel.FullTrustAppContract", 1, },
     { L"Windows.Foundation.FoundationContract", 4, },
     { L"Windows.Foundation.UniversalApiContract", 10, },
 };

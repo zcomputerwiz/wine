@@ -802,6 +802,28 @@ static void test_IApiInformationStatics(void)
 
     WindowsDeleteString(str);
 
+    /* applications ask for this one before they use FullTrustProcessLauncher */
+    hr = WindowsCreateString(L"Windows.ApplicationModel.FullTrustAppContract",
+            wcslen(L"Windows.ApplicationModel.FullTrustAppContract"), &str);
+    ok(hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr);
+
+    ret = FALSE;
+    hr = IApiInformationStatics_IsApiContractPresentByMajor(statics, str, 1, &ret);
+    ok(hr == S_OK, "IsApiContractPresentByMajor failed, hr %#lx.\n", hr);
+    ok(ret == TRUE, "IsApiContractPresentByMajor returned FALSE.\n");
+
+    ret = FALSE;
+    hr = IApiInformationStatics_IsApiContractPresentByMajorAndMinor(statics, str, 1, 0, &ret);
+    ok(hr == S_OK, "IsApiContractPresentByMajorAndMinor failed, hr %#lx.\n", hr);
+    ok(ret == TRUE, "IsApiContractPresentByMajorAndMinor returned FALSE.\n");
+
+    ret = TRUE;
+    hr = IApiInformationStatics_IsApiContractPresentByMajor(statics, str, 999, &ret);
+    ok(hr == S_OK, "IsApiContractPresentByMajor failed, hr %#lx.\n", hr);
+    ok(ret == FALSE, "IsApiContractPresentByMajor returned TRUE.\n");
+
+    WindowsDeleteString(str);
+
     /* IsApiContractPresentByMajorAndMinor */
     hr = WindowsCreateString(L"Windows.Foundation.FoundationContract",
             wcslen(L"Windows.Foundation.FoundationContract"), &str);
