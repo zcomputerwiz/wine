@@ -365,9 +365,9 @@ static void widen_dashes(struct widen_sink *sink, BOOL closed, float period)
     }
     else if (!(index & 1))
     {
-        if (through && first)
+        if (through && first && left > 0.0f && dash->count > 1)
         {
-            /* one dash all around */
+            /* one dash all around, and beyond the corner */
             dash->points[0].round = dash->points[dash->count - 1].round;
             --dash->count;
             widen_polyline(sink, dash, TRUE, &u, start_cap, end_cap);

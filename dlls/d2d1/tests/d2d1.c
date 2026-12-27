@@ -20554,6 +20554,10 @@ static void test_geometry_widen_dashes(BOOL d3d11)
         {CLOSED, {0, 0, 2, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 3.0f}, {3.0f, 1.0f}, 2, 75.61f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011101"},
         {CLOSED, {0, 0, 3, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {3.0f, 1.0f}, 2, 70.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011011"},
         {CLOSED, {0, 0, 3, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 3.0f}, {3.0f, 1.0f}, 2, 70.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "011101"},
+        {CLOSED, {0, 0, 0, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {20.0f, 1.0f}, 2, 79.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "001111"},
+        {CLOSED, {0, 0, 0, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {20.5f, 1.0f}, 2, 80.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {0, 0, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {20.0f, 1.0f}, 2, 80.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
+        {CLOSED, {0, 0, 1, 0, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f}, {20.5f, 1.0f}, 2, 80.00f, {-1.00f, -1.00f, 11.00f, 11.00f}, "111111"},
     };
     static const D2D1_POINT_2F corner[] = {{-0.9f, -0.9f}, {-0.5f, -0.5f}, {0.5f, 0.5f}, {-0.9f, 0.5f}, {0.5f, -0.9f}, {10.9f, 10.9f}};
     static const D2D1_POINT_2F ends[] = {{-0.9f, 0.9f}, {-0.9f, 0.0f}, {20.9f, 0.9f}, {20.9f, 0.8f}, {20.5f, 0.0f}, {20.9f, 0.0f}};
