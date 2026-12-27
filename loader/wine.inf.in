@@ -344,7 +344,13 @@ HKCR,exefile\DefaultIcon,,2,"%1"
 HKCR,exefile\shell\open\command,,2,"""%1"" %*"
 HKCR,exefile\shell\runas\command,,2,"""%1"" %*"
 HKCR,Directory\shell\open\command,,2,"""%11%\explorer.exe"" ""%1"""
+HKCR,Drive\shell,,2,"open"
+HKCR,Drive\shell\find,"SuppressionPolicy",0x10003,0x80
+HKCR,Drive\shell\find\command,,2,"""%11%\explorer.exe"" ::{E17D4FC0-5564-11D1-83F2-00A0C90DC849},""%1"""
 HKCR,Drive\shell\open\command,,2,"""%11%\explorer.exe"" ""%1"""
+HKCR,folder\shell,,2,"open"
+HKCR,folder\shell\find,"SuppressionPolicy",0x10003,0x80
+HKCR,folder\shell\find\command,,2,"""%11%\explorer.exe"" ::{E17D4FC0-5564-11D1-83F2-00A0C90DC849},""%1"""
 HKCR,folder\shell\open\command,,2,"""%11%\explorer.exe"" ""%1"""
 HKCR,folder\shell\open\ddeexec,,2,"[ViewFolder("%l", %I, %S)]"
 HKCR,folder\shell\open\ddeexec,"NoActivateHandler",2,""
