@@ -57,33 +57,71 @@ static BOOL has_memory( UINT64 megabytes )
     return GlobalMemoryStatusEx( &status ) && has_size( status.ullTotalPhys, megabytes );
 }
 
-static BOOL has_video_memory( UINT64 megabytes )
+/* What the graphics hardware can do does not change while the program runs, and each question makes a device: once. */
+static UINT64 video_memory;
+static D3D_FEATURE_LEVEL d3d11_level, d3d12_level; /* 0: none */
+
+static BOOL CALLBACK init_video_memory( INIT_ONCE *once, void *param, void **context )
 {
     DXGI_ADAPTER_DESC1 desc;
     IDXGIFactory1 *factory;
     IDXGIAdapter1 *adapter;
-    BOOL ret = FALSE;
     UINT i;
 
-    if (FAILED(CreateDXGIFactory1( &IID_IDXGIFactory1, (void **)&factory ))) return FALSE;
-    for (i = 0; !ret && IDXGIFactory1_EnumAdapters1( factory, i, &adapter ) == S_OK; ++i)
+    if (FAILED(CreateDXGIFactory1( &IID_IDXGIFactory1, (void **)&factory ))) return TRUE;
+    for (i = 0; IDXGIFactory1_EnumAdapters1( factory, i, &adapter ) == S_OK; ++i)
     {
-        ret = SUCCEEDED(IDXGIAdapter1_GetDesc1( adapter, &desc )) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
-              && has_size( desc.DedicatedVideoMemory, megabytes );
+        if (SUCCEEDED(IDXGIAdapter1_GetDesc1( adapter, &desc )) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+            video_memory = max( video_memory, desc.DedicatedVideoMemory );
         IDXGIAdapter1_Release( adapter );
     }
     IDXGIFactory1_Release( factory );
-    return ret;
+    return TRUE;
+}
+
+static BOOL CALLBACK init_d3d11_level( INIT_ONCE *once, void *param, void **context )
+{
+    static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_9_1 };
+
+    if (FAILED(D3D11CreateDevice( NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, levels, ARRAY_SIZE(levels), D3D11_SDK_VERSION,
+                                  NULL, &d3d11_level, NULL )))
+        d3d11_level = 0;
+    return TRUE;
+}
+
+static BOOL CALLBACK init_d3d12_level( INIT_ONCE *once, void *param, void **context )
+{
+    static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_0 };
+    D3D12_FEATURE_DATA_FEATURE_LEVELS data = {.NumFeatureLevels = ARRAY_SIZE(levels), .pFeatureLevelsRequested = levels};
+    ID3D12Device *device;
+
+    if (FAILED(D3D12CreateDevice( NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&device ))) return TRUE;
+    d3d12_level = D3D_FEATURE_LEVEL_11_0;
+    if (SUCCEEDED(ID3D12Device_CheckFeatureSupport( device, D3D12_FEATURE_FEATURE_LEVELS, &data, sizeof(data) )))
+        d3d12_level = data.MaxSupportedFeatureLevel;
+    ID3D12Device_Release( device );
+    return TRUE;
+}
+
+static BOOL has_video_memory( UINT64 megabytes )
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce( &once, init_video_memory, NULL, NULL );
+    return has_size( video_memory, megabytes );
 }
 
 static BOOL has_d3d11( D3D_FEATURE_LEVEL level )
 {
-    return SUCCEEDED(D3D11CreateDevice( NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, &level, 1, D3D11_SDK_VERSION, NULL, NULL, NULL ));
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce( &once, init_d3d11_level, NULL, NULL );
+    return d3d11_level >= level;
 }
 
 static BOOL has_d3d12( D3D_FEATURE_LEVEL level )
 {
-    return SUCCEEDED(D3D12CreateDevice( NULL, level, &IID_ID3D12Device, NULL ));
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce( &once, init_d3d12_level, NULL, NULL );
+    return d3d12_level >= level;
 }
 
 static BOOL has_feature( StoreSystemFeature feature )
@@ -159,7 +197,8 @@ static HRESULT filter_features( IIterable_StoreSystemFeature *features, UINT32 *
         (*values)[(*count)++] = feature;
     }
     IIterator_StoreSystemFeature_Release( iterator );
-    TRACE( "hr %#lx, %u of %u known features are there.\n", hr, *count, known );
+    TRACE( "hr %#lx, %u of %u known features are there; Direct3D 11 %#x, 12 %#x, video memory %I64u.\n", hr, *count, known,
+           d3d11_level, d3d12_level, video_memory );
     if (FAILED(hr)) return hr;
     return known ? S_OK : E_INVALIDARG;
 }
