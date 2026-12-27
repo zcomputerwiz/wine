@@ -24,6 +24,7 @@
 #endif
 
 #include "config.h"
+#include <locale.h>
 #include <stdlib.h>
 
 #include <linux/input.h>
@@ -34,6 +35,7 @@
 #include "waylanddrv.h"
 #include "wine/debug.h"
 #include "wine/server.h"
+#include "wine/wex_layout_keys.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(keyboard);
 WINE_DECLARE_DEBUG_CHANNEL(key);
@@ -94,7 +96,7 @@ struct layout
     VSC_VK vsc2vk_e1[0x100];
 
     VK_TO_WCHAR_TABLE vk_to_wchar_table[2];
-    VK_TO_WCHARS8 vk_to_wchars8[0x100 * 2 /* SGCAPS */];
+    VK_TO_WCHARS8 vk_to_wchars8[0x100 * 4 /* SGCAPS, accents of dead keys */];
     VK_TO_BIT vk2bit[4];
     union
     {
@@ -106,9 +108,12 @@ struct layout
 static pthread_mutex_t xkb_layouts_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct list xkb_layouts = LIST_INIT(xkb_layouts);
 
-/* These are only used from the wayland event thread and don't need locking */
+/* These are only changed by the wayland event thread and don't need locking */
 static struct rxkb_context *rxkb_context;
-static HKL keyboard_hkl; /* the HKL matching the currently active xkb group */
+static HKL keyboard_hkl; /* the HKL matching the currently active xkb group; other threads read it */
+static BOOL keyboard_altgr; /* the right Alt key is AltGr in that group */
+static BOOL altgr_control_sent; /* with the right Alt key that is down */
+static BOOL left_control_down; /* the user holds it */
 
 void activate_keyboard_hkl(HWND hwnd, BOOL ime)
 {
@@ -125,7 +130,10 @@ static void xkb_layout_addref(struct layout *layout)
 static void xkb_layout_release(struct layout *layout)
 {
     if (!InterlockedDecrement(&layout->ref))
+    {
+        free(layout->tables.pDeadKey);
         free(layout);
+    }
 }
 
 #define EXTRA_SCAN2VK \
@@ -158,33 +166,6 @@ static const USHORT scan2vk_qwerty[0x280] =
     T0F, T10, T11, T12, T13, T14, T15, T16, T17, T18, T19, T1A, T1B, T1C,
     T1D, T1E, T1F, T20, T21, T22, T23, T24, T25, T26, T27, T28, T29,
     T2A, T2B, T2C, T2D, T2E, T2F, T30, T31, T32, T33, T34, T35,
-    EXTRA_SCAN2VK
-};
-
-static const USHORT scan2vk_azerty[0x280] =
-{
-    T00, T01, T02, T03, T04, T05, T06, T07, T08, T09, T0A, T0B, VK_OEM_4, T0D, T0E,
-    T0F, 'A', 'Z', T12, T13, T14, T15, T16, T17, T18, T19, VK_OEM_6, VK_OEM_1, T1C,
-    T1D, 'Q', T1F, T20, T21, T22, T23, T24, T25, T26, 'M', VK_OEM_3, VK_OEM_7,
-    T2A, T2B, 'W', T2D, T2E, T2F, T30, T31, VK_OEM_COMMA, VK_OEM_PERIOD, VK_OEM_2, VK_OEM_8,
-    EXTRA_SCAN2VK
-};
-
-static const USHORT scan2vk_qwertz[0x280] =
-{
-    T00, T01, T02, T03, T04, T05, T06, T07, T08, T09, T0A, T0B, VK_OEM_4, VK_OEM_6, T0E,
-    T0F, T10, T11, T12, T13, T14, 'Z', T16, T17, T18, T19, VK_OEM_1, VK_OEM_3, T1C,
-    T1D, T1E, T1F, T20, T21, T22, T23, T24, T25, T26, VK_OEM_7, VK_OEM_5, VK_OEM_2,
-    T2A, VK_OEM_8, 'Y', T2D, T2E, T2F, T30, T31, T32, T33, T34, VK_OEM_MINUS,
-    EXTRA_SCAN2VK
-};
-
-static const USHORT scan2vk_dvorak[0x280] =
-{
-    T00, T01, T02, T03, T04, T05, T06, T07, T08, T09, T0A, T0B, VK_OEM_4, VK_OEM_6, T0E,
-    T0F, VK_OEM_7, VK_OEM_COMMA, VK_OEM_PERIOD, 'P', 'Y', 'F', 'G', 'C', 'R', 'L', VK_OEM_2, VK_OEM_PLUS, T1C,
-    T1D, T1E, 'O', 'E', 'U', 'I', 'D', 'H', 'T', 'N', 'S', VK_OEM_MINUS, T29,
-    T2A, T2B, VK_OEM_1, 'Q', 'J', 'K', 'X', 'B', 'M', 'W', 'V', 'Z',
     EXTRA_SCAN2VK
 };
 
@@ -222,11 +203,11 @@ static WORD key2scan(UINT key)
     case KEY_F23: return 0x006e; /* T6E / VK_F23 */
     /* FIXME: map a KEY to T6F / VK_OEM_PA3 */
     case KEY_COMPUTER: return 0x0071; /* T71 / VK_OEM_RESET */
-    /* FIXME: map a KEY to T73 / VK_ABNT_C1 */
+    case KEY_RO: return 0x0073; /* T73 / VK_ABNT_C1 */
     case KEY_F24: return 0x0076; /* T76 / VK_F24 */
     case KEY_KPPLUSMINUS: return 0x007b; /* T7B / VK_OEM_PA1 */
     /* FIXME: map a KEY to T7C / VK_TAB */
-    /* FIXME: map a KEY to T7E / VK_ABNT_C2 */
+    case KEY_KPCOMMA: return 0x007e; /* T7E / VK_ABNT_C2 */
     /* FIXME: map a KEY to T7F / VK_OEM_PA2 */
     case KEY_PREVIOUSSONG: return 0x0110; /* X10 / VK_MEDIA_PREV_TRACK */
     case KEY_NEXTSONG: return 0x0119; /* X19 / VK_MEDIA_NEXT_TRACK */
@@ -286,10 +267,10 @@ static inline LANGID langid_from_xkb_layout(const char *layout, size_t layout_le
         [MAKEINDEX('a','z')] = MAKELANGID(LANG_AZERBAIJANI, SUBLANG_DEFAULT),
         [MAKEINDEX('a','u')] = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_AUS),
         [MAKEINDEX('b','a')] = MAKELANGID(LANG_BOSNIAN, SUBLANG_BOSNIAN_BOSNIA_HERZEGOVINA_CYRILLIC),
-        [MAKEINDEX('b','d')] = MAKELANGID(LANG_BANGLA, SUBLANG_DEFAULT),
+        [MAKEINDEX('b','d')] = MAKELANGID(LANG_BANGLA, SUBLANG_BANGLA_BANGLADESH),
         [MAKEINDEX('b','e')] = MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH_BELGIAN),
         [MAKEINDEX('b','g')] = MAKELANGID(LANG_BULGARIAN, SUBLANG_DEFAULT),
-        [MAKEINDEX('b','r')] = MAKELANGID(LANG_PORTUGUESE, 2),
+        [MAKEINDEX('b','r')] = MAKELANGID(LANG_PORTUGUESE, SUBLANG_PORTUGUESE_BRAZILIAN),
         [MAKEINDEX('b','t')] = MAKELANGID(LANG_TIBETAN, 3),
         [MAKEINDEX('b','w')] = MAKELANGID(LANG_TSWANA, SUBLANG_TSWANA_BOTSWANA),
         [MAKEINDEX('b','y')] = MAKELANGID(LANG_BELARUSIAN, SUBLANG_DEFAULT),
@@ -297,7 +278,7 @@ static inline LANGID langid_from_xkb_layout(const char *layout, size_t layout_le
         [MAKEINDEX('c','d')] = MAKELANGID(LANG_FRENCH, SUBLANG_CUSTOM_UNSPECIFIED),
         [MAKEINDEX('c','h')] = MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS),
         [MAKEINDEX('c','m')] = MAKELANGID(LANG_FRENCH, 11),
-        [MAKEINDEX('c','n')] = MAKELANGID(LANG_CHINESE, SUBLANG_DEFAULT),
+        [MAKEINDEX('c','n')] = MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED),
         [MAKEINDEX('c','z')] = MAKELANGID(LANG_CZECH, SUBLANG_DEFAULT),
         [MAKEINDEX('d','e')] = MAKELANGID(LANG_GERMAN, SUBLANG_DEFAULT),
         [MAKEINDEX('d','k')] = MAKELANGID(LANG_DANISH, SUBLANG_DEFAULT),
@@ -350,7 +331,7 @@ static inline LANGID langid_from_xkb_layout(const char *layout, size_t layout_le
         [MAKEINDEX('p','h')] = MAKELANGID(LANG_FILIPINO, SUBLANG_DEFAULT),
         [MAKEINDEX('p','k')] = MAKELANGID(LANG_URDU, SUBLANG_DEFAULT),
         [MAKEINDEX('p','l')] = MAKELANGID(LANG_POLISH, SUBLANG_DEFAULT),
-        [MAKEINDEX('p','t')] = MAKELANGID(LANG_PORTUGUESE, SUBLANG_DEFAULT),
+        [MAKEINDEX('p','t')] = MAKELANGID(LANG_PORTUGUESE, SUBLANG_PORTUGUESE),
         [MAKEINDEX('r','o')] = MAKELANGID(LANG_ROMANIAN, SUBLANG_DEFAULT),
         [MAKEINDEX('r','s')] = MAKELANGID(LANG_SERBIAN, SUBLANG_SERBIAN_LATIN),
         [MAKEINDEX('r','u')] = MAKELANGID(LANG_RUSSIAN, SUBLANG_DEFAULT),
@@ -364,7 +345,7 @@ static inline LANGID langid_from_xkb_layout(const char *layout, size_t layout_le
         [MAKEINDEX('t','j')] = MAKELANGID(LANG_TAJIK, SUBLANG_DEFAULT),
         [MAKEINDEX('t','m')] = MAKELANGID(LANG_TURKMEN, SUBLANG_DEFAULT),
         [MAKEINDEX('t','r')] = MAKELANGID(LANG_TURKISH, SUBLANG_DEFAULT),
-        [MAKEINDEX('t','w')] = MAKELANGID(LANG_CHINESE, SUBLANG_CUSTOM_UNSPECIFIED),
+        [MAKEINDEX('t','w')] = MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL),
         [MAKEINDEX('t','z')] = MAKELANGID(LANG_SWAHILI, SUBLANG_CUSTOM_UNSPECIFIED),
         [MAKEINDEX('u','a')] = MAKELANGID(LANG_UKRAINIAN, SUBLANG_DEFAULT),
         [MAKEINDEX('u','s')] = MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
@@ -386,13 +367,161 @@ static inline LANGID langid_from_xkb_layout(const char *layout, size_t layout_le
     return MAKELANGID(LANG_NEUTRAL, SUBLANG_CUSTOM_UNSPECIFIED);
 };
 
-static HKL get_layout_hkl(struct layout *layout, LCID locale)
+/* as on Windows and in winex11: the low word is the user's language, or that of the layout if it is another one */
+static HKL get_layout_hkl(struct layout *layout)
 {
-    if (!layout->layout_id) return (HKL)(UINT_PTR)MAKELONG(locale, layout->lang);
-    else return (HKL)(UINT_PTR)MAKELONG(locale, 0xf000 | layout->layout_id);
+    LANGID lang;
+    LCID locale;
+
+    NtQueryDefaultLocale(TRUE, &locale);
+    lang = LOWORD(locale);
+    if (PRIMARYLANGID(layout->lang) != LANG_NEUTRAL && PRIMARYLANGID(layout->lang) != PRIMARYLANGID(lang))
+        lang = layout->lang;
+    if (!layout->layout_id) return (HKL)(UINT_PTR)MAKELONG(lang, layout->lang);
+    else return (HKL)(UINT_PTR)MAKELONG(lang, 0xf000 | layout->layout_id);
 }
 
-static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap,
+/* the accent that a dead key shows, as in the keyboard layouts of Windows where they have it */
+static WCHAR accent_from_keysym(xkb_keysym_t keysym)
+{
+    switch (keysym)
+    {
+    case XKB_KEY_dead_grave:            return '`';
+    case XKB_KEY_dead_acute:            return 0x00b4;
+    case XKB_KEY_dead_circumflex:       return '^';
+    case XKB_KEY_dead_tilde:            return '~';
+    case XKB_KEY_dead_macron:           return 0x00af;
+    case XKB_KEY_dead_breve:            return 0x02d8;
+    case XKB_KEY_dead_abovedot:         return 0x02d9;
+    case XKB_KEY_dead_diaeresis:        return 0x00a8;
+    case XKB_KEY_dead_abovering:        return 0x00b0;
+    case XKB_KEY_dead_doubleacute:      return 0x02dd;
+    case XKB_KEY_dead_caron:            return 0x02c7;
+    case XKB_KEY_dead_cedilla:          return 0x00b8;
+    case XKB_KEY_dead_ogonek:           return 0x02db;
+    case XKB_KEY_dead_iota:             return 0x037a;
+    case XKB_KEY_dead_voiced_sound:     return 0x309b;
+    case XKB_KEY_dead_semivoiced_sound: return 0x309c;
+    case XKB_KEY_dead_belowdot:         return '.';
+    case XKB_KEY_dead_stroke:           return '/';
+    case XKB_KEY_dead_currency:         return 0x00a4;
+    case XKB_KEY_dead_greek:            return 0x00b5;
+    default:                            return 0;
+    }
+}
+
+/* the character of a key in a state; WCH_DEAD for a dead key, whose accent goes to *accent */
+static WCHAR get_key_wchar(struct xkb_state *xkb_state, xkb_keycode_t keyc, WCHAR *accent)
+{
+    uint32_t ret = xkb_state_key_get_utf32(xkb_state, keyc);
+
+    *accent = WCH_NONE;
+    if (ret) return ret;
+    if (!(ret = accent_from_keysym(xkb_state_key_get_one_sym(xkb_state, keyc)))) return WCH_NONE;
+    *accent = ret;
+    return WCH_DEAD;
+}
+
+/* The accents and letters of the layout that are one character, by the user's Compose rules. Those have accents on digits and
+ * signs too, which the layouts of Windows do not. */
+static void add_dead_keys(struct layout *layout, struct xkb_context *xkb_context)
+{
+    static const xkb_keysym_t dead_keysyms[] =
+    {
+        XKB_KEY_dead_grave, XKB_KEY_dead_acute, XKB_KEY_dead_circumflex, XKB_KEY_dead_tilde, XKB_KEY_dead_macron,
+        XKB_KEY_dead_breve, XKB_KEY_dead_abovedot, XKB_KEY_dead_diaeresis, XKB_KEY_dead_abovering, XKB_KEY_dead_doubleacute,
+        XKB_KEY_dead_caron, XKB_KEY_dead_cedilla, XKB_KEY_dead_ogonek, XKB_KEY_dead_iota, XKB_KEY_dead_voiced_sound,
+        XKB_KEY_dead_semivoiced_sound, XKB_KEY_dead_belowdot, XKB_KEY_dead_stroke, XKB_KEY_dead_currency, XKB_KEY_dead_greek,
+    };
+    static struct xkb_compose_table *compose_table; /* it takes a while to read, and only layouts with dead keys need it */
+    struct xkb_compose_state *compose = NULL;
+    unsigned int i, j, mod, accent_count = 0, letter_count = 0, count = 0;
+    WCHAR accents[ARRAY_SIZE(dead_keysyms)], letters[0x200];
+    xkb_keysym_t keysyms[ARRAY_SIZE(dead_keysyms)];
+    const VK_TO_WCHARS8 *entry;
+    DEADKEY *dead_keys;
+
+    for (entry = layout->vk_to_wchars8; entry->VirtualKey; entry++)
+    {
+        for (mod = 0; mod < 8; mod++)
+        {
+            WCHAR wch = entry->wch[mod];
+
+            if (wch == WCH_NONE || wch == WCH_DEAD) continue;
+            if (entry->VirtualKey == VK__none_)
+            {
+                for (i = 0; i < accent_count; i++) if (accents[i] == wch) break;
+                for (j = 0; i == accent_count && j < ARRAY_SIZE(dead_keysyms); j++)
+                {
+                    if (accent_from_keysym(dead_keysyms[j]) != wch) continue;
+                    keysyms[accent_count] = dead_keysyms[j];
+                    accents[accent_count++] = wch;
+                }
+            }
+            else if ((wch >= 'A' && wch <= 'Z') || (wch >= 'a' && wch <= 'z') || (wch >= 0xc0 && wch != 0xd7 && wch != 0xf7))
+            {
+                for (i = 0; i < letter_count; i++) if (letters[i] == wch) break;
+                if (i == letter_count && letter_count < ARRAY_SIZE(letters)) letters[letter_count++] = wch;
+            }
+        }
+    }
+    if (!accent_count) return;
+
+    if (!compose_table)
+    {
+        const char *locale = setlocale(LC_CTYPE, NULL);
+        if (locale) compose_table = xkb_compose_table_new_from_locale(xkb_context, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+        if (!compose_table) compose_table = xkb_compose_table_new_from_locale(xkb_context, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
+    }
+    if (compose_table) compose = xkb_compose_state_new(compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
+    if (!compose) WARN("no Compose rules, dead keys give accents only\n");
+
+    if (!(dead_keys = calloc(accent_count * (letter_count + 1) + 1, sizeof(*dead_keys))))
+    {
+        xkb_compose_state_unref(compose);
+        return;
+    }
+    for (i = 0; i < accent_count; i++)
+    {
+        /* Space gives the accent itself */
+        dead_keys[count].dwBoth = MAKELONG(' ', accents[i]);
+        dead_keys[count++].wchComposed = accents[i];
+
+        for (j = 0; compose && j < letter_count; j++)
+        {
+            uint32_t ch;
+
+            xkb_compose_state_reset(compose);
+            xkb_compose_state_feed(compose, keysyms[i]);
+            xkb_compose_state_feed(compose, xkb_utf32_to_keysym(letters[j]));
+            if (xkb_compose_state_get_status(compose) != XKB_COMPOSE_COMPOSED) continue;
+            ch = xkb_keysym_to_utf32(xkb_compose_state_get_one_sym(compose));
+            if (!ch || ch > 0xffff) continue;
+            dead_keys[count].dwBoth = MAKELONG(letters[j], accents[i]);
+            dead_keys[count++].wchComposed = ch;
+        }
+    }
+    xkb_compose_state_unref(compose);
+    layout->tables.pDeadKey = dead_keys;
+    TRACE("%u accents, %u letters, %u pairs\n", accent_count, letter_count, count);
+}
+
+/* an entry of the characters' table, with one for the accents if some of them are dead */
+static VK_TO_WCHARS8 *add_vk_to_wchars(VK_TO_WCHARS8 *entry, const VK_TO_WCHARS8 *vkey2wch, const WCHAR accents[8])
+{
+    unsigned int mod;
+
+    *entry++ = *vkey2wch;
+    for (mod = 0; mod < 8; ++mod) if (vkey2wch->wch[mod] == WCH_DEAD) break;
+    if (mod == 8) return entry;
+
+    entry->VirtualKey = VK__none_;
+    memcpy(entry->wch, accents, sizeof(entry->wch));
+    TRACE("vkey %#06x, accents %s\n", vkey2wch->VirtualKey, debugstr_wn(accents, 8));
+    return entry + 1;
+}
+
+static void add_xkb_layout(const char *xkb_layout, struct xkb_context *xkb_context, struct xkb_keymap *xkb_keymap,
                             xkb_layout_index_t xkb_group, LANGID lang)
 {
     static WORD next_layout_id = 1;
@@ -403,8 +532,12 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     VSC_LPWSTR *names_entry, *names_ext_entry;
     VSC_VK *vsc2vk_e0_entry, *vsc2vk_e1_entry;
     VK_TO_WCHARS8 *vk2wchars_entry;
+    const xkb_keysym_t *altgr_sym;
     struct layout *layout;
-    const USHORT *scan2vk;
+    BYTE letters[WEX_LAYOUT_SCANS] = {0};
+    const char *layout_keys;
+    USHORT scan2vk[ARRAY_SIZE(scan2vk_qwerty)];
+    BOOL altgr;
     WCHAR *names_str;
     WORD index = 0;
     char *ptr;
@@ -443,14 +576,34 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     if (index) layout->layout_id = next_layout_id++;
     layout->key_names_str = names_str = (void *)ptr;
 
-    switch (lang)
+    for (keyc = min_keycode; keyc <= max_keycode; keyc++)
     {
-    case MAKELANGID(LANG_FRENCH, SUBLANG_DEFAULT): scan2vk = scan2vk_azerty; break;
-    case MAKELANGID(LANG_GERMAN, SUBLANG_DEFAULT): scan2vk = scan2vk_qwertz; break;
-    case MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS): scan2vk = scan2vk_qwertz; break;
-    default: scan2vk = scan2vk_qwerty; break;
+        const xkb_keysym_t *keysym;
+        WORD scan = key2scan(keyc - 8);
+
+        if (scan >= ARRAY_SIZE(letters)) continue;
+        if (xkb_keymap_key_get_syms_by_level(xkb_keymap, keyc, xkb_group, 0, &keysym) != 1) continue;
+        if (*keysym >= XKB_KEY_a && *keysym <= XKB_KEY_z) letters[scan] = *keysym - XKB_KEY_a + 'A';
     }
-    if (strstr(xkb_layout, "dvorak")) scan2vk = scan2vk_dvorak;
+    layout_keys = wex_layout_keys(xkb_layout, letters);
+    memcpy(scan2vk, scan2vk_qwerty, sizeof(scan2vk));
+    for (len = 0; layout_keys && len < ARRAY_SIZE(letters); len++)
+    {
+        WORD vkey = wex_layout_vkey(layout_keys, len);
+        if (vkey) scan2vk[len] = vkey;
+    }
+    /* Windows has none like it (a Dvorak layout of another country than the US, Neo, Bepo): each letter is its own virtual key, and the
+     * key that had it in the US layout gets the other one, so that none is there twice */
+    for (len = 0; !layout_keys && len < ARRAY_SIZE(letters); len++)
+    {
+        unsigned int other;
+
+        if (!letters[len] || scan2vk[len] == letters[len]) continue;
+        for (other = 0; other < ARRAY_SIZE(letters) && scan2vk[other] != letters[len]; other++) {}
+        if (other == ARRAY_SIZE(letters) || letters[other] == letters[len]) continue;
+        scan2vk[other] = scan2vk[len];
+        scan2vk[len] = letters[len];
+    }
 
     layout->tables.pKeyNames = layout->key_names;
     layout->tables.pKeyNamesExt = layout->key_names_ext;
@@ -460,7 +613,10 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     layout->tables.pVSCtoVK_E1 = layout->vsc2vk_e1;
     layout->tables.pCharModifiers = &layout->modifiers;
     layout->tables.pVkToWcharTable = layout->vk_to_wchar_table;
-    layout->tables.fLocaleFlags = MAKELONG(KLLF_ALTGR, KBD_VERSION);
+    /* the right Alt key is AltGr in some layouts only */
+    altgr = xkb_keymap_key_get_syms_by_level(xkb_keymap, KEY_RIGHTALT + 8, xkb_group, 0, &altgr_sym) == 1 &&
+            (*altgr_sym == XKB_KEY_ISO_Level3_Shift || *altgr_sym == XKB_KEY_Mode_switch);
+    layout->tables.fLocaleFlags = MAKELONG(altgr ? KLLF_ALTGR : 0, KBD_VERSION);
 
     layout->vk_to_wchar_table[0].pVkToWchars = (VK_TO_WCHARS1 *)layout->vk_to_wchars8;
     layout->vk_to_wchar_table[0].cbSize = sizeof(*layout->vk_to_wchars8);
@@ -540,9 +696,14 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     {
         WORD scan = key2scan(keyc - 8), vkey = scan2vk[scan];
         VK_TO_WCHARS8 vkey2wch = {.VirtualKey = vkey}, caps_vkey2wch = vkey2wch;
+        WCHAR accents[8], caps_accents[8];
         BOOL found = FALSE, caps_found = FALSE;
         uint32_t caps_ret, shift_ret;
         unsigned int mod;
+
+        /* an entry without a virtual key would end the table */
+        if (!(vkey & 0xff) || (vkey & 0xff) == VK__none_) continue;
+        if (vk2wchars_entry + 5 >= layout->vk_to_wchars8 + ARRAY_SIZE(layout->vk_to_wchars8)) break;
 
         if ((vkey & KBDNUMPAD) && (vkey & 0xff) == VK_DELETE)
         {
@@ -560,29 +721,39 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
         for (mod = 0; mod < 8; ++mod)
         {
             xkb_mod_mask_t mod_mask = 0;
-            uint32_t ret;
 
             if (mod & (1 << 0)) mod_mask |= shift_mask;
             if (mod & (1 << 1)) mod_mask |= control_mask;
-            /* Windows uses VK_CTRL + VK_MENU for AltGr, we cannot combine Ctrl and Alt */
-            if (mod & (1 << 2)) mod_mask = (mod_mask & ~control_mask) | altgr_mask;
+            /* Windows uses VK_CTRL + VK_MENU for AltGr, we cannot combine Ctrl and Alt; Alt alone changes nothing */
+            if ((mod & (1 << 1)) && (mod & (1 << 2))) mod_mask = (mod_mask & ~control_mask) | altgr_mask;
 
             xkb_state_update_mask(xkb_state, 0, 0, mod_mask, 0, 0, xkb_group);
 
+            accents[mod] = caps_accents[mod] = WCH_NONE;
             if (mod_mask & control_mask) vkey2wch.wch[mod] = WCH_NONE; /* on Windows CTRL+key behave specifically */
-            else if (!(ret = xkb_state_key_get_utf32(xkb_state, keyc))) vkey2wch.wch[mod] = WCH_NONE;
-            else vkey2wch.wch[mod] = ret;
+            else vkey2wch.wch[mod] = get_key_wchar(xkb_state, keyc, &accents[mod]);
+
+            /* a key that is the same with AltGr as without it has no character with AltGr on Windows (Space, Enter) */
+            if (mod >= 6 && vkey2wch.wch[mod] == vkey2wch.wch[mod - 6] && accents[mod] == accents[mod - 6])
+            {
+                vkey2wch.wch[mod] = WCH_NONE;
+                accents[mod] = WCH_NONE;
+            }
 
             if (vkey2wch.wch[mod] != WCH_NONE) found = TRUE;
 
             xkb_state_update_mask(xkb_state, 0, 0, mod_mask | capslock_mask, 0, 0, xkb_group);
 
             if (mod_mask & control_mask) caps_vkey2wch.wch[mod] = WCH_NONE; /* on Windows CTRL+key behave specifically */
-            else if (!(ret = xkb_state_key_get_utf32(xkb_state, keyc))) caps_vkey2wch.wch[mod] = WCH_NONE;
-            else if (ret == vkey2wch.wch[mod]) caps_vkey2wch.wch[mod] = WCH_NONE;
-            else caps_vkey2wch.wch[mod] = ret;
+            else caps_vkey2wch.wch[mod] = get_key_wchar(xkb_state, keyc, &caps_accents[mod]);
+            if (mod >= 6 && caps_vkey2wch.wch[mod] == caps_vkey2wch.wch[mod - 6] && caps_accents[mod] == caps_accents[mod - 6])
+            {
+                caps_vkey2wch.wch[mod] = WCH_NONE;
+                caps_accents[mod] = WCH_NONE;
+            }
 
-            if (caps_vkey2wch.wch[mod] != WCH_NONE) caps_found = TRUE;
+            if (caps_vkey2wch.wch[mod] != WCH_NONE &&
+                (caps_vkey2wch.wch[mod] != vkey2wch.wch[mod] || caps_accents[mod] != accents[mod])) caps_found = TRUE;
         }
 
         if (!found) continue;
@@ -591,7 +762,7 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
         {
             TRACE("vkey %#06x + CAPS -> %s\n", caps_vkey2wch.VirtualKey, debugstr_wn(caps_vkey2wch.wch, 8));
             caps_vkey2wch.Attributes = SGCAPS;
-            *vk2wchars_entry++ = caps_vkey2wch;
+            vk2wchars_entry = add_vk_to_wchars(vk2wchars_entry, &caps_vkey2wch, caps_accents);
         }
         else
         {
@@ -603,10 +774,11 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
         }
 
         TRACE("vkey %#06x -> %s\n", vkey2wch.VirtualKey, debugstr_wn(vkey2wch.wch, 8));
-        *vk2wchars_entry++ = vkey2wch;
+        vk2wchars_entry = add_vk_to_wchars(vk2wchars_entry, &vkey2wch, accents);
     }
 
     xkb_state_unref(xkb_state);
+    add_dead_keys(layout, xkb_context);
 
     TRACE("Created layout entry=%p index=%04x lang=%04x id=%04x\n", layout, layout->index, layout->lang, layout->layout_id);
     list_add_tail(&xkb_layouts, &layout->entry);
@@ -616,7 +788,6 @@ static void set_current_xkb_group(xkb_layout_index_t xkb_group)
 {
     struct wayland_text_input *text_input = &process_wayland.text_input;
     struct wayland_keyboard *keyboard = &process_wayland.keyboard;
-    LCID locale = LOWORD(NtUserGetKeyboardLayout(0));
     struct layout *layout;
     BOOL ime;
     HKL hkl;
@@ -626,7 +797,10 @@ static void set_current_xkb_group(xkb_layout_index_t xkb_group)
     LIST_FOR_EACH_ENTRY(layout, &xkb_layouts, struct layout, entry)
         if (layout->xkb_group == xkb_group) break;
     if (&layout->entry != &xkb_layouts)
-        hkl = get_layout_hkl(layout, locale);
+    {
+        hkl = get_layout_hkl(layout);
+        keyboard_altgr = !!(layout->tables.fLocaleFlags & KLLF_ALTGR);
+    }
     else
     {
         ERR("Failed to find Xkb Layout for group %d\n", xkb_group);
@@ -637,6 +811,8 @@ static void set_current_xkb_group(xkb_layout_index_t xkb_group)
 
     if (hkl == keyboard_hkl) return;
     keyboard_hkl = hkl;
+    /* this thread sends the keys, and its layout gives them their virtual keys */
+    NtUserActivateKeyboardLayout(hkl, 0);
 
     pthread_mutex_lock(&text_input->mutex);
     ime = text_input->focused_hwnd == keyboard->focused_hwnd;
@@ -764,7 +940,7 @@ static void keyboard_handle_keymap(void *data, struct wl_keyboard *wl_keyboard,
 
         lang = langid_from_xkb_layout(layout, layout_len);
         snprintf(buffer, ARRAY_SIZE(buffer), "%.*s:%.*s", layout_len, layout, variant_len, variant);
-        add_xkb_layout(buffer, xkb_keymap, xkb_group, lang);
+        add_xkb_layout(buffer, keyboard->xkb_context, xkb_keymap, xkb_group, lang);
     }
 
     pthread_mutex_unlock(&xkb_layouts_mutex);
@@ -780,6 +956,17 @@ static void keyboard_handle_keymap(void *data, struct wl_keyboard *wl_keyboard,
     }
 
     xkb_keymap_unref(xkb_keymap);
+}
+
+/* the left Ctrl key that goes with AltGr; programs know it by its scan code */
+static void send_altgr_control(HWND hwnd, uint32_t state)
+{
+    INPUT input = {0};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = VK_LCONTROL;
+    input.ki.wScan = 0x21d;
+    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) input.ki.dwFlags |= KEYEVENTF_KEYUP;
+    NtUserSendHardwareInput(hwnd, 0, &input, 0);
 }
 
 static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard,
@@ -844,7 +1031,13 @@ static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard
         scan = key2scan(*key);
         input.ki.wScan = (scan & 0x300) ? scan + 0xdf00 : scan;
         vkey = NtUserMapVirtualKeyEx(input.ki.wScan, MAPVK_VSC_TO_VK_EX, keyboard_hkl);
+        if (*key == KEY_LEFTCTRL) left_control_down = TRUE;
         if (NtUserGetAsyncKeyState(vkey) & 0x8000) continue;
+        if (*key == KEY_RIGHTALT && keyboard_altgr && !(NtUserGetAsyncKeyState(VK_CONTROL) & 0x8000))
+        {
+            send_altgr_control(hwnd, WL_KEYBOARD_KEY_STATE_PRESSED);
+            altgr_control_sent = TRUE;
+        }
         input.ki.dwFlags = KEYEVENTF_SCANCODE;
         if (scan & ~0xff) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
         NtUserSendHardwareInput(hwnd, 0, &input, 0);
@@ -877,6 +1070,7 @@ static void keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
     /* The spec for the leave event tells us to treat all keys as released,
      * and for any key repetition to stop. */
     release_all_keys(hwnd);
+    altgr_control_sent = left_control_down = FALSE;
 
     if ((win = wayland_win_data_get(hwnd)))
     {
@@ -890,16 +1084,6 @@ static void keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
     if (private_view) NtUserPostMessage(hwnd, WM_WAYLAND_CLEAR_FOREGROUND, epoch, 0);
 
     /* FIXME: update foreground window as well */
-}
-
-static void send_right_control(HWND hwnd, uint32_t state)
-{
-    INPUT input = {0};
-    input.type = INPUT_KEYBOARD;
-    input.ki.wScan = 0xe000 | (key2scan(KEY_RIGHTCTRL) & 0xff);
-    input.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY;
-    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) input.ki.dwFlags |= KEYEVENTF_KEYUP;
-    NtUserSendHardwareInput(hwnd, 0, &input, 0);
 }
 
 static void keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
@@ -916,8 +1100,18 @@ static void keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
 
     TRACE_(key)("serial=%u hwnd=%p key=%d scan=%#x state=%#x\n", serial, hwnd, key, scan, state);
 
-    /* NOTE: Windows normally sends VK_CONTROL + VK_MENU only if the layout has KLLF_ALTGR */
-    if (key == KEY_RIGHTALT) send_right_control(hwnd, state);
+    /* Windows sends VK_CONTROL + VK_MENU only if the layout has KLLF_ALTGR, and VK_CONTROL only if no Ctrl key is down */
+    if (key == KEY_LEFTCTRL) left_control_down = state != WL_KEYBOARD_KEY_STATE_RELEASED;
+    if (key == KEY_RIGHTALT && state == WL_KEYBOARD_KEY_STATE_RELEASED)
+    {
+        if ((keyboard_altgr || altgr_control_sent) && !left_control_down) send_altgr_control(hwnd, state);
+        altgr_control_sent = FALSE;
+    }
+    else if (key == KEY_RIGHTALT && keyboard_altgr && !(NtUserGetAsyncKeyState(VK_CONTROL) & 0x8000))
+    {
+        send_altgr_control(hwnd, state);
+        altgr_control_sent = TRUE;
+    }
 
     input.type = INPUT_KEYBOARD;
     input.ki.wScan = (scan & 0x300) ? scan + 0xdf00 : scan;
@@ -1042,6 +1236,34 @@ void wayland_keyboard_deinit(void)
 }
 
 /***********************************************************************
+ *    GetKeyboardLayout (WAYLANDDRV.@)
+ */
+HKL WAYLAND_GetKeyboardLayout(void)
+{
+    return keyboard_hkl;
+}
+
+/***********************************************************************
+ *    GetKeyboardLayoutList (WAYLANDDRV.@)
+ */
+UINT WAYLAND_GetKeyboardLayoutList(INT size, HKL *layouts)
+{
+    struct layout *layout;
+    UINT count = 0;
+
+    pthread_mutex_lock(&xkb_layouts_mutex);
+    LIST_FOR_EACH_ENTRY(layout, &xkb_layouts, struct layout, entry)
+    {
+        if (size && layouts && count < size) layouts[count] = get_layout_hkl(layout);
+        count++;
+    }
+    pthread_mutex_unlock(&xkb_layouts_mutex);
+
+    if (!count) return ~0u;  /* no keyboard yet: the registry has the list */
+    return size && layouts ? min(count, size) : count;
+}
+
+/***********************************************************************
  *    KbdLayerDescriptor (WAYLANDDRV.@)
  */
 const KBDTABLES *WAYLAND_KbdLayerDescriptor(HKL hkl)
@@ -1055,7 +1277,7 @@ const KBDTABLES *WAYLAND_KbdLayerDescriptor(HKL hkl)
     pthread_mutex_lock(&xkb_layouts_mutex);
 
     LIST_FOR_EACH_ENTRY(layout, &xkb_layouts, struct layout, entry)
-        if (hkl == get_layout_hkl(layout, LOWORD(hkl))) break;
+        if (HIWORD(hkl) == HIWORD(get_layout_hkl(layout))) break;
     if (&layout->entry == &xkb_layouts) layout = NULL;
     else xkb_layout_addref(layout);
 

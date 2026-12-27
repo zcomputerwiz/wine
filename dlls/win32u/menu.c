@@ -177,6 +177,7 @@ static BOOL menu_show_cues;
 static BOOL menu_keyboard;
 
 static SIZE menucharsize;
+static HFONT menucharsize_font; /* the font that it was measured with */
 static UINT od_item_height; /* default owner drawn item height */
 
 static HMENU get_control_menu( HWND hwnd )
@@ -1943,36 +1944,50 @@ INT WINAPI NtUserTranslateAccelerator( HWND hwnd, HACCEL accel, MSG *msg )
     return (i < count);
 }
 
+static LONG menu_font_changed = TRUE;
+
+/* the system's menu font may be another one now */
+void invalidate_menu_font(void)
+{
+    InterlockedExchange( &menu_font_changed, TRUE );
+}
+
 static HFONT get_menu_font( BOOL bold )
 {
-    static HFONT menu_font, menu_font_bold;
+    static HFONT fonts[2], previous[2];
+    static LOGFONTW menu_font, setting; /* the font for the DPI of who asked first, and what it was made from, for 96 DPI */
+    HFONT ret;
 
-    HFONT ret = bold ? menu_font_bold : menu_font;
-
-    if (!ret)
+    user_lock();
+    if (InterlockedExchange( &menu_font_changed, FALSE ))
     {
-        NONCLIENTMETRICSW ncm;
-        HFONT prev;
+        NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
 
-        ncm.cbSize = sizeof(NONCLIENTMETRICSW);
-        NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICSW), &ncm, 0 );
-
-        if (bold)
+        NtUserSystemParametersInfoForDpi( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, USER_DEFAULT_SCREEN_DPI );
+        if (memcmp( &ncm.lfMenuFont, &setting, offsetof( LOGFONTW, lfFaceName )) ||
+            wcsnicmp( ncm.lfMenuFont.lfFaceName, setting.lfFaceName, LF_FACESIZE ))
         {
-            ncm.lfMenuFont.lfWeight += 300;
-            if (ncm.lfMenuFont.lfWeight > 1000) ncm.lfMenuFont.lfWeight = 1000;
-        }
-        if (!(ret = NtGdiHfontCreate( &ncm.lfMenuFont, sizeof(ncm.lfMenuFont), 0, 0, NULL )))
-            return 0;
-        prev = InterlockedCompareExchangePointer( (void **)(bold ? &menu_font_bold : &menu_font),
-                                                  ret, NULL );
-        if (prev)
-        {
-            /* another thread beat us to it */
-            NtGdiDeleteObjectApp( ret );
-            ret = prev;
+            /* another thread may be about to select one of the fonts, so they stay until the next change */
+            for (int i = 0; i < 2; i++)
+            {
+                if (previous[i]) NtGdiDeleteObjectApp( previous[i] );
+                previous[i] = fonts[i];
+                fonts[i] = 0;
+            }
+            setting = ncm.lfMenuFont;
+            NtUserSystemParametersInfo( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0 );
+            menu_font = ncm.lfMenuFont;
         }
     }
+    if (!fonts[bold])
+    {
+        LOGFONTW font = menu_font;
+
+        if (bold) font.lfWeight = min( font.lfWeight + 300, 1000 );
+        fonts[bold] = NtGdiHfontCreate( &font, sizeof(font), 0, 0, NULL );
+    }
+    ret = fonts[bold];
+    user_unlock();
     return ret;
 }
 
@@ -2106,9 +2121,10 @@ static void calc_menu_item_size( HDC hdc, struct menu_item *item, HWND owner, IN
     NtGdiExtGetObjectW( get_arrow_bitmap(), sizeof(bm), &bm );
     arrow_bitmap_width = bm.bmWidth;
 
-    if (!menucharsize.cx)
+    if (!menucharsize.cx || menucharsize_font != NtGdiGetDCObject( hdc, NTGDI_OBJ_FONT ))
     {
         int height;
+        menucharsize_font = NtGdiGetDCObject( hdc, NTGDI_OBJ_FONT );
         menucharsize.cx = get_char_dimensions( hdc, NULL, &height );
         menucharsize.cy = height;
         /* Win95/98/ME will use menucharsize.cy here. Testing is possible

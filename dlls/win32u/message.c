@@ -3304,6 +3304,7 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
             if (info.msg.message == WM_SYSCOLORCHANGE) reload_sys_colors();
             if (info.msg.message == WM_SYSCOLORCHANGE || info.msg.message == WM_SETTINGCHANGE || info.msg.message == WM_THEMECHANGED)
                 invalidate_high_contrast();
+            if (info.msg.message == WM_SETTINGCHANGE || info.msg.message == WM_THEMECHANGED) reload_nonclient_metrics();
             break;
         case MSG_HARDWARE:
             if (size >= sizeof(msg_data->hardware))
@@ -3409,6 +3410,7 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
         /* if we get here, we have a sent message; call the window procedure */
         info.prev = thread_info->receive_info;
         thread_info->receive_info = &info;
+        if (info.msg.message == WM_SETTINGCHANGE || info.msg.message == WM_THEMECHANGED) update_frame_sizes();
         result = call_window_proc( info.msg.hwnd, info.msg.message, info.msg.wParam,
                                    info.msg.lParam, info.type, FALSE, WMCHAR_MAP_RECVMESSAGE,
                                    info.type == MSG_ASCII );

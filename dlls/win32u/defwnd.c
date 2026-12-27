@@ -2736,6 +2736,120 @@ static LRESULT handle_nc_mouse_leave( HWND hwnd )
     return 0;
 }
 
+/* the width of a window's border: of the two sides that of the one without a scroll bar */
+static int get_border_width( const RECT *window, const RECT *client )
+{
+    return min( client->left - window->left, window->right - client->right );
+}
+
+/* As on Windows a window with a caption or a sizing border keeps its client area and grows or shrinks around it: by another border on
+ * all four sides, by another caption or menu downwards. A maximized one follows the border alone, and one with scroll bars alone
+ * keeps its size. */
+static void update_frame_size( HWND hwnd )
+{
+    DWORD style = get_window_long( hwnd, GWL_STYLE );
+    UINT flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_NOMOVE;
+    struct window_rects rects;
+    HWND *list;
+
+    if (!(style & WS_MINIMIZE) && ((style & (WS_CAPTION | WS_THICKFRAME | WS_VSCROLL | WS_HSCROLL)) || has_menu( hwnd, style )) &&
+        get_window_rects( hwnd, COORDS_PARENT, &rects, get_thread_dpi() ))
+    {
+        int x = rects.window.left, y = rects.window.top, border;
+        int width = rects.window.right - x, height = rects.window.bottom - y;
+        WINDOWPOS pos = { .hwnd = hwnd, .x = x, .y = y, .cx = width, .cy = height, .flags = flags };
+        NCCALCSIZE_PARAMS params = { .rgrc = { rects.window, rects.window, rects.client }, .lppos = &pos };
+
+        send_message( hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&params );
+        if (!EqualRect( &params.rgrc[0], &rects.client ) || has_menu( hwnd, style ))
+        {
+            if ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME))
+            {
+                /* the borders of the left, right and bottom have one width, and what the scroll bars take does not count */
+                border = get_border_width( &rects.window, &params.rgrc[0] ) - get_border_width( &rects.window, &rects.client );
+                if (!(style & WS_MAXIMIZE))
+                {
+                    x -= border;
+                    y -= border;
+                    width += 2 * border;
+                    height += border + params.rgrc[0].top - rects.client.top;
+                    if (width > 0 && height > 0) flags &= ~(SWP_NOSIZE | SWP_NOMOVE);
+                }
+                else if (border)
+                {
+                    /* asked for, because the taskbar may have placed the window for the new border already */
+                    MINMAXINFO info = get_min_max_info( hwnd );
+
+                    x = info.ptMaxPosition.x;
+                    y = info.ptMaxPosition.y;
+                    width = info.ptMaxSize.x;
+                    height = info.ptMaxSize.y;
+                    flags &= ~(SWP_NOSIZE | SWP_NOMOVE);
+                }
+            }
+            NtUserSetWindowPos( hwnd, 0, x, y, width, height, flags );
+        }
+    }
+
+    if (!(list = list_window_children( hwnd ))) return;
+    for (int i = 0; list[i]; i++) if (is_current_thread_window( list[i] )) update_frame_size( list[i] );
+    free( list );
+}
+
+/* a sum of what the layout of windows depends on: the sizes of frames, menus and scroll bars, and the font of the menus. All for
+ * one DPI, whatever the context of the caller is. */
+static UINT get_frame_sizes(void)
+{
+    static const int metrics[] = { SM_CXFRAME, SM_CXPADDEDBORDER, SM_CXDLGFRAME, SM_CYCAPTION, SM_CYSMCAPTION, SM_CYMENU,
+                                   SM_CXVSCROLL, SM_CYHSCROLL };
+    NONCLIENTMETRICSW ncm = { .cbSize = sizeof(ncm) };
+    UINT sizes = 2 + has_wide_captions();
+
+    for (int i = 0; i < ARRAY_SIZE(metrics); i++) sizes = sizes * 31 + NtUserGetSystemMetricsForDpi( metrics[i], USER_DEFAULT_SCREEN_DPI );
+    if (NtUserSystemParametersInfoForDpi( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, USER_DEFAULT_SCREEN_DPI ))
+    {
+        sizes = (sizes * 31 + ncm.lfMenuFont.lfHeight) * 31 + ncm.lfMenuFont.lfWeight;
+        for (int i = 0; i < LF_FACESIZE && ncm.lfMenuFont.lfFaceName[i]; i++) sizes = sizes * 31 + ncm.lfMenuFont.lfFaceName[i];
+    }
+    return sizes ? sizes : 1;
+}
+
+/* called when a window is made: the first one of a thread is laid out for these sizes */
+void init_frame_sizes(void)
+{
+    struct user_thread_info *info = get_user_thread_info();
+
+    if (!info->frame_sizes) info->frame_sizes = get_frame_sizes();
+}
+
+/***********************************************************************
+ *           update_frame_sizes
+ *
+ * Called for WM_SETTINGCHANGE and WM_THEMECHANGED. If the sizes of frames, menus and scroll bars are others now, all windows of the
+ * thread are laid out at once, before one of them is painted.
+ */
+void update_frame_sizes(void)
+{
+    struct user_thread_info *info = get_user_thread_info();
+    UINT context, sizes;
+    HWND *list;
+
+    dwm_frame_effects = dwm_aero_frames = -1;
+    sizes = get_frame_sizes();
+    if (sizes == info->frame_sizes) return;
+    info->frame_sizes = sizes;
+
+    if (!(list = list_window_children( 0 ))) return;
+    for (int i = 0; list[i]; i++)
+    {
+        if (!is_current_thread_window( list[i] )) continue;
+        context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( list[i] ));
+        update_frame_size( list[i] );
+        set_thread_dpi_awareness_context( context );
+    }
+    free( list );
+}
+
 
 LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, BOOL ansi )
 {
@@ -3348,7 +3462,7 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
 
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
-        dwm_frame_effects = dwm_aero_frames = -1;
+        update_frame_sizes();
         if (msg == WM_SETTINGCHANGE) invalidate_font_smoothing( wparam );
         /* the frame follows the new style (uxtheme switches a glass frame between Aero and Windows 10/11) */
         if (msg == WM_THEMECHANGED && (get_dwm_frame_effects() || has_glass_frame( hwnd )))

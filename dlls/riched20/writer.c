@@ -900,7 +900,8 @@ ME_StreamOutRTFText(ME_OutStream *pStream, const WCHAR *text, LONG nChars)
        * codepages including CP_SYMBOL for which the last parameter must be set
        * to NULL for the function to succeed. But in Wine we need to care only
        * about CP_SYMBOL */
-      nBytes = WideCharToMultiByte(pStream->nCodePage, 0, text, 1,
+      /* WineExplorer: no best fit, or a letter that the font's code page lacks loses its accent (BINT-144) */
+      nBytes = WideCharToMultiByte(pStream->nCodePage, (pStream->nCodePage == CP_SYMBOL) ? 0 : WC_NO_BEST_FIT_CHARS, text, 1,
                                    letter, 3, NULL,
                                    (pStream->nCodePage == CP_SYMBOL) ? NULL : &unknown);
       if (unknown)

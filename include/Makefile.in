@@ -1215,6 +1215,7 @@ SOURCES = \
 	wine/wex_evtlog_write.h \
 	wine/wex_hotkey.h \
 	wine/wex_journal.h \
+	wine/wex_layout_keys.h \
 	wine/wex_msisys.h \
 	wine/wex_session0.h \
 	wine/wex_session0_use.h \

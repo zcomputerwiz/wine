@@ -57,6 +57,7 @@
 #include "wine/server.h"
 #include "wine/debug.h"
 #include "wine/list.h"
+#include "wine/wex_layout_keys.h"
 
 #ifdef HAVE_LINUX_INPUT_H
 #include <linux/input.h>
@@ -94,6 +95,9 @@ static WORD default_keyc2scan[0x100];
 /* the layouts of the X server's keyboard map are its groups; each has its own virtual keys and, if there are several, its HKL */
 static WORD group_keyc2vkey[XkbNumKbdGroups][256];
 static HKL group_hkl[XkbNumKbdGroups];
+static BOOL group_altgr[XkbNumKbdGroups]; /* the right Alt key is AltGr in that group */
+static unsigned int altgr_modifier = Mod5Mask; /* what X has in the state while AltGr is down */
+static BOOL altgr_control_sent; /* a left Ctrl key that nobody pressed went down with AltGr */
 static int nb_groups = 1, active_group;
 static BYTE pressed_group[256];  /* group + 1 with which a key went down */
 int xkb_event_base = 0;
@@ -185,7 +189,7 @@ static WORD keyc2scan( unsigned int keycode, unsigned int state )
     case KEY_F23: return 0x006e; /* T6E / VK_F23 */
     /* FIXME: map a KEY to T6F / VK_OEM_PA3 */
     case KEY_COMPUTER: return 0x0071; /* T71 / VK_OEM_RESET */
-    /* FIXME: map a KEY to T73 / VK_ABNT_C1 */
+    case KEY_RO: return 0x0073; /* T73 / VK_ABNT_C1 */
     case KEY_F24: return 0x0076; /* T76 / VK_F24 */
     case KEY_KPPLUSMINUS: return 0x007b; /* T7B / VK_OEM_PA1 */
     /* FIXME: map a KEY to T7C / VK_TAB */
@@ -1350,12 +1354,38 @@ static WORD EVENT_event_to_vkey( XIC xic, XKeyEvent *e)
 }
 
 
+/* whether the user holds the left Ctrl key */
+static BOOL left_control_pressed(void)
+{
+    char keys[32];
+    int keycode;
+
+    XQueryKeymap( thread_init_display(), keys );
+    for (keycode = min_keycode; keycode <= max_keycode; keycode++)
+        if ((group_keyc2vkey[active_group][keycode] & 0xff) == VK_LCONTROL && (keys[keycode / 8] & (1 << (keycode % 8)))) return TRUE;
+    return FALSE;
+}
+
 /***********************************************************************
  *           X11DRV_send_keyboard_input
  */
 static void X11DRV_send_keyboard_input( HWND hwnd, WORD vkey, WORD scan, UINT flags, UINT time )
 {
     INPUT input;
+
+    /* As on Windows, AltGr is the left Ctrl key and the right Alt key: Ctrl goes down first, unless there is one down, and up
+     * first, unless the user holds it. The flag may be another process's, when the focus has changed in between. */
+    if (vkey == VK_RMENU && (flags & KEYEVENTF_KEYUP))
+    {
+        if ((group_altgr[active_group] || altgr_control_sent) && !left_control_pressed())
+            X11DRV_send_keyboard_input( hwnd, VK_LCONTROL, 0x21d, KEYEVENTF_KEYUP, time );
+        altgr_control_sent = FALSE;
+    }
+    else if (vkey == VK_RMENU && group_altgr[active_group] && !(NtUserGetAsyncKeyState( VK_CONTROL ) & 0x8000))
+    {
+        X11DRV_send_keyboard_input( hwnd, VK_LCONTROL, 0x21d, 0, time );
+        altgr_control_sent = TRUE;
+    }
 
     TRACE_(key)( "hwnd %p vkey=%04x scan=%04x flags=%04x\n", hwnd, vkey, scan, flags );
 
@@ -1454,6 +1484,9 @@ BOOL X11DRV_KeymapNotify( HWND hwnd, XEvent *event )
             if (event->xkeymap.key_vector[i] & (1<<j)) keys[vkey & 0xff].pressed = TRUE;
         }
     }
+
+    /* the left Ctrl key goes with AltGr */
+    if (keys[VK_RMENU].pressed && group_altgr[active_group] && !keys[VK_RCONTROL].pressed) keys[VK_LCONTROL].pressed = TRUE;
 
     /* X11DRV_KeymapNotify reports physical keys only, and may arrive ahead of
      * a queued ButtonPress or KeyPress; never drop a modifier that Sticky Keys
@@ -1958,10 +1991,10 @@ static const struct layout_id_map_entry
     { "az", MAKELANGID(LANG_AZERBAIJANI, SUBLANG_DEFAULT) },
     { "au", MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_AUS) },
     { "ba", MAKELANGID(LANG_BOSNIAN, SUBLANG_BOSNIAN_BOSNIA_HERZEGOVINA_CYRILLIC) },
-    { "bd", MAKELANGID(LANG_BANGLA, SUBLANG_DEFAULT) },
+    { "bd", MAKELANGID(LANG_BANGLA, SUBLANG_BANGLA_BANGLADESH) },
     { "be", MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH_BELGIAN) },
     { "bg", MAKELANGID(LANG_BULGARIAN, SUBLANG_DEFAULT) },
-    { "br", MAKELANGID(LANG_PORTUGUESE, 2) },
+    { "br", MAKELANGID(LANG_PORTUGUESE, SUBLANG_PORTUGUESE_BRAZILIAN) },
     { "brai", MAKELANGID(LANG_NEUTRAL, SUBLANG_CUSTOM_DEFAULT) },
     { "bt", MAKELANGID(LANG_TIBETAN, 3) },
     { "bw", MAKELANGID(LANG_TSWANA, SUBLANG_TSWANA_BOTSWANA) },
@@ -1970,7 +2003,7 @@ static const struct layout_id_map_entry
     { "cd", MAKELANGID(LANG_FRENCH, SUBLANG_CUSTOM_UNSPECIFIED) },
     { "ch", MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS) },
     { "cm", MAKELANGID(LANG_FRENCH, 11) },
-    { "cn", MAKELANGID(LANG_CHINESE, SUBLANG_DEFAULT) },
+    { "cn", MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED) },
     { "cz", MAKELANGID(LANG_CZECH, SUBLANG_DEFAULT) },
     { "de", MAKELANGID(LANG_GERMAN, SUBLANG_DEFAULT) },
     { "dk", MAKELANGID(LANG_DANISH, SUBLANG_DEFAULT) },
@@ -2026,7 +2059,7 @@ static const struct layout_id_map_entry
     { "ph", MAKELANGID(LANG_FILIPINO, SUBLANG_DEFAULT) },
     { "pk", MAKELANGID(LANG_URDU, SUBLANG_DEFAULT) },
     { "pl", MAKELANGID(LANG_POLISH, SUBLANG_DEFAULT) },
-    { "pt", MAKELANGID(LANG_PORTUGUESE, SUBLANG_DEFAULT) },
+    { "pt", MAKELANGID(LANG_PORTUGUESE, SUBLANG_PORTUGUESE) },
     { "ro", MAKELANGID(LANG_ROMANIAN, SUBLANG_DEFAULT) },
     { "rs", MAKELANGID(LANG_SERBIAN, SUBLANG_SERBIAN_LATIN) },
     { "ru", MAKELANGID(LANG_RUSSIAN, SUBLANG_DEFAULT) },
@@ -2040,7 +2073,7 @@ static const struct layout_id_map_entry
     { "tj", MAKELANGID(LANG_TAJIK, SUBLANG_DEFAULT) },
     { "tm", MAKELANGID(LANG_TURKMEN, SUBLANG_DEFAULT) },
     { "tr", MAKELANGID(LANG_TURKISH, SUBLANG_DEFAULT) },
-    { "tw", MAKELANGID(LANG_CHINESE, SUBLANG_CUSTOM_UNSPECIFIED) },
+    { "tw", MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL) },
     { "tz", MAKELANGID(LANG_SWAHILI, SUBLANG_CUSTOM_UNSPECIFIED) },
     { "ua", MAKELANGID(LANG_UKRAINIAN, SUBLANG_DEFAULT) },
     { "us", MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT) },
@@ -2259,11 +2292,29 @@ static BOOL group_has_latin_letters( Display *display, int group )
     return FALSE;
 }
 
-/* initialize the virtual keys of a group; kbd_layout is its index in main_key_tab */
-static void init_keycode_mappings( Display *display, int group, unsigned int kbd_layout )
+/* The virtual keys that Windows has in the layout of a group, NULL if it has no such layout */
+static const char *get_group_layout_keys( Display *display, int group, const struct layout *layout )
+{
+    BYTE letters[WEX_LAYOUT_SCANS] = {0};
+    KeySym keysym;
+    WORD scan;
+    int keyc;
+
+    if (!use_xkb || !layout) return NULL;
+    for (keyc = min_keycode; keyc <= max_keycode; keyc++)
+    {
+        if ((scan = keyc2scan( keyc, 0 )) >= ARRAY_SIZE(letters)) continue;
+        if ((keysym = group_keysym( display, keyc, group, 0 )) >= XK_a && keysym <= XK_z) letters[scan] = keysym - XK_a + 'A';
+    }
+    return wex_layout_keys( layout->xkb_layout, letters );
+}
+
+/* initialize the virtual keys of a group; layout_keys are those of Windows' layout if there is one like it, kbd_layout is the
+ * index in main_key_tab, for the others */
+static void init_keycode_mappings( Display *display, int group, const char *layout_keys, unsigned int kbd_layout )
 {
     WORD *keyc2vkey = group_keyc2vkey[group];
-    BOOL by_place = nb_groups > 1 && !group_has_latin_letters( display, group );
+    BOOL by_place = !group_has_latin_letters( display, group );
     KeySym keysym;
     XKeyEvent e2;
     WORD vkey;
@@ -2271,6 +2322,7 @@ static void init_keycode_mappings( Display *display, int group, unsigned int kbd
     char ckey[4]={0,0,0,0};
     const char (*lkey)[MAIN_LEN][4];
     char vkey_used[256] = { 0 };
+    BOOL altgr = FALSE;
 
     /* Ranges of OEM, function key, and character virtual key codes.
      * Don't include those handled specially in X11DRV_ToUnicodeEx and
@@ -2317,12 +2369,17 @@ static void init_keycode_mappings( Display *display, int group, unsigned int kbd
             if ((keysym >> 8) == 0xFF)         /* non-character key */
             {
                 vkey = nonchar_key_vkey[keysym & 0xff];
+            } else if (keysym == XK_ISO_Level3_Shift && keyc2scan( keyc, 0 ) == 0x138) {
+                vkey = VK_RMENU;
+                altgr = TRUE;
             } else if ((keysym >> 8) == 0x1008FF) { /* XFree86 vendor keys */
                 vkey = xfree86_vendor_key_vkey[keysym & 0xff];
                 /* All vendor keys are extended with a scan code of 0 per testing on WinXP */
 		vkey |= 0x100;
             } else if (keysym == 0x20) {                 /* Spacebar */
 	        vkey = VK_SPACE;
+            } else if (layout_keys && (vkey = wex_layout_vkey( layout_keys, keyc2scan( keyc, 0 ) ))) {
+                /* found */
             } else if (by_place && (vkey = scan_to_qwerty_vkey( keyc2scan( keyc, 0 ) ))) {
                 /* found */
 	    } else if (have_chars) {
@@ -2367,6 +2424,7 @@ static void init_keycode_mappings( Display *display, int group, unsigned int kbd
             WARN("vkey %04X is being used by more than one keycode\n", vkey);
         vkey_used[(vkey & 0xff)] = 1;
     } /* for */
+    group_altgr[group] = altgr; /* once: another thread may send a key just now */
 
 #define VKEY_IF_NOT_USED(vkey) (vkey_used[(vkey)] ? 0 : (vkey_used[(vkey)] = 1, (vkey)))
     for (keyc = min_keycode; keyc <= max_keycode; keyc++)
@@ -2637,11 +2695,20 @@ void init_keyboard_layouts( Display *display )
     {
         int group = nb_groups > 1 ? i : xkb_group;
         unsigned int kbd_layout = detect_keyboard_layout( display, mmp, group );
+        const char *layout_keys;
 
         if (group == xkb_group && xkb_lang && xkb_lang != main_key_tab[kbd_layout].lcid)
             WARN( "Xkb langid %04x differs from detected langid %04x\n",
                   xkb_lang, main_key_tab[kbd_layout].lcid );
-        init_keycode_mappings( display, i, kbd_layout );
+        layout_keys = get_group_layout_keys( display, group, group < ARRAY_SIZE(layouts) ? layouts[group] : NULL );
+        TRACE( "group %d %s Windows' virtual keys\n", group, layout_keys ? "has" : "does not have" );
+        init_keycode_mappings( display, i, layout_keys, kbd_layout );
+
+        for (int key = 0; group_altgr[i] && key < 8 * mmp->max_keypermod; key++)
+        {
+            KeyCode keycode = mmp->modifiermap[key];
+            if (keycode && group_keysym( display, keycode, group, 0 ) == XK_ISO_Level3_Shift) altgr_modifier = 1 << (key / mmp->max_keypermod);
+        }
     }
     XFreeModifiermap( mmp );
     init_group_hkls( layouts );
@@ -3468,16 +3535,16 @@ xkbregistry_init_done:
 
 
 /* The key and shift level that type a keysym, as Windows' layout tables would give them: of the keys that have a virtual
- * key, the one on the lowest shift level; the pc105 extra key (VK_OEM_102) only when no other key has the keysym (US: '<'
- * is Shift+VK_OEM_COMMA, though the extra key has it unshifted). XKeysymToKeycode's first key can be one without a
+ * key, the one on the lowest shift level; the pc105 extra key (VK_OEM_102) only when no other key has the keysym without
+ * AltGr (US: '<' is Shift+VK_OEM_COMMA, though the extra key has it unshifted; Danish: it is the extra key, though there is an
+ * AltGr one), and the slash key of Brazil last, as win32u does with a layout's tables. XKeysymToKeycode's first key can be one without a
  * virtual key (the keypad parentheses of evdev, so '(' and ')' had no key). Called with kbd_mutex held; returns 0 if no
  * key has it. */
 static KeyCode find_keysym_key( Display *display, int group, KeySym keysym, int *level )
 {
     const WORD *keyc2vkey = group_keyc2vkey[group];
     KeyCode best = 0;
-    int best_level = 4, keyc, index;
-    BOOL best_extra = FALSE, extra;
+    int best_level = 4, best_rank = 0, rank, keyc, index;
 
     for (keyc = min_keycode; keyc <= max_keycode; keyc++)
     {
@@ -3485,11 +3552,13 @@ static KeyCode find_keysym_key( Display *display, int group, KeySym keysym, int 
         for (index = 0; index < 4; index++)
             if (group_keysym( display, keyc, group, index ) == keysym) break;
         if (index == 4) continue;
-        extra = (keyc2vkey[keyc] & 0xff) == VK_OEM_102;
-        if (best && (extra > best_extra || (extra == best_extra && index >= best_level))) continue;
+        if ((keyc2vkey[keyc] & 0xff) == VK_ABNT_C1) rank = 3;
+        else if (index > 1) rank = 2;
+        else rank = (keyc2vkey[keyc] & 0xff) == VK_OEM_102;
+        if (best && (rank > best_rank || (rank == best_rank && index >= best_level))) continue;
         best = keyc;
         best_level = index;
-        best_extra = extra;
+        best_rank = rank;
     }
     *level = best_level;
     return best;
@@ -3974,6 +4043,7 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
     KeySym keysym = 0;
     INT ret;
     int keyc, group;
+    BOOL altgr = FALSE;
     const WORD *keyc2vkey;
     char buf[10];
     char *lpChar = buf;
@@ -3989,8 +4059,15 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
 
     if ((lpKeyState[VK_MENU] & 0x80) && (lpKeyState[VK_CONTROL] & 0x80))
     {
-        TRACE_(key)("Ctrl+Alt+[key] won't generate a character\n");
-        return 0;
+        /* AltGr is Ctrl and Alt, and with a layout that has AltGr so are any Ctrl and any Alt key, as on Windows */
+        pthread_mutex_lock( &kbd_mutex );
+        altgr = group_altgr[translation_group( hkl )];
+        pthread_mutex_unlock( &kbd_mutex );
+        if (!altgr)
+        {
+            TRACE_(key)("Ctrl+Alt+[key] won't generate a character\n");
+            return 0;
+        }
     }
 
     e.display = display;
@@ -4020,7 +4097,8 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
 	TRACE_(key)("LockMask = %04x\n", LockMask);
 	e.state |= LockMask;
     }
-    if (lpKeyState[VK_CONTROL] & 0x80)
+    if (altgr) e.state |= altgr_modifier;
+    else if (lpKeyState[VK_CONTROL] & 0x80)
     {
 	TRACE_(key)("ControlMask = %04x\n", ControlMask);
 	e.state |= ControlMask;
@@ -4123,6 +4201,28 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
         TRACE_(key)("%s : keysym=%lx (%s), # of chars=%d / %s\n",
                     (e.type == KeyPress) ? "KeyPress" : "KeyRelease",
                     keysym, ksname, ret, debugstr_an(lpChar, ret));
+    }
+
+    /* a key that is the same with AltGr as without it has no character with AltGr on Windows (Space, Enter, the number pad) */
+    if (altgr)
+    {
+        XKeyEvent plain = e;
+        KeySym plain_keysym = 0;
+
+        plain.state &= ~altgr_modifier;
+        XLookupString( &plain, NULL, 0, &plain_keysym, NULL );
+        if (plain_keysym == keysym)
+        {
+            ret = 0;
+            goto found;
+        }
+    }
+
+    /* Ctrl and a letter key of a layout without Latin letters: X takes the character from another layout, if there is one */
+    if ((e.state & (ControlMask | Mod1Mask | AltGrMask)) == ControlMask && virtKey >= 'A' && virtKey <= 'Z' && keysym > 0x7f)
+    {
+        lpChar[0] = virtKey - '@';
+        ret = 1;
     }
 
     if (ret == 0)
@@ -4256,6 +4356,11 @@ found:
         free( lpChar );
 
     pthread_mutex_unlock( &kbd_mutex );
+
+    /* Ctrl and the left Alt key are for shortcuts too, and X's layouts have characters with AltGr on nearly every key where Windows'
+     * have a few. As long as we do not know which, that way types only what people type so: ASCII and the euro sign. */
+    if (ret == 1 && altgr && (lpKeyState[VK_LMENU] & 0x80) && !(lpKeyState[VK_RMENU] & 0x80) && bufW[0] > 0x7e && bufW[0] != 0x20ac)
+        ret = 0;
 
     /* Null-terminate the buffer, if there's room.  MSDN clearly states that the
        caller must not assume this is done, but some programs (e.g. Audiosurf) do. */
