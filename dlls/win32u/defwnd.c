@@ -3349,6 +3349,7 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
         dwm_frame_effects = dwm_aero_frames = -1;
+        reset_dwm_composition();
         if (msg == WM_SETTINGCHANGE) invalidate_font_smoothing( wparam );
         /* the frame follows the new style (uxtheme switches a glass frame between Aero and Windows 10/11) */
         if (msg == WM_THEMECHANGED && (get_dwm_frame_effects() || has_glass_frame( hwnd )))

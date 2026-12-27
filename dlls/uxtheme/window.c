@@ -1477,7 +1477,7 @@ BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD styl
          (flags & NCFRAME_DWM_STYLE_MASK) != NCFRAME_DWM_STYLE(get_dwm_frame_style()))) reread_dwm_settings();
     /* The settings as they are now decide, also where win32u has the old ones. A refresh may paint again from within:
      * the generation is written before it, so each window is refreshed once per change. */
-    if (!get_dwm_frame_effects() && GetPropW(hwnd, L"__wine_dwm_frame") &&
+    if (!get_dwm_frame_effects() && (GetPropW(hwnd, L"__wine_dwm_frame") || GetPropW(hwnd, L"__wine_dwm_alpha")) &&
         GetPropW(hwnd, L"__wine_dwm_theme_gen") != ULongToHandle(theme_generation))
     {
         /* the new theme has frames of its own */

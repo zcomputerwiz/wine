@@ -249,8 +249,9 @@ static BOOL get_attribute_value(HWND hwnd, DWORD attribute, DWORD *value)
 }
 
 
-/* The development gates (docs/DWM_ARCHITECTURE.md), read once per process: DwmAlpha (glass), DwmFrameEffects (the
- * non-client frame is glass too) and DwmMaterials (blur and accents; without it they make nothing glass). */
+/* The switches of the desktop effects (docs/DWM_ARCHITECTURE.md): DwmAlpha (glass), DwmFrameEffects (the non-client frame
+ * is glass too) and DwmMaterials (blur and accents; without it they make nothing glass). Read each time: the theme
+ * changes them while windows live. */
 static BOOL read_gate(const WCHAR *name)
 {
     DWORD value = 0, cb = sizeof(value);
@@ -260,28 +261,16 @@ static BOOL read_gate(const WCHAR *name)
 
 static BOOL dwm_composition_is_enabled(void)
 {
-    static int enabled = -1;
-    if (enabled < 0)
-    {
-        DWORD dwm_srv = 0, comp = 0, cb = sizeof(DWORD);
-        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"DwmService",
-                         RRF_RT_REG_DWORD, NULL, &dwm_srv, &cb) == ERROR_SUCCESS &&
-            RegGetValueW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"Composition",
-                         RRF_RT_REG_DWORD, NULL, &comp, &cb) == ERROR_SUCCESS)
-        {
-            enabled = (dwm_srv != 0 && comp != 0);
-        }
-        else
-        {
-            RTL_OSVERSIONINFOEXW version;
-            version.dwOSVersionInfoSize = sizeof(version);
-            if (!RtlGetVersion(&version))
-                enabled = (version.dwMajorVersion > 6 || (version.dwMajorVersion == 6 && version.dwMinorVersion >= 3));
-            else
-                enabled = 0;
-        }
-    }
-    return enabled != 0;
+    RTL_OSVERSIONINFOEXW version = { sizeof(version) };
+    DWORD dwm_srv = 0, comp = 0, cb = sizeof(DWORD);
+
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"DwmService",
+                     RRF_RT_REG_DWORD, NULL, &dwm_srv, &cb) == ERROR_SUCCESS &&
+        RegGetValueW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"Composition",
+                     RRF_RT_REG_DWORD, NULL, &comp, &cb) == ERROR_SUCCESS)
+        return dwm_srv && comp;
+    if (RtlGetVersion(&version)) return FALSE;
+    return version.dwMajorVersion > 6 || (version.dwMajorVersion == 6 && version.dwMinorVersion >= 3);
 }
 
 /**********************************************************************
@@ -312,40 +301,27 @@ HRESULT WINAPI DwmEnableComposition(UINT uCompositionAction)
 
 static BOOL dwm_alpha_is_enabled(void)
 {
-    static int enabled = -1;
-    if (enabled < 0) enabled = read_gate(L"DwmAlpha");
-    return enabled;
+    return read_gate(L"DwmAlpha");
 }
 
 static DWORD dwm_frame_style(void);
 
 static BOOL dwm_frame_is_enabled(void)
 {
-    static int enabled = -1;
-    if (enabled < 0) enabled = read_gate(L"DwmFrameEffects");
-    return enabled && dwm_frame_style() != 3;
+    return read_gate(L"DwmFrameEffects") && dwm_frame_style() != 3;
 }
 
 /* As the shell's bridge reads it (wexshell dwm_bridge.c): high contrast or a disabled transparency turn the
  * materials off, so no window is made glass for a backdrop that is not drawn. */
 static BOOL dwm_materials_is_enabled(void)
 {
-    static int enabled = -1;
-    if (enabled < 0)
-    {
-        HIGHCONTRASTW hc = { sizeof(hc) };
-        DWORD value = 1, cb = sizeof(value);
+    HIGHCONTRASTW hc = { sizeof(hc) };
+    DWORD value = 1, cb = sizeof(value);
 
-        enabled = read_gate(L"DwmMaterials");
-        if (enabled && SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
-            (hc.dwFlags & HCF_HIGHCONTRASTON))
-            enabled = 0;
-        if (enabled && !RegGetValueW(HKEY_CURRENT_USER,
-                                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                                     L"EnableTransparency", RRF_RT_REG_DWORD, NULL, &value, &cb) && !value)
-            enabled = 0;
-    }
-    return enabled;
+    if (!read_gate(L"DwmMaterials")) return FALSE;
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON)) return FALSE;
+    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                        L"EnableTransparency", RRF_RT_REG_DWORD, NULL, &value, &cb) || value;
 }
 
 /* DwmFrameStyle (P13): 0 the Windows 10/11 frame, 1 the Vista/7 Aero frame (every captioned window glass, blurred),
@@ -477,7 +453,7 @@ static void set_glass(HWND hwnd, const MARGINS *margins, BOOL quiet)
         RemovePropW(hwnd, L"__wine_dwm_alpha");
         SetPropW(hwnd, L"__wine_dwm_frame", (HANDLE)3);
     }
-    else if (any || dwm_frame_is_enabled())
+    else if (dwm_alpha_is_enabled() && (any || dwm_frame_is_enabled()))
     {
         for (i = 0; i < 4; i++)
         {
@@ -580,6 +556,13 @@ void WINAPI WexDwmpRefreshFrame(HWND hwnd)
     get_glass_margins(hwnd, &margins);
     if (!GetPropW(hwnd, L"__wine_dwm_frame"))
     {
+        /* the program's own glass, and nothing composes it any more */
+        if (GetPropW(hwnd, L"__wine_dwm_alpha") && !dwm_alpha_is_enabled())
+        {
+            set_glass(hwnd, &margins, TRUE);
+            update_backdrop(hwnd);
+            return;
+        }
         /* a window's first frame, which uxtheme asks for */
         if (!GetPropW(hwnd, L"__wine_aero_asked") || !dwm_alpha_is_enabled()) return;
         /* glass without a frame, under a theme with frames of its own, is the program's: it keeps its margins, and the
@@ -602,6 +585,7 @@ void WINAPI WexDwmpRefreshFrame(HWND hwnd)
         return;
     }
     set_glass(hwnd, &margins, FALSE);
+    update_backdrop(hwnd);  /* without effects a flat colour stands for the material */
 }
 
 /**********************************************************************

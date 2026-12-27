@@ -124,6 +124,8 @@ static DWORD WINAPI dwm_supervisor( void *arg )
     }
 }
 
+/* At the start of the desktop, and when a theme with desktop effects comes. It stays when they go: it holds what the programs
+ * told it. */
 void start_dwm_broker(void)
 {
     if (dwm_thread || !dwm_service_enabled()) return;
