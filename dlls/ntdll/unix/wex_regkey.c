@@ -1073,16 +1073,21 @@ void wexkey_target_free( struct wexkey_target *t )
 
 static int virt_state;  /* 0 not decided, 1 this process is virtualized, -1 not */
 
-/* 32-bit, limited, not SYSTEM or a service account */
+/* 32-bit, limited, not SYSTEM or a service account, and not while the thread impersonates (measured on Windows 11, also when it
+ * impersonates itself). A program of session 0 never gets here: its server holds the keys itself. */
 static BOOL virt_qualifies(void)
 {
     static const SID_IDENTIFIER_AUTHORITY nt_authority = { SECURITY_NT_AUTHORITY };
     DWORD_PTR sid_data[(sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE) / sizeof(DWORD_PTR)];
     TOKEN_ELEVATION_TYPE type;
+    TOKEN_TYPE token_type;
     DWORD len;
     SID *sid;
 
-    if (virt_state) return virt_state > 0;
+    if (virt_state < 0) return FALSE;
+    if (is_wow64() && !NtQueryInformationToken( (HANDLE)~(ULONG_PTR)4 /* the thread's token, if it has one */, TokenType,
+                                                &token_type, sizeof(token_type), &len )) return FALSE;
+    if (virt_state) return TRUE;
     virt_state = -1;
     if (!is_wow64()) return FALSE;
     if (NtQueryInformationToken( (HANDLE)~(ULONG_PTR)3, TokenElevationType, &type, sizeof(type), &len ) ||
