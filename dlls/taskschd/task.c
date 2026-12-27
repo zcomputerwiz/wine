@@ -3050,7 +3050,7 @@ static HRESULT WINAPI TaskDefinition_get_XmlText(ITaskDefinition *iface, BSTR *x
     return get_xml(impl_from_ITaskDefinition(iface), FALSE, xml);
 }
 
-/* The reader. What it does not keep goes through skip_element() or skip_attribute(), which mark the definition as
+/* The reader. What it does not keep goes through skip_element() or unknown_attribute(), which mark the definition as
  * incomplete. Nothing else may pass over a part of the text. */
 struct xml_input
 {
