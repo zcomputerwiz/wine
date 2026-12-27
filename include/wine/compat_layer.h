@@ -24,43 +24,43 @@
 #include <wchar.h>
 #include "winreg.h"
 
+#define WINE_COMPAT_LAYERS_KEY L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers"
+
 /* The Compatibility page of a program (acppage, through apphelp's SdbSetPermLayerKeys) writes one value with the name of the
  * program's full path: layers with a space between them, "WINXPSP3 DISABLETHEMES". The account's layers and the computer's count
- * both. The layers for a Windows version are ntdll's (dlls/ntdll/version.c). */
-static inline BOOL wine_program_has_compat_layer( const WCHAR *path, const WCHAR *layer )
+ * both: key is WINE_COMPAT_LAYERS_KEY of one of them. The layers for a Windows version are ntdll's (dlls/ntdll/version.c). */
+static inline BOOL wine_key_has_compat_layer( HKEY key, const WCHAR *path, const WCHAR *layer )
 {
-    static const HKEY roots[] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
-    WCHAR layers[256], *p, *end;
-    unsigned int i;
-    DWORD size;
-    HKEY key;
-    LSTATUS status;
+    WCHAR layers[1024], *p, *end;   /* what the page can write */
+    DWORD size = sizeof(layers);
 
-    for (i = 0; i < ARRAY_SIZE(roots); i++)
+    if (RegGetValueW( key, NULL, path, RRF_RT_REG_SZ, NULL, layers, &size )) return FALSE;
+    for (p = layers; *p; p = end)
     {
-        if (RegOpenKeyExW( roots[i], L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers", 0,
-                           KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key )) continue;
-        size = sizeof(layers);
-        status = RegGetValueW( key, NULL, path, RRF_RT_REG_SZ, NULL, layers, &size );
-        RegCloseKey( key );
-        if (status) continue;
-        for (p = layers; *p; p = end)
-        {
-            while (*p == ' ') p++;
-            for (end = p; *end && *end != ' '; end++) /* nothing */;
-            if ((size_t)(end - p) == wcslen( layer ) && !wcsnicmp( p, layer, end - p )) return TRUE;
-        }
+        while (*p == ' ') p++;
+        for (end = p; *end && *end != ' '; end++) /* nothing */;
+        if ((size_t)(end - p) == wcslen( layer ) && !wcsnicmp( p, layer, end - p )) return TRUE;
     }
     return FALSE;
 }
 
-/* the running program */
+/* the running program, for the account that runs it */
 static inline BOOL wine_has_compat_layer( const WCHAR *layer )
 {
+    static const HKEY roots[] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
     WCHAR path[MAX_PATH];
-    DWORD len = GetModuleFileNameW( NULL, path, ARRAY_SIZE(path) );
+    DWORD i, len = GetModuleFileNameW( NULL, path, ARRAY_SIZE(path) );
+    BOOL ret = FALSE;
+    HKEY key;
 
-    return len && len < ARRAY_SIZE(path) && wine_program_has_compat_layer( path, layer );
+    if (!len || len >= ARRAY_SIZE(path)) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(roots) && !ret; i++)
+    {
+        if (RegOpenKeyExW( roots[i], WINE_COMPAT_LAYERS_KEY, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key )) continue;
+        ret = wine_key_has_compat_layer( key, path, layer );
+        RegCloseKey( key );
+    }
+    return ret;
 }
 
 #endif /* __WINE_WINE_COMPAT_LAYER_H */

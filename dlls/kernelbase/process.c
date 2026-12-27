@@ -549,6 +549,38 @@ done:
     return ret;
 }
 
+/* "Run this program as an administrator" on the program's Compatibility page, for the account of the token. Not by way of the
+ * predefined keys: each is opened once and then kept, and a service that impersonates a client while it starts a program would have
+ * the client's HKEY_CURRENT_USER from then on. */
+static BOOL has_runasadmin_layer( HANDLE token, const WCHAR *filename )
+{
+    char buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    WCHAR paths[2][256] = { L"", L"\\Registry\\Machine\\" WINE_COMPAT_LAYERS_KEY };
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING str;
+    BOOL ret = FALSE;
+    unsigned int i;
+    HANDLE key;
+    DWORD size;
+
+    if (GetTokenInformation( token, TokenUser, buffer, sizeof(buffer), &size ) &&
+        !RtlConvertSidToUnicodeString( &str, ((TOKEN_USER *)buffer)->User.Sid, TRUE ))
+    {
+        swprintf( paths[0], ARRAY_SIZE(paths[0]), L"\\Registry\\User\\%s\\" WINE_COMPAT_LAYERS_KEY, str.Buffer );
+        RtlFreeUnicodeString( &str );
+    }
+    for (i = 0; i < ARRAY_SIZE(paths) && !ret; i++)
+    {
+        if (!paths[i][0]) continue;
+        RtlInitUnicodeString( &str, paths[i] );
+        InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, 0, NULL );
+        if (NtOpenKeyEx( &key, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &attr, 0 )) continue;
+        ret = wine_key_has_compat_layer( key, filename, L"RUNASADMIN" );
+        NtClose( key );
+    }
+    return ret;
+}
+
 static BOOL is_elevation_required( HANDLE token, const WCHAR *filename )
 {
     ACTIVATION_CONTEXT_RUN_LEVEL_INFORMATION run_level;
@@ -579,8 +611,7 @@ static BOOL is_elevation_required( HANDLE token, const WCHAR *filename )
         elevation.TokenIsElevated)
         return FALSE;
 
-    /* "Run this program as an administrator" on its Compatibility page */
-    if (wine_program_has_compat_layer( filename, L"RUNASADMIN" )) return TRUE;
+    if (has_runasadmin_layer( token_to_check, filename )) return TRUE;
 
     /* Check target image manifest for requested execution level */
     memset( &actctx_req, 0, sizeof(actctx_req) );
