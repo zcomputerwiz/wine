@@ -686,12 +686,6 @@ int sysrun_is_trusted_owner( uid_t uid )
     return uid != (uid_t)-1 && (!uid || uid == sysrun_admins_uid() || uid == session0_hive_owner() || (session0_server && uid == getuid()));
 }
 
-/* An owner says something only where this system wrote it down. On a volume that a user brings along (a disk, an image) the ids are whatever
- * its maker wrote. For the system group only two file systems count: the machine root's and that of "/". Without the group an elevated
- * program still has the user's rights. A program of session 0 has nothing else, and would lose a separate /usr: for it also those count
- * that are mounted with set-user-id programs, since there the kernel itself goes by root's name on a file (a user's volume is mounted
- * without). In memory (tmpfs, /dev) and in /sys nobody brings anything along. In /proc only the links at the top are the kernel's ("self",
- * "mounts"): a process's "cwd", "root" and open files lead where that process likes. fd: the link, dir: its folder */
 /* the file system of an open descriptor (statfs's f_type; 0 if unknown), and its flags: the one question for session 0's links
  * (is_owner_known) and for a confined token's opens in /proc (fd.c, confined_special_file) */
 unsigned int sysrun_fs_type( int fd, unsigned long *flags )
@@ -707,6 +701,12 @@ unsigned int sysrun_fs_type( int fd, unsigned long *flags )
 #endif
 }
 
+/* An owner says something only where this system wrote it down. On a volume that a user brings along (a disk, an image) the ids are whatever
+ * its maker wrote. For the system group only two file systems count: the machine root's and that of "/". Without the group an elevated
+ * program still has the user's rights. A program of session 0 has nothing else, and would lose a separate /usr: for it also those count
+ * that are mounted with set-user-id programs, since there the kernel itself goes by root's name on a file (a user's volume is mounted
+ * without). In memory (tmpfs, /dev) and in /sys nobody brings anything along. In /proc only the links at the top are the kernel's ("self",
+ * "mounts"): a process's "cwd", "root" and open files lead where that process likes. fd: the link, dir: its folder */
 static int is_owner_known( int fd, int dir )
 {
     struct stat st, st_link;
