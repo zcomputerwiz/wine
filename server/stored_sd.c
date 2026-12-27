@@ -104,7 +104,7 @@ struct stored_sd_header
 };
 
 static unsigned char machine_key[32];
-static int key_state;  /* 0 not loaded yet, 1 loaded, -1 none (not session 0, or no usable key) */
+static int key_state;  /* 0 not loaded yet, 1 loaded, -1 none (root's or another server in the machine root, or no usable key) */
 
 static void hmac_sha256( const void *a, size_t a_len, const void *b, size_t b_len, unsigned char out[32] )
 {
@@ -141,6 +141,17 @@ static void stored_sd_warn( const char *what, const struct stat *st )
 static dev_t key_dev;  /* the key's inode (step 3: refused to confined tokens) */
 static ino_t key_ino;
 
+/* is this server's prefix the machine root of sysrun.conf? Not known (no file, no such line) is "no": stock Wine */
+static int config_is_machine_root(void)
+{
+    char root[PATH_MAX];
+    struct stat st_root, st_config;
+
+    if (sysrun_conf_get( "machine_root", root, sizeof(root) ) != SYSRUN_CONF_VALUE || root[0] != '/') return 0;
+    if (stat( root, &st_root ) || fstat( config_dir_fd, &st_config )) return 0;
+    return st_root.st_dev == st_config.st_dev && st_root.st_ino == st_config.st_ino;
+}
+
 static int load_key(void)
 {
     ssize_t got;
@@ -148,6 +159,13 @@ static int load_key(void)
     if (key_state) return key_state > 0;
     key_state = -1;
     if (config_dir_fd == -1) return 0;
+    /* the machine root's key is session 0's alone. Any other server there would make it as its own account, and session 0
+     * would then refuse it and store nothing (1276 suite: B292 and B300 failed so). Root's server never has a key, whatever
+     * its prefix: setup runs wineboot as root in the machine root before sysrun.conf exists, so the prefix cannot tell it,
+     * and root's own prefix loses nothing anybody needs (no sandboxed program runs as root; root's files are judged by
+     * ownership). Another account's server in the machine root (the system role's) has none either. Both go without
+     * stored descriptors, as before step 3 */
+    if (!session0_server && (!getuid() || config_is_machine_root())) return 0;
 
     if (!(got = wex_secret_read( config_dir_fd, STORED_SD_KEY_FILE, machine_key, 0, sizeof(machine_key) )))
     {
