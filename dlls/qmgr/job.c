@@ -522,12 +522,15 @@ static HRESULT WINAPI BackgroundCopyJob_GetState(IBackgroundCopyJob4 *iface, BG_
 static HRESULT WINAPI BackgroundCopyJob_GetError(IBackgroundCopyJob4 *iface, IBackgroundCopyError **ppError)
 {
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+    HRESULT hr;
 
     TRACE("%p, %p.\n", iface, ppError);
 
-    if (!job->error.context) return BG_E_ERROR_INFORMATION_UNAVAILABLE;
-
-    return create_copy_error(job->error.context, job->error.code, job->error.file, ppError);
+    EnterCriticalSection(&globalMgr.cs);
+    if (!job->error.context) hr = BG_E_ERROR_INFORMATION_UNAVAILABLE;
+    else hr = create_copy_error(job->error.context, job->error.code, job->error.file, ppError);
+    LeaveCriticalSection(&globalMgr.cs);
+    return hr;
 }
 
 static HRESULT WINAPI BackgroundCopyJob_GetOwner(IBackgroundCopyJob4 *iface, LPWSTR *owner)
@@ -1224,6 +1227,12 @@ void processJob(BackgroundCopyJobImpl *job)
         }
 
         if (!processFile(file, job))
-          return;
+        {
+            /* not when the job was cancelled or completed meanwhile */
+            if (!transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_ERROR) &&
+                !transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR))
+                transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_ERROR);
+            return;
+        }
     }
 }

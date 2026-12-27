@@ -24,6 +24,7 @@
 #define COBJMACROS
 
 #include "wine/test.h"
+#include "winhttp.h"
 #include "bits.h"
 #include "bits5_0.h"
 
@@ -165,13 +166,12 @@ static void check_target_( int line, const char *content )
     CloseHandle( file );
 }
 
-/* a job for one file of the server, whose target exists already */
-static IBackgroundCopyJob *start_job( const char *path )
+/* a job for one file, whose target exists already */
+static IBackgroundCopyJob *create_job_url( const WCHAR *url )
 {
     BITS_JOB_PROPERTY_VALUE value;
     IBackgroundCopyJob5 *job5;
     IBackgroundCopyJob *job;
-    WCHAR url[128];
     HRESULT hr;
     GUID id;
 
@@ -190,12 +190,33 @@ static IBackgroundCopyJob *start_job( const char *path )
     /* foreground: the job does not wait for others */
     IBackgroundCopyJob_SetPriority( job, BG_JOB_PRIORITY_FOREGROUND );
 
-    swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%u%S", port, path );
     hr = IBackgroundCopyJob_AddFile( job, url, target );
     ok( hr == S_OK, "got %#lx\n", hr );
+    return job;
+}
+
+/* the same for a file of the server */
+static IBackgroundCopyJob *create_job( const char *path )
+{
+    WCHAR url[128];
+
+    swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%u%S", port, path );
+    return create_job_url( url );
+}
+
+static IBackgroundCopyJob *resume_job( IBackgroundCopyJob *job )
+{
+    HRESULT hr;
+
+    if (!job) return NULL;
     hr = IBackgroundCopyJob_Resume( job );
     ok( hr == S_OK, "got %#lx\n", hr );
     return job;
+}
+
+static IBackgroundCopyJob *start_job( const char *path )
+{
+    return resume_job( create_job( path ) );
 }
 
 static BG_JOB_STATE wait_job( IBackgroundCopyJob *job )
@@ -213,7 +234,7 @@ static BG_JOB_STATE wait_job( IBackgroundCopyJob *job )
     return state;
 }
 
-static void check_error( IBackgroundCopyJob *job, HRESULT expect )
+static void check_error_context( IBackgroundCopyJob *job, BG_ERROR_CONTEXT expect_context, HRESULT expect )
 {
     BG_ERROR_CONTEXT context = 0;
     IBackgroundCopyError *error;
@@ -224,9 +245,14 @@ static void check_error( IBackgroundCopyJob *job, HRESULT expect )
     if (hr != S_OK) return;
     hr = IBackgroundCopyError_GetError( error, &context, &code );
     ok( hr == S_OK, "got %#lx\n", hr );
-    ok( context == BG_ERROR_CONTEXT_REMOTE_FILE, "got context %d\n", context );
+    ok( context == expect_context, "got context %d\n", context );
     ok( code == expect, "got code %#lx, expected %#lx\n", code, expect );
     IBackgroundCopyError_Release( error );
+}
+
+static void check_error( IBackgroundCopyJob *job, HRESULT expect )
+{
+    check_error_context( job, BG_ERROR_CONTEXT_REMOTE_FILE, expect );
 }
 
 static void test_success( const char *path )
@@ -399,6 +425,48 @@ static void test_cancel(void)
     IBackgroundCopyJob_Release( job );
 }
 
+/* every failure can be asked for: a source that is not there, and a server that is not there */
+static void test_other_errors(void)
+{
+    struct sockaddr_in addr = { AF_INET };
+    int len = sizeof(addr);
+    IBackgroundCopyJob *job;
+    unsigned short old = port;
+    WCHAR source[MAX_PATH];
+    BG_JOB_STATE state;
+    SOCKET s;
+
+    lstrcpyW( source, target );
+    lstrcatW( source, L".missing" );
+    if ((job = resume_job( create_job_url( source ) )))
+    {
+        state = wait_job( job );
+        todo_wine ok( state == BG_JOB_STATE_TRANSIENT_ERROR, "got state %d\n", state );
+        check_error_context( job, BG_ERROR_CONTEXT_LOCAL_FILE, HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) );
+        IBackgroundCopyJob_Cancel( job );
+        check_target( old_content );
+        IBackgroundCopyJob_Release( job );
+    }
+
+    /* bound and not listening: nobody else has the port */
+    s = socket( AF_INET, SOCK_STREAM, 0 );
+    addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    ok( !bind( s, (struct sockaddr *)&addr, sizeof(addr) ), "bind failed %d\n", WSAGetLastError() );
+    getsockname( s, (struct sockaddr *)&addr, &len );
+    port = ntohs( addr.sin_port );
+    if ((job = start_job( "/file" )))
+    {
+        state = wait_job( job );
+        todo_wine ok( state == BG_JOB_STATE_TRANSIENT_ERROR, "got state %d\n", state );
+        check_error( job, HRESULT_FROM_WIN32( ERROR_WINHTTP_CANNOT_CONNECT ) );
+        IBackgroundCopyJob_Cancel( job );
+        check_target( old_content );
+        IBackgroundCopyJob_Release( job );
+    }
+    port = old;
+    closesocket( s );
+}
+
 START_TEST(http)
 {
     WCHAR dir[MAX_PATH];
@@ -432,6 +500,7 @@ START_TEST(http)
     test_short( "/short", 1000 );
     test_short( "/huge", 5 * (ULONGLONG)0x40000000 );
     test_chunked();
+    test_other_errors();
 
     closesocket( server );
     WaitForSingleObject( thread, 30000 );
