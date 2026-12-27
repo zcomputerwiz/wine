@@ -295,6 +295,7 @@ the folder?"
         IDS_FOLDER_OPTIONS_INFOTIP          "Customizes the display of files and folders and changes file associations."
         IDS_FOLDER_OPTIONS                  "Folder Options"
 
+        IDS_SHLEXEC_NOT_FOUND       "'%s' was not found. Make sure that the name is correct, and then try again."
         IDS_SHLEXEC_NOASSOC         "There is no Windows program configured to open this type of file."
 
         /* The elevation broker refused the image: its file system gives no read leases (UDF, as a loop-mounted ISO) */

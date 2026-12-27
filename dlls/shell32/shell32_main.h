@@ -234,6 +234,7 @@ HRESULT SHELL_RegisterUserShellFolders(void);
 /* Detect Shell Links */
 BOOL SHELL_IsShortcut(LPCITEMIDLIST);
 BOOL SHELL_FileAssociationsRestricted(void);
+void SHELL_ShowNotFound( HWND hwnd, const WCHAR *name );
 
 
 /* IEnumIDList stuff */

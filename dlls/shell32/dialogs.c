@@ -239,11 +239,37 @@ static BOOL RunDlg_SplitCommand(LPCWSTR cmdline, LPCWSTR dir, WCHAR **program, W
     return FALSE;
 }
 
+/* The program of a line in Run that nothing was found for: what stands in quotes, or up to the first space */
+static WCHAR *RunDlg_ProgramName(const WCHAR *cmdline)
+{
+    WCHAR *line, *name, *end;
+    DWORD len;
+
+    if (!(len = ExpandEnvironmentStringsW(cmdline, NULL, 0)) || !(line = malloc(len * sizeof(WCHAR)))) return NULL;
+    ExpandEnvironmentStringsW(cmdline, line, len);
+    for (name = line; iswspace(*name); name++) ;
+    if (*name == '"')
+        for (end = ++name; *end && *end != '"'; end++) ;
+    else
+        for (end = name; *end && !iswspace(*end); end++) ;
+    *end = 0;
+    memmove(line, name, (end - name + 1) * sizeof(WCHAR));
+    return line;
+}
+
 /* The error ShellExecuteEx shows (do_error_dialog) for a call made without its UI. The call is not made again to
  * show it: a call that failed may still have done something (a folder opened before its DDE conversation failed). */
-static void RunDlg_ReportError(HWND hwnd, UINT_PTR err, DWORD last_error)
+static void RunDlg_ReportError(HWND hwnd, const WCHAR *cmdline, UINT_PTR err, DWORD last_error)
 {
-    WCHAR msg[2048];
+    WCHAR msg[2048], *name = NULL;
+
+    if ((err == SE_ERR_FNF || err == SE_ERR_PNF) && (name = RunDlg_ProgramName(cmdline)) && *name)
+    {
+        SHELL_ShowNotFound(hwnd, name);
+        free(name);
+        return;
+    }
+    free(name);
 
     msg[0] = 0;
     if (err == SE_ERR_NOASSOC)
@@ -337,7 +363,7 @@ static INT_PTR CALLBACK RunDlgProc (HWND hwnd, UINT message, WPARAM wParam, LPAR
                             ok = ShellExecuteExW( &sei );
                         }
                         else if (!ok)
-                            RunDlg_ReportError(hwnd, err, last_error);
+                            RunDlg_ReportError(hwnd, psz, err, last_error);
                         free(program);
                         free(params);
                         if (!ok)
