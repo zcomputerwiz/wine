@@ -1,0 +1,5 @@
+TESTDLL = installservice.dll
+IMPORTS = combase
+
+SOURCES = \
+	install.c

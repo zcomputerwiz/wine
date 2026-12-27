@@ -70,7 +70,10 @@ struct session_block
 
 static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct list session_blocks = LIST_INIT(session_blocks);
-const session_shm_t *shared_session;
+static HANDLE session_section;              /* kept: a process may give up the rights to open it again */
+static session_shm_t no_session;            /* every handle is invalid in it, for a process that may not see the real one */
+static const session_shm_t *shared_session = &no_session;
+static BOOL session_refused;                /* with the process's own token: there is no use in asking again */
 
 static struct session_thread_data *get_session_thread_data(void)
 {
@@ -102,7 +105,40 @@ static object_id_t shared_object_get_id( const shared_object_t *object )
     return lock.id;
 }
 
-static NTSTATUS map_shared_session_block( SIZE_T offset, SIZE_T size, struct session_block **ret )
+/* The table of the windows and the display driver belong to the process, but its first thread to need them opens them. When that
+ * one impersonates somebody who may not, it is tried once more with the process's own token. STATUS_NO_TOKEN if the thread has no
+ * token of its own, another error if it is one that could not be put back. */
+NTSTATUS revert_to_process_token( HANDLE *token )
+{
+    HANDLE none = 0;
+    NTSTATUS status;
+
+    if ((status = NtOpenThreadToken( GetCurrentThread(), TOKEN_IMPERSONATE, TRUE, token ))) return status;
+    if ((status = NtSetInformationThread( GetCurrentThread(), ThreadImpersonationToken, &none, sizeof(none) ))) NtClose( *token );
+    return status;
+}
+
+/* A process that gave up its privilege to impersonate gets a lower level back, as from SetThreadToken: fewer rights, never more. */
+void restore_thread_token( HANDLE token )
+{
+    unsigned int status = NtSetInformationThread( GetCurrentThread(), ThreadImpersonationToken, &token, sizeof(token) );
+
+    if (status)
+    {
+        /* the program would go on with more rights than it believes to have */
+        ERR( "The thread's token could not be put back, status %#x\n", status );
+        NtTerminateProcess( GetCurrentProcess(), status );
+    }
+    NtClose( token );
+}
+
+/* the second one is the answer to a thread that impersonates at identification level, as servers do with their clients */
+static BOOL is_refusal( NTSTATUS status )
+{
+    return status == STATUS_ACCESS_DENIED || status == STATUS_BAD_IMPERSONATION_LEVEL;
+}
+
+static NTSTATUS open_session_section(void)
 {
     static const WCHAR nameW[] =
     {
@@ -110,31 +146,50 @@ static NTSTATUS map_shared_session_block( SIZE_T offset, SIZE_T size, struct ses
         '_','_','w','i','n','e','_','s','e','s','s','i','o','n',0
     };
     UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
+    OBJECT_HANDLE_FLAG_INFORMATION flags = {.ProtectFromClose = TRUE};
+    OBJECT_ATTRIBUTES attr;
+    unsigned int status, revert;
+    HANDLE token;
+
+    InitializeObjectAttributes( &attr, &name, 0, NULL, NULL );
+    status = NtOpenSection( &session_section, SECTION_MAP_READ, &attr );
+    if (is_refusal( status ))
+    {
+        if (!(revert = revert_to_process_token( &token )))
+        {
+            status = NtOpenSection( &session_section, SECTION_MAP_READ, &attr );
+            restore_thread_token( token );
+        }
+        session_refused = status && (!revert || revert == STATUS_NO_TOKEN);
+    }
+    if (status)
+    {
+        WARN( "Failed to open shared session section, status %#x\n", status );
+        session_section = 0;
+    }
+    else NtSetInformationObject( session_section, ObjectHandleFlagInformation, &flags, sizeof(flags) );
+    return status;
+}
+
+static NTSTATUS map_shared_session_block( SIZE_T offset, SIZE_T size, struct session_block **ret )
+{
     LARGE_INTEGER off = {.QuadPart = offset - (offset % system_info.AllocationGranularity)};
     struct session_block *block;
-    OBJECT_ATTRIBUTES attr;
     unsigned int status;
-    HANDLE handle;
 
     assert( offset + size > offset );
 
+    if (!session_section && (status = open_session_section())) return status;
     if (!(block = calloc( 1, sizeof(*block) ))) return STATUS_NO_MEMORY;
 
-    InitializeObjectAttributes( &attr, &name, 0, NULL, NULL );
-    if ((status = NtOpenSection( &handle, SECTION_MAP_READ, &attr )))
-        WARN( "Failed to open shared session section, status %#x\n", status );
+    if ((status = NtMapViewOfSection( session_section, GetCurrentProcess(), (void **)&block->data, 0, 0,
+                                      &off, &block->size, ViewUnmap, 0, PAGE_READONLY )))
+        WARN( "Failed to map shared session block, status %#x\n", status );
     else
     {
-        if ((status = NtMapViewOfSection( handle, GetCurrentProcess(), (void **)&block->data, 0, 0,
-                                          &off, &block->size, ViewUnmap, 0, PAGE_READONLY )))
-            WARN( "Failed to map shared session block, status %#x\n", status );
-        else
-        {
-            list_add_tail( &session_blocks, &block->entry );
-            block->offset = off.QuadPart;
-            assert( block->offset + block->size > block->offset );
-        }
-        NtClose( handle );
+        list_add_tail( &session_blocks, &block->entry );
+        block->offset = off.QuadPart;
+        assert( block->offset + block->size > block->offset );
     }
 
     if (status) free( block );
@@ -193,10 +248,19 @@ void shared_session_init(void)
     struct session_block *block;
     UINT status;
 
-    if ((status = find_shared_session_block( 0, sizeof(*shared_session), &block )))
+    if (is_refusal( status = find_shared_session_block( 0, sizeof(*shared_session), &block ) ))
+        WARN( "This process may not see the windows of its session\n" );
+    else if (status)
         ERR( "Failed to map initial shared session block, status %#x\n", status );
     else
         shared_session = (const session_shm_t *)block->data;
+}
+
+const session_shm_t *get_shared_session(void)
+{
+    /* another thread can be allowed what the first one was not */
+    if (shared_session == &no_session && !session_refused) shared_session_init();
+    return shared_session;
 }
 
 NTSTATUS get_shared_desktop( struct object_lock *lock, const desktop_shm_t **desktop_shm )

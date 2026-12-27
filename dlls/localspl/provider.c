@@ -561,32 +561,15 @@ static DWORD reg_query_dword(HKEY hkey, const WCHAR *name)
 
 static BOOL query_live_cups_printer(const WCHAR *name)
 {
-    /* Layout matches struct cups_printer_status_info in dlls/winspool.drv/wspool.h. */
-    struct
-    {
-        int exists;
-        int is_default;
-        int is_paused;
-        int accepting_jobs;
-        int pstate;
-        unsigned int queued_jobs;
-        WCHAR name[256];
-        WCHAR comment[256];
-        WCHAR location[256];
-        WCHAR model[256];
-        WCHAR device_uri[512];
-        WCHAR state_reasons[256];
-    } st;
-    BOOL (CDECL *pget_status)(const WCHAR *, void *);
+    BOOL (CDECL *pprinter_exists)(const WCHAR *);
     HMODULE hwinspool;
 
     if (!name || !name[0]) return FALSE;
     hwinspool = GetModuleHandleW(L"winspool.drv");
     if (!hwinspool) return FALSE;
-    pget_status = (void *)GetProcAddress(hwinspool, "__wine_cups_get_printer_status");
-    if (!pget_status) return FALSE;
-    memset(&st, 0, sizeof(st));
-    return pget_status(name, &st) && st.exists;
+    pprinter_exists = (void *)GetProcAddress(hwinspool, "__wine_cups_printer_exists");
+    if (!pprinter_exists) return FALSE;
+    return pprinter_exists(name);
 }
 
 static printer_info_t* get_printer_info(const WCHAR *name)

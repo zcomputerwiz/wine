@@ -2059,6 +2059,7 @@ static HRESULT reader_parse_reference(xmlreader *reader)
     WCHAR *start = reader_get_ptr(reader), *ptr;
     UINT cur = reader_get_cur(reader);
     WCHAR ch = 0;
+    UINT code = 0, count;
     int len;
 
     /* skip '&' */
@@ -2079,13 +2080,14 @@ static HRESULT reader_parse_reference(xmlreader *reader)
             while (*ptr != ';')
             {
                 if ((*ptr >= '0' && *ptr <= '9'))
-                    ch = ch*16 + *ptr - '0';
+                    code = code*16 + *ptr - '0';
                 else if ((*ptr >= 'a' && *ptr <= 'f'))
-                    ch = ch*16 + *ptr - 'a' + 10;
+                    code = code*16 + *ptr - 'a' + 10;
                 else if ((*ptr >= 'A' && *ptr <= 'F'))
-                    ch = ch*16 + *ptr - 'A' + 10;
+                    code = code*16 + *ptr - 'A' + 10;
                 else
-                    return ch ? WC_E_SEMICOLON : WC_E_HEXDIGIT;
+                    return code ? WC_E_SEMICOLON : WC_E_HEXDIGIT;
+                if (code > 0x10ffff) return WC_E_XMLCHARACTER;
                 reader_skipn(reader, 1);
                 ptr = reader_get_ptr(reader);
             }
@@ -2096,29 +2098,38 @@ static HRESULT reader_parse_reference(xmlreader *reader)
             {
                 if ((*ptr >= '0' && *ptr <= '9'))
                 {
-                    ch = ch*10 + *ptr - '0';
+                    code = code*10 + *ptr - '0';
+                    if (code > 0x10ffff) return WC_E_XMLCHARACTER;
                     reader_skipn(reader, 1);
                     ptr = reader_get_ptr(reader);
                 }
                 else
-                    return ch ? WC_E_SEMICOLON : WC_E_DIGIT;
+                    return code ? WC_E_SEMICOLON : WC_E_DIGIT;
             }
         }
 
-        if (!is_char(ch)) return WC_E_XMLCHARACTER;
+        /* half of a surrogate pair is no character, two of them neither */
+        if (code <= 0xffff && (!is_char(code) || (code >= 0xd800 && code <= 0xdfff))) return WC_E_XMLCHARACTER;
 
         /* a character reference is never normalized, in attribute values included: "&#9;" stays a tab */
 
         ptr = reader_get_ptr(reader);
         start = reader_get_ptr2(reader, cur);
         len = buffer->written - ((char *)ptr - buffer->data);
-        memmove(start + 1, ptr + 1, len);
+        /* the reference is longer than the one or two code units it stands for */
+        count = code > 0xffff ? 2 : 1;
+        memmove(start + count, ptr + 1, len);
 
-        buffer->written -= (reader_get_cur(reader) - cur) * sizeof(WCHAR);
+        buffer->written -= (reader_get_cur(reader) - cur + 1 - count) * sizeof(WCHAR);
         *(WCHAR*)(buffer->data + buffer->written) = 0;
-        buffer->cur = cur + 1;
+        buffer->cur = cur + count;
 
-        *start = ch;
+        if (count == 2)
+        {
+            start[0] = 0xd800 + ((code - 0x10000) >> 10);
+            start[1] = 0xdc00 + ((code - 0x10000) & 0x3ff);
+        }
+        else *start = code;
     }
     else
     {
@@ -2420,6 +2431,7 @@ static HRESULT reader_parse_cdata(xmlreader *reader)
 static HRESULT reader_parse_chardata(xmlreader *reader)
 {
     struct reader_position position;
+    XmlNodeType type;
     WCHAR *ptr;
     UINT start;
 
@@ -2462,10 +2474,34 @@ static HRESULT reader_parse_chardata(xmlreader *reader)
         }
 
         /* this covers a case when text has leading whitespace chars */
+        type = reader->nodetype;
         if (!is_wchar_space(*ptr)) reader->nodetype = XmlNodeType_Text;
 
         if (!reader_cmp(reader, L"&"))
-            reader_parse_reference(reader);
+        {
+            struct reader_position before = reader->position;
+            UINT cur = reader_get_cur(reader);
+            HRESULT hr;
+
+            /* At the end of what has been read so far nothing can be said. The stream is not asked again: with data at this
+             * second question, a reference that it cut off would be taken for a bad one. */
+            if (FAILED(hr = reader_parse_reference(reader)) && *reader_get_ptr2(reader, reader_get_cur(reader)))
+            {
+                strval value;
+
+                /* The text in front of a bad entity (not known, without a name or without a semicolon) is a node of its own,
+                 * and the next one is the error; only white space is not, and nothing is in front of a bad number. */
+                if (type != XmlNodeType_Text || cur == start || *reader_get_ptr2(reader, cur + 1) == '#') return hr;
+                reader->input->buffer->utf16.cur = cur;
+                reader->position = before;
+                reader->empty_element.position = position;
+                reader_init_strvalue(start, cur - start, &value);
+                reader_set_strvalue(reader, StringValue_Value, &value);
+                reader->resume[XmlReadResume_Body] = 0;
+                reader->resumestate = XmlReadResumeState_Initial;
+                return S_OK;
+            }
+        }
         else
             reader_skipn(reader, 1);
 

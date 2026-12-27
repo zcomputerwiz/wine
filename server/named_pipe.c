@@ -1141,7 +1141,7 @@ static void accounts_record_read( struct pipe_end *pipe_end, struct pipe_message
     pipe_end->acc_len = 0;
     pipe_end->acc_valid = 0;
     if (status != STATUS_SUCCESS || !(pipe_end->flags & NAMED_PIPE_MESSAGE_STREAM_READ) || message->read_pos ||
-        size != message->iosb->in_size || size > WEX_ACCOUNTS_MAX_FRAME) return;
+        size != message->iosb->in_size || size > WEXA_MAX_FRAME) return;
     if (size && !(pipe_end->acc_msg = memdup( message->iosb->in_data, size ))) return;
     pipe_end->acc_len = size;
     pipe_end->acc_valid = 1;
@@ -3405,10 +3405,10 @@ DECL_HANDLER(accounts_forward)
     server->pipe_end.acc_valid = 0;  /* one forward per message */
     switch (token_caller_class( client->client_token ))
     {
-    case WEX_CALLER_ELEVATED_ADMIN: verdict = WEX_ACCOUNTS_VERDICT_ELEVATED; break;
+    case WEX_CALLER_ELEVATED_ADMIN: verdict = WEXA_VERDICT_ELEVATED; break;
     case WEX_CALLER_USER:
-    case WEX_CALLER_SESSION_SYSTEM: verdict = WEX_ACCOUNTS_VERDICT_USER; break;  /* as before that class existed */
-    default:                        verdict = WEX_ACCOUNTS_VERDICT_NONE; break;
+    case WEX_CALLER_SESSION_SYSTEM: verdict = WEXA_VERDICT_USER; break;  /* as before that class existed */
+    default:                        verdict = WEXA_VERDICT_NONE; break;
     }
     if ((call = accounts_call_start( req->op, verdict, ((struct pipe_bridge *)client)->peer_uid,
                                      req->length ? server->pipe_end.acc_msg + req->offset : "", req->length )))

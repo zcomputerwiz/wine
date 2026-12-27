@@ -129,6 +129,7 @@
 #define IDS_RUNDLG_BROWSE_FILTER_ALL 164
 
 #define IDS_SHLEXEC_NOASSOC         165
+#define IDS_RUNDLG_NOT_FOUND        206
 #define IDS_SHLEXEC_NO_IMAGE_LEASE  248   /* the broker's refusal of an image on a file system without read leases */
 
 #define IDS_RECYCLEBIN_ERASEITEM         166
@@ -558,6 +559,8 @@ FIXME: Need to add them, but for now just let them use the same: searching.avi
 #define IDC_FPROP_ARCHIVE           13021
 #define IDC_FPROP_SIZEONDISK_LABEL  13022
 #define IDC_FPROP_SIZEONDISK        13023
+#define IDC_FPROP_CONTAINS_LABEL    13024
+#define IDC_FPROP_CONTAINS          13025
 
 /* bitmaps */
 #define IDB_SORT_INCR           133

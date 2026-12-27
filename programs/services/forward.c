@@ -32,7 +32,7 @@
 #include <rpc.h>
 #include "wine/debug.h"
 #include "wine/exception.h"
-#include "wine/server.h"
+#include "wine/wex_session0_use.h"
 #include "svcctl_s0.h"
 #include "forward.h"
 
@@ -129,14 +129,7 @@ static DWORD map_exception_code( DWORD code )
  * started first served session 0's services itself for its whole life (B128), writing their keys as SYSTEM. */
 BOOL forward_available(void)
 {
-    BOOL client = FALSE;
-
-    SERVER_START_REQ( get_session0_use )
-    {
-        if (!wine_server_call( req )) client = reply->client;
-    }
-    SERVER_END_REQ;
-    return client;
+    return wex_uses_session0();
 }
 
 /* session 0's service manager not reachable yet (its pipe absent, or session 0 not answering): worth waiting for */

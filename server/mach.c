@@ -408,6 +408,11 @@ int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t 
     return (ret == KERN_SUCCESS);
 }
 
+int read_process_memory_vm_only( struct process *process, client_ptr_t ptr, data_size_t size, char *dest )
+{
+    return 0;
+}
+
 /* write data to a process memory space */
 int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,
                           data_size_t *written )

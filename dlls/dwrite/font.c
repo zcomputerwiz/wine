@@ -1980,6 +1980,7 @@ static BOOL WINAPI dwritefontface5_Equals(IDWriteFontFace5 *iface, IDWriteFontFa
 
     return fontface->index == other_face->index &&
             fontface->instance == other_face->instance &&
+            !memcmp(&fontface->position, &other_face->position, sizeof(fontface->position)) &&
             fontface->simulations == other_face->simulations &&
             is_same_fontfile(fontface->file, other_face->file);
 }
@@ -2094,8 +2095,8 @@ static HRESULT WINAPI dwritefontface_reference_CreateFontFaceWithSimulations(IDW
     if (FAILED(hr))
         return hr;
 
-    hr = IDWriteFactory7_CreateFontFace(fontface->factory, face_type, 1, &fontface->file, fontface->index,
-            simulations, &face);
+    hr = factory_create_fontface(fontface->factory, face_type, 1, &fontface->file, fontface->index, simulations,
+            fontface->instance, &fontface->position, &face);
     if (SUCCEEDED(hr))
     {
         hr = IDWriteFontFace_QueryInterface(face, &IID_IDWriteFontFace3, (void **)ret);
@@ -2225,14 +2226,14 @@ static const IDWriteFontFaceReferenceVtbl dwritefontface_reference_vtbl =
 static HRESULT get_fontface_from_font(struct dwrite_font *font, IDWriteFontFace5 **fontface)
 {
     struct dwrite_font_data *data = font->data;
-    struct fontface_desc desc;
+    struct fontface_desc desc = { 0 };
     struct list *cached_list;
     HRESULT hr;
 
     *fontface = NULL;
 
     hr = factory_get_cached_fontface(font->family->collection->factory, &data->file, data->face_index,
-            font->data->simulations, data->instance, &cached_list, &IID_IDWriteFontFace4, (void **)fontface);
+            font->data->simulations, data->instance, &desc.position, &cached_list, &IID_IDWriteFontFace4, (void **)fontface);
     if (hr == S_OK)
         return hr;
 
@@ -4371,6 +4372,13 @@ static HRESULT init_font_data(const struct fontface_desc *desc, DWRITE_FONT_FAMI
         if (instance.has_stretch) props.stretch = instance.stretch;
         if (instance.has_style) props.style = instance.style;
     }
+    else if (desc->position.count)
+    {
+        opentype_get_var_position_style(&stream_desc, &desc->position, &instance);
+        if (instance.has_weight) props.weight = instance.weight;
+        if (instance.has_stretch) props.stretch = instance.stretch;
+        if (instance.has_style) props.style = instance.style;
+    }
 
     data->style = props.style;
     data->stretch = props.stretch;
@@ -4875,7 +4883,7 @@ HRESULT create_font_collection_from_set(IDWriteFactory7 *factory, IDWriteFontSet
     {
         const struct dwrite_fontset_entry *entry = set->entries[i];
         IDWriteFontFileStream *stream;
-        struct fontface_desc desc;
+        struct fontface_desc desc = { 0 };
 
         collection->set.entries[i] = addref_fontset_entry(set->entries[i]);
 
@@ -5010,7 +5018,7 @@ static HRESULT eudc_collection_add_family(IDWriteFactory7 *factory, struct dwrit
     /* fill with faces */
     for (i = 0; i < face_count; i++) {
         struct dwrite_font_data *font_data;
-        struct fontface_desc desc;
+        struct fontface_desc desc = { 0 };
 
         /* Allocate new font data structure. */
         desc.factory = factory;
@@ -5262,6 +5270,8 @@ static UINT64 dwrite_fontface_get_font_object(struct dwrite_fontface *fontface)
             /* FreeType takes a named instance in the upper 16 bits of the face index */
             create_params.index = fontface->index | (fontface->instance << 16);
             create_params.object = &font_object;
+            create_params.axis_count = fontface->position.count;
+            create_params.coords = fontface->position.coords;
 
             UNIX_CALL(create_font_object, &create_params);
 
@@ -5312,6 +5322,7 @@ HRESULT create_fontface(const struct fontface_desc *desc, struct list *cached_li
     fontface->kern.exists = TRUE;
     fontface->index = desc->index;
     fontface->instance = desc->instance;
+    fontface->position = desc->position;
     fontface->simulations = desc->simulations;
     fontface->factory = desc->factory;
     IDWriteFactory7_AddRef(fontface->factory);
@@ -6735,6 +6746,7 @@ static HRESULT WINAPI fontfacereference_CreateFontFaceWithSimulations(IDWriteFon
     IDWriteFontFace *fontface;
     BOOL is_supported;
     UINT32 face_num;
+    struct dwrite_var_position position = { 0 };
     unsigned int instance = 0;
     HRESULT hr;
 
@@ -6744,7 +6756,7 @@ static HRESULT WINAPI fontfacereference_CreateFontFaceWithSimulations(IDWriteFon
     if (FAILED(hr))
         return hr;
 
-    /* axis values of a named instance give that instance's face; other values are not supported yet */
+    /* axis values of a named instance give that instance's face, others a face at that position */
     if (reference->axis_values_count)
     {
         struct file_stream_desc stream_desc;
@@ -6755,13 +6767,14 @@ static HRESULT WINAPI fontfacereference_CreateFontFaceWithSimulations(IDWriteFon
             stream_desc.face_index = reference->index;
             instance = opentype_find_named_instance(&stream_desc, reference->axis_values,
                     reference->axis_values_count);
+            if (!instance)
+                opentype_get_var_position(&stream_desc, reference->axis_values, reference->axis_values_count, &position);
             IDWriteFontFileStream_Release(stream_desc.stream);
         }
-        if (!instance) FIXME("Axis values that are not a named instance are not supported.\n");
     }
 
     hr = factory_create_fontface(reference->factory, face_type, 1, &reference->file, reference->index,
-            simulations, instance, &fontface);
+            simulations, instance, &position, &fontface);
     if (SUCCEEDED(hr))
     {
         hr = IDWriteFontFace_QueryInterface(fontface, &IID_IDWriteFontFace3, (void **)ret);

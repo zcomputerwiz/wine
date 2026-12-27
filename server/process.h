@@ -132,6 +132,9 @@ struct process
     unsigned long long   e1s6_broker_generation; /* fresh for each registration; server-issued */
     struct token        *e1s6_primary;
     struct luid          e1s6_token_id, e1s6_modified_id;
+    unsigned int         user_handles;      /* current USER handle count (user.c) */
+    unsigned int         user_handles_peak; /* peak USER handle count */
+    client_ptr_t         gdi_handles_addr;  /* address of win32u's { current, peak } GDI handle counts */
 #ifdef WEX_E1S6_TRANSPORT_TEST
     int                  e1s6_control_fd;     /* lab only: retained S6 control socket duplicate */
 #endif
@@ -203,6 +206,7 @@ extern void init_tracing_mechanism(void);
 extern void init_process_tracing( struct process *process );
 extern void finish_process_tracing( struct process *process );
 extern int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, char *dest );
+extern int read_process_memory_vm_only( struct process *process, client_ptr_t ptr, data_size_t size, char *dest );
 extern int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,
                                  data_size_t *written );
 

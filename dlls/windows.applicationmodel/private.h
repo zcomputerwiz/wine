@@ -22,6 +22,9 @@
 
 #include <stdarg.h>
 
+/* IPackageCatalogStatics2 is of contract version 15 (the default of the headers is 14) */
+#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0xf0000
+
 #define COBJMACROS
 #include "windef.h"
 #include "winbase.h"
@@ -43,6 +46,7 @@
 #include "windows.applicationmodel.h"
 
 extern IActivationFactory *package_factory;
+extern IActivationFactory *package_catalog_factory;
 extern IActivationFactory *app_info_factory;
 extern IActivationFactory *design_mode_factory;
 extern IActivationFactory *limited_access_features_factory;

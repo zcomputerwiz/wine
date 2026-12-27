@@ -544,81 +544,61 @@ BOOL WINAPI AdjustTokenPrivileges( HANDLE token, BOOL disable, PTOKEN_PRIVILEGES
 
 /******************************************************************************
  * CheckTokenMembership    (kernelbase.@)
+ *
+ * This is an access check with a single entry for the SID: the token's user counts as well, what is there for denial
+ * only does not, and a restricted token needs the SID in both of its lists. The token of an AppContainer is a member of
+ * nothing (only CheckTokenMembershipEx can be told to look at it).
  */
 BOOL WINAPI CheckTokenMembership( HANDLE token, PSID sid_to_check, PBOOL is_member )
 {
-    PTOKEN_GROUPS token_groups = NULL;
+    static const SID owner = { SID_REVISION, 1, { SECURITY_NULL_SID_AUTHORITY }, { SECURITY_NULL_RID } };
+    static const GENERIC_MAPPING mapping = { 1, 0, 0, 1 };  /* (not a write: no integrity level is asked for) */
+    char acl_buffer[sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE];
+    ACL *acl = (ACL *)acl_buffer;
     HANDLE thread_token = NULL;
-    DWORD size, i;
+    SECURITY_DESCRIPTOR sd;
+    PRIVILEGE_SET privs;
+    ULONG granted, size = sizeof(privs);
+    DWORD container = 0, container_size;
+    NTSTATUS status, access_status;
     BOOL ret;
 
     TRACE("(%p %s %p)\n", token, debugstr_sid(sid_to_check), is_member);
 
     *is_member = FALSE;
 
+    if (!RtlValidSid( sid_to_check )) return set_ntstatus( STATUS_INVALID_SID );
+    RtlCreateSecurityDescriptor( &sd, SECURITY_DESCRIPTOR_REVISION );
+    RtlSetOwnerSecurityDescriptor( &sd, (SID *)&owner, FALSE );
+    RtlSetGroupSecurityDescriptor( &sd, (SID *)&owner, FALSE );
+    if ((status = RtlCreateAcl( acl, sizeof(acl_buffer), ACL_REVISION )) ||
+        (status = RtlAddAccessAllowedAce( acl, ACL_REVISION, 1, sid_to_check )) ||
+        (status = RtlSetDaclSecurityDescriptor( &sd, TRUE, acl, FALSE )))
+        return set_ntstatus( status );
+
     if (!token)
     {
-        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread_token))
+        /* the process's token only when the thread has none: a client's token that cannot be opened is still not ours */
+        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, FALSE, &thread_token))
         {
             HANDLE process_token;
+            if (GetLastError() != ERROR_NO_TOKEN) return FALSE;
             ret = OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &process_token);
-            if (!ret)
-                goto exit;
+            if (!ret) return FALSE;
             ret = DuplicateTokenEx(process_token, TOKEN_QUERY, NULL, SecurityImpersonation,
                                    TokenImpersonation, &thread_token);
             CloseHandle(process_token);
-            if (!ret)
-                goto exit;
+            if (!ret) return FALSE;
         }
         token = thread_token;
     }
-    else
-    {
-        TOKEN_TYPE type;
 
-        ret = GetTokenInformation(token, TokenType, &type, sizeof(TOKEN_TYPE), &size);
-        if (!ret) goto exit;
-
-        if (type == TokenPrimary)
-        {
-            SetLastError(ERROR_NO_IMPERSONATION_TOKEN);
-            return FALSE;
-        }
-    }
-
-    ret = GetTokenInformation(token, TokenGroups, NULL, 0, &size);
-    if (!ret && GetLastError() != ERROR_INSUFFICIENT_BUFFER)
-        goto exit;
-
-    token_groups = HeapAlloc(GetProcessHeap(), 0, size);
-    if (!token_groups)
-    {
-        ret = FALSE;
-        goto exit;
-    }
-
-    ret = GetTokenInformation(token, TokenGroups, token_groups, size, &size);
-    if (!ret)
-        goto exit;
-
-    for (i = 0; i < token_groups->GroupCount; i++)
-    {
-        TRACE("Groups[%ld]: {0x%lx, %s}\n", i,
-            token_groups->Groups[i].Attributes,
-            debugstr_sid(token_groups->Groups[i].Sid));
-        if ((token_groups->Groups[i].Attributes & SE_GROUP_ENABLED) &&
-            EqualSid(sid_to_check, token_groups->Groups[i].Sid))
-        {
-            *is_member = TRUE;
-            TRACE("sid enabled and found in token\n");
-            break;
-        }
-    }
-
-exit:
-    HeapFree(GetProcessHeap(), 0, token_groups);
-    if (thread_token != NULL) CloseHandle(thread_token);
-    return ret;
+    status = NtAccessCheck( &sd, token, 1, (GENERIC_MAPPING *)&mapping, &privs, &size, &granted, &access_status );
+    if (!status) status = NtQueryInformationToken( token, TokenIsAppContainer, &container, sizeof(container), &container_size );
+    if (thread_token) CloseHandle( thread_token );
+    if (status) return set_ntstatus( status );
+    *is_member = !access_status && !container;
+    return TRUE;
 }
 
 /*************************************************************************
@@ -979,7 +959,9 @@ BOOL WINAPI GetFileSecurityW( LPCWSTR name, SECURITY_INFORMATION info,
 
     TRACE( "(%s,%ld,%p,%ld,%p)\n", debugstr_w(name), info, descr, len, ret_len );
 
-    if (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION))
+    /* WineExplorer B401: the label is read with READ_CONTROL, as GetSecurityInfo does */
+    if (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                LABEL_SECURITY_INFORMATION))
         access |= READ_CONTROL;
     if (info & SACL_SECURITY_INFORMATION)
         access |= ACCESS_SYSTEM_SECURITY;
@@ -1157,7 +1139,9 @@ BOOL WINAPI SetFileSecurityW( LPCWSTR name, SECURITY_INFORMATION info, PSECURITY
 
     TRACE( "(%s, 0x%lx, %p)\n", debugstr_w(name), info, descr );
 
-    if (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION)) access |= WRITE_OWNER;
+    /* WineExplorer B401: the label is set with WRITE_OWNER, as SetSecurityInfo does */
+    if (info & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION))
+        access |= WRITE_OWNER;
     if (info & SACL_SECURITY_INFORMATION) access |= ACCESS_SYSTEM_SECURITY;
     if (info & DACL_SECURITY_INFORMATION) access |= WRITE_DAC;
 

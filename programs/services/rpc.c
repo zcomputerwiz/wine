@@ -33,6 +33,7 @@
 
 #include "wine/list.h"
 #include "wine/debug.h"
+#include "wine/wex_caller.h"
 #include "wine/wex_pipe.h"
 
 #include "services.h"
@@ -89,27 +90,35 @@ void revert_client(void)
     if (RpcRevertToSelf() != RPC_S_OK) wex_revert_to_self();
 }
 
-/* BWO-10: whether the RPC client is SYSTEM or an enabled member of Administrators (while access checks are off,
- * every client is, as for check_client_access). Anything that cannot be checked is not. */
+/* BWO-10: whether the RPC client is an elevated administrator or SYSTEM of session 0 itself, as the server decides it for
+ * every service (token_caller_class); while access checks are off every client is, as for check_client_access. LocalService
+ * and NetworkService of session 0 are not, nor is a session's system role: a standard user's session has one too. Anything
+ * that cannot be checked is not. */
 static BOOL caller_is_administrator(void)
 {
-    BYTE admins[SECURITY_MAX_SID_SIZE], system[SECURITY_MAX_SID_SIZE];
-    DWORD admins_size = sizeof(admins), system_size = sizeof(system);
-    BOOL is_admin = FALSE, is_system = FALSE, have_token;
+    BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    BOOL have_token, ret = FALSE;
+    DWORD size;
     HANDLE token;
 
     if (!access_checks_enforced()) return TRUE;
-    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &admins_size) ||
-        !CreateWellKnownSid(WinLocalSystemSid, NULL, system, &system_size))
-        return FALSE;
     if (RpcImpersonateClient(NULL) != RPC_S_OK) return FALSE;
-    have_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &token);
+    have_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
     revert_client();
     if (!have_token) return FALSE;
-    if (!CheckTokenMembership(token, admins, &is_admin)) is_admin = FALSE;
-    if (!CheckTokenMembership(token, system, &is_system)) is_system = FALSE;
+    switch (wex_caller_class_of_token(token))
+    {
+    case WEX_CALLER_ELEVATED_ADMIN:
+        ret = TRUE;
+        break;
+    case WEX_CALLER_SYSTEM_LOCAL:
+        /* (not CheckTokenMembership: it looks at the groups only, SYSTEM is the user) */
+        ret = GetTokenInformation(token, TokenUser, user, sizeof(user), &size) &&
+              IsWellKnownSid(((TOKEN_USER *)user)->User.Sid, WinLocalSystemSid);
+        break;
+    }
     CloseHandle(token);
-    return is_admin || is_system;
+    return ret;
 }
 
 /* While enforced, check the access the client asks for against a default descriptor, using the client's token.

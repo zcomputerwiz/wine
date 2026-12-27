@@ -572,6 +572,7 @@ mode_t sd_to_mode( const struct security_descriptor *sd, const struct sid *owner
                         new_mode |= mode & bits_to_set;
                         bits_to_set &= ~mode;
                     }
+                    /* (with the SIDs of its AppContainer: this is about the mode of its own file, not about who is let in) */
                     else if (token_sid_present( current->process->token, owner, FALSE ) &&
                              token_sid_present( current->process->token, sid, FALSE ))
                     {

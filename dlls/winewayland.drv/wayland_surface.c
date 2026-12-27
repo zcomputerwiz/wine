@@ -405,6 +405,8 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
 {
     struct wayland_surface *surface;
 
+    wayland_secure_exclusive();  /* only on the secure desktop */
+
     surface = calloc(1, sizeof(*surface));
     if (!surface)
     {

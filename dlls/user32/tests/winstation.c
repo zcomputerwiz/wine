@@ -22,6 +22,7 @@
 #include "winbase.h"
 #include "wingdi.h"
 #include "winuser.h"
+#include "winreg.h"
 #include "winnls.h"
 #include "winternl.h"
 
@@ -1103,6 +1104,58 @@ static void test_get_security(void)
     ok( IsValidSecurityDescriptor(buffer), "expected valid SD\n" );
 }
 
+static void test_lock_workstation(void)
+{
+    static const WCHAR policy_key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+    static const WCHAR policy_val[] = L"DisableLockWorkstation";
+    HKEY key = NULL;
+    DWORD disp, old_val = 0, old_type = 0, old_size = sizeof(old_val), one = 1, zero = 0;
+    BOOL had_val = FALSE, ret;
+    LONG err;
+
+    /* Policy DisableLockWorkstation=1 must fail with ERROR_ACCESS_DENIED without locking */
+    err = RegCreateKeyExW( HKEY_CURRENT_USER, policy_key, 0, NULL, 0,
+                           KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, &disp );
+    if (err == ERROR_SUCCESS)
+    {
+        if (RegQueryValueExW( key, policy_val, NULL, &old_type, (BYTE *)&old_val, &old_size ) == ERROR_SUCCESS)
+            had_val = TRUE;
+
+        err = RegSetValueExW( key, policy_val, 0, REG_DWORD, (const BYTE *)&one, sizeof(one) );
+        if (err == ERROR_SUCCESS)
+        {
+            SetLastError( 0xdeadbeef );
+            ret = LockWorkStation();
+            ok( !ret, "LockWorkStation succeeded with DisableLockWorkstation=1\n" );
+            ok( GetLastError() == ERROR_ACCESS_DENIED,
+                "expected ERROR_ACCESS_DENIED, got %lu\n", GetLastError() );
+        }
+        else skip( "Cannot set DisableLockWorkstation: %ld\n", err );
+
+        /* Test with policy cleared: only on Wine without a lockable session (avoid locking a Windows host) */
+        if (GetProcAddress( GetModuleHandleA("ntdll"), "wine_get_version" ))
+        {
+            RegSetValueExW( key, policy_val, 0, REG_DWORD, (const BYTE *)&zero, sizeof(zero) );
+            SetLastError( 0xdeadbeef );
+            ret = LockWorkStation();
+            if (!ret)
+            {
+                ok( GetLastError() != ERROR_CALL_NOT_IMPLEMENTED,
+                    "LockWorkStation returned ERROR_CALL_NOT_IMPLEMENTED\n" );
+                ok( GetLastError() == ERROR_NOT_SUPPORTED || GetLastError() == ERROR_ACCESS_DENIED,
+                    "unexpected LockWorkStation error %lu\n", GetLastError() );
+            }
+        }
+
+        if (had_val)
+            RegSetValueExW( key, policy_val, 0, old_type, (const BYTE *)&old_val, old_size );
+        else
+            RegDeleteValueW( key, policy_val );
+        RegCloseKey( key );
+    }
+    else skip( "Cannot open Policies\\System key: %ld\n", err );
+}
+
 START_TEST(winstation)
 {
     char **argv;
@@ -1137,4 +1190,5 @@ START_TEST(winstation)
     test_foregroundwindow();
     test_invisible_winstation(argv);
     test_get_security();
+    test_lock_workstation();
 }

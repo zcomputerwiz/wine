@@ -29,6 +29,8 @@ struct create_font_object_params
     UINT64 size;
     unsigned int index;
     UINT64 *object;
+    unsigned int axis_count;    /* of a variable font: the design coordinates (16.16), 0 for those of the index */
+    const INT32 *coords;
 };
 
 struct release_font_object_params

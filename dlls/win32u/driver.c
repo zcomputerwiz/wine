@@ -979,12 +979,6 @@ static BOOL load_desktop_driver( HWND hwnd )
         {'_','_','w','i','n','e','_','d','i','s','p','l','a','y','_','d','e','v','i','c','e',
          '_','g','u','i','d',0};
 
-    user_check_not_lock();
-
-    asciiz_to_unicode( driver_load_error, "The explorer process failed to start." );  /* default error */
-    /* wait for graphics driver to be ready */
-    send_message( hwnd, WM_NULL, 0, 0 );
-
     guid_atom = HandleToULong( NtUserGetProp( hwnd, prop_nameW ));
     memcpy( key, guid_key_prefixW, sizeof(guid_key_prefixW) );
     ptr = key + ARRAYSIZE(guid_key_prefixW);
@@ -1041,8 +1035,26 @@ static void load_display_driver(void)
 {
     USEROBJECTFLAGS flags;
     HWINSTA winstation;
+    BOOL loaded = FALSE;
+    HANDLE token;
 
-    if (is_service_process() || !load_desktop_driver( get_desktop_window() ) || user_driver == &lazy_load_driver)
+    if (!is_service_process())
+    {
+        HWND hwnd = get_desktop_window();
+
+        user_check_not_lock();
+
+        asciiz_to_unicode( driver_load_error, "The explorer process failed to start." );  /* default error */
+        /* wait for graphics driver to be ready; the thread serves messages meanwhile, so never with the process's token */
+        send_message( hwnd, WM_NULL, 0, 0 );
+
+        if (!(loaded = load_desktop_driver( hwnd )) && !revert_to_process_token( &token ))
+        {
+            loaded = load_desktop_driver( hwnd );
+            restore_thread_token( token );
+        }
+    }
+    if (!loaded || user_driver == &lazy_load_driver)
     {
         winstation = NtUserGetProcessWindowStation();
         if (!NtUserGetObjectInformation( winstation, UOI_FLAGS, &flags, sizeof(flags), NULL )

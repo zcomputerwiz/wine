@@ -1967,6 +1967,43 @@ static void test_StorageQueries(void)
     hr = IVector_HSTRING_Append( types, str );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     WindowsDeleteString( str );
+    {
+        IVectorView_HSTRING *view = NULL;
+        IIterable_HSTRING *iterable = NULL;
+        IIterator_HSTRING *iterator = NULL;
+        HSTRING items[2] = {0};
+        UINT32 count = 0xdeadbeef;
+
+        hr = IVector_HSTRING_GetView( types, &view );
+        ok( hr == S_OK && view, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr) && view)
+        {
+            hr = IVectorView_HSTRING_GetMany( view, 1, 2, items, &count );
+            ok( hr == S_OK && count == 0, "view GetMany at end got hr %#lx, count %u.\n", hr, count );
+            hr = IVectorView_HSTRING_QueryInterface( view, &IID_IIterable_HSTRING, (void **)&iterable );
+            ok( hr == S_OK && iterable, "got hr %#lx.\n", hr );
+            if (SUCCEEDED(hr) && iterable)
+            {
+                hr = IIterable_HSTRING_First( iterable, &iterator );
+                ok( hr == S_OK && iterator, "got hr %#lx.\n", hr );
+                if (SUCCEEDED(hr) && iterator)
+                {
+                    count = 0xdeadbeef;
+                    hr = IIterator_HSTRING_GetMany( iterator, 1, items, &count );
+                    ok( hr == S_OK && count == 1, "iter GetMany #1 got hr %#lx, count %u.\n", hr, count );
+                    if (SUCCEEDED(hr) && count == 1) WindowsDeleteString( items[0] );
+                    items[0] = NULL;
+                    count = 0xdeadbeef;
+                    hr = IIterator_HSTRING_GetMany( iterator, 1, items, &count );
+                    ok( hr == S_OK && count == 0, "iter GetMany #2 got hr %#lx, count %u.\n", hr, count );
+                    if (SUCCEEDED(hr) && count == 1) WindowsDeleteString( items[0] );
+                    IIterator_HSTRING_Release( iterator );
+                }
+                IIterable_HSTRING_Release( iterable );
+            }
+            IVectorView_HSTRING_Release( view );
+        }
+    }
     IVector_HSTRING_Release( types );
     check_weak_reference( factory, options, &IID_IQueryOptions, TRUE );
 
@@ -3534,6 +3571,52 @@ static void test_Pickers(void)
         IAsyncOperation_IVectorView_StorageFile_Release( files_operation );
     }
     IFileOpenPicker_Release( open );
+
+    /* SettingsIdentifier remembers the last folder per app+identifier */
+    if (!picker_stuck && (open = (IFileOpenPicker *)create_picker( L"Windows.Storage.Pickers.FileOpenPicker", &IID_IFileOpenPicker )))
+    {
+        HSTRING ident;
+        bind_picker( open );
+        IFileOpenPicker_get_FileTypeFilter( open, &filter );
+        vector_append( filter, L".txt" );
+        IVector_HSTRING_Release( filter );
+        IFileOpenPicker_put_ViewMode( open, PickerViewMode_Thumbnail );
+        WindowsCreateString( L"WexTestIdent1", wcslen( L"WexTestIdent1" ), &ident );
+        IFileOpenPicker_put_SettingsIdentifier( open, ident );
+        WindowsDeleteString( ident );
+        file = pick_file( open, NULL, dir, L"a.txt", &done );
+        if (file) IStorageFile_Release( file );
+        IFileOpenPicker_Release( open );
+
+        if (GetProcAddress( GetModuleHandleA( "ntdll" ), "wine_get_version" ))
+        {
+            HKEY root = NULL;
+            BOOL found_dir = FALSE;
+            if (!RegOpenKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\Windows.Storage\\Pickers", 0,
+                                KEY_ENUMERATE_SUB_KEYS, &root ))
+            {
+                WCHAR app[MAX_PATH], saved[MAX_PATH];
+                DWORD idx = 0, app_len, val_len, type;
+                while (app_len = ARRAY_SIZE(app), !RegEnumKeyExW( root, idx++, app, &app_len, NULL, NULL, NULL, NULL ))
+                {
+                    HKEY sub = NULL;
+                    WCHAR subkey[MAX_PATH + 64];
+                    swprintf( subkey, ARRAY_SIZE(subkey), L"%s\\WexTestIdent1", app );
+                    if (!RegOpenKeyExW( root, subkey, 0, KEY_QUERY_VALUE, &sub ))
+                    {
+                        val_len = sizeof(saved);
+                        if (!RegQueryValueExW( sub, L"LastFolder", NULL, &type, (BYTE *)saved, &val_len ) &&
+                            type == REG_SZ && !wcsicmp( saved, dir ))
+                            found_dir = TRUE;
+                        RegCloseKey( sub );
+                        RegDeleteKeyW( root, subkey );
+                    }
+                }
+                RegCloseKey( root );
+            }
+            ok( found_dir, "SettingsIdentifier did not remember picked folder %s\n", debugstr_w( dir ) );
+        }
+    }
 
     /* the save picker creates the file, and gives a name the extension of the chosen type */
     if (!picker_stuck && (save = (IFileSavePicker *)create_picker( L"Windows.Storage.Pickers.FileSavePicker", &IID_IFileSavePicker )))
