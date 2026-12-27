@@ -307,7 +307,8 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
         extra = idCmdLast >= idCmdFirst && idCmdLast - idCmdFirst >= EXTRA_ID_END;
 
         /* Windows XP: Open With after the verbs of a single file */
-        if (extra && This->cidl == 1 && !This->open_with && !_ILIsFolder(This->apidl[0]) && get_item_path(This, path))
+        if (extra && This->cidl == 1 && !This->open_with && !_ILIsFolder(This->apidl[0]) &&
+            !_ILIsDrive(This->apidl[0]) && get_item_path(This, path))
         {
             This->open_with = open_with_menu_add(hmenu, This->verb_count, idCmdFirst + OPENWITH_ID_OFFSET, path);
             /* its commands and its submenu's own item (open_with_menu_add) */
@@ -1673,6 +1674,7 @@ static WCHAR *get_verb_desc(HKEY key, const WCHAR *verb)
     builtin_verbs[] =
     {
         {L"explore", IDS_VERB_EXPLORE},
+        {L"find", IDS_VERB_FIND},
         {L"open", IDS_VERB_OPEN},
         {L"print", IDS_VERB_PRINT},
         {L"runas", IDS_VERB_RUNAS},
@@ -1695,6 +1697,34 @@ static WCHAR *get_verb_desc(HKEY key, const WCHAR *verb)
     }
 
     return wcsdup(verb);
+}
+
+/* A verb whose SuppressionPolicy (one of the RESTRICTIONS) is set is not in the menu. Search is for one folder. */
+static BOOL verb_is_hidden(HKEY key, const WCHAR *verb, UINT count)
+{
+    DWORD policy, size = sizeof(policy);
+
+    if (count > 1 && !wcsicmp(verb, L"find")) return TRUE;
+    return !RegGetValueW(key, verb, L"SuppressionPolicy", RRF_RT_REG_DWORD, NULL, &policy, &size) &&
+        policy && SHRestricted(policy);
+}
+
+/* The menu's first item is what a double click does: the class's default verb, or "open", wherever its name sorts. */
+static void put_default_verb_first(ContextMenu *menu, HKEY shell_key)
+{
+    WCHAR name[MAX_PATH];
+    DWORD size = sizeof(name);
+    struct verb verb;
+
+    if (RegGetValueW(shell_key, NULL, NULL, RRF_RT_REG_SZ, NULL, name, &size) || !name[0]) wcscpy(name, L"open");
+    for (size_t i = 1; i < menu->verb_count; ++i)
+    {
+        if (wcsicmp(menu->verbs[i].verb, name)) continue;
+        verb = menu->verbs[i];
+        memmove(menu->verbs + 1, menu->verbs, i * sizeof(verb));
+        menu->verbs[0] = verb;
+        break;
+    }
 }
 
 static void build_verb_list(ContextMenu *menu)
@@ -1749,6 +1779,7 @@ static void build_verb_list(ContextMenu *menu)
         if (ret)
             break;
 
+        if (verb_is_hidden(shell_key, verb_buffer, menu->cidl)) continue;
         if (!(desc = get_verb_desc(shell_key, verb_buffer)))
             continue;
 
@@ -1760,6 +1791,7 @@ static void build_verb_list(ContextMenu *menu)
         TRACE("Found verb %s, description %s.\n", debugstr_w(verb_buffer), debugstr_w(desc));
     }
 
+    put_default_verb_first(menu, shell_key);
     RegCloseKey(shell_key);
 
     /* TODO: Enumerate the shellex key as well. */

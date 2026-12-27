@@ -60,6 +60,7 @@
 #define IDS_VERB_OPEN               31
 #define IDS_VERB_PRINT              32
 #define IDS_VERB_RUNAS              33
+#define IDS_VERB_FIND               34
 
 #define IDS_RESTART_TITLE      40
 #define IDS_RESTART_PROMPT     41
