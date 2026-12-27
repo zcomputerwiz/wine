@@ -720,6 +720,33 @@ static int __cdecl compare_service(const void *a, const void *b)
     return service_a->config.dwTagId - service_b->config.dwTagId;
 }
 
+BOOL service_is_running(struct service_entry *service)
+{
+    BOOL ret;
+
+    service_lock(service);
+    ret = service->process && WaitForSingleObject(service->process->process, 0) == WAIT_TIMEOUT;
+    service_unlock(service);
+    return ret;
+}
+
+/* Starts a service of the auto-start or the delayed list. The lock is given back after each one, so that a program that
+ * starts a service does not wait for the whole list; so the service can have been started, disabled or deleted since the
+ * list was made. */
+static void autostart_service(struct scmdatabase *db, struct service_entry *service, BOOL was_disabled)
+{
+    BOOL start;
+    DWORD err;
+
+    if (scmdatabase_lock_startup(db, INFINITE)) return;  /* services.exe is ending */
+    service_lock(service);
+    start = !is_marked_for_delete(service) && (was_disabled || service->config.dwStartType != SERVICE_DISABLED);
+    service_unlock(service);
+    if (start && !service_is_running(service) && (err = service_start(service, 0, NULL)))
+        WINE_FIXME("Auto-start service %s failed to start: %ld\n", wine_dbgstr_w(service->name), err);
+    scmdatabase_unlock_startup(db);
+}
+
 static PTP_CLEANUP_GROUP delayed_autostart_cleanup;
 
 struct delayed_autostart_params
@@ -743,25 +770,14 @@ static void CALLBACK delayed_autostart_callback(TP_CALLBACK_INSTANCE *instance, 
     struct delayed_autostart_params *params = context;
     struct service_entry *service;
     unsigned int i;
-    DWORD err;
-
-    scmdatabase_lock_startup(active_database, INFINITE);
 
     for (i = 0; i < params->count; i++)
     {
         service = params->services[i];
-        if (service->status.dwCurrentState == SERVICE_STOPPED)
-        {
-            TRACE("Starting delayed auto-start service %s\n", debugstr_w(service->name));
-            err = service_start(service, 0, NULL);
-            if (err != ERROR_SUCCESS)
-                FIXME("Delayed auto-start service %s failed to start: %ld\n",
-                      wine_dbgstr_w(service->name), err);
-        }
+        TRACE("Starting delayed auto-start service %s\n", debugstr_w(service->name));
+        autostart_service(active_database, service, FALSE);
         release_service(service);
     }
-
-    scmdatabase_unlock_startup(active_database);
 
     free(params->services);
     free(params);
@@ -914,11 +930,9 @@ static void scmdatabase_autostart_services(struct scmdatabase *db)
 
     scmdatabase_unlock(db);
     qsort(services_list, size, sizeof(services_list[0]), compare_service);
-    scmdatabase_lock_startup(db, INFINITE);
 
     for (i = 0; i < size; i++)
     {
-        DWORD err;
         service = services_list[i];
         if (!safeboot_allows(service))
         {
@@ -944,14 +958,10 @@ static void scmdatabase_autostart_services(struct scmdatabase *db)
             services_list[delayed_cnt++] = service;
             continue;
         }
-        err = service_start(service, 0, NULL);
-        if (err != ERROR_SUCCESS)
-            WINE_FIXME("Auto-start service %s failed to start: %ld\n",
-                       wine_dbgstr_w(service->name), err);
+        /* (a Plug and Play driver of the list is started although it is disabled) */
+        autostart_service(db, service, set != INVALID_HANDLE_VALUE && is_root_pnp_service(set, service));
         release_service(service);
     }
-
-    scmdatabase_unlock_startup(db);
 
     if (!delayed_cnt || !schedule_delayed_autostart(services_list, delayed_cnt))
         free(services_list);
@@ -1115,7 +1125,8 @@ static DWORD scmdatabase_create(struct scmdatabase **db)
     if (!*db)
         return ERROR_NOT_ENOUGH_SERVER_MEMORY;
 
-    (*db)->service_start_lock = FALSE;
+    (*db)->start_locked = FALSE;
+    list_init(&(*db)->start_waiters);
     list_init(&(*db)->processes);
     list_init(&(*db)->services);
 
@@ -1278,23 +1289,70 @@ DWORD service_reload_config(struct service_entry *entry)
 #undef TAKE
 }
 
-BOOL scmdatabase_lock_startup(struct scmdatabase *db, int timeout)
+/* services.exe is ending: no service is started any more */
+static BOOL services_ending(void)
 {
-    while (InterlockedCompareExchange(&db->service_start_lock, TRUE, FALSE))
+    return exit_event && !WaitForSingleObject(exit_event, 0);
+}
+
+struct start_waiter
+{
+    struct list entry;
+    HANDLE granted;
+};
+
+/* One service is started at a time, first come, first served: whoever starts one holds this lock for that one service
+ * only, so that the wait ends after the time that the services ahead may take (service_pipe_timeout).
+ * ERROR_SERVICE_DATABASE_LOCKED after the timeout, ERROR_SHUTDOWN_IN_PROGRESS when services.exe ends meanwhile. */
+DWORD scmdatabase_lock_startup(struct scmdatabase *db, DWORD timeout)
+{
+    struct start_waiter waiter;
+    HANDLE handles[2];
+    DWORD ret, err = ERROR_SUCCESS;
+
+    if (services_ending()) return ERROR_SHUTDOWN_IN_PROGRESS;
+    if (!(waiter.granted = CreateEventW(NULL, TRUE, FALSE, NULL))) return GetLastError();
+
+    scmdatabase_lock(db);
+    if (!db->start_locked)
     {
-        if (timeout != INFINITE)
-        {
-            timeout -= 10;
-            if (timeout <= 0) return FALSE;
-        }
-        Sleep(10);
+        db->start_locked = TRUE;
+        SetEvent(waiter.granted);
     }
-    return TRUE;
+    else list_add_tail(&db->start_waiters, &waiter.entry);
+    scmdatabase_unlock(db);
+
+    handles[0] = waiter.granted;
+    handles[1] = exit_event;
+    ret = WaitForMultipleObjects(exit_event ? 2 : 1, handles, FALSE, timeout);
+    if (ret != WAIT_OBJECT_0)
+    {
+        scmdatabase_lock(db);
+        if (WaitForSingleObject(waiter.granted, 0))  /* not granted meanwhile */
+        {
+            list_remove(&waiter.entry);
+            err = ret == WAIT_OBJECT_0 + 1 ? ERROR_SHUTDOWN_IN_PROGRESS : ERROR_SERVICE_DATABASE_LOCKED;
+        }
+        scmdatabase_unlock(db);
+    }
+    CloseHandle(waiter.granted);
+    return err;
 }
 
 void scmdatabase_unlock_startup(struct scmdatabase *db)
 {
-    InterlockedCompareExchange(&db->service_start_lock, FALSE, TRUE);
+    struct list *ptr;
+
+    scmdatabase_lock(db);
+    if ((ptr = list_head(&db->start_waiters)))  /* the lock goes to the first one that waits */
+    {
+        struct start_waiter *waiter = LIST_ENTRY(ptr, struct start_waiter, entry);
+
+        list_remove(&waiter->entry);
+        SetEvent(waiter->granted);
+    }
+    else db->start_locked = FALSE;
+    scmdatabase_unlock(db);
 }
 
 void scmdatabase_lock(struct scmdatabase *db)
@@ -2096,7 +2154,7 @@ static void CALLBACK failure_restart_callback(TP_CALLBACK_INSTANCE *instance, vo
     scmdatabase_unlock(db);
     if (!mine) return;  /* cancelled: the canceller waits for this, then closes the timer and releases the service */
 
-    scmdatabase_lock_startup(db, INFINITE);
+    if (scmdatabase_lock_startup(db, INFINITE)) goto done;  /* services.exe is ending */
     scmdatabase_lock(db);
     start = !restarts_stopping;
     scmdatabase_unlock(db);
@@ -2112,6 +2170,7 @@ static void CALLBACK failure_restart_callback(TP_CALLBACK_INSTANCE *instance, vo
             WINE_WARN("%s did not restart after its failure: %lu\n", wine_dbgstr_w(service->name), err);
     }
     scmdatabase_unlock_startup(db);
+done:
     CloseThreadpoolTimer(timer);
     release_service(service);
     scmdatabase_lock(db);

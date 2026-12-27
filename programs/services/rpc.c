@@ -1781,13 +1781,51 @@ BOOL process_send_control(struct process_entry *process, BOOL shared_process, co
     return r;
 }
 
+/* whether the caller is a service's process of this service manager */
+static BOOL called_by_service(struct scmdatabase *db)
+{
+    struct process_entry *process;
+    BOOL ret = FALSE;
+    ULONG pid;
+
+    if (I_RpcBindingInqLocalClientPID(NULL, &pid) != RPC_S_OK) return FALSE;
+    scmdatabase_lock(db);
+    LIST_FOR_EACH_ENTRY(process, &db->processes, struct process_entry, entry)
+        if ((ret = process->process_id == pid)) break;
+    scmdatabase_unlock(db);
+    return ret;
+}
+
+/* what StartService refuses, asked before the wait for the services that are being started and after it */
+static DWORD check_service_start(struct service_entry *service)
+{
+    BOOL disabled, deleted;
+
+    service_lock(service);
+    disabled = service->config.dwStartType == SERVICE_DISABLED;
+    deleted = is_marked_for_delete(service);
+    service_unlock(service);
+
+    if (disabled) return ERROR_SERVICE_DISABLED;
+    /* as on Windows; services.exe's own winedevice hosts are marked for delete from the start and not started here */
+    if (deleted) return ERROR_SERVICE_MARKED_FOR_DELETE;
+    /* WineExplorer Safe Mode (services.c, safeboot_allows) */
+    if (!safeboot_allows(service))
+    {
+        WINE_TRACE("%s is not a Safe Mode service\n", wine_dbgstr_w(service->name));
+        return ERROR_NOT_SAFEBOOT_SERVICE;
+    }
+    /* A service that runs is answered at once, as on Windows, also while others are being started */
+    if (service_is_running(service)) return ERROR_SERVICE_ALREADY_RUNNING;
+    return ERROR_SUCCESS;
+}
+
 DWORD __cdecl svcctl_StartServiceW(
     SC_RPC_HANDLE hService,
     DWORD dwNumServiceArgs,
     LPCWSTR *lpServiceArgVectors)
 {
     struct sc_service_handle *service;
-    BOOL running;
     DWORD err;
 
     if (remote_of(hService)) return forward_StartServiceW(remote_of(hService), dwNumServiceArgs, lpServiceArgVectors);
@@ -1796,33 +1834,17 @@ DWORD __cdecl svcctl_StartServiceW(
     if ((err = validate_service_handle(hService, SERVICE_START, &service)) != 0)
         return err;
 
-    if (service->service_entry->config.dwStartType == SERVICE_DISABLED)
-        return ERROR_SERVICE_DISABLED;
+    if ((err = check_service_start(service->service_entry))) return err;
 
-    /* as on Windows; services.exe's own winedevice hosts are marked for delete from the start and not started here */
-    if (is_marked_for_delete(service->service_entry))
-        return ERROR_SERVICE_MARKED_FOR_DELETE;
+    /* A service may start another one in its own start, which holds the lock: it cannot wait for itself. Nor can one that
+     * runs and does it for the one that starts. */
+    if ((err = scmdatabase_lock_startup(service->service_entry->db,
+                                        called_by_service(service->service_entry->db) ? 3000 : INFINITE)))
+        return err;
 
-    /* WineExplorer Safe Mode (services.c, safeboot_allows) */
-    if (!safeboot_allows(service->service_entry))
-    {
-        WINE_TRACE("%s is not a Safe Mode service\n", wine_dbgstr_w(service->service_entry->name));
-        return ERROR_NOT_SAFEBOOT_SERVICE;
-    }
-
-    /* A service that runs is answered at once, as on Windows, even while the auto-start services are being
-     * started (the startup lock is held for the whole list). */
-    service_lock(service->service_entry);
-    running = service->service_entry->process &&
-              WaitForSingleObject(service->service_entry->process->process, 0) == WAIT_TIMEOUT;
-    service_unlock(service->service_entry);
-    if (running)
-        return ERROR_SERVICE_ALREADY_RUNNING;
-
-    if (!scmdatabase_lock_startup(service->service_entry->db, 3000))
-        return ERROR_SERVICE_DATABASE_LOCKED;
-
-    err = service_start(service->service_entry, dwNumServiceArgs, lpServiceArgVectors);
+    /* it may have been started, disabled or deleted during the wait */
+    if (!(err = check_service_start(service->service_entry)))
+        err = service_start(service->service_entry, dwNumServiceArgs, lpServiceArgVectors);
 
     scmdatabase_unlock_startup(service->service_entry->db);
     return err;

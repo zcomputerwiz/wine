@@ -26,7 +26,8 @@
 struct scmdatabase
 {
     HKEY root_key;
-    LONG service_start_lock;
+    BOOL start_locked;            /* a service is being started; with the waiters, protected by cs */
+    struct list start_waiters;
     struct list processes;
     struct list services;
     CRITICAL_SECTION cs;
@@ -95,7 +96,7 @@ DWORD service_reload_config(struct service_entry *entry);
 void service_reload_security(struct service_entry *entry);
 DWORD open_service_security_key(HKEY service_key, BOOL create, HKEY *key);
 
-BOOL scmdatabase_lock_startup(struct scmdatabase *db, int timeout);
+DWORD scmdatabase_lock_startup(struct scmdatabase *db, DWORD timeout);
 void scmdatabase_unlock_startup(struct scmdatabase *db);
 
 void scmdatabase_lock(struct scmdatabase *db);
@@ -117,6 +118,7 @@ void service_cancel_restart(struct service_entry *service);
 void service_lock(struct service_entry *service);
 void service_unlock(struct service_entry *service);
 DWORD service_start(struct service_entry *service, DWORD service_argc, LPCWSTR *service_argv);
+BOOL service_is_running(struct service_entry *service);
 BOOL safeboot_allows(const struct service_entry *service);
 /* WineExplorer system tier T5.4: services that every session (session 0 included) runs for itself; the others
  * are session 0's while a session forwards (forward_mode). A service's WexSessionService value overrides the
