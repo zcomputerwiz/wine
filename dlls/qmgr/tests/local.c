@@ -572,7 +572,7 @@ static void test_changes(void)
     ok( temp_files( L"sub", NULL, TRUE ) == 1, "got no temporary file\n" );
     ok( RemoveDirectoryW( path_of( L"sub" ) ), "got error %lu\n", GetLastError() );
     state = run_job( job );
-    todo_wine ok( state == BG_JOB_STATE_TRANSIENT_ERROR, "got state %d\n", state );
+    ok( state == BG_JOB_STATE_TRANSIENT_ERROR, "got state %d\n", state );
     ok( state != BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
     hr = IBackgroundCopyJob_Complete( job );
     ok( hr == BG_S_PARTIAL_COMPLETE, "got %#lx\n", hr );

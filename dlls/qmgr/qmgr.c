@@ -148,6 +148,7 @@ HRESULT BackgroundCopyManagerConstructor(LPVOID *ppObj)
 DWORD WINAPI fileTransfer(void *param)
 {
     BackgroundCopyManagerImpl *qmgr = &globalMgr;
+    DWORD wait = INFINITE;
     HANDLE events[2];
 
     events[0] = stop_event;
@@ -157,10 +158,10 @@ DWORD WINAPI fileTransfer(void *param)
     {
         BackgroundCopyJobImpl *job, *jobCur, *next;
         struct list finished = LIST_INIT(finished);
-        BOOL haveJob = FALSE;
+        BOOL haveJob = FALSE, retry = FALSE;
 
         /* Check if it's the stop_event */
-        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0)
+        if (WaitForMultipleObjects(2, events, FALSE, wait) == WAIT_OBJECT_0)
         {
             LIST_FOR_EACH_ENTRY_SAFE(job, jobCur, &qmgr->jobs, BackgroundCopyJobImpl, entryFromQmgr)
             {
@@ -175,6 +176,7 @@ DWORD WINAPI fileTransfer(void *param)
         /* Note that other threads may add files to the job list, but only
            this thread ever deletes them so we don't need to worry about jobs
            magically disappearing from the list.  */
+        wait = INFINITE;
         EnterCriticalSection(&qmgr->cs);
 
         LIST_FOR_EACH_ENTRY_SAFE(job, jobCur, &qmgr->jobs, BackgroundCopyJobImpl, entryFromQmgr)
@@ -189,6 +191,10 @@ DWORD WINAPI fileTransfer(void *param)
                 haveJob = TRUE;
                 break;
             }
+            else if (job->state == BG_JOB_STATE_TRANSIENT_ERROR)
+            {
+                if ((retry = get_retry_time(job, &wait))) break;
+            }
             else if (job->state == BG_JOB_STATE_CONNECTING
                      || job->state == BG_JOB_STATE_TRANSFERRING)
             {
@@ -196,7 +202,7 @@ DWORD WINAPI fileTransfer(void *param)
             }
         }
 
-        if (!haveJob)
+        if (!haveJob && !retry)
             ResetEvent(qmgr->jobEvent);
 
         LeaveCriticalSection(&qmgr->cs);
@@ -210,5 +216,9 @@ DWORD WINAPI fileTransfer(void *param)
 
         if (haveJob)
             processJob(job);
+        if (retry)
+            retryJob(job);
+        /* the list has not been looked through to its end, or has changed meanwhile */
+        if (haveJob || retry) SetEvent(qmgr->jobEvent);
     }
 }

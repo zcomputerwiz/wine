@@ -273,11 +273,15 @@ static HRESULT do_prepare(BackgroundCopyFileImpl *file, HANDLE *unused)
     return hr;
 }
 
-/* for writing from the start; somebody may have deleted the one that AddFile has made */
+/* For writing on after the bytes that were transferred. Somebody may have deleted the file that AddFile has made: then from the
+ * start. Its size tells nothing, that is the whole one from the beginning. */
 static HRESULT do_open_temp(BackgroundCopyFileImpl *file, HANDLE *handle)
 {
+    LARGE_INTEGER size, pos;
     HANDLE folder;
     HRESULT hr;
+
+    file->temp_pos = file->fileProgress.BytesTransferred;
 
     if (FAILED(hr = open_same_folder(file, &folder))) return hr;
     hr = open_temp(file, folder, GENERIC_WRITE, handle);
@@ -285,11 +289,17 @@ static HRESULT do_open_temp(BackgroundCopyFileImpl *file, HANDLE *handle)
     {
         if (SUCCEEDED(hr = get_temp_name(file)) && SUCCEEDED(hr = make_temp(file, folder)))
             hr = open_temp(file, folder, GENERIC_WRITE, handle);
+        file->temp_pos = 0;
     }
-    if (SUCCEEDED(hr) && !SetEndOfFile(*handle))
+    if (SUCCEEDED(hr))
     {
-        hr = last_error();
-        CloseHandle(*handle);
+        if (!GetFileSizeEx(*handle, &size) || size.QuadPart < file->temp_pos) file->temp_pos = 0;
+        pos.QuadPart = file->temp_pos;
+        if (!SetFilePointerEx(*handle, pos, NULL, FILE_BEGIN) || (!file->temp_pos && !SetEndOfFile(*handle)))
+        {
+            hr = last_error();
+            CloseHandle(*handle);
+        }
     }
     CloseHandle(folder);
     return hr;
@@ -422,13 +432,14 @@ HRESULT finish_temp_file(BackgroundCopyFileImpl *file, HANDLE handle)
     return S_OK;
 }
 
-/* The whole size from the start: a disk that is too small is found before the transfer. */
+/* For a file from the start, with its whole size: a disk that is too small is found before the transfer. */
 HRESULT set_temp_file_size(HANDLE handle, UINT64 size)
 {
     LARGE_INTEGER pos = {{0}}, end;
     FILE_FS_FULL_SIZE_INFORMATION info;
     IO_STATUS_BLOCK io;
 
+    if (!SetFilePointerEx(handle, pos, NULL, FILE_BEGIN) || !SetEndOfFile(handle)) return last_error();
     /* the size alone takes no room on the disk */
     if (!NtQueryVolumeInformationFile(handle, &io, &info, sizeof(info), FileFsFullSizeInformation) &&
         (UINT64)info.CallerAvailableAllocationUnits.QuadPart * info.SectorsPerAllocationUnit * info.BytesPerSector < size)

@@ -63,8 +63,15 @@ typedef struct
         HRESULT               code;
         IBackgroundCopyFile2 *file;     /* one of the job's, without a reference */
     } error;
+    ULONG error_count;
+    ULONG retry_delay;              /* in seconds, both */
+    ULONG no_progress_timeout;
+    ULONGLONG failed_time;          /* of the last transient error, both as GetTickCount64() */
+    ULONGLONG progress_time;        /* of the last content, or of Resume */
+    unsigned int attempts;          /* since Resume that brought nothing */
+    BOOL progress;                  /* the present attempt brought content; the worker's own */
     HANDLE cancel;
-    BOOL active;    /* the worker has a file of this job; it takes one only with the lock */
+    BOOL active;    /* the worker has this job; it takes one only with the lock */
     HANDLE done;    /* set when it has not */
 } BackgroundCopyJobImpl;
 
@@ -87,6 +94,8 @@ typedef struct
     struct file_id folder_id;
     WCHAR temp_name[14];        /* the temporary file in the folder, empty when there is none */
     struct file_id temp_id;
+    UINT64 temp_pos;            /* where open_temp_file goes on */
+    BOOL transferred;           /* the temporary file is complete */
     BOOL renamed;               /* Complete is done with it */
     DWORD attributes;           /* of a local source, for the target */
     FILETIME modified;          /* of the source, zero when not known */
@@ -124,7 +133,12 @@ HRESULT BackgroundCopyFileConstructor(BackgroundCopyJobImpl *owner,
 HRESULT EnumBackgroundCopyFilesConstructor(BackgroundCopyJobImpl*, IEnumBackgroundCopyFiles**);
 DWORD WINAPI fileTransfer(void *param);
 void processJob(BackgroundCopyJobImpl *job);
-BOOL processFile(BackgroundCopyFileImpl *file, BackgroundCopyJobImpl *job);
+void retryJob(BackgroundCopyJobImpl *job);
+BOOL get_retry_time(BackgroundCopyJobImpl *job, DWORD *wait);
+void update_total_size(BackgroundCopyJobImpl *job);
+HRESULT query_file(BackgroundCopyFileImpl *file);
+HRESULT transfer_file(BackgroundCopyFileImpl *file);
+BOOL is_transient_error(HRESULT code);
 BOOL is_http_url(const WCHAR *url);
 HRESULT check_file_names(const BG_FILE_INFO *info);
 HRESULT prepare_target(BackgroundCopyFileImpl *file);

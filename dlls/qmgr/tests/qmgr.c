@@ -66,6 +66,7 @@ static void test_CreateJob(void)
     hres = IBackgroundCopyManager_CreateJob(manager, L"Test", BG_JOB_TYPE_DOWNLOAD, &tmpId, &job);
     ok(hres == S_OK, "CreateJob failed: %08lx\n", hres);
 
+    IBackgroundCopyJob_Cancel(job);
     res = IBackgroundCopyJob_Release(job);
     ok(res == 0, "Bad ref count on release: %lu\n", res);
     IBackgroundCopyManager_Release(manager);
@@ -94,6 +95,7 @@ static void test_EnumJobs(void)
     IEnumBackgroundCopyJobs_Release(enumJobs);
 
     /* Tear down */
+    IBackgroundCopyJob_Cancel(job);
     IBackgroundCopyJob_Release(job);
     IBackgroundCopyManager_Release(manager);
 }
@@ -164,7 +166,11 @@ static void test_globalness(void)
             IEnumBackgroundCopyJobs_Next(enumJobs, 1, &job, NULL);
             IBackgroundCopyJob_GetDisplayName(job, &name);
             if (lstrcmpW(name, secretName) == 0)
+            {
                 found = TRUE;
+                /* it would stay in the queue */
+                IBackgroundCopyJob_Cancel(job);
+            }
             CoTaskMemFree(name);
             IBackgroundCopyJob_Release(job);
         }
