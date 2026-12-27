@@ -619,7 +619,7 @@ UINT WINAPI PrivateExtractIconExW (
 
 	if (nIcons == 1 && phIconSmall && phIconLarge)
 	{
-	  HICON hIcon[2];
+	  HICON hIcon[2] = {0};  /* nothing is written for a file that is not there */
 	  cxicon = GetSystemMetrics(SM_CXICON);
 	  cyicon = GetSystemMetrics(SM_CYICON);
 	  cxsmicon = GetSystemMetrics(SM_CXSMICON);
