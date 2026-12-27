@@ -1758,9 +1758,9 @@ int thread_get_inflight_fd( struct thread *thread, int client )
     return -1;
 }
 
-/* kill a thread on the spot */
 static void notify_session_exec_state( unsigned int session_id, int one_shot );
 
+/* kill a thread on the spot */
 void kill_thread( struct thread *thread, int violent_death )
 {
     unsigned int had_exec;
