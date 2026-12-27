@@ -988,7 +988,9 @@ void check_task_state(void)
                 si.dwFlags = STARTF_USESHOWWINDOW;
                 si.wShowWindow = SW_SHOWNORMAL;
                 TRACE("executing %s %s at %s\n", debugstr_w(job->info.Command), debugstr_w(job->params), debugstr_w(job->curdir));
-                if (CreateProcessW(job->info.Command, job->params, NULL, NULL, FALSE, 0, NULL, job->curdir, &si, &pi))
+                /* an AT job has no working directory: CreateProcessW fails with an empty one, so take the service's */
+                if (CreateProcessW(job->info.Command, job->params, NULL, NULL, FALSE, 0, NULL,
+                                   job->curdir && *job->curdir ? job->curdir : NULL, &si, &pi))
                 {
                     CloseHandle(pi.hThread);
 
