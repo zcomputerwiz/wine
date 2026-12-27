@@ -1514,7 +1514,7 @@ static void test_file_full_size_information(void)
     CloseHandle( h );
 }
 
-/* several attributes in one call, and what it does to those that are there */
+/* what a call without attributes, and one with several of them, does to those that are there */
 static void test_basic_information_attributes(void)
 {
     static const DWORD tests[] =
@@ -1555,6 +1555,20 @@ static void test_basic_information_attributes(void)
 
             memset( &info, 0, sizeof(info) );
             info.FileAttributes = tests[j];
+            status = pNtSetInformationFile( handle, &io, &info, sizeof(info), FileBasicInformation );
+            ok( !status, "got %#lx\n", status );
+            attr = GetFileAttributesW( name );
+            ok( (attr & mask) == tests[j], "got attributes %#lx\n", attr );
+
+            /* nothing to set */
+            memset( &info, 0, sizeof(info) );
+            status = pNtSetInformationFile( handle, &io, &info, sizeof(info), FileBasicInformation );
+            ok( !status, "got %#lx\n", status );
+            attr = GetFileAttributesW( name );
+            ok( (attr & mask) == tests[j], "got attributes %#lx\n", attr );
+
+            /* a time only */
+            info.LastWriteTime.QuadPart = 0x01c0000012345678;
             status = pNtSetInformationFile( handle, &io, &info, sizeof(info), FileBasicInformation );
             ok( !status, "got %#lx\n", status );
             attr = GetFileAttributesW( name );

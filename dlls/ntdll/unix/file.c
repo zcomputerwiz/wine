@@ -1474,6 +1474,9 @@ static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
 {
     struct stat st;
 
+    /* none at all, not even NORMAL: they stay as they are */
+    if (!attr) return STATUS_SUCCESS;
+
     if (fstat( fd, &st ) == -1) return errno_to_status( errno );
     if (S_ISDIR( st.st_mode ))
     {

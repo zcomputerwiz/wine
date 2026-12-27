@@ -839,11 +839,15 @@ DECL_HANDLER(set_owned_file_info)
         times[1].tv_nsec = (req->mtime % 10000000) * 100;
     }
     /* as ntdll's fd_set_file_info; the system group, whose members elevated programs are, gets the write bit back too */
-    mode = st.st_mode & 07777 & ~S_ISUID;
-    if (S_ISDIR( st.st_mode )) stored |= req->attributes & FILE_ATTRIBUTE_READONLY;
-    else mode &= ~S_ISGID;
-    if (!S_ISDIR( st.st_mode ) && (req->attributes & FILE_ATTRIBUTE_READONLY)) mode &= ~0222;
-    else mode |= 0600 | ((mode & 040) >> 1);
+    mode = st.st_mode & 07777;
+    if (req->attributes)
+    {
+        mode &= ~S_ISUID;
+        if (S_ISDIR( st.st_mode )) stored |= req->attributes & FILE_ATTRIBUTE_READONLY;
+        else mode &= ~S_ISGID;
+        if (!S_ISDIR( st.st_mode ) && (req->attributes & FILE_ATTRIBUTE_READONLY)) mode &= ~0222;
+        else mode |= 0600 | ((mode & 040) >> 1);
+    }
 
     raised = sysrun_raise_for_fd( unix_fd );
     if ((owner = sysrun_owner_raise( unix_fd, &st )))
@@ -851,7 +855,8 @@ DECL_HANDLER(set_owned_file_info)
         /* the attribute first: with the write bits gone nobody may set it */
         len = snprintf( data, sizeof(data), "0x%x", stored );
         ok = !((mode ^ st.st_mode) & 0200) || (mode & 0200) == 0 || !fchmod( unix_fd, mode );
-        if (ok && ((stored || req->force_xattr || st.st_nlink > 1) ? fsetxattr( unix_fd, name, data, len, 0 )
+        if (ok && req->attributes &&
+            ((stored || req->force_xattr || st.st_nlink > 1) ? fsetxattr( unix_fd, name, data, len, 0 )
                                                                     : fremovexattr( unix_fd, name )) &&
             errno != ENODATA && errno != ENOTSUP && errno != EACCES)
             ok = 0;
