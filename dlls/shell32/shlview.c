@@ -963,6 +963,7 @@ static LRESULT CALLBACK listview_subclass_proc(HWND hwnd, UINT msg, WPARAM wPara
     {
         if (wParam == 'A'
                 && (GetKeyState(VK_CONTROL) & 0x8000)
+                && !(GetKeyState(VK_MENU) & 0x8000)
                 && !(lParam & 0x40000000))
         {
             item.stateMask = LVIS_SELECTED;

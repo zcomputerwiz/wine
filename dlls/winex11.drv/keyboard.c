@@ -2322,6 +2322,7 @@ static void init_keycode_mappings( Display *display, int group, const char *layo
     char ckey[4]={0,0,0,0};
     const char (*lkey)[MAIN_LEN][4];
     char vkey_used[256] = { 0 };
+    BOOL altgr = FALSE;
 
     /* Ranges of OEM, function key, and character virtual key codes.
      * Don't include those handled specially in X11DRV_ToUnicodeEx and
@@ -2354,7 +2355,6 @@ static void init_keycode_mappings( Display *display, int group, const char *layo
     e2.type = KeyPress;
 
     memset(keyc2vkey, 0, sizeof(group_keyc2vkey[group]));
-    group_altgr[group] = FALSE;
     for (keyc = min_keycode; keyc <= max_keycode; keyc++)
     {
         char buf[30];
@@ -2371,7 +2371,7 @@ static void init_keycode_mappings( Display *display, int group, const char *layo
                 vkey = nonchar_key_vkey[keysym & 0xff];
             } else if (keysym == XK_ISO_Level3_Shift && keyc2scan( keyc, 0 ) == 0x138) {
                 vkey = VK_RMENU;
-                group_altgr[group] = TRUE;
+                altgr = TRUE;
             } else if ((keysym >> 8) == 0x1008FF) { /* XFree86 vendor keys */
                 vkey = xfree86_vendor_key_vkey[keysym & 0xff];
                 /* All vendor keys are extended with a scan code of 0 per testing on WinXP */
@@ -2424,6 +2424,7 @@ static void init_keycode_mappings( Display *display, int group, const char *layo
             WARN("vkey %04X is being used by more than one keycode\n", vkey);
         vkey_used[(vkey & 0xff)] = 1;
     } /* for */
+    group_altgr[group] = altgr; /* once: another thread may send a key just now */
 
 #define VKEY_IF_NOT_USED(vkey) (vkey_used[(vkey)] ? 0 : (vkey_used[(vkey)] = 1, (vkey)))
     for (keyc = min_keycode; keyc <= max_keycode; keyc++)
@@ -4355,6 +4356,11 @@ found:
         free( lpChar );
 
     pthread_mutex_unlock( &kbd_mutex );
+
+    /* Ctrl and the left Alt key are for shortcuts too, and X's layouts have characters with AltGr on nearly every key where Windows'
+     * have a few. As long as we do not know which, that way types only what people type so: ASCII and the euro sign. */
+    if (ret == 1 && altgr && (lpKeyState[VK_LMENU] & 0x80) && !(lpKeyState[VK_RMENU] & 0x80) && bufW[0] > 0x7e && bufW[0] != 0x20ac)
+        ret = 0;
 
     /* Null-terminate the buffer, if there's room.  MSDN clearly states that the
        caller must not assume this is done, but some programs (e.g. Audiosurf) do. */

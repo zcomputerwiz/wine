@@ -2615,6 +2615,8 @@ static BOOL
 ME_KeyDown(ME_TextEditor *editor, WORD nKey)
 {
   BOOL ctrl_is_down = GetKeyState(VK_CONTROL) & 0x8000;
+  /* with Alt it is AltGr, which types a character */
+  BOOL shortcut = ctrl_is_down && !(GetKeyState(VK_MENU) & 0x8000);
   BOOL shift_is_down = GetKeyState(VK_SHIFT) & 0x8000;
 
   if (editor->bMouseCaptured)
@@ -2681,30 +2683,30 @@ ME_KeyDown(ME_TextEditor *editor, WORD nKey)
           return handle_enter(editor);
       break;
     case 'A':
-      if (ctrl_is_down)
+      if (shortcut)
       {
         set_selection( editor, 0, -1 );
         return TRUE;
       }
       break;
     case 'V':
-      if (ctrl_is_down)
+      if (shortcut)
         return paste_special( editor, 0, NULL, FALSE );
       break;
     case 'C':
     case 'X':
-      if (ctrl_is_down)
+      if (shortcut)
         return copy_or_cut(editor, nKey == 'X');
       break;
     case 'Z':
-      if (ctrl_is_down)
+      if (shortcut)
       {
         ME_Undo(editor);
         return TRUE;
       }
       break;
     case 'Y':
-      if (ctrl_is_down)
+      if (shortcut)
       {
         ME_Redo(editor);
         return TRUE;
@@ -2714,7 +2716,7 @@ ME_KeyDown(ME_TextEditor *editor, WORD nKey)
     default:
       if (nKey != VK_SHIFT && nKey != VK_CONTROL && nKey && nKey != VK_MENU)
           editor->nUDArrowX = -1;
-      if (ctrl_is_down)
+      if (shortcut)
       {
         if (nKey == 'W')
         {
