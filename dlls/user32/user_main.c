@@ -51,24 +51,13 @@ static NTSTATUS WINAPI User32DrawNonClientButton( void *args, ULONG size )
 }
 
 /* A program that starts without a visual style does not keep uxtheme (load_uxtheme). It needs it when a theme with frames
- * of its own comes while it runs, and for the frames of high contrast, where no visual style is active. */
-static BOOL uxtheme_draws_frames( UINT flags )
-{
-    HIGHCONTRASTW info = { sizeof(info) };
-    WCHAR active[4];
-    DWORD size = sizeof(active);
-
-    if (flags & NCFRAME_DWM_FRAME_EFFECTS) return TRUE;
-    if (NtUserSystemParametersInfo( SPI_GETHIGHCONTRAST, sizeof(info), &info, 0 ) && (info.dwFlags & HCF_HIGHCONTRASTON)) return TRUE;
-    return !RegGetValueW( HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\ThemeManager", L"ThemeActive",
-                          RRF_RT_REG_SZ, NULL, active, &size ) && active[0] == '1';
-}
-
+ * of its own comes while it runs, and for the frames of high contrast, where no visual style is active: win32u says so. */
 static void load_uxtheme_frames( UINT flags )
 {
     static BOOL tried;
 
-    if (tried || user_api->pNonClientFrameDraw != USER_NonClientFrameDraw || !uxtheme_draws_frames( flags )) return;
+    if (tried || user_api->pNonClientFrameDraw != USER_NonClientFrameDraw ||
+        !(flags & (NCFRAME_DWM_FRAME_EFFECTS | NCFRAME_VISUAL_STYLE))) return;
     LoadLibraryW( L"uxtheme.dll" );
     tried = TRUE;  /* after it: another thread that draws its first frame now waits for the loader as well */
 }

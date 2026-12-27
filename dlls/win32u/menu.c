@@ -2046,10 +2046,11 @@ static int menu_dpi( int size )
  * NCFRAME_MENU_DRAWN. Without a DC it only answers. */
 static DWORD draw_themed_menu_part( HWND hwnd, HDC hdc, const RECT *rect, UINT part, UINT state )
 {
-    struct draw_non_client_frame_params params = { .hwnd = hwnd, .hdc = hdc, .style = part, .ex_style = state, .flags = NCFRAME_MENU };
+    struct draw_non_client_frame_params params = { .hwnd = hwnd, .hdc = hdc, .style = part, .ex_style = state };
     void *ret_ptr;
     ULONG ret_len;
 
+    params.flags = NCFRAME_MENU | get_visual_style_flag();
     if (rect) params.rect = *rect;
     if (KeUserModeCallback( NtUserDrawNonClientFrame, &params, sizeof(params), &ret_ptr, &ret_len )) return 0;
     return ret_len == sizeof(BOOL) ? *(DWORD *)ret_ptr : 0;

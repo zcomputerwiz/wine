@@ -4872,6 +4872,7 @@ enum NONCLIENT_BUTTON_TYPE
 #define NCFRAME_ACTIVE     0x01
 #define NCFRAME_DOWN       0x02
 #define NCFRAME_GRAYED     0x04
+#define NCFRAME_VISUAL_STYLE 0x08   /* a visual style is active, or high contrast: uxtheme has something to draw */
 #define NCFRAME_DWM_STYLE(s) ((s) << 4)   /* DwmFrameStyle, with NCFRAME_DWM_FRAME_EFFECTS */
 #define NCFRAME_DWM_STYLE_MASK 0x30
 #define NCFRAME_MENU       0x40   /* a part of a menu: style is the MENU_* part and ex_style its state. The result is 0

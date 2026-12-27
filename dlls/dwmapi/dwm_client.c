@@ -131,10 +131,7 @@ static void retry_later(void)
  * thumbnail calls do not ask for one. The theme changes it while programs run. */
 static BOOL broker_enabled(void)
 {
-    DWORD value = 0, size = sizeof(value);
-
-    if (!RegGetValueW( HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"DwmService",
-                       RRF_RT_REG_DWORD, NULL, &value, &size ) && value) return TRUE;
+    if (dwm_service_is_enabled()) return TRUE;
     InterlockedExchange( &broker_missed, TRUE );
     return FALSE;
 }

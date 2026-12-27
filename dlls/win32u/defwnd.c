@@ -1487,6 +1487,7 @@ static BOOL draw_themed_nc_frame( HWND hwnd, HDC hdc, const RECT *rect, DWORD st
                                   UINT flags );
 static BOOL get_dwm_frame_effects(void);
 static int get_dwm_frame_style(void);
+static UINT get_frame_look(void);
 
 /* draw a caption button through the visual style, if there is one */
 static BOOL draw_themed_nc_button( HWND hwnd, HDC hdc, UINT button, BOOL down, BOOL grayed )
@@ -1500,7 +1501,7 @@ static BOOL draw_themed_nc_button( HWND hwnd, HDC hdc, UINT button, BOOL down, B
     release_win_ptr( win );
     if (down) flags |= NCFRAME_DOWN;
     if (grayed) flags |= NCFRAME_GRAYED;
-    if (get_dwm_frame_effects()) flags |= NCFRAME_DWM_FRAME_EFFECTS | NCFRAME_DWM_STYLE( get_dwm_frame_style() );
+    flags |= get_frame_look();
     get_window_rect_rel( hwnd, COORDS_WINDOW, &rect, get_thread_dpi() );
     return draw_themed_nc_frame( hwnd, hdc, &rect, get_window_long( hwnd, GWL_STYLE ),
                                  get_window_long( hwnd, GWL_EXSTYLE ), flags );
@@ -1827,8 +1828,7 @@ static void nc_paint( HWND hwnd, HRGN clip )
 
     NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_WINDOWFRAME ));
 
-    nc_flags = active ? NCFRAME_ACTIVE : 0;
-    if (get_dwm_frame_effects()) nc_flags |= NCFRAME_DWM_FRAME_EFFECTS | NCFRAME_DWM_STYLE( get_dwm_frame_style() );
+    nc_flags = (active ? NCFRAME_ACTIVE : 0) | get_frame_look();
 
     if ((style & WS_CAPTION) == WS_CAPTION && draw_themed_nc_frame( hwnd, hdc, &rect, style, ex_style, nc_flags ))
     {
@@ -2002,11 +2002,12 @@ static void handle_nc_calc_size( HWND hwnd, WPARAM wparam, RECT *win_rect )
 
 static int dwm_frame_effects = -1;
 
+/* Safe Mode has none of the desktop effects, whatever the theme has set for the next normal start. */
 static BOOL get_dwm_frame_effects(void)
 {
     if (dwm_frame_effects == -1)
     {
-        HKEY hkey = reg_open_hkcu_key( "Software\\WineExplorer\\Shell" );
+        HKEY hkey = get_system_metrics( SM_CLEANBOOT ) ? 0 : reg_open_hkcu_key( "Software\\WineExplorer\\Shell" );
         dwm_frame_effects = 0;
         if (hkey)
         {
@@ -2039,6 +2040,41 @@ static int get_dwm_frame_style(void)
         }
     }
     return dwm_aero_frames;
+}
+
+static int visual_style = -1;
+
+/* NCFRAME_VISUAL_STYLE. A program that started under Windows Classic has let go of uxtheme, and user32 loads it again for the first
+ * frame or menu that it can draw. Looked up here, where a change of the theme arrives, not for each paint. */
+UINT get_visual_style_flag(void)
+{
+    if (visual_style == -1)
+    {
+        HIGHCONTRASTW info = { .cbSize = sizeof(info) };
+        HKEY hkey;
+
+        visual_style = NtUserSystemParametersInfo( SPI_GETHIGHCONTRAST, sizeof(info), &info, 0 ) &&
+                       (info.dwFlags & HCF_HIGHCONTRASTON);
+        if (!visual_style && !get_system_metrics( SM_CLEANBOOT ) &&
+            (hkey = reg_open_hkcu_key( "Software\\Microsoft\\Windows\\CurrentVersion\\ThemeManager" )))
+        {
+            char buf[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[4 * sizeof(WCHAR)])];
+            KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buf;
+            if (query_reg_ascii_value( hkey, "ThemeActive", value, sizeof(buf) ) && value->Type == REG_SZ)
+                visual_style = *(const WCHAR *)value->Data == '1';
+            NtClose( hkey );
+        }
+    }
+    return visual_style ? NCFRAME_VISUAL_STYLE : 0;
+}
+
+/* what the visual style has to know about the frames, for NtUserDrawNonClientFrame */
+static UINT get_frame_look(void)
+{
+    UINT flags = get_visual_style_flag();
+
+    if (get_dwm_frame_effects()) flags |= NCFRAME_DWM_FRAME_EFFECTS | NCFRAME_DWM_STYLE( get_dwm_frame_style() );
+    return flags;
 }
 
 /* the Windows 10/11 frame: win32u uses the sizes measured there (docs/VISUAL_AUDIT_2026-12-22.md, rows 2 and 31) */
@@ -3348,7 +3384,7 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
 
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
-        dwm_frame_effects = dwm_aero_frames = -1;
+        dwm_frame_effects = dwm_aero_frames = visual_style = -1;
         reset_dwm_composition();
         if (msg == WM_SETTINGCHANGE) invalidate_font_smoothing( wparam );
         /* the frame follows the new style (uxtheme switches a glass frame between Aero and Windows 10/11) */

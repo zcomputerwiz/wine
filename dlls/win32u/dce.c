@@ -1186,14 +1186,15 @@ void reset_dwm_composition(void)
 
 /* Whether WineExplorer's composition is on: the same rule as dwmapi's DwmIsCompositionEnabled (the Composition and
  * DwmService values of Software\WineExplorer\Shell when both exist, otherwise Windows 8.1 and later). Without it
- * nothing hides a window without a redirection bitmap, so GDI output to it stays visible. */
+ * nothing hides a window without a redirection bitmap, so GDI output to it stays visible. In Safe Mode the values do
+ * not count. */
 static BOOL dwm_composition_enabled(void)
 {
     int enabled = dwm_composition;
 
     if (enabled == -1)
     {
-        HKEY hkey = reg_open_hkcu_key( "Software\\WineExplorer\\Shell" );
+        HKEY hkey = get_system_metrics( SM_CLEANBOOT ) ? 0 : reg_open_hkcu_key( "Software\\WineExplorer\\Shell" );
         char buf[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
         KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buf;
         BOOL have_service = FALSE, have_comp = FALSE;

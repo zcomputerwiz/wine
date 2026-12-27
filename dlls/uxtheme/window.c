@@ -320,8 +320,9 @@ static BOOL get_dwm_frame_effects(void)
     if (dwm_frame_effects == -1)
     {
         HKEY hkey;
-        dwm_frame_effects = 0;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", 0, KEY_READ, &hkey) == ERROR_SUCCESS)
+        dwm_frame_effects = 0;   /* in Safe Mode, as win32u has it */
+        if (!GetSystemMetrics(SM_CLEANBOOT) &&
+            RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", 0, KEY_READ, &hkey) == ERROR_SUCCESS)
         {
             DWORD val = 0, size = sizeof(val), type;
             if (RegQueryValueExW(hkey, L"DwmFrameEffects", NULL, &type, (BYTE *)&val, &size) == ERROR_SUCCESS && type == REG_DWORD)
