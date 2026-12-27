@@ -1006,22 +1006,30 @@ static void create_volatile_environment_registry_key(void)
     RegCloseKey( hkey );
 }
 
+/* the installation's id: in capitals and with braces, as Windows writes it; programs cut the first and the last character off */
 static void create_sqmclient_registry_key(void)
 {
+    WCHAR text[39];
+    DWORD size = sizeof(text), type;
+    UNICODE_STRING id;
+    BOOL write;
     HKEY hkey;
     LONG r;
-    UUID uuid;
-    RPC_WSTR uuid_str;
+    GUID guid;
 
     r = RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\SQMClient", 0, NULL, 0,
                          KEY_ALL_ACCESS, NULL, &hkey, NULL );
     if (r) return;
 
-    r = RegQueryValueExW( hkey, L"MachineId", NULL, NULL, NULL, NULL );
-    if (r == ERROR_FILE_NOT_FOUND && UuidCreate( &uuid ) == S_OK && UuidToStringW( &uuid, &uuid_str ) == RPC_S_OK)
+    r = RegQueryValueExW( hkey, L"MachineId", NULL, &type, (BYTE *)text, &size );
+    if (r == ERROR_FILE_NOT_FOUND) write = UuidCreate( &guid ) == S_OK;
+    /* one without braces, as it was written until 2026-12: the same id */
+    else write = !r && type == REG_SZ && size == 37 * sizeof(WCHAR) && !text[36] && UuidFromStringW( text, &guid ) == RPC_S_OK;
+
+    if (write && !RtlStringFromGUID( &guid, &id ))
     {
-        set_reg_value( hkey, L"MachineId", uuid_str );
-        RpcStringFreeW( &uuid_str );
+        set_reg_value( hkey, L"MachineId", id.Buffer );
+        RtlFreeUnicodeString( &id );
     }
     RegCloseKey( hkey );
 }
