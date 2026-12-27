@@ -97,10 +97,30 @@ static void set_default_dacl(void)
     LocalFree(sd);
 }
 
+/* WineExplorer: the per-session services whose process keeps the system group, and so the raised access to the machine
+ * root's files. Every other one has the user's own access to files: it does what a program of the user asks for, and the
+ * raised access belongs to the process, so a service that impersonates its caller still has it. A service belongs
+ * here only when its work cannot be done without; each name has its reason:
+ * - wexelevate, the elevation broker: a program that it starts elevated gets the system group from it, and only a process
+ *   with the group may make the linked token and bind the consent prompt's pipe
+ * - Schedule: it keeps the machine's tasks (system32\tasks, windows\tasks), and an administrator must be able to register
+ *   one. It checks its caller itself (wex_rpc_caller_is_administrator): only an elevated administrator may add, change or
+ *   delete tasks, and only session 0's instance runs them.
+ * Each of these has a process of its own (only drivers share one), so no other service gets the group with it. */
+static BOOL session_service_keeps_group(const WCHAR *name)
+{
+    static const WCHAR * const names[] = { L"Schedule", L"wexelevate" };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++) if (!wcsicmp(name, names[i])) return TRUE;
+    return FALSE;
+}
+
 /* The token of the account that ObjectName names. An empty name or LocalSystem is the SYSTEM token. Other accounts
  * (a user name needs a logon) are refused for now. *sddl is the security descriptor of the control pipe. A service
  * whose SID type is not NONE gets its SID, NT SERVICE\name, as a group (B114). A per-session service's token gets
- * the marker group (WEX_SERVICE_TOKEN_PER_SESSION): session 0's bridge never forwards its endpoints to a session. */
+ * the marker group (WEX_SERVICE_TOKEN_PER_SESSION): session 0's bridge never forwards its endpoints to a session, and its
+ * process loses the system group unless it is on the list above. */
 static DWORD get_service_token(const WCHAR *account, const WCHAR *name, DWORD sid_type, BOOL per_session,
                                HANDLE *token, const WCHAR **sddl)
 {
@@ -135,7 +155,9 @@ static DWORD get_service_token(const WCHAR *account, const WCHAR *name, DWORD si
     }
     else return ERROR_SERVICE_LOGON_FAILED;
 
-    params.handle = (HANDLE)(ULONG_PTR)(type | (per_session ? WEX_SERVICE_TOKEN_PER_SESSION : 0));
+    if (per_session) type |= WEX_SERVICE_TOKEN_PER_SESSION;
+    if (per_session && session_service_keeps_group(name)) type |= WEX_SERVICE_TOKEN_KEEPS_GROUP;
+    params.handle = (HANDLE)(ULONG_PTR)type;
     if (sid_type != SERVICE_SID_TYPE_NONE)
     {
         RtlInitUnicodeString(&name_str, name);

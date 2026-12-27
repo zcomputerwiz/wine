@@ -1507,16 +1507,19 @@ struct token *token_create_service_sid( unsigned int account, unsigned int sessi
 
 static const struct sid session_service_sid =
     { SID_REVISION, 1, { 0, 0, 0, 0, 0, WEX_SESSION_SERVICE_AUTHORITY }, { WEX_SESSION_SERVICE_RID } };
+static const struct sid session_service_keeps_group_sid =
+    { SID_REVISION, 1, { 0, 0, 0, 0, 0, WEX_SESSION_SERVICE_AUTHORITY }, { WEX_SESSION_SERVICE_KEEPS_GROUP_RID } };
 
-/* the token of a per-session service's process (services.exe said so at its start): its marker group */
-static int token_add_session_service_group( struct token *token )
+/* the token of a per-session service's process (services.exe said so at its start): its marker group, and the second
+ * one when the service is on the list of those that keep the system group */
+static int token_add_session_service_group( struct token *token, const struct sid *sid )
 {
     struct group *group;
-    size_t size = max( offsetof( struct group, sid.sub_auth[session_service_sid.sub_count] ), sizeof(*group) );
+    size_t size = max( offsetof( struct group, sid.sub_auth[sid->sub_count] ), sizeof(*group) );
 
     if (!(group = mem_alloc( size ))) return 0;
     memset( group, 0, size );
-    copy_sid( &group->sid, &session_service_sid );
+    copy_sid( &group->sid, sid );
     group->attrs = SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
     list_add_tail( &token->groups, &group->entry );
     return 1;
@@ -1684,12 +1687,18 @@ int token_is_elevated( struct token *token )
 }
 
 /* does a process with this token keep the system group (its Unix process, see new_process) and the raised file
- * access (sysrun_process_created)? An unrestricted SYSTEM token, or an elevated administrator's (above). Without
- * enforced elevation every token of the user is an administrator's full one whose type still says Limited (as in
- * stock Wine), so there it is any administrator's token that no sandbox narrows */
+ * access (sysrun_process_created)? An unrestricted SYSTEM token, or an elevated administrator's (above). Not a
+ * per-session service's: it does work that any program of the user asks for, with paths and names of the caller's
+ * choice, and the raised access is the process's, so impersonating the caller does not take it away. Only the services
+ * on services.exe's short list keep it (WEX_SERVICE_TOKEN_KEEPS_GROUP). Without enforced elevation every token of the
+ * user is an administrator's full one whose type still says Limited (as in stock Wine), so there it is any
+ * administrator's token that no sandbox narrows */
 int token_keeps_system_group( struct token *token )
 {
-    if (token_service_account( token ) == SERVICE_ACCOUNT_SYSTEM) return token_is_unrestricted_primary( token );
+    if (token_service_account( token ) == SERVICE_ACCOUNT_SYSTEM)
+        return token_is_unrestricted_primary( token ) &&
+               (!token_is_session_service( token ) ||
+                token_sid_present( token, &session_service_keeps_group_sid, FALSE ));
     if (!elevation_enforced())
         return token_is_unrestricted_primary( token ) && token_sid_present( token, &builtin_admins_sid, FALSE );
     return token_is_elevated( token );
@@ -1698,6 +1707,8 @@ int token_keeps_system_group( struct token *token )
 /* create the primary token of a service account; only the system role may (SeTcbPrivilege, enabled) */
 DECL_HANDLER(create_service_token)
 {
+    const unsigned int flags = req->account & (WEX_SERVICE_TOKEN_PER_SESSION | WEX_SERVICE_TOKEN_KEEPS_GROUP);
+    const unsigned int account = req->account & ~flags;
     struct token *caller = current->process->token, *token;
 
     /* WineExplorer T5.4: session 0 runs services too; only session 0's own account has programs there */
@@ -1720,7 +1731,7 @@ DECL_HANDLER(create_service_token)
         set_error( STATUS_ACCESS_DENIED );
         return;
     }
-    if ((req->account & ~WEX_SERVICE_TOKEN_PER_SESSION) > SERVICE_ACCOUNT_NETWORK_SERVICE)
+    if (account > SERVICE_ACCOUNT_NETWORK_SERVICE || flags == WEX_SERVICE_TOKEN_KEEPS_GROUP)
     {
         set_error( STATUS_INVALID_PARAMETER );
         return;
@@ -1732,11 +1743,15 @@ DECL_HANDLER(create_service_token)
         set_error( STATUS_INVALID_SID );
         return;
     }
-    if ((token = token_create_service_sid( req->account & ~WEX_SERVICE_TOKEN_PER_SESSION, caller->session_id,
+    if ((token = token_create_service_sid( account, caller->session_id,
                                            get_req_data_size() ? get_req_data() : NULL )))
     {
-        /* services.exe (the system role, checked above) decides which services run per session */
-        if ((req->account & WEX_SERVICE_TOKEN_PER_SESSION) && !token_add_session_service_group( token ))
+        /* services.exe (the system role, checked above) decides which services run per session, and which of them
+         * keep the system group */
+        if (((flags & WEX_SERVICE_TOKEN_PER_SESSION) &&
+             !token_add_session_service_group( token, &session_service_sid )) ||
+            ((flags & WEX_SERVICE_TOKEN_KEEPS_GROUP) &&
+             !token_add_session_service_group( token, &session_service_keeps_group_sid )))
         {
             release_object( token );
             return;

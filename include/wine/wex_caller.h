@@ -38,9 +38,14 @@
  * The token then carries the marker group below, and session 0's pipe bridge never forwards an endpoint a process
  * with it created: a session that lacks its own instance must not reach session 0's. */
 #define WEX_SERVICE_TOKEN_PER_SESSION 0x100
+/* with it, for the few per-session services on services.exe's list (session_service_keeps_group): the process keeps the
+ * system group and so the raised access to the machine root's files. Without it a per-session service has none */
+#define WEX_SERVICE_TOKEN_KEEPS_GROUP 0x200
 /* the marker group, S-1-87-1: a Wine-private authority (87, 'W'); no ACE names it */
 #define WEX_SESSION_SERVICE_AUTHORITY 87
 #define WEX_SESSION_SERVICE_RID       1
+/* S-1-87-2, next to the marker group: a service of that list */
+#define WEX_SESSION_SERVICE_KEEPS_GROUP_RID 2
 
 #ifndef WEX_CALLER_CONSTANTS_ONLY
 
