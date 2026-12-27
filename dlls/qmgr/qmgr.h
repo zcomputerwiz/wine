@@ -64,7 +64,8 @@ typedef struct
         IBackgroundCopyFile2 *file;
     } error;
     HANDLE cancel;
-    HANDLE done;
+    BOOL active;    /* the worker has a file of this job; it takes one only with the lock */
+    HANDLE done;    /* set when it has not */
 } BackgroundCopyJobImpl;
 
 /* Background copy file vtbl and related data */
@@ -74,7 +75,18 @@ typedef struct
     LONG ref;
     BG_FILE_INFO info;
     BG_FILE_PROGRESS fileProgress;
-    WCHAR tempFileName[MAX_PATH];
+    WCHAR *target;              /* full path of the local name */
+    WCHAR *folder;              /* its folder, with the last backslash */
+    struct
+    {
+        DWORD volume;
+        DWORD index_high;
+        DWORD index_low;
+    } folder_id;
+    WCHAR temp_name[14];        /* the temporary file in the folder, empty when there is none */
+    BOOL renamed;               /* Complete is done with it */
+    DWORD attributes;           /* of a local source, for the target */
+    FILETIME modified;          /* of the source, zero when not known */
     struct list entryFromJob;
     BackgroundCopyJobImpl *owner;
 } BackgroundCopyFileImpl;
@@ -110,6 +122,15 @@ HRESULT EnumBackgroundCopyFilesConstructor(BackgroundCopyJobImpl*, IEnumBackgrou
 DWORD WINAPI fileTransfer(void *param);
 void processJob(BackgroundCopyJobImpl *job);
 BOOL processFile(BackgroundCopyFileImpl *file, BackgroundCopyJobImpl *job);
+BOOL is_http_url(const WCHAR *url);
+HRESULT check_file_names(const BG_FILE_INFO *info);
+HRESULT prepare_target(BackgroundCopyFileImpl *file);
+HRESULT open_temp_file(BackgroundCopyFileImpl *file, HANDLE *handle);
+HRESULT set_temp_file_size(BackgroundCopyFileImpl *file, HANDLE handle, UINT64 size);
+HRESULT finish_temp_file(BackgroundCopyFileImpl *file, HANDLE handle);
+HRESULT open_source_file(BackgroundCopyFileImpl *file, HANDLE *handle);
+HRESULT rename_temp_file(BackgroundCopyFileImpl *file);
+HRESULT delete_temp_file(BackgroundCopyFileImpl *file);
 BOOL transitionJobState(BackgroundCopyJobImpl *job, BG_JOB_STATE from, BG_JOB_STATE to);
 
 /* Little helper functions */

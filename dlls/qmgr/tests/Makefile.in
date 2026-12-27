@@ -7,4 +7,5 @@ SOURCES = \
 	file.c \
 	http.c \
 	job.c \
+	local.c \
 	qmgr.c

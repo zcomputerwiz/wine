@@ -1,0 +1,409 @@
+/*
+ * Queue Manager (BITS) files on the disk
+ *
+ * Copyright 2026 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+/* A file is transferred into a hidden temporary file in the folder of the target, and Complete renames it. The folder is known by
+ * its identity from AddFile on: when there is another one under its name later, nothing in that one is touched. */
+
+#include <stdarg.h>
+
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
+#include "windef.h"
+#include "winbase.h"
+#include "winternl.h"
+#define COBJMACROS
+#include "qmgr.h"
+#include "wine/debug.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(qmgr);
+
+#define MAX_REMOTE_NAME 2200
+
+typedef HRESULT (*file_operation)(BackgroundCopyFileImpl *file, HANDLE *handle);
+
+/* Every access to the files of a job goes through here. They belong to the owner of the job, whose rights should count; for now the
+ * service does it as itself. */
+static HRESULT as_owner(BackgroundCopyFileImpl *file, file_operation operation, HANDLE *handle)
+{
+    return operation(file, handle);
+}
+
+static HRESULT last_error(void)
+{
+    DWORD error = GetLastError();
+    return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+}
+
+static HRESULT hresult_from_status(NTSTATUS status)
+{
+    return status ? HRESULT_FROM_WIN32(RtlNtStatusToDosError(status)) : S_OK;
+}
+
+static BOOL is_drive_letter(WCHAR c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+/* \\server\share\file */
+static BOOL is_share_path(const WCHAR *path)
+{
+    const WCHAR *share;
+
+    if (path[0] != '\\' || path[1] != '\\' || !path[2] || path[2] == '\\') return FALSE;
+    if (!(share = wcschr(path + 2, '\\')) || share[1] == '\\') return FALSE;
+    return (share = wcschr(share + 1, '\\')) && share[1];
+}
+
+BOOL is_http_url(const WCHAR *url)
+{
+    return !wcsnicmp(url, L"http:", 5) || !wcsnicmp(url, L"https:", 6);
+}
+
+/* The path in the name of a local source, which may be a file: address. Windows takes a %20 in it as it is. */
+static const WCHAR *get_source_path(const WCHAR *name)
+{
+    if (wcsnicmp(name, L"file:", 5)) return name;
+    name += 5;
+    if (name[0] == '/' && name[1] == '/')
+    {
+        name += 2;
+        if (name[0] == '/' && is_drive_letter(name[1]) && name[2] == ':') name++;
+        else if (name[0] != '\\' && !(is_drive_letter(name[0]) && name[1] == ':')) name -= 2; /* a server */
+    }
+    return name;
+}
+
+/* The same names are refused as on Windows. */
+static HRESULT check_remote_name(const WCHAR *name)
+{
+    WCHAR *path, *p;
+    HRESULT hr = E_INVALIDARG;
+
+    if (!name || !name[0] || lstrlenW(name) > MAX_REMOTE_NAME) return E_INVALIDARG;
+    if (is_http_url(name)) return S_OK;
+
+    if (!(path = wcsdup(get_source_path(name)))) return E_OUTOFMEMORY;
+    for (p = path; *p; p++) if (*p == '/') *p = '\\';
+    if (is_drive_letter(path[0]) && path[1] == ':' && path[2] == '\\') hr = S_OK;
+    else if (wcsncmp(path, L"\\\\.\\", 4) && is_share_path(path)) hr = S_OK;
+    free(path);
+    return hr;
+}
+
+static HRESULT check_local_name(const WCHAR *name)
+{
+    int len;
+
+    if (!name || !(len = lstrlenW(name)) || len >= MAX_PATH || name[len - 1] == '\\' || name[len - 1] == '/')
+        return E_INVALIDARG;
+    if (is_drive_letter(name[0]) && name[1] == ':' && name[2] == '\\') return S_OK;
+    if (!wcsncmp(name, L"\\\\?\\", 4))
+    {
+        if (is_drive_letter(name[4]) && name[5] == ':' && name[6] == '\\') return S_OK;
+        if (!wcsnicmp(name + 4, L"UNC\\", 4)) return S_OK;
+        return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+    }
+    if (!wcsncmp(name, L"\\\\.\\", 4)) return E_ACCESSDENIED;
+    return is_share_path(name) ? S_OK : E_INVALIDARG;
+}
+
+/* While the folder is open, no other one can take its place. */
+static HRESULT open_folder(const BackgroundCopyFileImpl *file, BY_HANDLE_FILE_INFORMATION *info, HANDLE *folder)
+{
+    HRESULT hr;
+
+    *folder = CreateFileW(file->folder, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (*folder == INVALID_HANDLE_VALUE) return last_error();
+    if (GetFileInformationByHandle(*folder, info)) return S_OK;
+    hr = last_error();
+    CloseHandle(*folder);
+    return hr;
+}
+
+static HRESULT open_same_folder(const BackgroundCopyFileImpl *file, HANDLE *folder)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    HRESULT hr;
+
+    if (FAILED(hr = open_folder(file, &info, folder))) return hr;
+    if (info.dwVolumeSerialNumber == file->folder_id.volume && info.nFileIndexHigh == file->folder_id.index_high &&
+        info.nFileIndexLow == file->folder_id.index_low) return S_OK;
+
+    WARN("%s is another folder now\n", debugstr_w(file->folder));
+    CloseHandle(*folder);
+    return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+}
+
+/* with a handle of the folder, not by the path */
+static HRESULT open_temp(const BackgroundCopyFileImpl *file, HANDLE folder, ACCESS_MASK access, HANDLE *handle)
+{
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    IO_STATUS_BLOCK io;
+
+    if (!file->temp_name[0]) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    RtlInitUnicodeString(&name, file->temp_name);
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, folder, NULL);
+    return hresult_from_status(NtOpenFile(handle, access | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                                          &attr, &io, FILE_SHARE_READ,
+                                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT));
+}
+
+static BOOL set_attributes(HANDLE handle, DWORD attributes)
+{
+    FILE_BASIC_INFO info = {{{0}}};
+
+    info.FileAttributes = attributes;
+    return SetFileInformationByHandle(handle, FileBasicInfo, &info, sizeof(info));
+}
+
+static BOOL delete_by_handle(HANDLE handle)
+{
+    FILE_DISPOSITION_INFO info = {TRUE};
+
+    return SetFileInformationByHandle(handle, FileDispositionInfo, &info, sizeof(info));
+}
+
+/* The folder must be the open one. */
+static HRESULT make_temp(BackgroundCopyFileImpl *file, HANDLE folder)
+{
+    HANDLE handle;
+    HRESULT hr;
+
+    if (FAILED(hr = open_temp(file, folder, 0, &handle)))
+    {
+        file->temp_name[0] = 0;
+        return hr;
+    }
+    /* a file system without this attribute shows it, which does no harm */
+    if (!set_attributes(handle, FILE_ATTRIBUTE_HIDDEN)) WARN("%s: not hidden, error %lu\n", debugstr_w(file->temp_name), GetLastError());
+    CloseHandle(handle);
+    return S_OK;
+}
+
+static HRESULT get_temp_name(BackgroundCopyFileImpl *file)
+{
+    WCHAR name[MAX_PATH];
+    DWORD error;
+
+    /* room for BITxxxx.tmp */
+    if (lstrlenW(file->folder) > MAX_PATH - 14) return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+    SetLastError(ERROR_SUCCESS);
+    if (!GetTempFileNameW(file->folder, L"BIT", 0, name)) return last_error();
+    /* our GetTempFileNameW gives a name also when it could not make the file */
+    error = GetLastError();
+    if (error && error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS && error != ERROR_SHARING_VIOLATION)
+        return HRESULT_FROM_WIN32(error);
+    lstrcpynW(file->temp_name, wcsrchr(name, '\\') + 1, ARRAY_SIZE(file->temp_name));
+    return S_OK;
+}
+
+/* AddFile: check the target, and make the temporary file beside it */
+static HRESULT do_prepare(BackgroundCopyFileImpl *file, HANDLE *unused)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD attributes;
+    HANDLE handle;
+    HRESULT hr;
+
+    /* the rights of the folder count in Complete, so this one would be replaced */
+    attributes = GetFileAttributesW(file->target);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY)))
+        return E_ACCESSDENIED;
+
+    /* Windows, too, refuses a target that anybody has open */
+    handle = CreateFileW(file->target, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    else if (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND) return last_error();
+
+    if (FAILED(hr = get_temp_name(file))) return hr;
+    if (FAILED(hr = open_folder(file, &info, &handle))) return hr;
+    file->folder_id.volume = info.dwVolumeSerialNumber;
+    file->folder_id.index_high = info.nFileIndexHigh;
+    file->folder_id.index_low = info.nFileIndexLow;
+    hr = make_temp(file, handle);
+    CloseHandle(handle);
+    return hr;
+}
+
+/* for writing from the start; somebody may have deleted the one that AddFile has made */
+static HRESULT do_open_temp(BackgroundCopyFileImpl *file, HANDLE *handle)
+{
+    HANDLE folder;
+    HRESULT hr;
+
+    if (FAILED(hr = open_same_folder(file, &folder))) return hr;
+    hr = open_temp(file, folder, GENERIC_WRITE, handle);
+    if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
+    {
+        if (SUCCEEDED(hr = get_temp_name(file)) && SUCCEEDED(hr = make_temp(file, folder)))
+            hr = open_temp(file, folder, GENERIC_WRITE, handle);
+    }
+    if (SUCCEEDED(hr) && !SetEndOfFile(*handle))
+    {
+        hr = last_error();
+        CloseHandle(*handle);
+    }
+    CloseHandle(folder);
+    return hr;
+}
+
+static HRESULT do_open_source(BackgroundCopyFileImpl *file, HANDLE *handle)
+{
+    /* whoever is behind the name may see who we are, not act as us */
+    *handle = CreateFileW(get_source_path(file->info.RemoteName), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                          OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    if (*handle == INVALID_HANDLE_VALUE) return last_error();
+    if (GetFileType(*handle) == FILE_TYPE_DISK) return S_OK;
+    CloseHandle(*handle);
+    return E_ACCESSDENIED;
+}
+
+/* The target is the old file or the new one at any time, also when this fails. */
+static HRESULT do_rename(BackgroundCopyFileImpl *file, HANDLE *unused)
+{
+    const WCHAR *name = file->target + lstrlenW(file->folder);
+    ULONG len = lstrlenW(name) * sizeof(WCHAR), size = offsetof(FILE_RENAME_INFORMATION, FileName) + len;
+    FILE_RENAME_INFORMATION *rename;
+    HANDLE folder, handle;
+    IO_STATUS_BLOCK io;
+    HRESULT hr;
+
+    if (!(rename = calloc(1, max(size, sizeof(*rename))))) return E_OUTOFMEMORY;
+    if (FAILED(hr = open_same_folder(file, &folder)))
+    {
+        free(rename);
+        return hr;
+    }
+    if (SUCCEEDED(hr = open_temp(file, folder, DELETE, &handle)))
+    {
+        /* first, so that a crash does not leave a target that nobody sees */
+        set_attributes(handle, FILE_ATTRIBUTE_ARCHIVE);
+        rename->ReplaceIfExists = TRUE;
+        rename->RootDirectory = folder;
+        rename->FileNameLength = len;
+        memcpy(rename->FileName, name, len);
+        hr = hresult_from_status(NtSetInformationFile(handle, &io, rename, max(size, sizeof(*rename)), FileRenameInformation));
+        if (FAILED(hr)) set_attributes(handle, FILE_ATTRIBUTE_HIDDEN);
+        else if (file->attributes) set_attributes(handle, FILE_ATTRIBUTE_ARCHIVE | file->attributes);
+        CloseHandle(handle);
+    }
+    CloseHandle(folder);
+    free(rename);
+    if (FAILED(hr)) WARN("%s -> %s: %#lx\n", debugstr_w(file->temp_name), debugstr_w(file->target), hr);
+    else file->temp_name[0] = 0;
+    return hr;
+}
+
+static HRESULT do_delete(BackgroundCopyFileImpl *file, HANDLE *unused)
+{
+    HANDLE folder, handle;
+    HRESULT hr;
+
+    if (!file->temp_name[0]) return S_OK;
+    if (SUCCEEDED(hr = open_same_folder(file, &folder)))
+    {
+        if (SUCCEEDED(hr = open_temp(file, folder, DELETE, &handle)))
+        {
+            if (!delete_by_handle(handle)) hr = last_error();
+            CloseHandle(handle);
+        }
+        CloseHandle(folder);
+    }
+    if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) hr = S_OK;
+    if (FAILED(hr)) WARN("%s in %s: %#lx\n", debugstr_w(file->temp_name), debugstr_w(file->folder), hr);
+    else file->temp_name[0] = 0;
+    return hr;
+}
+
+HRESULT check_file_names(const BG_FILE_INFO *info)
+{
+    HRESULT hr = check_remote_name(info->RemoteName);
+    return FAILED(hr) ? hr : check_local_name(info->LocalName);
+}
+
+HRESULT prepare_target(BackgroundCopyFileImpl *file)
+{
+    WCHAR *name;
+    DWORD len;
+    HRESULT hr;
+
+    if (!(len = GetFullPathNameW(file->info.LocalName, 0, NULL, NULL))) return last_error();
+    if (!(file->target = malloc(len * sizeof(WCHAR)))) return E_OUTOFMEMORY;
+    if (!GetFullPathNameW(file->info.LocalName, len, file->target, &name)) return last_error();
+    if (!wcsncmp(file->target, L"\\\\.\\", 4)) return E_ACCESSDENIED; /* a device */
+    if (!name || name == file->target) return E_ACCESSDENIED; /* a folder, by way of ".." */
+    if (!(file->folder = wcsdup(file->target))) return E_OUTOFMEMORY;
+    file->folder[name - file->target] = 0;
+
+    /* a file that is made and then given up does not stay */
+    if (FAILED(hr = as_owner(file, do_prepare, NULL))) as_owner(file, do_delete, NULL);
+    return hr;
+}
+
+HRESULT open_temp_file(BackgroundCopyFileImpl *file, HANDLE *handle)
+{
+    return as_owner(file, do_open_temp, handle);
+}
+
+HRESULT open_source_file(BackgroundCopyFileImpl *file, HANDLE *handle)
+{
+    return as_owner(file, do_open_source, handle);
+}
+
+HRESULT rename_temp_file(BackgroundCopyFileImpl *file)
+{
+    return as_owner(file, do_rename, NULL);
+}
+
+HRESULT delete_temp_file(BackgroundCopyFileImpl *file)
+{
+    return as_owner(file, do_delete, NULL);
+}
+
+/* The file has all its content: exactly that, and the time of the source. */
+HRESULT finish_temp_file(BackgroundCopyFileImpl *file, HANDLE handle)
+{
+    FILE_BASIC_INFO info = {{{0}}};
+
+    if (!SetEndOfFile(handle)) return last_error();
+    /* both together: our SetFileTime() takes the attributes away */
+    info.LastWriteTime.LowPart = file->modified.dwLowDateTime;
+    info.LastWriteTime.HighPart = file->modified.dwHighDateTime;
+    info.FileAttributes = FILE_ATTRIBUTE_HIDDEN;
+    if (!SetFileInformationByHandle(handle, FileBasicInfo, &info, sizeof(info))) WARN("no time, error %lu\n", GetLastError());
+    return S_OK;
+}
+
+/* The whole size from the start: a disk that is too small is found before the transfer. */
+HRESULT set_temp_file_size(BackgroundCopyFileImpl *file, HANDLE handle, UINT64 size)
+{
+    LARGE_INTEGER pos = {{0}}, end;
+    ULARGE_INTEGER available;
+
+    /* the size alone takes no room on the disk */
+    if (GetDiskFreeSpaceExW(file->folder, &available, NULL, NULL) && available.QuadPart < size)
+        return HRESULT_FROM_WIN32(ERROR_DISK_FULL);
+    end.QuadPart = size;
+    if (!SetFilePointerEx(handle, end, NULL, FILE_BEGIN) || !SetEndOfFile(handle) ||
+        !SetFilePointerEx(handle, pos, NULL, FILE_BEGIN)) return last_error();
+    return S_OK;
+}

@@ -84,6 +84,7 @@ static void send_answer( SOCKET s, const char *request )
         send( s, head, strlen( head ), 0 );
         return;
     }
+    if (!strncmp( path, "/dated ", 7 )) extra = "Last-Modified: Sat, 03 Feb 2001 04:05:06 GMT\r\n";
     if (!strncmp( path, "/once ", 6 ) && !InterlockedExchange( &asked, 1 )) status = 404;
     if (!strncmp( path, "/status/", 8 ))
     {
@@ -491,6 +492,80 @@ static void test_cancel_late(void)
     check_target( old_content );
 }
 
+/* the size of the only temporary file beside the target, or -1 */
+static LONGLONG temp_size(void)
+{
+    WIN32_FIND_DATAW data;
+    WCHAR name[MAX_PATH];
+    unsigned int count = 0;
+    HANDLE find;
+
+    lstrcpyW( name, target );
+    lstrcpyW( wcsrchr( name, '\\' ) + 1, L"BIT*.tmp" );
+    find = FindFirstFileW( name, &data );
+    if (find == INVALID_HANDLE_VALUE) return -1;
+    do count++; while (FindNextFileW( find, &data ));
+    FindClose( find );
+    ok( count == 1, "got %u temporary files\n", count );
+    return ((LONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+}
+
+static void test_temp_file(void)
+{
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+    IBackgroundCopyJob *job;
+    BG_JOB_STATE state;
+    SYSTEMTIME time;
+    unsigned int i;
+    HRESULT hr;
+    DWORD ret;
+
+    /* the target gets the time that the server tells */
+    if (!(job = start_job( "/dated" ))) return;
+    ok( temp_size() >= 0, "no temporary file\n" );
+    state = wait_job( job );
+    ok( state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
+    ok( temp_size() == strlen( new_content ), "got size %I64d\n", temp_size() );
+    hr = IBackgroundCopyJob_Complete( job );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( temp_size() == -1, "a temporary file is left\n" );
+    check_target( new_content );
+    ret = GetFileAttributesExW( target, GetFileExInfoStandard, &attr );
+    ok( ret, "got error %lu\n", GetLastError() );
+    FileTimeToSystemTime( &attr.ftLastWriteTime, &time );
+    ok( time.wYear == 2001 && time.wMonth == 2 && time.wDay == 3 && time.wHour == 4 && time.wMinute == 5 &&
+        time.wSecond == 6, "got %u-%u-%u %u:%u:%u\n", time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute,
+        time.wSecond );
+    IBackgroundCopyJob_Release( job );
+
+    /* the whole size in the middle of the transfer, and Complete then */
+    if (!(job = start_job( "/slow" ))) return;
+    ret = WaitForSingleObject( slow_started, 30000 );
+    ok( !ret, "the transfer did not start\n" );
+    for (i = 0; i < 200 && temp_size() != 1000; i++) Sleep( 20 );
+    ok( temp_size() == 1000, "got size %I64d\n", temp_size() );
+    hr = IBackgroundCopyJob_Complete( job );
+    ok( hr == BG_S_PARTIAL_COMPLETE, "got %#lx\n", hr );
+    SetEvent( slow_release );
+    hr = IBackgroundCopyJob_GetState( job, &state );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( state == BG_JOB_STATE_ACKNOWLEDGED, "got state %d\n", state );
+    ok( temp_size() == -1, "a temporary file is left\n" );
+    check_target( old_content );
+    IBackgroundCopyJob_Release( job );
+
+    /* after an error it stays for the next attempt, until the job is cancelled */
+    if (!(job = start_job( "/status/404" ))) return;
+    state = wait_job( job );
+    ok( state == BG_JOB_STATE_ERROR, "got state %d\n", state );
+    ok( temp_size() >= 0, "no temporary file\n" );
+    hr = IBackgroundCopyJob_Cancel( job );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( temp_size() == -1, "a temporary file is left\n" );
+    check_target( old_content );
+    IBackgroundCopyJob_Release( job );
+}
+
 /* every failure can be asked for: a source that is not there, and a server that is not there */
 static void test_other_errors(void)
 {
@@ -761,7 +836,10 @@ START_TEST(http)
     slow_started = CreateEventW( NULL, FALSE, FALSE, NULL );
     slow_release = CreateEventW( NULL, FALSE, FALSE, NULL );
     GetTempPathW( ARRAY_SIZE(dir), dir );
-    GetTempFileNameW( dir, L"qmh", 0, target );
+    swprintf( target, ARRAY_SIZE(target), L"%swinetest-qmh-%lu", dir, GetCurrentProcessId() );
+    lstrcpyW( dir, target );
+    ok( CreateDirectoryW( dir, NULL ), "got error %lu\n", GetLastError() );
+    lstrcatW( target, L"\\target" );
     server = start_server( &thread );
 
     test_success( "/file" );
@@ -769,6 +847,7 @@ START_TEST(http)
     test_success( "/both" );
     test_cancel();
     test_cancel_late();
+    test_temp_file();
     test_status();
     test_partial( "/part", BG_E_INVALID_SERVER_RESPONSE, FALSE );
     test_partial( "/part-unnamed", BG_E_INSUFFICIENT_RANGE_SUPPORT, FALSE );
@@ -796,6 +875,7 @@ START_TEST(http)
     WaitForSingleObject( thread, 30000 );
     CloseHandle( thread );
     DeleteFileW( target );
+    ok( RemoveDirectoryW( dir ), "something is left in the folder, error %lu\n", GetLastError() );
     CloseHandle( slow_started );
     CloseHandle( slow_release );
     IBackgroundCopyManager_Release( manager );
