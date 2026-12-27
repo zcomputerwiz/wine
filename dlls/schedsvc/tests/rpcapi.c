@@ -196,6 +196,29 @@ START_TEST(rpcapi)
     ok(!info, "expected NULL, info %p\n", info);
     MIDL_user_free(path);
 
+    /* a name with a ".." part stays inside the tasks folder: refused */
+    path = NULL;
+    info = NULL;
+    hr = SchRpcRegisterTask(L"Wine\\..\\..\\WineTaskOutside", xml1, TASK_CREATE, NULL, TASK_LOGON_NONE, 0, NULL, &path, &info);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    ok(!path, "expected NULL, path %s\n", wine_dbgstr_w(path));
+    MIDL_user_free(path);
+    {
+        WCHAR outside[MAX_PATH];
+        GetSystemDirectoryW(outside, ARRAY_SIZE(outside));
+        lstrcatW(outside, L"\\WineTaskOutside");
+        ok(GetFileAttributesW(outside) == INVALID_FILE_ATTRIBUTES, "a file was made outside the tasks folder\n");
+        DeleteFileW(outside);
+    }
+    hr = SchRpcCreateFolder(L"Wine\\..\\..\\WineFolderOutside", NULL, 0);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    hr = SchRpcDelete(L"Wine\\..\\..\\WineFolderOutside", 0);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    xml = NULL;
+    hr = SchRpcRetrieveTask(L"..\\..\\win.ini", L"", &count, &xml);
+    ok(FAILED(hr), "got %#lx\n", hr);
+    MIDL_user_free(xml);
+
     for (i = 0; i < ARRAY_SIZE(open_existing_task); i++)
     {
         winetest_push_context("%lu", i);
