@@ -1415,7 +1415,7 @@ static void test_CreateValue(void)
         {
             /* For record-like values, __abi_ObjectToString returns the string from GetRuntimeClassName. */
             hr = IPropertyValue_GetRuntimeClassName(obj, &name);
-            todo_wine ok(hr == S_OK, "got hr %#lx\n", hr);
+            ok(hr == S_OK, "got hr %#lx\n", hr);
             exp_str = WindowsGetStringRawBuffer(name, NULL);
         }
 
