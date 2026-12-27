@@ -2342,7 +2342,7 @@ int __cdecl main(int argc, char *argv[])
     static const WCHAR svcctl_started_event[] = SVCCTL_STARTED_EVENT;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_limit;
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT port_info;
-    HANDLE started_event, process_monitor_thread;
+    HANDLE started_event, process_monitor_thread, instance;
     DWORD err;
 
     job_object = CreateJobObjectW(NULL, NULL);
@@ -2369,10 +2369,14 @@ int __cdecl main(int argc, char *argv[])
     /* A WoW64 prefix runs a 64-bit and a 32-bit wineboot --init, which can start two services.exe within milliseconds
      * of each other, before either sets the started event. Each would keep its own service database, so a service
      * created through one could not be opened by a service process talking to the other. Only the first one serves;
-     * a duplicate waits until it is up (so its wineboot sees the event) and leaves. */
-    if (wine_create_internal_mutex(FALSE, L"__wine_SvcctlInstance") && GetLastError() == ERROR_ALREADY_EXISTS)
+     * a duplicate waits until it is up (so its wineboot sees the event) and leaves. The first one owns the mutex: the
+     * duplicate waits for as long as it lives, since its services may take any time to start. */
+    instance = wine_create_internal_mutex(TRUE, L"__wine_SvcctlInstance");
+    if (instance && GetLastError() == ERROR_ALREADY_EXISTS)
     {
-        WaitForSingleObject(started_event, 30000);
+        HANDLE handles[2] = { started_event, instance };
+
+        WaitForMultipleObjects(2, handles, FALSE, INFINITE);
         return 0;
     }
 
