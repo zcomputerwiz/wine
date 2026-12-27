@@ -45,6 +45,41 @@ static BOOLEAN is_api_contract_present( const HSTRING hname, unsigned int versio
     return FALSE;
 }
 
+/* Enumerations whose values a module here evaluates, each name with its end. A table until the metadata files of the build
+ * are part of a prefix. */
+static const struct
+{
+    const WCHAR *name;
+    const WCHAR *values;
+}
+present_enums[] =
+{
+    /* windows.applicationmodel.store */
+    { L"Windows.ApplicationModel.Store.Preview.StoreSystemFeature",
+      L"ArchitectureX86\0ArchitectureX64\0ArchitectureArm\0ArchitectureArm64\0DirectX9\0DirectX10\0DirectX11\0"
+      L"D3D12HardwareFL11\0D3D12HardwareFL12\0Memory300MB\0Memory750MB\0Memory1GB\0Memory2GB\0Memory4GB\0Memory6GB\0"
+      L"Memory8GB\0Memory12GB\0Memory16GB\0Memory20GB\0VideoMemory1GB\0VideoMemory2GB\0VideoMemory4GB\0VideoMemory6GB\0"
+      L"CameraFront\0CameraRear\0Gyroscope\0Hover\0Magnetometer\0Nfc\0Resolution720P\0ResolutionWvga\0"
+      L"ResolutionWvgaOr720P\0ResolutionWxga\0ResolutionWvgaOrWxga\0ResolutionWxgaOr720P\0" },
+};
+
+/* without a value: the enumeration itself; the case of the names counts, as on Windows */
+static BOOLEAN is_enum_present( HSTRING type, HSTRING value )
+{
+    const WCHAR *name = WindowsGetStringRawBuffer( type, NULL ), *value_name = WindowsGetStringRawBuffer( value, NULL ), *ptr;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(present_enums); ++i)
+    {
+        if (wcscmp( name, present_enums[i].name )) continue;
+        if (!value) return TRUE;
+        for (ptr = present_enums[i].values; *ptr; ptr += wcslen( ptr ) + 1)
+            if (!wcscmp( ptr, value_name )) return TRUE;
+        break;
+    }
+    return FALSE;
+}
+
 /* A type outside the Windows namespace is looked up in the process's package: without one this is an error. */
 static HRESULT check_type_name( HSTRING name )
 {
@@ -183,7 +218,8 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsTypePresent(
 
     if (FAILED(hr = check_type_name(type_name))) return hr;
 
-    *value = is_class_registered(WindowsGetStringRawBuffer(type_name, NULL)) || is_api_contract_present(type_name, 0);
+    *value = is_class_registered(WindowsGetStringRawBuffer(type_name, NULL)) || is_api_contract_present(type_name, 0)
+            || is_enum_present(type_name, NULL);
     if (!*value) FIXME("%s is not a registered class: reported as not present.\n", debugstr_hstring(type_name));
     return S_OK;
 }
@@ -280,12 +316,13 @@ static HRESULT STDMETHODCALLTYPE api_information_statics_IsEnumNamedValuePresent
 {
     HRESULT hr;
 
-    FIXME("iface %p, enum_type_name %s, value_name %s, value %p stub!\n", iface,
+    TRACE("iface %p, enum_type_name %s, value_name %s, value %p.\n", iface,
             debugstr_hstring(enum_type_name), debugstr_hstring(value_name), value);
 
     if (FAILED(hr = check_type_name(enum_type_name))) return hr;
 
-    *value = FALSE;
+    *value = value_name && is_enum_present(enum_type_name, value_name);
+    if (!*value) FIXME("%s.%s is not known: reported as not present.\n", debugstr_hstring(enum_type_name), debugstr_hstring(value_name));
     return S_OK;
 }
 
