@@ -1417,6 +1417,112 @@ static void test_label_policy(void)
     CloseHandle(token);
 }
 
+/* the Low child of test_label_process: what it gets on its parent and the parent's thread is the label's whitelist */
+static void test_label_process_child(DWORD pid, DWORD tid, DWORD policy)
+{
+    static GENERIC_MAPPING process_map = {0x020410, 0x020bea, 0x121001, 0x1fffff},
+                           thread_map = {0x020048, 0x020437, 0x121800, 0x1fffff};
+    static const DWORD process_rights[] =
+    {
+        PROCESS_TERMINATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, SYNCHRONIZE,
+        READ_CONTROL, PROCESS_DUP_HANDLE, PROCESS_VM_WRITE, PROCESS_SUSPEND_RESUME,
+    },
+    thread_rights[] =
+    {
+        THREAD_TERMINATE, THREAD_QUERY_LIMITED_INFORMATION, THREAD_QUERY_INFORMATION, THREAD_GET_CONTEXT, SYNCHRONIZE,
+        THREAD_SUSPEND_RESUME, THREAD_RESUME,
+    };
+    OBJECT_BASIC_INFORMATION info;
+    DWORD i, allows;
+    HANDLE handle;
+
+    allows = label_allows(policy, &process_map);
+    for (i = 0; i < ARRAY_SIZE(process_rights); i++)
+    {
+        BOOL expect = !(process_rights[i] & ~allows);
+        handle = OpenProcess(process_rights[i], FALSE, pid);
+        ok(!handle == !expect, "process %#lx: got %p (error %lu), expected %s.\n", process_rights[i], handle,
+           GetLastError(), expect ? "a handle" : "none");
+        if (handle) CloseHandle(handle);
+    }
+    handle = OpenProcess(MAXIMUM_ALLOWED, FALSE, pid);
+    ok(handle != NULL, "process maximum: error %lu.\n", GetLastError());
+    if (handle && !NtQueryObject(handle, ObjectBasicInformation, &info, sizeof(info), NULL))
+        ok(info.GrantedAccess == allows, "process maximum %#lx, expected %#lx.\n", info.GrantedAccess, allows);
+    if (handle) CloseHandle(handle);
+
+    allows = label_allows(policy, &thread_map);
+    for (i = 0; i < ARRAY_SIZE(thread_rights); i++)
+    {
+        BOOL expect = !(thread_rights[i] & ~allows);
+        handle = OpenThread(thread_rights[i], FALSE, tid);
+        ok(!handle == !expect, "thread %#lx: got %p (error %lu), expected %s.\n", thread_rights[i], handle,
+           GetLastError(), expect ? "a handle" : "none");
+        if (handle) CloseHandle(handle);
+    }
+    handle = OpenThread(MAXIMUM_ALLOWED, FALSE, tid);
+    ok(handle != NULL, "thread maximum: error %lu.\n", GetLastError());
+    if (handle && !NtQueryObject(handle, ObjectBasicInformation, &info, sizeof(info), NULL))
+        ok(info.GrantedAccess == allows, "thread maximum %#lx, expected %#lx.\n", info.GrantedAccess, allows);
+    if (handle) CloseHandle(handle);
+}
+
+/* a Low process on its Medium (or higher) parent: the label of the parent's process object decides (Windows 11: a Low child
+ * gets PROCESS_TERMINATE, QUERY_LIMITED and SYNCHRONIZE). Wine gives processes a label only while elevation is enforced */
+static void test_label_process(void)
+{
+    SID_IDENTIFIER_AUTHORITY authority = {SECURITY_MANDATORY_LABEL_AUTHORITY};
+    TOKEN_MANDATORY_LABEL label = {{0}};
+    STARTUPINFOA si = {sizeof(si)};
+    PROCESS_INFORMATION pi;
+    SYSTEM_MANDATORY_LABEL_ACE *ace;
+    PSECURITY_DESCRIPTOR sd;
+    HANDLE primary, token;
+    BOOL present, defaulted, ret;
+    char cmdline[MAX_PATH + 64];
+    DWORD size = 0, policy;
+    PACL sacl;
+    PSID low;
+
+    GetKernelObjectSecurity(GetCurrentProcess(), LABEL_SECURITY_INFORMATION, NULL, 0, &size);
+    sd = HeapAlloc(GetProcessHeap(), 0, size ? size : 1);
+    ret = GetKernelObjectSecurity(GetCurrentProcess(), LABEL_SECURITY_INFORMATION, sd, size, &size);
+    ok(ret, "GetKernelObjectSecurity failed, error %lu.\n", GetLastError());
+    sacl = NULL;
+    if (ret) GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted);
+    if (!sacl || !sacl->AceCount || !GetAce(sacl, 0, (void **)&ace) || ace->Header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE)
+    {
+        skip("the process has no label (Wine: elevation not enforced), skipping the two-process case.\n");
+        HeapFree(GetProcessHeap(), 0, sd);
+        return;
+    }
+    policy = ace->Mask;
+    HeapFree(GetProcessHeap(), 0, sd);
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY,
+                           &primary);
+    ok(ret, "OpenProcessToken failed, error %lu.\n", GetLastError());
+    if (!ret) return;
+    ret = DuplicateTokenEx(primary, MAXIMUM_ALLOWED, NULL, SecurityImpersonation, TokenPrimary, &token);
+    CloseHandle(primary);
+    ok(ret, "DuplicateTokenEx failed, error %lu.\n", GetLastError());
+    if (!ret) return;
+    AllocateAndInitializeSid(&authority, 1, SECURITY_MANDATORY_LOW_RID, 0, 0, 0, 0, 0, 0, 0, &low);
+    label.Label.Attributes = SE_GROUP_INTEGRITY;
+    label.Label.Sid = low;
+    ret = SetTokenInformation(token, TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid(low));
+    ok(ret, "SetTokenInformation failed, error %lu.\n", GetLastError());
+    FreeSid(low);
+    sprintf(cmdline, "%s security label_child %lu %lu %lu", myARGV[0], GetCurrentProcessId(), GetCurrentThreadId(), policy);
+    ret = ret && CreateProcessAsUserA(token, NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    ok(ret, "CreateProcessAsUser failed, error %lu.\n", GetLastError());
+    CloseHandle(token);
+    if (!ret) return;
+    wait_child_process(&pi);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
 static void test_AccessCheck(void)
 {
     PSID EveryoneSid = NULL, AdminSid = NULL, UsersSid = NULL;
@@ -14124,6 +14230,9 @@ START_TEST(security)
             test_lowbox_privileges_child( myARGV[3] );
         else if (!strcmp(myARGV[2], "startup_child"))
             ;  /* test_restricted_token_startup: it started */
+        else if (!strcmp(myARGV[2], "label_child") && myARGC >= 6)
+            test_label_process_child( strtoul( myARGV[3], NULL, 10 ), strtoul( myARGV[4], NULL, 10 ),
+                                      strtoul( myARGV[5], NULL, 10 ) );
         return;
     }
     test_kernel_objects_security();
@@ -14140,6 +14249,7 @@ START_TEST(security)
     test_accesscheck_owner_rights();
     test_accesscheck_inherit_only_label();
     test_label_policy();
+    test_label_process();
     test_token_attr();
     test_GetTokenInformation();
     test_LookupAccountSid();
