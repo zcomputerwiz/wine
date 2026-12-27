@@ -1125,6 +1125,10 @@ static void test_colors(void)
     bi.clrFore = old_colors[1];
     ret = SendMessageA(hRebar, RB_SETBANDINFOA, 1, (LPARAM)&bi);
     ok(ret, "RB_SETBANDINFOA failed\n");
+    /* one that comes after the control was given colors has those */
+    SendMessageA(hRebar, RB_SETBKCOLOR, 0, RGB(1, 2, 3));
+    SendMessageA(hRebar, RB_SETTEXTCOLOR, 0, RGB(4, 5, 6));
+    add_band_w(hRebar, "", 0, 10, 10);
 
     ret = SetSysColors(ARRAY_SIZE(indices), indices, colors);
     ok(ret, "SetSysColors failed\n");
@@ -1137,6 +1141,10 @@ static void test_colors(void)
     ok(ret, "RB_GETBANDINFOA failed\n");
     compare(bi.clrBack, old_colors[0], "%lx");
     compare(bi.clrFore, old_colors[1], "%lx");
+    ret = SendMessageA(hRebar, RB_GETBANDINFOA, 2, (LPARAM)&bi);
+    ok(ret, "RB_GETBANDINFOA failed\n");
+    compare(bi.clrBack, RGB(1, 2, 3), "%lx");
+    compare(bi.clrFore, RGB(4, 5, 6), "%lx");
 
     SetSysColors(ARRAY_SIZE(indices), indices, old_colors);
     SendMessageA(hRebar, WM_SYSCOLORCHANGE, 0, 0);

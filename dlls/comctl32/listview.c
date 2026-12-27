@@ -3023,14 +3023,16 @@ static void LISTVIEW_ArrangeGroups(LISTVIEW_INFO *infoPtr)
     }
 }
 
-/* Windows XP's group header: the name in blue over a line that fades out; on a dark window (high contrast) in the text color */
+/* Windows XP's group header: the name in blue over a line that fades out; on a dark window (high contrast, or a program's own colors)
+ * in the list's text color */
 static void LISTVIEW_DrawGroupHeaders(const LISTVIEW_INFO *infoPtr, HDC hdc)
 {
     INT g, count = DPA_GetPtrCount(infoPtr->hdpaGroups), width = infoPtr->rcList.right - infoPtr->rcList.left;
     COLORREF back = infoPtr->clrBk == CLR_NONE ? comctl32_color.clrWindow : infoPtr->clrBk;
     BOOL dark = GetRValue(back) * 299 + GetGValue(back) * 587 + GetBValue(back) * 114 < 128 * 1000;
-    COLORREF rule = dark ? comctl32_color.clrWindowText : RGB(0x8e, 0xac, 0xde);
-    COLORREF old_color = SetTextColor(hdc, dark ? comctl32_color.clrWindowText : RGB(0x0e, 0x3d, 0xb6));
+    COLORREF text = infoPtr->clrText == CLR_DEFAULT ? comctl32_color.clrWindowText : infoPtr->clrText;
+    COLORREF rule = dark ? text : RGB(0x8e, 0xac, 0xde);
+    COLORREF old_color = SetTextColor(hdc, dark ? text : RGB(0x0e, 0x3d, 0xb6));
     HFONT font = infoPtr->hFont ? infoPtr->hFont : infoPtr->hDefaultFont, bold, old_font;
     LOGFONTW lf;
     POINT origin;
