@@ -773,10 +773,10 @@ static ACCESS_MASK s0_view( ACCESS_MASK access )
  * 64-bit view to its Wow6432Node twin. */
 ACCESS_MASK wexkey_target_access( const struct wexkey_target *t, ACCESS_MASK access )
 {
-    if (t->remote) return t->parent && is_wow64() ? access : s0_view( access );
-    /* a per-session key below a key of the 64-bit view, opened here by its absolute path */
-    if (t->use_abs && t->parent_view == KEY_WOW64_64KEY && !(access & KEY_WOW64_32KEY)) return access | KEY_WOW64_64KEY;
-    return access;
+    if (t->parent) return is_wow64() ? access : s0_view( access );
+    /* a name relative to a key of the 64-bit view, opened by its absolute path */
+    if (t->use_abs && t->parent_view == KEY_WOW64_64KEY && !(access & KEY_WOW64_32KEY)) access |= KEY_WOW64_64KEY;
+    return t->remote ? s0_view( access ) : access;
 }
 
 /* a key that is the same one in both views, and so is every name below it: \Registry\Machine, \Registry\User and a
@@ -798,6 +798,16 @@ static BOOL s0_no_view( const WCHAR *path, unsigned int count )
         if (ch != classes[i]) return TRUE;
     }
     return FALSE;
+}
+
+/* \Registry\User\<a user>\Software\Classes or below it, where a user's hive has its two views */
+static BOOL s0_in_classes( const WCHAR *path, unsigned int count )
+{
+    unsigned int n = wex_session_key_match( path, count, "\\Registry\\User" );
+
+    if (!n || n == count) return FALSE;
+    for (n++; n < count && path[n] != '\\'; n++) /* the user */;
+    return n < count && wex_session_key_match( path + n, count - n, "\\Software\\Classes" );
 }
 
 /* The real name of a key that was just opened there, asked on the same channel: a key of another view than its parent's
@@ -861,7 +871,7 @@ unsigned int wexkey_add_target( HANDLE *key, obj_handle_t remote, unsigned int g
     UNICODE_STRING name;
     unsigned int status;
 
-    access = s0_view( access );
+    access = s0_view( t->parent ? access : wexkey_target_access( t, access ) );
     if (t->parent && t->parent_view &&
         t->parent_view != (access & KEY_WOW64_64KEY ? KEY_WOW64_64KEY : KEY_WOW64_32KEY))
     {
@@ -963,8 +973,8 @@ static BOOL name_is( const WCHAR *path, unsigned int len, const char *name )
  * \Registry (HKEY_USERS is a key here: it shows this server's list of hives, with those loaded by RegLoadKey), or a key
  * of the user's hive that was opened before session 0 got the hive. The key's path is asked for only when the name can
  * be one of the first kind, or when this process can have keys of the second. TRUE with the absolute path, which the
- * caller frees. */
-static BOOL s0_local_parent( HANDLE parent, const UNICODE_STRING *name, UNICODE_STRING *path )
+ * caller frees, and the view of the key: the server's name of it is that of the 64-bit view. */
+static BOOL s0_local_parent( HANDLE parent, const UNICODE_STRING *name, UNICODE_STRING *path, ACCESS_MASK *view )
 {
     BOOL below_user = name_starts( name, "s-1-", TRUE ) || name_starts( name, ".default", FALSE );
     BOOL below_root = name_starts( name, "user", FALSE ) || name_starts( name, "machine", FALSE );
@@ -1000,7 +1010,10 @@ static BOOL s0_local_parent( HANDLE parent, const UNICODE_STRING *name, UNICODE_
         (below_root && name_is( info->Name, info->NameLength, "\\Registry" )))
         ret = s0_route_path( path->Buffer, path->Length );
     else if (s0_hive_late && s0_user_candidate( info->Name, info->NameLength ))
+    {
         ret = s0_route_path( path->Buffer, path->Length );
+        if (s0_in_classes( info->Name, info->NameLength / sizeof(WCHAR) )) *view = KEY_WOW64_64KEY;
+    }
     if (!ret) free( path->Buffer );
 
 done:
@@ -1038,7 +1051,7 @@ NTSTATUS wexkey_target_init( const OBJECT_ATTRIBUTES *attr, struct wexkey_target
         t->remote = TRUE;
     }
     else if (attr->RootDirectory && attr->ObjectName &&
-             s0_local_parent( attr->RootDirectory, attr->ObjectName, &t->path ))
+             s0_local_parent( attr->RootDirectory, attr->ObjectName, &t->path, &t->parent_view ))
     {
         t->owned = t->remote = t->use_abs = TRUE;
         t->abs = *attr;
