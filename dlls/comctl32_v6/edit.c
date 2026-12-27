@@ -3024,6 +3024,15 @@ static inline void EDIT_WM_Cut(EDITSTATE *es)
 }
 
 
+/* "Hide pointer while typing" of the Mouse control panel (WineExplorer): the next move of the mouse sets it again */
+static void EDIT_HidePointer(void)
+{
+	BOOL hide = FALSE;
+
+	if (SystemParametersInfoW(SPI_GETMOUSEVANISH, 0, &hide, 0) && hide) SetCursor(NULL);
+}
+
+
 /*********************************************************************
  *
  *	WM_CHAR
@@ -3099,7 +3108,10 @@ static LRESULT EDIT_WM_Char(EDITSTATE *es, WCHAR c)
 			break;
 
 		if (!(es->style & ES_READONLY) && (c >= ' ') && (c != 127))
+		{
 			EDIT_EM_ReplaceSel(es, TRUE, &c, 1, TRUE, TRUE);
+			EDIT_HidePointer();
+		}
 		break;
 	}
     return 1;

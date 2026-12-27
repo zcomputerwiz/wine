@@ -35,6 +35,7 @@
 #include "msstyles.h"
 
 #include "wine/debug.h"
+#include "wine/compat_layer.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(uxtheme);
 
@@ -185,6 +186,12 @@ static void UXTHEME_LoadTheme(BOOL reload)
      * style is loaded and windows are drawn classic; the account's choice stays in the registry for the next start. */
     if (bThemeActive && GetSystemMetrics(SM_CLEANBOOT)) {
         TRACE("Safe Mode: theming not loaded\n");
+        bThemeActive = FALSE;
+    }
+
+    /* "Disable visual themes" on the Compatibility page of this program: the same, for this process only */
+    if (bThemeActive && wine_has_compat_layer(L"DISABLETHEMES")) {
+        TRACE("theming disabled for this program\n");
         bThemeActive = FALSE;
     }
 

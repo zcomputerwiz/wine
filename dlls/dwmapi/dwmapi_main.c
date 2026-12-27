@@ -33,6 +33,7 @@
 #include "ntuser.h"
 #include "dwmapi.h"
 #include "wine/debug.h"
+#include "wine/compat_layer.h"
 #include "wine/dwm_protocol.h"
 #include "wine/dcomp_underlay.h"
 #include "dwm_client.h"
@@ -310,14 +311,18 @@ HRESULT WINAPI DwmEnableComposition(UINT uCompositionAction)
     return S_OK;
 }
 
+static DWORD dwm_frame_style(void);
+
+/* "Disable visual themes" on the Compatibility page of this program: it has no style whose parts could be drawn over Aero's
+ * glass, so its windows get none, and have the classic frame. The Windows 10/11 frame needs no style. */
 static BOOL dwm_alpha_is_enabled(void)
 {
-    static int enabled = -1;
+    static int enabled = -1, no_themes = -1;
     if (enabled < 0) enabled = read_gate(L"DwmAlpha");
-    return enabled;
+    if (!enabled) return FALSE;
+    if (no_themes < 0) no_themes = wine_has_compat_layer(L"DISABLETHEMES");
+    return !no_themes || dwm_frame_style() != 1;
 }
-
-static DWORD dwm_frame_style(void);
 
 static BOOL dwm_frame_is_enabled(void)
 {
@@ -589,7 +594,7 @@ void WINAPI WexDwmpRefreshFrame(HWND hwnd)
         update_backdrop(hwnd);
         return;
     }
-    if (!dwm_frame_is_enabled() && RemovePropW(hwnd, L"__wine_aero_asked") &&
+    if ((!dwm_frame_is_enabled() || !dwm_alpha_is_enabled()) && RemovePropW(hwnd, L"__wine_aero_asked") &&
         !margins.cxLeftWidth && !margins.cxRightWidth && !margins.cyTopHeight && !margins.cyBottomHeight)
     {
         for (i = 0; i < 4; i++) RemovePropW(hwnd, margin_props[i]);

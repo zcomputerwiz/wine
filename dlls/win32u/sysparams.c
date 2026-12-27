@@ -6539,8 +6539,9 @@ static UINT_ENTRY( MOUSEKEYS_FLAGS, 62, MOUSEKEYS_KEY, "Flags" );
 static UINT_ENTRY( MOUSEKEYS_MAXSPEED, 80, MOUSEKEYS_KEY, "MaximumSpeed" );
 static UINT_ENTRY( MOUSEKEYS_TIMETOMAX, 3000, MOUSEKEYS_KEY, "TimeToMaximumSpeed" );
 
-/* byte 2 bit 0x04 is SPI_GETDROPSHADOW (menus and tooltips cast a shadow), on in Windows XP; WineExplorer turns it on */
-static BYTE user_prefs[8] = { 0x10, 0x00, 0x04, 0x80, 0x12, 0x00, 0x00, 0x00 };
+/* byte 2 bit 0x04 is SPI_GETDROPSHADOW (menus and tooltips cast a shadow), on in Windows XP; WineExplorer turns it on;
+ * so does it with bit 0x01, SPI_GETMOUSEVANISH (typing in an edit control hides the pointer) */
+static BYTE user_prefs[8] = { 0x10, 0x00, 0x05, 0x80, 0x12, 0x00, 0x00, 0x00 };
 static BINARY_ENTRY( USERPREFERENCESMASK, user_prefs, DESKTOP_KEY, "UserPreferencesMask" );
 
 static FONT_ENTRY( CAPTIONLOGFONT, FW_BOLD, METRICS_KEY, "CaptionFont" );
@@ -6896,6 +6897,11 @@ void invalidate_font_smoothing( UINT action )
         break;
     case SPI_SETFONTSMOOTHINGORIENTATION:
         entry_FONTSMOOTHINGORIENTATION.hdr.loaded = FALSE;
+        break;
+    /* (one of the many flags there, for programs that ask at each key) */
+    case SPI_SETMOUSESONAR:
+    case SPI_SETMOUSEVANISH:
+        entry_USERPREFERENCESMASK.hdr.loaded = FALSE;
         break;
     }
 }
