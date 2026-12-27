@@ -1,0 +1,5 @@
+TESTDLL = windows.devices.sensors.dll
+IMPORTS = combase
+
+SOURCES = \
+	sensors.c
