@@ -1038,6 +1038,8 @@ SOURCES = \
 	windows.applicationmodel.useractivities.idl \
 	windows.applicationmodel.resources.core.idl \
 	windows.applicationmodel.resources.idl \
+	windows.applicationmodel.store.preview.idl \
+	windows.applicationmodel.store.preview.installcontrol.idl \
 	windows.data.json.idl \
 	windows.data.xml.dom.idl \
 	windows.devices.bluetooth.advertisement.idl \
@@ -1233,6 +1235,10 @@ SOURCES = \
 	wine/wingdi16.h \
 	wine/winhttp_priv.h \
 	wine/winnet16.h \
+	wine/winrt_async.h \
+	wine/winrt_events.h \
+	wine/winrt_map.h \
+	wine/winrt_vector.h \
 	wine/winuser16.h \
 	winerror.h \
 	winevt.h \

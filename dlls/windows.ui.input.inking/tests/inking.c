@@ -827,6 +827,39 @@ static void test_presenter_input(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IVectorView_InkPoint_get_Size( ink_points, &size );
     ok( hr == S_OK && size == 3, "got hr %#lx, size %u.\n", hr, size );
+    {
+        IIterable_InkPoint *iterable = NULL;
+        IIterator_InkPoint *iterator = NULL;
+        IInkPoint *pts[2] = {0};
+        UINT32 count = 0xdeadbeef, i;
+
+        hr = IVectorView_InkPoint_GetMany( ink_points, 3, 2, pts, &count );
+        ok( hr == S_OK && count == 0, "view GetMany at end got hr %#lx, count %u.\n", hr, count );
+        hr = IVectorView_InkPoint_QueryInterface( ink_points, &IID_IIterable_InkPoint, (void **)&iterable );
+        ok( hr == S_OK && iterable, "got hr %#lx.\n", hr );
+        if (SUCCEEDED(hr) && iterable)
+        {
+            hr = IIterable_InkPoint_First( iterable, &iterator );
+            ok( hr == S_OK && iterator, "got hr %#lx.\n", hr );
+            if (SUCCEEDED(hr) && iterator)
+            {
+                count = 0xdeadbeef;
+                hr = IIterator_InkPoint_GetMany( iterator, 2, pts, &count );
+                ok( hr == S_OK && count == 2, "iter GetMany #1 got hr %#lx, count %u.\n", hr, count );
+                if (SUCCEEDED(hr)) for (i = 0; i < count; i++) IInkPoint_Release( pts[i] );
+                count = 0xdeadbeef;
+                hr = IIterator_InkPoint_GetMany( iterator, 2, pts, &count );
+                ok( hr == S_OK && count == 1, "iter GetMany #2 got hr %#lx, count %u.\n", hr, count );
+                if (SUCCEEDED(hr)) for (i = 0; i < count; i++) IInkPoint_Release( pts[i] );
+                count = 0xdeadbeef;
+                hr = IIterator_InkPoint_GetMany( iterator, 2, pts, &count );
+                ok( hr == S_OK && count == 0, "iter GetMany #3 got hr %#lx, count %u.\n", hr, count );
+                if (SUCCEEDED(hr)) for (i = 0; i < count; i++) IInkPoint_Release( pts[i] );
+                IIterator_InkPoint_Release( iterator );
+            }
+            IIterable_InkPoint_Release( iterable );
+        }
+    }
     IVectorView_InkPoint_Release( ink_points );
     IInkStroke2_Release( stroke2 );
     /* an inked stroke has a start time and a duration (a built one has neither) */

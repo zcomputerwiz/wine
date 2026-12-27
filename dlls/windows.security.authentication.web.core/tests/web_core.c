@@ -97,6 +97,34 @@ static IActivationFactory *get_factory( const WCHAR *name )
     return SUCCEEDED(hr) ? factory : NULL;
 }
 
+/* the lookup for a user checks the provider's id first, as the others do */
+static void test_provider_for_user( IActivationFactory *factory )
+{
+    IWebAuthenticationCoreManagerStatics2 *statics;
+    IAsyncOperation_WebAccountProvider *op;
+    HSTRING id, authority;
+    HRESULT hr;
+
+    hr = IActivationFactory_QueryInterface( factory, &IID_IWebAuthenticationCoreManagerStatics2, (void **)&statics );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED( hr )) return;
+    hr = IWebAuthenticationCoreManagerStatics2_FindAccountProviderWithAuthorityForUserAsync( statics, NULL, NULL, NULL, &op );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    id = hstring( L"https://login.microsoft.com" );
+    authority = hstring( L"consumers" );
+    op = NULL;
+    hr = IWebAuthenticationCoreManagerStatics2_FindAccountProviderWithAuthorityForUserAsync( statics, id, authority, NULL, &op );
+    ok( hr == S_OK && op, "got hr %#lx, operation %p.\n", hr, op );
+    if (op)
+    {
+        wait_async( op );
+        IAsyncOperation_WebAccountProvider_Release( op );
+    }
+    WindowsDeleteString( id );
+    WindowsDeleteString( authority );
+    IWebAuthenticationCoreManagerStatics2_Release( statics );
+}
+
 static void test_manager(void)
 {
     IWebAuthenticationCoreManagerStatics *statics;
@@ -125,8 +153,10 @@ static void test_manager(void)
     check_interface( factory, &IID_IUnknown );
     check_interface( factory, &IID_IInspectable );
     check_interface( factory, &IID_IAgileObject );
+    check_interface( factory, &IID_IWebAuthenticationCoreManagerStatics2 );
     check_interface( factory, &IID_IWebAuthenticationCoreManagerStatics4 );
     check_interface( factory, &IID_IWebAuthenticationCoreManagerInterop );
+    test_provider_for_user( factory );
 
     hr = IActivationFactory_QueryInterface( factory, &IID_IWebAuthenticationCoreManagerStatics, (void **)&statics );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -837,6 +867,13 @@ static UINT32 broker_accounts( IWebAuthenticationCoreManagerStatics4 *statics4, 
 
         IVectorView_WebAccount_get_Size( accounts, &count );
         if (count && first) IVectorView_WebAccount_GetAt( accounts, 0, first );
+        {
+            IWebAccount *items[2] = {0};
+            UINT32 got = 0xdeadbeef;
+
+            hr = IVectorView_WebAccount_GetMany( accounts, count, 1, items, &got );
+            ok( hr == S_OK && got == 0, "view GetMany at end got hr %#lx, count %u.\n", hr, got );
+        }
         /* the list can be walked as programs' foreach loops do */
         hr = IVectorView_WebAccount_QueryInterface( accounts, &IID_IIterable_WebAccount, (void **)&iterable );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -846,8 +883,22 @@ static UINT32 broker_accounts( IWebAuthenticationCoreManagerStatics4 *statics4, 
             ok( hr == S_OK, "got hr %#lx.\n", hr );
             if (SUCCEEDED(hr))
             {
+                UINT32 total = 0, step, got;
+                IWebAccount *items[1] = {0};
+
                 IIterator_WebAccount_get_HasCurrent( iterator, &has_current );
                 ok( has_current == (count != 0), "got HasCurrent %d for %u accounts.\n", has_current, count );
+                for (step = 0; step <= count + 1; step++)
+                {
+                    got = 0xdeadbeef;
+                    hr = IIterator_WebAccount_GetMany( iterator, 1, items, &got );
+                    ok( hr == S_OK, "iter GetMany step %u got hr %#lx.\n", step, hr );
+                    if (FAILED(hr) || !got) break;
+                    total += got;
+                    IWebAccount_Release( items[0] );
+                    items[0] = NULL;
+                }
+                ok( total == count, "iter GetMany walked %u items, expected %u.\n", total, count );
                 IIterator_WebAccount_Release( iterator );
             }
             IIterable_WebAccount_Release( iterable );

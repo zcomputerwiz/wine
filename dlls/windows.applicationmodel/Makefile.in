@@ -12,6 +12,7 @@ SOURCES = \
 	main.c \
 	map.c \
 	package.c \
+	packagecatalog.c \
 	pri.c \
 	resources.c \
 	staterepository.c \
