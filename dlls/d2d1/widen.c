@@ -30,8 +30,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(d2d);
 
 /* the points of one round join or cap */
 #define WIDEN_MAX_ARC 256
-/* more dashes than this in a figure are not told apart */
-#define WIDEN_MAX_DASHES 65536.0f
+/* Dashes and gaps in a figure; with more it is drawn as a solid line. A path geometry of ours compares every figure with every other one
+ * when it is closed: 5000 dashes take it about a second. */
+#define WIDEN_MAX_DASHES 10000.0f
 
 struct widen_point
 {
@@ -58,7 +59,7 @@ struct widen_sink
     UINT32 dash_count;
     float dash_offset;
 
-    struct widen_line line, dash;
+    struct widen_line line, dash, head;
     BOOL round, segments, failed;
 };
 
@@ -92,14 +93,15 @@ static BOOL widen_direction(const D2D1_POINT_2F *a, const D2D1_POINT_2F *b, D2D1
     return TRUE;
 }
 
-static void widen_line_add(struct widen_sink *sink, struct widen_line *line, const D2D1_POINT_2F *p, BOOL round)
+/* P by value: it may come from the array that moves here */
+static void widen_line_add(struct widen_sink *sink, struct widen_line *line, D2D1_POINT_2F p, BOOL round)
 {
     if (!d2d_array_reserve((void **)&line->points, &line->size, line->count + 1, sizeof(*line->points)))
     {
         sink->failed = TRUE;
         return;
     }
-    line->points[line->count].p = *p;
+    line->points[line->count].p = p;
     line->points[line->count++].round = round;
 }
 
@@ -282,29 +284,37 @@ static void widen_polyline(struct widen_sink *sink, const struct widen_line *lin
     widen_cap(sink, &line->points[line->count - 1].p, &previous, end_cap);
 }
 
-/* the dashes along the figure, each a line of its own */
+/* The dashes along the figure, each a line of its own (measured on Windows 11). The offset may leave a dash or a gap of no length at the
+ * start, and one that ends exactly at the end is not followed by the next; so a dash of no length can stand at either end, and shows by its
+ * caps. A line starts and ends with its own caps where a dash is there, except that a dash which begins at the start because a gap has just
+ * ended has the cap of a dash. A closed figure has caps of dashes only, and the dash that runs through its first corner is one with the join
+ * of that corner; a dash that only touches the corner is not. */
 static void widen_dashes(struct widen_sink *sink, BOOL closed, float period)
 {
-    struct widen_line *line = &sink->line, *dash = &sink->dash;
+    struct widen_line *line = &sink->line, *dash = &sink->dash, *head = &sink->head;
     D2D1_CAP_STYLE start_cap = closed ? sink->dash_cap : sink->start_cap;
+    D2D1_CAP_STYLE end_cap = closed ? sink->dash_cap : sink->end_cap;
     float width = 2.0f * sink->half, left, at, length, step;
-    D2D1_POINT_2F u = {1.0f, 0.0f}, p;
+    D2D1_POINT_2F u = {1.0f, 0.0f}, p = line->points[0].p;
+    BOOL through, first = TRUE;
     UINT32 index = 0;
     size_t i;
 
-    if (closed) widen_line_add(sink, line, &line->points[0].p, line->points[0].round);
+    if (closed) widen_line_add(sink, line, line->points[0].p, line->points[0].round);
     if (sink->failed) return;
 
     /* odd patterns alternate from one round to the next */
     if (sink->dash_count & 1) period *= 2.0f;
     left = fmodf(sink->dash_offset * width, period);
     if (left < 0.0f) left += period;
-    while (left > 0.0f && left >= sink->dashes[index % sink->dash_count] * width)
+    while (left > sink->dashes[index % sink->dash_count] * width)
         left -= sink->dashes[index++ % sink->dash_count] * width;
     left = sink->dashes[index % sink->dash_count] * width - left;
+    if (index & 1) start_cap = sink->dash_cap;
+    through = closed && !(index & 1) && left > 0.0f;
 
-    dash->count = 0;
-    if (!(index & 1)) widen_line_add(sink, dash, &line->points[0].p, FALSE);
+    dash->count = head->count = 0;
+    if (!(index & 1)) widen_line_add(sink, dash, p, FALSE);
     for (i = 0; i + 1 < line->count && !sink->failed; ++i)
     {
         const struct widen_point *a = &line->points[i], *b = &line->points[i + 1];
@@ -312,24 +322,66 @@ static void widen_dashes(struct widen_sink *sink, BOOL closed, float period)
         if (!widen_direction(&a->p, &b->p, &u, &length)) continue;
         for (at = 0.0f; at < length && !sink->failed;)
         {
+            if (!(left > 0.0f))
+            {
+                /* the line goes on */
+                if (index & 1)
+                {
+                    dash->count = 0;
+                    widen_line_add(sink, dash, p, FALSE);
+                }
+                else if (first && through)
+                {
+                    struct widen_line swap = *head;
+                    *head = *dash;
+                    *dash = swap;
+                    first = FALSE;
+                }
+                else
+                {
+                    widen_polyline(sink, dash, FALSE, &u, start_cap, sink->dash_cap);
+                    first = FALSE;
+                }
+                if (!(index & 1)) start_cap = sink->dash_cap;
+                left = sink->dashes[++index % sink->dash_count] * width;
+                continue;
+            }
             step = min(left, length - at);
             at += step;
             left -= step;
             p = at < length ? widen_offset(&a->p, &u, at) : b->p;
-            if (!(index & 1) && step > 0.0f) widen_line_add(sink, dash, &p, at == step && b->round);
-            if (left > 0.0f) continue;
-            if (!(index & 1) && dash->count && !sink->failed)
-            {
-                widen_polyline(sink, dash, FALSE, &u, start_cap, sink->dash_cap);
-                dash->count = 0;
-            }
-            start_cap = sink->dash_cap;
-            left = sink->dashes[++index % sink->dash_count] * width;
-            if (!(index & 1)) widen_line_add(sink, dash, &p, FALSE);
+            if (!(index & 1)) widen_line_add(sink, dash, p, at == step && b->round);
         }
     }
-    if (dash->count > 1 && !sink->failed)
-        widen_polyline(sink, dash, FALSE, &u, start_cap, closed ? sink->dash_cap : sink->end_cap);
+    if (sink->failed) return;
+
+    if ((index & 1) && !(left > 0.0f))
+    {
+        /* the gap ends here: a dash of no length */
+        dash->count = 0;
+        widen_line_add(sink, dash, p, FALSE);
+        if (sink->failed) return;
+        widen_polyline(sink, dash, FALSE, &u, sink->dash_cap, end_cap);
+    }
+    else if (!(index & 1))
+    {
+        if (through && first)
+        {
+            /* one dash all around */
+            dash->points[0].round = dash->points[dash->count - 1].round;
+            --dash->count;
+            widen_polyline(sink, dash, TRUE, &u, start_cap, end_cap);
+            return;
+        }
+        if (through && left > 0.0f)
+        {
+            for (i = 1; i < head->count; ++i) widen_line_add(sink, dash, head->points[i].p, head->points[i].round);
+            head->count = 0;
+            if (sink->failed) return;
+        }
+        widen_polyline(sink, dash, FALSE, &u, start_cap, end_cap);
+    }
+    if (head->count) widen_polyline(sink, head, FALSE, &u, sink->dash_cap, sink->dash_cap);
 }
 
 static HRESULT STDMETHODCALLTYPE widen_sink_QueryInterface(ID2D1SimplifiedGeometrySink *iface, REFIID iid, void **out)
@@ -370,7 +422,7 @@ static void STDMETHODCALLTYPE widen_sink_BeginFigure(ID2D1SimplifiedGeometrySink
     /* a hollow figure has a stroke as well */
     sink->line.count = 0;
     sink->segments = FALSE;
-    widen_line_add(sink, &sink->line, &p, FALSE);
+    widen_line_add(sink, &sink->line, p, FALSE);
 }
 
 static void STDMETHODCALLTYPE widen_sink_AddLines(ID2D1SimplifiedGeometrySink *iface, const D2D1_POINT_2F *points, UINT32 count)
@@ -384,7 +436,7 @@ static void STDMETHODCALLTYPE widen_sink_AddLines(ID2D1SimplifiedGeometrySink *i
 
         sink->segments = TRUE;
         if (last->x != points[i].x || last->y != points[i].y)
-            widen_line_add(sink, &sink->line, &points[i], sink->round);
+            widen_line_add(sink, &sink->line, points[i], sink->round);
     }
 }
 
@@ -409,7 +461,10 @@ static void STDMETHODCALLTYPE widen_sink_EndFigure(ID2D1SimplifiedGeometrySink *
     if (sink->failed || !sink->segments) return;    /* a point alone has no stroke */
     if (closed && line->count > 1 && line->points[line->count - 1].p.x == line->points[0].p.x
             && line->points[line->count - 1].p.y == line->points[0].p.y)
+    {
+        line->points[0].round = line->points[line->count - 1].round;
         --line->count;
+    }
     if (line->count < 2)
     {
         widen_polyline(sink, line, FALSE, &right, sink->start_cap, sink->end_cap);
@@ -499,6 +554,7 @@ HRESULT d2d_geometry_widen(ID2D1Geometry *geometry, float stroke_width, ID2D1Str
     if (SUCCEEDED(hr) && sink.failed) hr = E_OUTOFMEMORY;
     free(sink.line.points);
     free(sink.dash.points);
+    free(sink.head.points);
     return hr;
 }
 
