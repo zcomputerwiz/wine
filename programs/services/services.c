@@ -1933,7 +1933,9 @@ static DWORD process_wait_for_client(struct process_entry *process, const WCHAR 
         }
         if (!GetNamedPipeClientProcessId(process->control_pipe, &pid)) pid = 0;
         if (process_is_client(process, pid)) return ERROR_SUCCESS;
-        WINE_WARN("process %04lx is not the program of service %s: refused\n", pid, wine_dbgstr_w(name));
+        /* (often why the service itself gets error 1053: its program does not have the variable and took another pipe) */
+        WINE_ERR("process %04lx is not the program of service %s, which is process %04lx: refused\n", pid,
+                 wine_dbgstr_w(name), GetProcessId(process->process));
         DisconnectNamedPipe(process->control_pipe);
     }
     WINE_ERR("service %s failed to start\n", wine_dbgstr_w(name));
