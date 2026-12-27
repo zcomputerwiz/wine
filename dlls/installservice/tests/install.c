@@ -346,11 +346,14 @@ static void test_AppInstallManager(void)
     hr = IAppInstallManager_GetIsApplicableAsync( manager, NULL, NULL, &bool_op );
     ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
 
+    /* nothing is installed here, so nothing may be */
     hr = IAppInstallManager_GetIsAppAllowedToInstallAsync( manager, NULL, &bool_op );
-    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
+    ok( hr == S_OK && bool_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_bool_op( bool_op, FALSE );
 
     hr = IAppInstallManager6_GetIsPackageIdentityAllowedToInstallAsync( manager6, NULL, NULL, NULL, &bool_op );
-    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
+    ok( hr == S_OK && bool_op, "got hr %#lx.\n", hr );
+    if (SUCCEEDED( hr )) check_bool_op( bool_op, FALSE );
 
     hr = IAppInstallManager_SearchForAllUpdatesAsync( manager, &view_op );
     ok( hr == S_OK && view_op, "got hr %#lx.\n", hr );
