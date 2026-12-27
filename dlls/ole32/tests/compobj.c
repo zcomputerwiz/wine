@@ -4830,9 +4830,69 @@ static void test_CoRegisterActivationFilter(void)
     CoUninitialize();
 }
 
+static const CLSID CLSID_DeadServer = {0x3d5e9a71,0x5b0c,0x4c0e,{0x9f,0x26,0x71,0x0d,0x5f,0x8e,0x42,0xb6}};
+
+static void dead_server_child(void)
+{
+    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, "winetest_dead_server");
+    DWORD cookie;
+    HRESULT hr;
+
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    hr = CoRegisterClassObject(&CLSID_DeadServer, (IUnknown *)&Test_ClassFactory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &cookie);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    SetEvent(ready);
+    Sleep(30000);
+}
+
+/* the class object of a process that has ended is not registered any more */
+static void test_dead_server(void)
+{
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    char cmdline[MAX_PATH + 40];
+    IUnknown *unk;
+    HANDLE ready;
+    char **argv;
+    HRESULT hr;
+    DWORD ret;
+
+    winetest_get_mainargs(&argv);
+    ready = CreateEventA(NULL, FALSE, FALSE, "winetest_dead_server");
+    sprintf(cmdline, "\"%s\" compobj dead_server", argv[0]);
+    ret = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = WaitForSingleObject(ready, 30000);
+    ok(!ret, "the child is not ready\n");
+
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    hr = CoGetClassObject(&CLSID_DeadServer, CLSCTX_LOCAL_SERVER, NULL, &IID_IUnknown, (void **)&unk);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (hr == S_OK) IUnknown_Release(unk);
+
+    TerminateProcess(pi.hProcess, 0);
+    ret = WaitForSingleObject(pi.hProcess, 30000);
+    ok(!ret, "the child does not end\n");
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(ready);
+
+    hr = CoGetClassObject(&CLSID_DeadServer, CLSCTX_LOCAL_SERVER, NULL, &IID_IUnknown, (void **)&unk);
+    ok(hr == REGDB_E_CLASSNOTREG, "got %#lx\n", hr);
+    CoUninitialize();
+}
+
 START_TEST(compobj)
 {
+    char **argv;
+
     init_funcs();
+
+    if (winetest_get_mainargs(&argv) >= 3 && !strcmp(argv[2], "dead_server"))
+    {
+        dead_server_child();
+        return;
+    }
 
     GetTempPathA(ARRAY_SIZE(testlib), testlib);
     SetCurrentDirectoryA(testlib);
@@ -4848,6 +4908,7 @@ START_TEST(compobj)
     test_CoCreateInstance();
     test_ole_menu();
     test_CoGetClassObject();
+    test_dead_server();
     test_CoCreateInstanceEx();
     test_CoRegisterMessageFilter();
     test_CoRegisterPSClsid();
