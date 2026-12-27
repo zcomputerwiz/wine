@@ -1241,7 +1241,13 @@ static const struct test_case_filter filters_no_results[] = {
     { L"System.Devices.InterfaceEnabled := System.StructuredQueryType.Boolean#True "
       L"System.Devices.InterfaceEnabled := System.StructuredQueryType.Boolean#False", S_OK, TRUE },
     { L"System.Devices.InterfaceClassGuid :< {deadbeef-dead-beef-dead-deadbeefdead} OR "
-      L"System.Devices.InterfaceClassGuid :> {deadbeef-dead-beef-dead-deadbeefdead}", S_OK, TRUE }
+      L"System.Devices.InterfaceClassGuid :> {deadbeef-dead-beef-dead-deadbeefdead}", S_OK, TRUE },
+    /* the form of MediaDevice's selectors */
+    { L"System.Devices.InterfaceClassGuid:=\"{deadbeef-dead-beef-dead-deadbeefdead}\" AND "
+      L"System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True", S_OK, TRUE },
+    { L"System.Devices.InterfaceClassGuid:=\"{deadbeef-dead-beef-dead-deadbeefdead}\" AND "
+      L"System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True AND "
+      L"(System.Devices.WinPhone8CameraFlags:=[] OR System.Devices.WinPhone8CameraFlags:<4096)", S_OK, TRUE },
 };
 static const struct test_case_filter filters_invalid_comparand_type[] = {
     { L"System.Devices.InterfaceEnabled := \"foo\"", E_INVALIDARG },

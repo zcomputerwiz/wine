@@ -258,25 +258,39 @@ static HRESULT WINAPI media_device_statics_GetTrustLevel(IMediaDeviceStatics *if
     return windows_media_devices_GetTrustLevel(&This->IActivationFactory_iface, trustLevel);
 }
 
+/* the queries for DeviceInformation.FindAllAsync, letter by letter those of Windows 11 */
+#define ENABLED_INTERFACE(guid) L"System.Devices.InterfaceClassGuid:=\"" guid \
+        L"\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True"
+
+static const WCHAR audio_capture_selector[] = ENABLED_INTERFACE(L"{2eef81be-33fa-4800-9670-1cd474972c3f}");
+static const WCHAR audio_render_selector[] = ENABLED_INTERFACE(L"{e6327cad-dcec-4949-ae8a-991e976a79d2}");
+static const WCHAR video_capture_selector[] = ENABLED_INTERFACE(L"{e5323777-f976-4f5b-9b55-b94699c46e44}")
+        L" AND (System.Devices.WinPhone8CameraFlags:=[] OR System.Devices.WinPhone8CameraFlags:<4096)";
+
+static HRESULT create_selector(const WCHAR *selector, HSTRING *value)
+{
+    return WindowsCreateString(selector, wcslen(selector), value);
+}
+
 static HRESULT WINAPI media_device_statics_GetAudioCaptureSelector(IMediaDeviceStatics *iface,
         HSTRING *value)
 {
-    FIXME("iface %p, value %p stub!\n", iface, value);
-    return E_NOTIMPL;
+    TRACE("iface %p, value %p\n", iface, value);
+    return create_selector(audio_capture_selector, value);
 }
 
 static HRESULT WINAPI media_device_statics_GetAudioRenderSelector(IMediaDeviceStatics *iface,
         HSTRING *value)
 {
-    FIXME("iface %p, value %p stub!\n", iface, value);
-    return E_NOTIMPL;
+    TRACE("iface %p, value %p\n", iface, value);
+    return create_selector(audio_render_selector, value);
 }
 
 static HRESULT WINAPI media_device_statics_GetVideoCaptureSelector(IMediaDeviceStatics *iface,
         HSTRING *value)
 {
-    FIXME("iface %p, value %p stub!\n", iface, value);
-    return E_NOTIMPL;
+    TRACE("iface %p, value %p\n", iface, value);
+    return create_selector(video_capture_selector, value);
 }
 
 static HRESULT WINAPI media_device_statics_GetDefaultAudioCaptureId(IMediaDeviceStatics *iface,
