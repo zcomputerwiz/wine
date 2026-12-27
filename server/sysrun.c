@@ -212,6 +212,14 @@ void sysrun_drop( int raised )
     errno = err;
 }
 
+/* The server of session 0: systemd starts it with its own ids, not the launcher, so nothing above has made it non-dumpable. The
+ * programs of session 0 share its account and could read its memory; and the accounts helper serves only a server that is protected
+ * (tools/wex-accountsd, peer_ok), so without this it refuses every request (B404). */
+void sysrun_protect_server(void)
+{
+    set_not_dumpable();
+}
+
 int sysrun_process_privileged( const struct process *process )
 {
     return sysrun_active && process && process->peer_uid == getuid() && process->peer_gid == system_gid;

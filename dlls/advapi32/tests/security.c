@@ -10127,6 +10127,181 @@ static void test_restricted_token_sids(void)
     FreeSid(sid_res);
 }
 
+/* the rights of a request one by one, as AccessCheck sees them: bit by bit, those that TOKEN gets by the descriptor */
+static DWORD granted_rights(HANDLE token, const WCHAR *sddl, const GENERIC_MAPPING *mapping, DWORD rights)
+{
+    DWORD i, granted, ret = 0, size;
+    SECURITY_DESCRIPTOR *sd;
+    PRIVILEGE_SET privs[4];
+    HANDLE imp;
+    BOOL res;
+
+    res = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, (void **)&sd, NULL);
+    ok(res, "got error %lu\n", GetLastError());
+    res = DuplicateTokenEx(token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp);
+    ok(res, "got error %lu\n", GetLastError());
+    for (i = 0; i < 21; i++)
+    {
+        GENERIC_MAPPING map = *mapping;
+        BOOL access = FALSE;
+
+        if (!(rights & (1u << i))) continue;
+        size = sizeof(privs);
+        res = AccessCheck(sd, imp, 1u << i, &map, privs, &size, &granted, &access);
+        ok(res, "right %#x: got error %lu\n", 1u << i, GetLastError());
+        if (access) ret |= 1u << i;
+    }
+    CloseHandle(imp);
+    LocalFree(sd);
+    return ret;
+}
+
+/* B370: a token made with WRITE_RESTRICTED is checked against its restricting SIDs for writing only. All of this was measured on
+ * Windows 10 and Windows 11, at both widths */
+static void test_write_restricted_token(void)
+{
+    static const struct
+    {
+        const char *name;
+        GENERIC_MAPPING map;
+        DWORD rights, granted;
+    }
+    tests[] =
+    {
+        {"file",   {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS}, 0x1f01ff, 0x1200e9},
+        {"key",    {KEY_READ, KEY_WRITE, KEY_EXECUTE, KEY_ALL_ACCESS}, 0x1f003f, 0x120039},
+        {"event",  {0x20001, 0x20002, 0x120000, EVENT_ALL_ACCESS}, 0x1f0003, 0x120001},
+        {"mutex",  {0x20001, 0x20000, 0x120000, MUTEX_ALL_ACCESS}, 0x1f0001, 0x120001},
+        {"process", {0x20410, 0x20bea, 0x121001, 0x1fffff}, 0x1f3fff, 0x123415},
+        /* a right that reading or executing has as well is no writing; the three standard rights always are */
+        {"nothing writes",       {1, 0, 0, 0x1f01ff}, 0x1f01ff, 0x1201ff},
+        {"write and read",       {1, 3, 4, 0x1f01ff}, 0x1f000f, 0x12000d},
+        {"write and execute",    {1, 6, 4, 0x1f01ff}, 0x1f000f, 0x12000d},
+        {"standard, write only", {0, 0x120002, 0, 0x1f01ff}, 0x1f0003, 0x000001},
+        {"standard, all three",  {0x1f0001, 0x1f0002, 0, 0x1f01ff}, 0x1f0003, 0x120001},
+    };
+    static const GENERIC_MAPPING *file = &tests[0].map;
+    HANDLE process_token, token, full, token2, imp, event, handle;
+    SID_AND_ATTRIBUTES sids[2] = {{0}};
+    WCHAR sddl[256], *user;
+    SECURITY_ATTRIBUTES sa = {sizeof(sa)};
+    char buffer[256];
+    DWORD size, got, i;
+    BOOL ret;
+
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = GetTokenInformation(process_token, TokenUser, buffer, sizeof(buffer), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    ConvertSidToStringSidW(((TOKEN_USER *)buffer)->User.Sid, &user);
+    ConvertStringSidToSidW(L"S-1-1-0", &sids[0].Sid);
+    ConvertStringSidToSidW(L"S-1-5-33", &sids[1].Sid);
+
+    ret = CreateRestrictedToken(process_token, WRITE_RESTRICTED, 0, NULL, 0, NULL, 2, sids, &token);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(IsTokenRestricted(token), "the token is not restricted\n");
+    ret = CreateRestrictedToken(process_token, 0, 0, NULL, 0, NULL, 2, sids, &full);
+    ok(ret, "got error %lu\n", GetLastError());
+
+    /* only the user is in the descriptor, and he is not the owner */
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:SYG:SYD:(A;;0x1fffff;;;%s)", user);
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        got = granted_rights(token, sddl, &tests[i].map, tests[i].rights);
+        ok(got == tests[i].granted, "%s: got %#lx\n", tests[i].name, got);
+        got = granted_rights(full, sddl, &tests[i].map, tests[i].rights);
+        ok(!got, "%s, fully restricted: got %#lx\n", tests[i].name, got);
+    }
+
+    /* what a restricting SID has it may write, too; an entry that denies one counts for writing only */
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:SYG:SYD:(A;;0x1f01ff;;;%s)(A;;0x110002;;;WD)", user);
+    got = granted_rights(token, sddl, file, 0x1f01ff);
+    ok(got == 0x1300eb, "got %#lx\n", got);
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:SYG:SYD:(D;;0x3;;;S-1-5-33)(A;;0x1f01ff;;;%s)(A;;0x1f01ff;;;WD)", user);
+    got = granted_rights(token, sddl, file, 0x1f01ff);
+    ok(got == 0x1f01fd, "got %#lx\n", got);
+
+    /* its owner has no rights of an owner, not even to read the descriptor */
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:%sG:SYD:(A;;0x20;;;SY)", user);
+    got = granted_rights(process_token, sddl, file, READ_CONTROL | WRITE_DAC);
+    ok(got == (READ_CONTROL | WRITE_DAC), "got %#lx\n", got);
+    got = granted_rights(token, sddl, file, READ_CONTROL | WRITE_DAC);
+    ok(!got, "got %#lx\n", got);
+
+    /* the flag loosens nothing: a restricted token refuses it, also one that has it */
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:SYG:SYD:(A;;0x1f01ff;;;%s)", user);
+    for (i = 0; i < 3; i++)
+    {
+        SetLastError(0xdeadbeef);
+        ret = CreateRestrictedToken(full, WRITE_RESTRICTED, 0, NULL, 0, NULL, i, i ? sids : NULL, &token2);
+        ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "%lu SIDs: got %d, error %lu\n", i, ret, GetLastError());
+        if (ret) CloseHandle(token2);
+    }
+    SetLastError(0xdeadbeef);
+    ret = CreateRestrictedToken(token, WRITE_RESTRICTED, 0, NULL, 0, NULL, 2, sids, &token2);
+    ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError());
+    if (ret) CloseHandle(token2);
+    /* restricting it again without the flag takes the reading away */
+    ret = CreateRestrictedToken(token, 0, 0, NULL, 0, NULL, 2, sids, &token2);
+    ok(ret, "got error %lu\n", GetLastError());
+    got = granted_rights(token2, sddl, file, 0x1f01ff);
+    ok(!got, "got %#lx\n", got);
+    CloseHandle(token2);
+
+    /* a copy keeps it */
+    ret = DuplicateTokenEx(token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &token2);
+    ok(ret, "got error %lu\n", GetLastError());
+    got = granted_rights(token2, sddl, file, 0x1f01ff);
+    ok(got == 0x1200e9, "got %#lx\n", got);
+    CloseHandle(token2);
+
+    /* without restricting SIDs nobody grants the writing */
+    ret = CreateRestrictedToken(process_token, WRITE_RESTRICTED, 0, NULL, 0, NULL, 0, NULL, &token2);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(!IsTokenRestricted(token2), "the token has restricting SIDs\n");
+    got = granted_rights(token2, sddl, file, 0x1f01ff);
+    ok(got == 0x1200e9, "got %#lx\n", got);
+    /* it can be restricted fully then, by any SIDs */
+    ret = CreateRestrictedToken(token2, 0, 0, NULL, 0, NULL, 2, sids, &handle);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(IsTokenRestricted(handle), "the token is not restricted\n");
+    CloseHandle(token2);
+    swprintf(sddl, ARRAY_SIZE(sddl), L"O:SYG:SYD:(A;;0x1f01ff;;;%s)(A;;0x110002;;;WD)", user);
+    got = granted_rights(handle, sddl, file, 0x1f01ff);
+    ok(got == 0x110002, "got %#lx\n", got);
+    CloseHandle(handle);
+
+    /* an object of the server: a program that impersonates such a token opens an event */
+    swprintf(sddl, ARRAY_SIZE(sddl), L"D:P(A;;GA;;;%s)", user);
+    ret = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL);
+    ok(ret, "got error %lu\n", GetLastError());
+    event = CreateEventW(&sa, TRUE, FALSE, L"Local\\wine_test_write_restricted");
+    ok(!!event, "got error %lu\n", GetLastError());
+    ret = DuplicateTokenEx(token, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = SetThreadToken(NULL, imp);
+    ok(ret, "got error %lu\n", GetLastError());
+    for (i = 0, got = 0; i < 21; i++)
+    {
+        if (!(EVENT_ALL_ACCESS & (1u << i))) continue;
+        if (!(handle = OpenEventW(1u << i, FALSE, L"Local\\wine_test_write_restricted"))) continue;
+        got |= 1u << i;
+        CloseHandle(handle);
+    }
+    RevertToSelf();
+    ok(got == 0x120001, "got %#lx\n", got);
+
+    CloseHandle(event);
+    CloseHandle(imp);
+    CloseHandle(full);
+    CloseHandle(token);
+    CloseHandle(process_token);
+    LocalFree(sa.lpSecurityDescriptor);
+    LocalFree(sids[0].Sid);
+    LocalFree(sids[1].Sid);
+    LocalFree(user);
+}
+
 static DWORD token_integrity(HANDLE token)
 {
     DWORD buf[(sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE) / sizeof(DWORD)], size;
@@ -10232,6 +10407,55 @@ static void test_lua_token(void)
         CloseHandle(linked.LinkedToken);
     }
     CloseHandle(token);
+}
+
+/* only a package SID is a package and only a capability SID a capability: any other would match the entries of a group */
+static void test_lowbox_sids(void)
+{
+    static const struct { const char *package, *capability; NTSTATUS status; } tests[] =
+    {
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-3-1",   STATUS_SUCCESS },
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-5-32-544", STATUS_INVALID_PARAMETER },
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-5-18",     STATUS_INVALID_PARAMETER },
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-1-0",      STATUS_INVALID_PARAMETER },
+        { "S-1-15-2-1-2-3-4-5-6-7", "S-1-15-2-1",   STATUS_INVALID_PARAMETER },
+        { "S-1-5-32-544",           NULL,           STATUS_INVALID_PARAMETER },
+        { "S-1-5-18",               NULL,           STATUS_INVALID_PARAMETER },
+        { "S-1-15-3-1",             NULL,           STATUS_INVALID_PARAMETER },
+    };
+    SID_AND_ATTRIBUTES caps[2] = { { 0 } };
+    HANDLE token, lowbox;
+    PSID package;
+    NTSTATUS status;
+    unsigned int i;
+    BOOL ret;
+
+    if (!pNtCreateLowBoxToken)
+    {
+        win_skip( "NtCreateLowBoxToken not available\n" );
+        return;
+    }
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token );
+    ok( ret, "OpenProcessToken failed with error %lu\n", GetLastError() );
+    ConvertStringSidToSidA( "S-1-15-3-1", &caps[0].Sid );
+    caps[0].Attributes = caps[1].Attributes = SE_GROUP_ENABLED;
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s, %s", tests[i].package, tests[i].capability ? tests[i].capability : "no capability" );
+        ConvertStringSidToSidA( tests[i].package, &package );
+        caps[1].Sid = NULL;
+        if (tests[i].capability) ConvertStringSidToSidA( tests[i].capability, &caps[1].Sid );
+        lowbox = NULL;
+        /* the one in question after one that is good */
+        status = pNtCreateLowBoxToken( &lowbox, token, TOKEN_ALL_ACCESS, NULL, package, tests[i].capability ? 2 : 0, caps, 0, NULL );
+        ok( status == tests[i].status, "got %#lx\n", status );
+        if (!status) CloseHandle( lowbox );
+        LocalFree( caps[1].Sid );
+        LocalFree( package );
+        winetest_pop_context();
+    }
+    LocalFree( caps[0].Sid );
+    CloseHandle( token );
 }
 
 static void test_lowbox_token(void)
@@ -11086,6 +11310,177 @@ static int token_privilege_state( HANDLE token, const char *name )  /* 0 absent,
                 state = (privs->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED) ? 2 : 1;
     free( privs );
     return state;
+}
+
+/* run with a restricted token: what the program may do with the token of its unrestricted parent, and with its own */
+static void test_restricted_token_use_child( DWORD pid, const char *pipe_name )
+{
+    SECURITY_IMPERSONATION_LEVEL level, expect;
+    HANDLE process, parent, own, copy, pipe;
+    PROCESS_INFORMATION info;
+    STARTUPINFOA startup = {sizeof(startup)};
+    char cmd[MAX_PATH + 32], c;
+    BOOL ret, enforced = TRUE;
+    DWORD size, i;
+    HKEY key;
+
+    if (!strcmp( winetest_platform, "wine" ))  /* which program may be started is only looked at with an elevation helper */
+    {
+        enforced = FALSE;
+        if (!RegOpenKeyExA( HKEY_LOCAL_MACHINE, "Software\\Wine\\Elevation", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key ))
+        {
+            enforced = !RegQueryValueExA( key, "Helper", NULL, NULL, NULL, &size ) && size > 1;
+            RegCloseKey( key );
+        }
+    }
+    GetSystemDirectoryA( cmd, MAX_PATH );
+    strcat( cmd, "\\cmd.exe /c exit 0" );
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &own );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ok( IsTokenRestricted( own ), "the program is not restricted\n" );
+    expect = token_privilege_state( own, "SeImpersonatePrivilege" ) == 2 ? SecurityImpersonation : SecurityIdentification;
+    process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid );
+    ok( process != NULL, "got error %lu\n", GetLastError() );
+    ret = OpenProcessToken( process, TOKEN_QUERY | TOKEN_DUPLICATE, &parent );
+    ok( ret, "got error %lu\n", GetLastError() );
+    CloseHandle( process );
+
+    for (i = 0; ret && i < 2; i++)
+    {
+        ret = DuplicateTokenEx( i ? own : parent, TOKEN_QUERY | TOKEN_IMPERSONATE, NULL, SecurityImpersonation, TokenImpersonation, &copy );
+        ok( ret, "%lu: got error %lu\n", i, GetLastError() );
+        ret = SetThreadToken( NULL, copy );
+        ok( ret, "%lu: got error %lu\n", i, GetLastError() );
+        level = thread_token_level();
+        RevertToSelf();
+        ok( level == (i ? SecurityImpersonation : expect), "%lu: got level %d\n", i, level );
+        CloseHandle( copy );
+
+        ret = DuplicateTokenEx( i ? own : parent, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, NULL, SecurityImpersonation, TokenPrimary, &copy );
+        ok( ret, "%lu: got error %lu\n", i, GetLastError() );
+        SetLastError( 0xdeadbeef );
+        ret = CreateProcessAsUserA( copy, NULL, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &startup, &info );
+        if (i) ok( ret, "got error %lu\n", GetLastError() );
+        else todo_wine_if(!enforced) ok( !ret && GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "got %d, error %lu\n", ret, GetLastError() );
+        if (ret)
+        {
+            WaitForSingleObject( info.hProcess, 10000 );
+            CloseHandle( info.hProcess );
+            CloseHandle( info.hThread );
+        }
+        CloseHandle( copy );
+        ret = TRUE;
+    }
+
+    /* the parent is a client of this pipe */
+    pipe = CreateFileA( pipe_name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL );
+    ok( pipe == INVALID_HANDLE_VALUE, "the pipe exists\n" );
+    pipe = CreateNamedPipeA( pipe_name, PIPE_ACCESS_DUPLEX, 0, 1, 64, 64, 0, NULL );
+    ok( pipe != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
+    ret = ConnectNamedPipe( pipe, NULL ) || GetLastError() == ERROR_PIPE_CONNECTED;
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = ReadFile( pipe, &c, 1, &size, NULL );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = ImpersonateNamedPipeClient( pipe );
+    ok( ret, "got error %lu\n", GetLastError() );
+    level = thread_token_level();
+    RevertToSelf();
+    ok( level == expect, "pipe: got level %d\n", level );
+    WriteFile( pipe, &c, 1, &size, NULL );
+    CloseHandle( pipe );
+    CloseHandle( parent );
+    CloseHandle( own );
+
+    if (enforced && !strcmp( winetest_platform, "wine" ))
+    {
+        /* Wine's own request for an administrator token; a restricted administrator may enable the privilege that it asks for */
+        NTSTATUS (WINAPI *pNtSetInformationProcess)( HANDLE, ULONG, void *, ULONG );
+        TOKEN_PRIVILEGES tp = {1};
+        NTSTATUS status;
+
+        ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &own );
+        ok( ret, "got error %lu\n", GetLastError() );
+        LookupPrivilegeValueA( NULL, "SeTcbPrivilege", &tp.Privileges[0].Luid );
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        ret = AdjustTokenPrivileges( own, FALSE, &tp, 0, NULL, NULL );
+        ok( ret, "got error %lu\n", GetLastError() );
+        CloseHandle( own );
+        pNtSetInformationProcess = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtSetInformationProcess" );
+        status = pNtSetInformationProcess( GetCurrentProcess(), 1002 /* ProcessWineGrantAdminToken */, NULL, 0 );
+        ok( status == STATUS_PRIVILEGE_NOT_HELD, "got %#lx\n", status );
+        ret = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &own );
+        ok( ret, "got error %lu\n", GetLastError() );
+        ok( IsTokenRestricted( own ), "the program is no longer restricted\n" );
+        CloseHandle( own );
+    }
+}
+
+static DWORD WINAPI restricted_token_use_client( void *arg )
+{
+    HANDLE pipe;
+    DWORD size, i;
+    char c = 'x';
+
+    for (i = 0; i < 100; i++)
+    {
+        pipe = CreateFileA( arg, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, NULL );
+        if (pipe != INVALID_HANDLE_VALUE)
+        {
+            WriteFile( pipe, &c, 1, &size, NULL );
+            ReadFile( pipe, &c, 1, &size, NULL );
+            CloseHandle( pipe );
+            return 1;
+        }
+        Sleep( 100 );
+    }
+    return 0;
+}
+
+/* A restricted program must not use a token without restrictions unless a privilege lets it: a thread or a pipe server gets
+ * identification of it, and it starts no program (measured on Windows 10 and 11, limited and elevated, at both widths) */
+static void test_restricted_token_use(void)
+{
+    SID_AND_ATTRIBUTES sids[4] = {{0}};
+    char buffer[256], cmd[MAX_PATH + 128], pipe_name[64];
+    STARTUPINFOA startup = {sizeof(startup)};
+    PROCESS_INFORMATION info;
+    HANDLE token, restricted, thread;
+    DWORD size, i;
+    BOOL ret;
+
+    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &token );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = GetTokenInformation( token, TokenUser, buffer, sizeof(buffer), &size );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ConvertStringSidToSidW( L"S-1-1-0", &sids[0].Sid );
+    ConvertStringSidToSidW( L"S-1-5-32-545", &sids[1].Sid );
+    /* the fully restricted program needs these to open its parent's token: an elevated one is the administrators' */
+    ConvertStringSidToSidW( L"S-1-5-32-544", &sids[2].Sid );
+    sids[3].Sid = ((TOKEN_USER *)buffer)->User.Sid;
+
+    for (i = 0; i < 2; i++)
+    {
+        winetest_push_context( "%s", i ? "restricted" : "write-restricted" );
+        ret = CreateRestrictedToken( token, i ? 0 : WRITE_RESTRICTED, 0, NULL, 0, NULL, ARRAY_SIZE(sids), sids, &restricted );
+        ok( ret, "got error %lu\n", GetLastError() );
+        sprintf( pipe_name, "\\\\.\\pipe\\wine_restricted_use_%lu_%lu", GetCurrentProcessId(), i );
+        thread = CreateThread( NULL, 0, restricted_token_use_client, pipe_name, 0, NULL );
+        sprintf( cmd, "%s security restricted_token_use %lu %s", myARGV[0], GetCurrentProcessId(), pipe_name );
+        ret = CreateProcessAsUserA( restricted, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info );
+        ok( ret, "got error %lu\n", GetLastError() );
+        if (ret) wait_child_process( &info );
+        WaitForSingleObject( thread, 20000 );
+        GetExitCodeThread( thread, &size );
+        ok( size == 1, "the client got %lu\n", size );
+        CloseHandle( thread );
+        CloseHandle( restricted );
+        winetest_pop_context();
+    }
+    LocalFree( sids[0].Sid );
+    LocalFree( sids[1].Sid );
+    LocalFree( sids[2].Sid );
+    CloseHandle( token );
 }
 
 /* below High, enabling SeImpersonatePrivilege succeeds with ERROR_NOT_ALL_ASSIGNED and leaves it disabled (measured
@@ -12022,6 +12417,8 @@ START_TEST(security)
             test_create_process_token_child();
         else if (!strcmp(myARGV[2], "impersonation_cap") && myARGC >= 4)
             test_impersonation_cap_child( strtoul( myARGV[3], NULL, 10 ) );
+        else if (!strcmp(myARGV[2], "restricted_token_use") && myARGC >= 5)
+            test_restricted_token_use_child( strtoul( myARGV[3], NULL, 10 ), myARGV[4] );
         else if (!strcmp(myARGV[2], "impersonation_cap_pipe") && myARGC >= 4)
             test_impersonation_cap_pipe_child( myARGV[3], myARGC >= 5 ? myARGV[4] : NULL );
         else if (!strcmp(myARGV[2], "lowbox_privileges") && myARGC >= 4)
@@ -12051,6 +12448,7 @@ START_TEST(security)
     test_impersonation_level();
     test_impersonation_cap();
     test_impersonation_cap_pipe();
+    test_restricted_token_use();
     test_privilege_levels();
     test_lowbox_privileges();
     test_SetEntriesInAclW();
@@ -12105,8 +12503,10 @@ START_TEST(security)
     test_NtCreateToken();
     test_token_integrity_level_roundtrip();
     test_restricted_token_sids();
+    test_write_restricted_token();
     test_lua_token();
     test_lowbox_token();
+    test_lowbox_sids();
     test_mandatory_integrity_access_check();
     test_restricted_token_access_check();
     test_restricted_sid_intersection();

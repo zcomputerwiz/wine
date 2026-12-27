@@ -950,6 +950,52 @@ HFONT WINAPI CreateFontW( INT height, INT width, INT esc, INT orient, INT weight
     return CreateFontIndirectW( &logfont );
 }
 
+/* B334 (not in stock Wine): characters that only steer text. Windows 11 neither draws
+ * them nor gives them room in ExtTextOutW and GetTextExtentExPointW, whether or not the
+ * font has a glyph for them, while GetCharWidth32W and the ETO_IGNORELANGUAGE path still
+ * see the font's glyph. U+2065 and U+2066 to U+2069 are drawn. */
+static inline BOOL is_invisible_char( WCHAR c )
+{
+    return (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) ||
+           (c >= 0x2060 && c <= 0x2064) || (c >= 0x206a && c <= 0x206f) || c == 0xfeff;
+}
+
+static BOOL has_invisible_chars( const WCHAR *str, INT count )
+{
+    INT i;
+
+    for (i = 0; i < count; i++)
+        if (str[i] >= 0x200b && is_invisible_char( str[i] )) return TRUE;
+    return FALSE;
+}
+
+/* B334: GetTextExtentExPointW for unshaped text with such characters; they keep their
+ * entry in dxs, at the position of the character before them. */
+static BOOL get_text_extent_invisible( HDC hdc, const WCHAR *str, INT count, INT max_ext,
+                                       INT *nfit, INT *dxs, SIZE *size )
+{
+    INT i, prev = 0, shift = 0, fit = 0, *pos;
+    BOOL ret;
+
+    if (!(pos = HeapAlloc( GetProcessHeap(), 0, count * sizeof(*pos) ))) return FALSE;
+    if ((ret = NtGdiGetTextExtentExW( hdc, str, count, -1, NULL, pos, size, 0 )))
+    {
+        for (i = 0; i < count; i++)
+        {
+            if (is_invisible_char( str[i] )) shift += pos[i] - prev;
+            prev = pos[i];
+            /* as in NtGdiGetTextExtentExW: the limit has no sign, and nothing is stored behind it */
+            if (fit != i || (nfit && (UINT)(pos[i] - shift) > (UINT)max_ext)) continue;
+            if (dxs) dxs[i] = pos[i] - shift;
+            fit = i + 1;
+        }
+        if (nfit) *nfit = fit;
+        size->cx -= shift;
+    }
+    HeapFree( GetProcessHeap(), 0, pos );
+    return ret;
+}
+
 /***********************************************************************
  *           ExtTextOutW    (GDI32.@)
  */
@@ -957,8 +1003,10 @@ BOOL WINAPI ExtTextOutW( HDC hdc, INT x, INT y, UINT flags, const RECT *rect,
                          const WCHAR *str, UINT count, const INT *dx )
 {
     WORD *glyphs = NULL;
+    WCHAR *spaced = NULL;
+    INT *spaced_dx = NULL;
     DC_ATTR *dc_attr;
-    BOOL ret;
+    BOOL ret = FALSE;
 
     if (count > INT_MAX) return FALSE;
     if (is_meta_dc( hdc )) return METADC_ExtTextOut( hdc, x, y, flags, rect, str, count, dx );
@@ -988,10 +1036,46 @@ BOOL WINAPI ExtTextOutW( HDC hdc, INT x, INT y, UINT flags, const RECT *rect,
             count = glyphs_count;
             str = glyphs;
         }
+        /* B334: unshaped text with characters that only steer text. They become spaces
+         * (no ink in any font, and the font linking of the rest is kept) and get the room
+         * the caller gave them, or none. Printing keeps the old path. */
+        else if (!dc_attr->print && has_invisible_chars( str, count ))
+        {
+            UINT i, step = flags & ETO_PDY ? 2 : 1;
+            SIZE size;
+
+            spaced = HeapAlloc( GetProcessHeap(), 0, count * sizeof(*spaced) );
+            spaced_dx = HeapAlloc( GetProcessHeap(), 0, count * step * sizeof(*spaced_dx) );
+            if (!spaced || !spaced_dx) goto done;
+            if (dx) memcpy( spaced_dx, dx, count * step * sizeof(*spaced_dx) );
+            else if (get_text_extent_invisible( hdc, str, count, 0, NULL, spaced_dx, &size ))
+            {
+                /* NtGdiExtTextOutW adds the character extra to each entry of dx. */
+                for (i = count - 1; i > 0; i--)
+                    spaced_dx[i] -= spaced_dx[i - 1] + dc_attr->char_extra;
+                spaced_dx[0] -= dc_attr->char_extra;
+                /* With ETO_PDY each character needs an x and a y advance. Spread them
+                 * from the end, so that no entry is overwritten before it is read. */
+                if (step == 2)
+                    for (i = count; i-- > 0;)
+                    {
+                        spaced_dx[2 * i] = spaced_dx[i];
+                        spaced_dx[2 * i + 1] = 0;
+                    }
+            }
+            else goto done;
+            for (i = 0; i < count; i++)
+                spaced[i] = is_invisible_char( str[i] ) ? ' ' : str[i];
+            str = spaced;
+            dx = spaced_dx;
+        }
     }
 
     ret = NtGdiExtTextOutW( hdc, x, y, flags, rect, str, count, dx, 0 );
 
+done:
+    HeapFree( GetProcessHeap(), 0, spaced );
+    HeapFree( GetProcessHeap(), 0, spaced_dx );
     HeapFree( GetProcessHeap(), 0, glyphs );
     return ret;
 }
@@ -1440,6 +1524,9 @@ BOOL WINAPI GetTextExtentExPointW( HDC hdc, const WCHAR *str, INT count, INT max
         HeapFree( GetProcessHeap(), 0, glyph_dxs );
         HeapFree( GetProcessHeap(), 0, cluster_map );
     }
+    /* B334: characters that only steer text get no room, see is_invisible_char(). */
+    else if (!dc_attr->print && has_invisible_chars( str, count ))
+        ret = get_text_extent_invisible( hdc, str, count, max_ext, nfit, dxs, size );
     else
         ret = NtGdiGetTextExtentExW( hdc, str, count, max_ext, nfit, dxs, size, 0 );
 

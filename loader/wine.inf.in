@@ -275,6 +275,7 @@ HKCR,.cmd,,2,"cmdfile"
 HKCR,.chm,,2,"chm.file"
 HKCR,.cpl,,2,"cplfile"
 HKCR,.crt,,2,"CERFile"
+HKCR,.exe,,2,"exefile"
 HKCR,.hlp,,2,"hlpfile"
 HKCR,.inf,,2,"inffile"
 HKCR,.msc,,2,"MSCFile"
@@ -1621,6 +1622,7 @@ devmgmt.msc,"@%11%\mmc.exe,-1"
 gpedit.msc,"@%11%\mmc.exe,-2"
 secpol.msc,"@%11%\mmc.exe,-3"
 compmgmt.msc,"@%11%\mmc.exe,-4"
+eventvwr.msc,"@%11%\mmc.exe,-5"
 
 [NlsFiles]
 c_037.nls

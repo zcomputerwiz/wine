@@ -121,11 +121,15 @@ struct thread_data
     BOOL         allow_writes;      /* ThreadAllowWrites flags */
     BOOL         suspend;           /* suspend on startup */
     BOOL         filesys_redir;     /* WOW64_TLS_FILESYSREDIR before the TEB is created */
+    BOOL         private_cwd;       /* the thread has a Unix working directory of its own */
+    BOOL         in_query_dir;      /* which is the directory of the current query */
     pthread_t    pthread_id;        /* pthread thread id */
     void        *jmp_buf;           /* setjmp buffer for exception handling */
     void        *start;             /* thread entry point */
     void        *param;             /* thread entry point parameter */
     struct list  entry;             /* entry in TEB list */
+    unsigned int     nb_sections;   /* uninterrupted sections that the thread is in */
+    pthread_mutex_t *sections[4];   /* and their locks, released when the thread is aborted */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
@@ -281,6 +285,7 @@ extern BOOL wexkey_is_virtual( HANDLE handle );
 extern HANDLE wexkey_underlying( HANDLE handle );
 extern unsigned int wexkey_server_call( void *req_ptr, HANDLE handle, obj_handle_t *field );
 extern NTSTATUS wexkey_close( HANDLE handle );
+extern void wexkey_abort_thread(void);
 extern NTSTATUS wexkey_duplicate( HANDLE source_process, HANDLE source, HANDLE dest_process, HANDLE *dest,
                                   ACCESS_MASK access, ULONG attributes, ULONG options );
 extern NTSTATUS wexkey_receive( HANDLE section, unsigned int size, HANDLE *handle );
@@ -314,6 +319,11 @@ extern unsigned int server_queue_process_apc( HANDLE process, const union apc_ca
                                               union apc_result *result );
 extern int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
                                int *needs_close, enum server_fd_type *type, unsigned int *options );
+/* Pin the directory descriptor and server cache slot under the same fd-cache lock. */
+extern int server_get_unix_fd_locked( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                                      int *needs_close, enum server_fd_type *type );
+/* Return STATUS_THREAD_IS_TERMINATING on a closed channel with signals blocked. */
+extern unsigned int server_call_with_cleanup( void *req );
 extern int wine_server_receive_fd( obj_handle_t *handle );
 extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
 extern void server_init_process( struct thread_data *data );

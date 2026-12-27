@@ -970,12 +970,14 @@ static int key_in_lrpc_names( struct key *key )
 }
 
 /* Is the key the one that holds the machine's key sets of rsaenh or dssenh, Machine\Software[\Wow6432Node]\Wine\Crypto\
- * RSA or DSS? It stands for MachineKeys\RSA and DSS on Windows, where everyone may add a key set (BXSRV-17). */
+ * RSA2 or DSS2 (RSA and DSS: of programs from before BXSRV-12)? It stands for MachineKeys\RSA and DSS on Windows, where
+ * everyone may add a key set (BXSRV-17). */
 static int key_is_keyset_dir( struct key *key )
 {
     struct key *k;
 
-    if (!key_name_is( key, "RSA" ) && !key_name_is( key, "DSS" )) return FALSE;
+    if (!key_name_is( key, "RSA2" ) && !key_name_is( key, "DSS2" ) &&
+        !key_name_is( key, "RSA" ) && !key_name_is( key, "DSS" )) return FALSE;
     if (!(k = get_parent( key )) || !key_name_is( k, "Crypto" )) return FALSE;
     if (!(k = get_parent( k )) || !key_name_is( k, "Wine" )) return FALSE;
     if (!(k = get_parent( k ))) return FALSE;
@@ -3074,38 +3076,6 @@ static WCHAR *format_user_registry_path( const struct sid *sid, struct unicode_s
     return ascii_to_unicode_str( buffer, path );
 }
 
-/* The UWP compatibility gate of a user (HKCU\Software\WineExplorer\Shell\UwpCompatibility): exactly the DWORD 1 turns it on;
- * an absent key or value, another type, length or value leave it off. Same rule as the client side of the gate in
- * twinapi.appcore, decided again here so that a process that asks the server directly gets no package context either. */
-int uwp_compatibility_enabled( const struct sid *user )
-{
-    static const WCHAR tail[] = {'\\','S','o','f','t','w','a','r','e','\\','W','i','n','e','E','x','p','l','o','r','e','r',
-                                 '\\','S','h','e','l','l'};
-    static const WCHAR value_name[] = {'U','w','p','C','o','m','p','a','t','i','b','i','l','i','t','y'};
-    struct unicode_str name = { value_name, sizeof(value_name) }, path;
-    struct key_value *value;
-    struct key *key;
-    WCHAR *full, *full_path;
-    unsigned int dword;
-    int index, ret = 0;
-
-    if (!root_key || !user || !(full = format_user_registry_path( user, &path ))) return 0;
-    if ((full_path = malloc( path.len + sizeof(tail) )))
-    {
-        memcpy( full_path, full, path.len );
-        memcpy( (char *)full_path + path.len, tail, sizeof(tail) );
-        if ((key = find_subkey_by_path( root_key, full_path, path.len + sizeof(tail) )) &&
-            (value = find_value( key, name, &index )) && value->type == REG_DWORD && value->len == sizeof(dword))
-        {
-            memcpy( &dword, value->data, sizeof(dword) );
-            ret = dword == 1;
-        }
-        free( full_path );
-    }
-    free( full );
-    return ret;
-}
-
 #ifdef __aarch64__
 static bool supports_aarch32(void)
 {
@@ -3269,7 +3239,9 @@ void init_registry(void)
     {
         static const char * const keyset_dirs[] =
         {
+            "Software\\Wine\\Crypto\\RSA2", "Software\\Wine\\Crypto\\DSS2",
             "Software\\Wine\\Crypto\\RSA", "Software\\Wine\\Crypto\\DSS",
+            "Software\\Wow6432Node\\Wine\\Crypto\\RSA2", "Software\\Wow6432Node\\Wine\\Crypto\\DSS2",
             "Software\\Wow6432Node\\Wine\\Crypto\\RSA", "Software\\Wow6432Node\\Wine\\Crypto\\DSS",
         };
 
@@ -3278,7 +3250,7 @@ void init_registry(void)
             struct unicode_str name;
             WCHAR *path;
 
-            if (i >= 2 && supported_machines_count < 2) break;  /* no 32-bit view */
+            if (i >= 4 && supported_machines_count < 2) break;  /* no 32-bit view */
             if (!(path = ascii_to_unicode_str( keyset_dirs[i], &name ))) continue;
             /* review N1: no link on the way or below (only SYSTEM may make one there since M1, and the CSPs make
              * none; this also ends one that a user made before M1): such a key goes, with all below it */

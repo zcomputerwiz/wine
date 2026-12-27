@@ -26,7 +26,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(mmdevapi);
 struct device_access_information
 {
     IDeviceAccessInformation IDeviceAccessInformation_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
 };
 
 static inline struct device_access_information *impl_from_IDeviceAccessInformation( IDeviceAccessInformation *iface )
@@ -50,6 +50,13 @@ static HRESULT WINAPI device_access_information_QueryInterface( IDeviceAccessInf
         return S_OK;
     }
 
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( *out );
+        return S_OK;
+    }
+
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     *out = NULL;
     return E_NOINTERFACE;
@@ -58,7 +65,7 @@ static HRESULT WINAPI device_access_information_QueryInterface( IDeviceAccessInf
 static ULONG WINAPI device_access_information_AddRef( IDeviceAccessInformation *iface )
 {
     struct device_access_information *impl = impl_from_IDeviceAccessInformation( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
+    ULONG ref = weak_reference_strong_add_ref( &impl->weak_reference_source );
     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
     return ref;
 }
@@ -66,7 +73,7 @@ static ULONG WINAPI device_access_information_AddRef( IDeviceAccessInformation *
 static ULONG WINAPI device_access_information_Release( IDeviceAccessInformation *iface )
 {
     struct device_access_information *impl = impl_from_IDeviceAccessInformation( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
@@ -144,10 +151,16 @@ static const struct IDeviceAccessInformationVtbl device_access_information_vtbl 
 static HRESULT device_access_information_create( IDeviceAccessInformation **out )
 {
     struct device_access_information *impl;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IDeviceAccessInformation_iface.lpVtbl = &device_access_information_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->IDeviceAccessInformation_iface )))
+    {
+        free( impl );
+        return hr;
+    }
 
     *out = &impl->IDeviceAccessInformation_iface;
     TRACE( "created device_access_information %p.\n", *out );

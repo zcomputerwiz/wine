@@ -194,6 +194,10 @@ enum parameter_key
     SCREENREADER_KEY,
     AUDIODESC_KEY,
     HIGHCONTRAST_KEY,
+    STICKYKEYS_KEY,
+    FILTERKEYS_KEY,
+    TOGGLEKEYS_KEY,
+    MOUSEKEYS_KEY,
     NB_PARAM_KEYS
 };
 
@@ -211,6 +215,10 @@ static const char *parameter_key_names[NB_PARAM_KEYS] =
     "Control Panel\\Accessibility\\Blind Access",
     "Control Panel\\Accessibility\\AudioDescription",
     "Control Panel\\Accessibility\\HighContrast",
+    "Control Panel\\Accessibility\\StickyKeys",
+    "Control Panel\\Accessibility\\Keyboard Response",
+    "Control Panel\\Accessibility\\ToggleKeys",
+    "Control Panel\\Accessibility\\MouseKeys",
 };
 
 /* System parameters storage */
@@ -1972,7 +1980,7 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
 
     TRACE( "name %s, state_flags %#x\n", name, state_flags );
 
-    assert( !list_empty( &gpus ) );
+    if (list_empty( &gpus )) return;  /* its entry could not be written */
     gpu = LIST_ENTRY( list_tail( &gpus ), struct gpu, entry );
 
     /* in virtual desktop mode, report all physical sources as detached, unless the desktop has the host's monitors */
@@ -2121,7 +2129,7 @@ static void add_monitor( const struct gdi_monitor *gdi_monitor, void *param )
     char buffer[MAX_PATH];
     char monitor_id_string[16];
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (!(monitor = calloc( 1, sizeof(*monitor) ))) return;
@@ -2316,7 +2324,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     TRACE( "current %s, host_modes_count %u, host_modes %p, param %p\n", debugstr_devmodew( current ),
            host_modes_count, host_modes, param );
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (emulate_modeset)
@@ -2931,7 +2939,7 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
         last_query_display_time = key.LastWriteTime.QuadPart;
 
     set_default_screen();
-    set_winstation_monitors( FALSE );
+    if (ret) set_winstation_monitors( FALSE );
     release_display_device_init_mutex( mutex );
     return ret;
 }
@@ -2971,7 +2979,7 @@ static NTSTATUS default_update_display_devices( struct device_manager_ctx *ctx )
     add_gpu( NULL, &pci_id, NULL, ctx );
     add_source( "Default", source_flags, system_dpi, ctx );
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return STATUS_ACCESS_DENIED;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &mode ))
@@ -3194,6 +3202,47 @@ void reset_monitor_update_serial(void)
     pthread_mutex_unlock( &display_lock );
 }
 
+/* May this thread not read what is stored of the display devices, as with the token of a browser's sandbox, or, to make them
+ * anew, not store the sources? */
+static BOOL is_display_registry_denied( BOOL store )
+{
+    static const char * const names[] = { enum_keyA, devicemap_video_keyA };
+    const ACCESS_MASK access[] = { KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE | (store ? KEY_SET_VALUE : 0) };
+    WCHAR nameW[MAX_PATH];
+    UNICODE_STRING str = { .Buffer = nameW };
+    OBJECT_ATTRIBUTES attr = { .Length = sizeof(attr), .ObjectName = &str };
+    NTSTATUS status;
+    HANDLE hkey;
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        str.Length = str.MaximumLength = asciiz_to_unicode( nameW, names[i] ) - sizeof(WCHAR);
+        status = NtOpenKeyEx( &hkey, access[i], &attr, 0 );
+        if (status == STATUS_ACCESS_DENIED) return TRUE;
+        if (!status) NtClose( hkey );
+    }
+    return FALSE;
+}
+
+/* The virtual monitor of services, for this call only: another thread of the process may be able to do more. The keys are closed
+ * too, they may have been opened with this thread's rights. */
+static void use_virtual_monitor(void)
+{
+    HKEY *keys[] = { &enum_key, &control_key, &video_key };
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(keys); i++)
+    {
+        if (*keys[i]) NtClose( *keys[i] );
+        *keys[i] = 0;
+    }
+    clear_display_devices();
+    list_add_tail( &monitors, &virtual_monitor.entry );
+    last_query_display_time = 0;
+    monitor_update_serial = 0;
+}
+
 static BOOL lock_display_devices( BOOL force )
 {
     static const WCHAR wine_service_station_name[] =
@@ -3206,7 +3255,7 @@ static BOOL lock_display_devices( BOOL force )
     UINT64 serial;
     UINT status;
     WCHAR name[MAX_PATH];
-    BOOL ret = TRUE;
+    BOOL ret = TRUE, is_update;
 
     init_display_driver(); /* make sure to load the driver before anything else */
 
@@ -3225,7 +3274,16 @@ static BOOL lock_display_devices( BOOL force )
         return TRUE;
     }
 
+    /* with an update that was asked for, what is stored already can still be read */
+    is_update = force;
     if (!force && !update_display_cache_from_registry( serial )) force = TRUE;
+    if (force && is_display_registry_denied( !is_update ))
+    {
+        /* Without the registry there is no display driver either: the devices would be the null driver's. As a service it gets
+         * the virtual monitor, for itself only. */
+        use_virtual_monitor();
+        return TRUE;
+    }
     if (force)
     {
         if (!get_vulkan_gpus( &ctx.vulkan_gpus )) WARN( "Failed to find any Vulkan GPU\n" );
@@ -3235,6 +3293,13 @@ static BOOL lock_display_devices( BOOL force )
         release_display_manager_ctx( &ctx );
 
         ret = update_display_cache_from_registry( serial );
+        if (!ret && !ctx.source_count)
+        {
+            /* the entries are missing or incomplete, and this process may not write them */
+            WARN( "No display device could be stored, using the virtual monitor\n" );
+            use_virtual_monitor();
+            ret = TRUE;
+        }
     }
 
     if (!ret)
@@ -3440,6 +3505,7 @@ static BOOL set_monitor_work_area( const RECT *rect, BOOL reposition )
     {
         /* the rectangle has to lie on one monitor */
         RECT rc = monitor_get_rect( monitor, dpi, MDT_DEFAULT );
+        if (!monitor->source) continue;  /* the virtual one is of this process only */
         if (!intersect_rect( &work, rect, &rc ) || !EqualRect( &work, rect )) continue;
         old = monitor->rc_work;
         monitor->rc_work = map_monitor_rect_virt_to_raw( monitor, work, dpi );
@@ -5681,11 +5747,12 @@ static DWORD load_entry( struct sysparam_entry *entry, void *data, DWORD size )
     char buffer[4096];
     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
     DWORD count;
-    HKEY base_key, volatile_key;
+    HKEY base_key, volatile_key = NULL;
 
-    if (!get_base_keys( entry->base_key, &base_key, &volatile_key )) return FALSE;
+    if (!get_base_keys( entry->base_key, &base_key, NULL )) return FALSE;
+    if (volatile_base_key) get_base_keys( entry->base_key, NULL, &volatile_key );
 
-    if (!(count = query_reg_ascii_value( volatile_key, entry->regval, value, sizeof(buffer) )))
+    if (!volatile_key || !(count = query_reg_ascii_value( volatile_key, entry->regval, value, sizeof(buffer) )))
         count = query_reg_ascii_value( base_key, entry->regval, value, sizeof(buffer) );
     if (count > size)
     {
@@ -6460,6 +6527,17 @@ static PATH_ENTRY( DESKWALLPAPER, DESKTOP_KEY, "Wallpaper", desk_wallpaper_path 
 static PATH_ENTRY( HIGHCONTRASTSCHEME, HIGHCONTRAST_KEY, "High Contrast Scheme", high_contrast_scheme );
 static UINT_ENTRY( HIGHCONTRAST, HCF_AVAILABLE | HCF_HOTKEYACTIVE | HCF_CONFIRMHOTKEY | HCF_HOTKEYSOUND | HCF_INDICATOR | HCF_HOTKEYAVAILABLE,
                    HIGHCONTRAST_KEY, "Flags" );
+/* Keyboard aids: Windows' value names and defaults, stored as decimal strings. */
+static UINT_ENTRY( STICKYKEYS_FLAGS, 510, STICKYKEYS_KEY, "Flags" );
+static UINT_ENTRY( FILTERKEYS_FLAGS, 126, FILTERKEYS_KEY, "Flags" );
+static UINT_ENTRY( FILTERKEYS_WAIT, 1000, FILTERKEYS_KEY, "DelayBeforeAcceptance" );
+static UINT_ENTRY( FILTERKEYS_DELAY, 1000, FILTERKEYS_KEY, "AutoRepeatDelay" );
+static UINT_ENTRY( FILTERKEYS_REPEAT, 500, FILTERKEYS_KEY, "AutoRepeatRate" );
+static UINT_ENTRY( FILTERKEYS_BOUNCE, 0, FILTERKEYS_KEY, "BounceTime" );
+static UINT_ENTRY( TOGGLEKEYS_FLAGS, 62, TOGGLEKEYS_KEY, "Flags" );
+static UINT_ENTRY( MOUSEKEYS_FLAGS, 62, MOUSEKEYS_KEY, "Flags" );
+static UINT_ENTRY( MOUSEKEYS_MAXSPEED, 80, MOUSEKEYS_KEY, "MaximumSpeed" );
+static UINT_ENTRY( MOUSEKEYS_TIMETOMAX, 3000, MOUSEKEYS_KEY, "TimeToMaximumSpeed" );
 
 /* byte 2 bit 0x04 is SPI_GETDROPSHADOW (menus and tooltips cast a shadow), on in Windows XP; WineExplorer turns it on */
 static BYTE user_prefs[8] = { 0x10, 0x00, 0x04, 0x80, 0x12, 0x00, 0x00, 0x00 };
@@ -6589,6 +6667,16 @@ static union sysparam_all_entry * const default_entries[] =
     (union sysparam_all_entry *)&entry_WHEELSCROLLCHARS,
     (union sysparam_all_entry *)&entry_WHEELSCROLLLINES,
     (union sysparam_all_entry *)&entry_AUDIODESC_LOCALE,
+    (union sysparam_all_entry *)&entry_STICKYKEYS_FLAGS,
+    (union sysparam_all_entry *)&entry_FILTERKEYS_FLAGS,
+    (union sysparam_all_entry *)&entry_FILTERKEYS_WAIT,
+    (union sysparam_all_entry *)&entry_FILTERKEYS_DELAY,
+    (union sysparam_all_entry *)&entry_FILTERKEYS_REPEAT,
+    (union sysparam_all_entry *)&entry_FILTERKEYS_BOUNCE,
+    (union sysparam_all_entry *)&entry_TOGGLEKEYS_FLAGS,
+    (union sysparam_all_entry *)&entry_MOUSEKEYS_FLAGS,
+    (union sysparam_all_entry *)&entry_MOUSEKEYS_MAXSPEED,
+    (union sysparam_all_entry *)&entry_MOUSEKEYS_TIMETOMAX,
     (union sysparam_all_entry *)&entry_AUDIODESC_ON,
 };
 
@@ -6687,6 +6775,7 @@ void sysparams_init(void)
     if (!(hkey = reg_create_ascii_key( hkcu_key, "Software\\Wine", 0, NULL )))
     {
         ERR("Can't create wine registry branch\n");
+        system_dpi = USER_DEFAULT_SCREEN_DPI;
         return;
     }
 
@@ -6781,7 +6870,7 @@ void get_font_smoothing( BOOL *enabled, DWORD *type, DWORD *orientation )
 {
     UINT smoothing = 2;
 
-    if (volatile_base_key)
+    if (hkcu_key)
     {
         get_uint_entry( &entry_FONTSMOOTHING, 0, &smoothing, 0 );
         get_dword_entry( &entry_FONTSMOOTHINGTYPE, 0, type, 0 );
@@ -7231,56 +7320,80 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
 
     case SPI_GETFILTERKEYS:
     {
-        LPFILTERKEYS filter_keys = ptr;
-        WARN("SPI_GETFILTERKEYS not fully implemented\n");
-        if (filter_keys && filter_keys->cbSize == sizeof(FILTERKEYS))
+        FILTERKEYS *filter_keys = ptr;
+        if ((!val || val == sizeof(*filter_keys)) && filter_keys && filter_keys->cbSize == sizeof(*filter_keys))
         {
-            /* Indicate that no FilterKeys feature available */
-            filter_keys->dwFlags = 0;
-            filter_keys->iWaitMSec = 0;
-            filter_keys->iDelayMSec = 0;
-            filter_keys->iRepeatMSec = 0;
-            filter_keys->iBounceMSec = 0;
-            ret = TRUE;
+            /* Settings can have been changed by another process, including the desktop. */
+            entry_FILTERKEYS_FLAGS.hdr.loaded = FALSE;
+            entry_FILTERKEYS_WAIT.hdr.loaded = FALSE;
+            entry_FILTERKEYS_DELAY.hdr.loaded = FALSE;
+            entry_FILTERKEYS_REPEAT.hdr.loaded = FALSE;
+            entry_FILTERKEYS_BOUNCE.hdr.loaded = FALSE;
+            ret = get_entry( &entry_FILTERKEYS_FLAGS, 0, &filter_keys->dwFlags ) &&
+                  get_entry( &entry_FILTERKEYS_WAIT, 0, &filter_keys->iWaitMSec ) &&
+                  get_entry( &entry_FILTERKEYS_DELAY, 0, &filter_keys->iDelayMSec ) &&
+                  get_entry( &entry_FILTERKEYS_REPEAT, 0, &filter_keys->iRepeatMSec ) &&
+                  get_entry( &entry_FILTERKEYS_BOUNCE, 0, &filter_keys->iBounceMSec );
         }
         break;
     }
-    WINE_SPI_FIXME(SPI_SETFILTERKEYS);
-
+    case SPI_SETFILTERKEYS:
+    {
+        FILTERKEYS *filter_keys = ptr;
+        if ((!val || val == sizeof(*filter_keys)) && filter_keys && filter_keys->cbSize == sizeof(*filter_keys))
+            ret = set_entry( &entry_FILTERKEYS_WAIT, filter_keys->iWaitMSec, NULL, winini ) &&
+                  set_entry( &entry_FILTERKEYS_DELAY, filter_keys->iDelayMSec, NULL, winini ) &&
+                  set_entry( &entry_FILTERKEYS_REPEAT, filter_keys->iRepeatMSec, NULL, winini ) &&
+                  set_entry( &entry_FILTERKEYS_BOUNCE, filter_keys->iBounceMSec, NULL, winini ) &&
+                  set_entry( &entry_FILTERKEYS_FLAGS, filter_keys->dwFlags, NULL, winini );
+        break;
+    }
     case SPI_GETTOGGLEKEYS:
     {
-        LPTOGGLEKEYS toggle_keys = ptr;
-        WARN("SPI_GETTOGGLEKEYS not fully implemented\n");
-        if (toggle_keys && toggle_keys->cbSize == sizeof(TOGGLEKEYS))
+        TOGGLEKEYS *toggle_keys = ptr;
+        if ((!val || val == sizeof(*toggle_keys)) && toggle_keys && toggle_keys->cbSize == sizeof(*toggle_keys))
         {
-            /* Indicate that no ToggleKeys feature available */
-            toggle_keys->dwFlags = 0;
-            ret = TRUE;
+            entry_TOGGLEKEYS_FLAGS.hdr.loaded = FALSE;
+            ret = get_entry( &entry_TOGGLEKEYS_FLAGS, 0, &toggle_keys->dwFlags );
         }
         break;
     }
-
-    WINE_SPI_FIXME(SPI_SETTOGGLEKEYS);
-
+    case SPI_SETTOGGLEKEYS:
+    {
+        TOGGLEKEYS *toggle_keys = ptr;
+        if ((!val || val == sizeof(*toggle_keys)) && toggle_keys && toggle_keys->cbSize == sizeof(*toggle_keys))
+            ret = set_entry( &entry_TOGGLEKEYS_FLAGS, toggle_keys->dwFlags, NULL, winini );
+        break;
+    }
     case SPI_GETMOUSEKEYS:
     {
         MOUSEKEYS *mouse_keys = ptr;
-        WARN("SPI_GETMOUSEKEYS not fully implemented\n");
-        if (mouse_keys && mouse_keys->cbSize == sizeof(MOUSEKEYS))
+        if ((!val || val == sizeof(*mouse_keys)) && mouse_keys && mouse_keys->cbSize == sizeof(*mouse_keys))
         {
-            /* Indicate that no MouseKeys feature available */
-            mouse_keys->dwFlags = 0;
-            mouse_keys->iMaxSpeed = 360;
-            mouse_keys->iTimeToMaxSpeed = 1000;
+            entry_MOUSEKEYS_FLAGS.hdr.loaded = FALSE;
+            entry_MOUSEKEYS_MAXSPEED.hdr.loaded = FALSE;
+            entry_MOUSEKEYS_TIMETOMAX.hdr.loaded = FALSE;
+            ret = get_entry( &entry_MOUSEKEYS_FLAGS, 0, &mouse_keys->dwFlags ) &&
+                  get_entry( &entry_MOUSEKEYS_MAXSPEED, 0, &mouse_keys->iMaxSpeed ) &&
+                  get_entry( &entry_MOUSEKEYS_TIMETOMAX, 0, &mouse_keys->iTimeToMaxSpeed );
+            if (ret && !(mouse_keys->dwFlags & (MKF_LEFTBUTTONSEL | MKF_RIGHTBUTTONSEL)))
+                mouse_keys->dwFlags |= MKF_LEFTBUTTONSEL;
             mouse_keys->iCtrlSpeed = 0;
             mouse_keys->dwReserved1 = 0;
             mouse_keys->dwReserved2 = 0;
-            ret = TRUE;
         }
         break;
     }
-
-    WINE_SPI_FIXME(SPI_SETMOUSEKEYS);
+    case SPI_SETMOUSEKEYS:
+    {
+        MOUSEKEYS *mouse_keys = ptr;
+        if ((!val || val == sizeof(*mouse_keys)) && mouse_keys && mouse_keys->cbSize == sizeof(*mouse_keys))
+            ret = set_entry( &entry_MOUSEKEYS_MAXSPEED, mouse_keys->iMaxSpeed, NULL, winini ) &&
+                  set_entry( &entry_MOUSEKEYS_TIMETOMAX, mouse_keys->iTimeToMaxSpeed, NULL, winini ) &&
+                  set_entry( &entry_MOUSEKEYS_FLAGS,
+                             mouse_keys->dwFlags & ~(MKF_LEFTBUTTONSEL | MKF_RIGHTBUTTONSEL), NULL, winini );
+        break;
+    }
 
     case SPI_GETSHOWSOUNDS:
         ret = get_entry( &entry_SHOWSOUNDS, val, ptr );
@@ -7291,17 +7404,20 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_GETSTICKYKEYS:
     {
         STICKYKEYS *sticky_keys = ptr;
-        WARN("SPI_GETSTICKYKEYS not fully implemented\n");
-        if (sticky_keys && sticky_keys->cbSize == sizeof(STICKYKEYS))
+        if ((!val || val == sizeof(*sticky_keys)) && sticky_keys && sticky_keys->cbSize == sizeof(*sticky_keys))
         {
-            /* Indicate that no StickyKeys feature available */
-            sticky_keys->dwFlags = 0;
-            ret = TRUE;
+            entry_STICKYKEYS_FLAGS.hdr.loaded = FALSE;
+            ret = get_entry( &entry_STICKYKEYS_FLAGS, 0, &sticky_keys->dwFlags );
         }
         break;
     }
-
-    WINE_SPI_FIXME(SPI_SETSTICKYKEYS);
+    case SPI_SETSTICKYKEYS:
+    {
+        STICKYKEYS *sticky_keys = ptr;
+        if ((!val || val == sizeof(*sticky_keys)) && sticky_keys && sticky_keys->cbSize == sizeof(*sticky_keys))
+            ret = set_entry( &entry_STICKYKEYS_FLAGS, sticky_keys->dwFlags, NULL, winini );
+        break;
+    }
 
     case SPI_GETACCESSTIMEOUT:
     {
@@ -7780,6 +7896,13 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
 	RtlSetLastWin32Error( ERROR_INVALID_SPI_VALUE );
 	ret = FALSE;
 	break;
+    }
+
+    if (ret && (action == SPI_SETSTICKYKEYS || action == SPI_SETFILTERKEYS ||
+                action == SPI_SETTOGGLEKEYS || action == SPI_SETMOUSEKEYS))
+    {
+        HWND desktop = get_desktop_window();
+        if (desktop) NtUserPostMessage( desktop, WM_WINE_KEYBOARD_AIDS, WINE_KEYBOARD_AIDS_REFRESH, 0 );
     }
 
     if (ret && (winini & SPIF_UPDATEINIFILE))

@@ -71,6 +71,8 @@ struct hash
 };
 
 static const char dss_path_fmt[] = "Software\\Wine\\Crypto\\DSS\\%s";
+/* WineExplorer (BXSRV-12): the machine's key sets have a place of their own, see rsaenh's RSAENH_MACHINE_REGKEY */
+static const char dss_machine_path_fmt[] = "Software\\Wine\\Crypto\\DSS2\\%s";
 
 #define S(s) sizeof(s), s
 static const PROV_ENUMALGS_EX supported_base_algs[] =
@@ -127,17 +129,17 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
 
 static BOOL create_container_regkey( struct container *container, REGSAM sam, HKEY *hkey )
 {
-    char path[sizeof(dss_path_fmt) + MAX_PATH];
+    char path[sizeof(dss_machine_path_fmt) + MAX_PATH];
     HKEY rootkey;
 
-    sprintf( path, dss_path_fmt, container->name );
+    sprintf( path, (container->flags & CRYPT_MACHINE_KEYSET) ? dss_machine_path_fmt : dss_path_fmt, container->name );
 
     if (container->flags & CRYPT_MACHINE_KEYSET)
         rootkey = HKEY_LOCAL_MACHINE;
     else
         rootkey = HKEY_CURRENT_USER;
 
-    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS */
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS2 */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\DSS */
     return !RegCreateKeyExA( rootkey, path, 0, NULL, REG_OPTION_NON_VOLATILE, sam, NULL, hkey, NULL );
 }
@@ -146,19 +148,19 @@ static BOOL create_container_regkey( struct container *container, REGSAM sam, HK
  * name is taken (the key was there to be opened, or is there but closed to the caller), else the registry's error. */
 static LONG create_new_container_regkey( const char *name, DWORD flags )
 {
-    char path[sizeof(dss_path_fmt) + MAX_PATH];
+    char path[sizeof(dss_machine_path_fmt) + MAX_PATH];
     HKEY rootkey, hkey;
     DWORD disposition;
     LONG err, probe;
 
-    sprintf( path, dss_path_fmt, name );
+    sprintf( path, (flags & CRYPT_MACHINE_KEYSET) ? dss_machine_path_fmt : dss_path_fmt, name );
 
     if (flags & CRYPT_MACHINE_KEYSET)
         rootkey = HKEY_LOCAL_MACHINE;
     else
         rootkey = HKEY_CURRENT_USER;
 
-    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS */
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS2 */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\DSS */
     err = RegCreateKeyExA( rootkey, path, 0, NULL, REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hkey, &disposition );
     if (!err)
@@ -214,17 +216,17 @@ static struct container *create_key_container( const char *name, DWORD flags, DW
 
 static BOOL open_container_regkey( const char *name, DWORD flags, REGSAM access, HKEY *hkey )
 {
-    char path[sizeof(dss_path_fmt) + MAX_PATH];
+    char path[sizeof(dss_machine_path_fmt) + MAX_PATH];
     HKEY rootkey;
 
-    sprintf( path, dss_path_fmt, name );
+    sprintf( path, (flags & CRYPT_MACHINE_KEYSET) ? dss_machine_path_fmt : dss_path_fmt, name );
 
     if (flags & CRYPT_MACHINE_KEYSET)
         rootkey = HKEY_LOCAL_MACHINE;
     else
         rootkey = HKEY_CURRENT_USER;
 
-    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS */
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS2 */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\DSS */
     return !RegOpenKeyExA( rootkey, path, 0, access, hkey );
 }
@@ -347,7 +349,17 @@ static struct key *import_key( ALG_ID algid, const BYTE *input, DWORD input_len,
     return key;
 }
 
-static struct key *read_key( HKEY hkey, DWORD keyspec, DWORD flags )
+/* WineExplorer (BXSRV-12): is this a format of crypt32's whose key comes from the server ("Wine Crypt32 v2" or a later
+ * version, protectdata.c)? That key may be out of reach for a while; anything else that does not open is no key at all */
+static BOOL is_server_protected( const BYTE *data, DWORD len )
+{
+    static const char magic[] = "Wine Crypt32 v";
+
+    return len > sizeof(DWORD) + sizeof(magic) && !memcmp( data + sizeof(DWORD), magic, sizeof(magic) - 1 );
+}
+
+/* closed: a key pair is stored but did not open */
+static struct key *read_key( HKEY hkey, DWORD keyspec, DWORD flags, BOOL *closed )
 {
     const WCHAR *value;
     DWORD type, len;
@@ -355,9 +367,16 @@ static struct key *read_key( HKEY hkey, DWORD keyspec, DWORD flags )
     DATA_BLOB blob_in, blob_out;
     ALG_ID algid;
     struct key *key = NULL;
+    LONG err;
 
+    *closed = FALSE;
     if (!(value = map_keyspec_to_keypair_name( keyspec, &algid ))) return NULL;
-    if (RegQueryValueExW( hkey, value, 0, &type, NULL, &len )) return NULL;
+    if ((err = RegQueryValueExW( hkey, value, 0, &type, NULL, &len )))
+    {
+        *closed = err != ERROR_FILE_NOT_FOUND;
+        return NULL;
+    }
+    *closed = TRUE;  /* until it is read, or found to be no key of ours */
     if (!(data = malloc( len ))) return NULL;
 
     if (!RegQueryValueExW( hkey, value, 0, &type, data, &len ))
@@ -369,6 +388,8 @@ static struct key *read_key( HKEY hkey, DWORD keyspec, DWORD flags )
             key = import_key( algid, blob_out.pbData, blob_out.cbData, flags );
             LocalFree( blob_out.pbData );
         }
+        *closed = !key && is_server_protected( data, len );
+        if (*closed) WARN( "the stored key pair %s cannot be opened now\n", debugstr_w(value) );
     }
 
     free( data );
@@ -385,37 +406,41 @@ static void destroy_container( struct container *container )
     free( container );
 }
 
-static struct container *read_key_container( const char *name, DWORD flags, DWORD type )
+/* closed: the key set is there, but one of its key pairs did not open */
+static struct container *read_key_container( const char *name, DWORD flags, DWORD type, BOOL *closed )
 {
     DWORD protect_flags = (flags & CRYPT_MACHINE_KEYSET) ? CRYPTPROTECT_LOCAL_MACHINE : 0;
+    BOOL exch_closed = FALSE, sign_closed = FALSE;
     struct container *ret;
     HKEY hkey;
 
+    *closed = FALSE;
     if (!open_container_regkey( name, flags, KEY_READ, &hkey )) return NULL;
 
     if ((ret = create_key_container( name, flags, type, FALSE )))
     {
-        ret->exch_key = read_key( hkey, AT_KEYEXCHANGE, protect_flags );
-        ret->sign_key = read_key( hkey, AT_SIGNATURE, protect_flags );
+        ret->exch_key = read_key( hkey, AT_KEYEXCHANGE, protect_flags, &exch_closed );
+        ret->sign_key = read_key( hkey, AT_SIGNATURE, protect_flags, &sign_closed );
     }
 
+    *closed = exch_closed || sign_closed;
     RegCloseKey( hkey );
     return ret;
 }
 
 static void delete_key_container( const char *name, DWORD flags )
 {
-    char path[sizeof(dss_path_fmt) + MAX_PATH];
+    char path[sizeof(dss_machine_path_fmt) + MAX_PATH];
     HKEY rootkey;
 
-    sprintf( path, dss_path_fmt, name );
+    sprintf( path, (flags & CRYPT_MACHINE_KEYSET) ? dss_machine_path_fmt : dss_path_fmt, name );
 
     if (flags & CRYPT_MACHINE_KEYSET)
         rootkey = HKEY_LOCAL_MACHINE;
     else
         rootkey = HKEY_CURRENT_USER;
 
-    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS */
+    /* @@ Wine registry key: HKLM\Software\Wine\Crypto\DSS2 */
     /* @@ Wine registry key: HKCU\Software\Wine\Crypto\DSS */
     RegDeleteKeyExA( rootkey, path, 0, 0 );
 }
@@ -424,6 +449,7 @@ BOOL WINAPI CPAcquireContext( HCRYPTPROV *ret_prov, LPSTR container, DWORD flags
 {
     struct container *ret;
     char name[MAX_PATH];
+    BOOL closed;
 
     TRACE( "%p, %s, %08lx, %p\n", ret_prov, debugstr_a(container), flags, vtable );
 
@@ -442,15 +468,22 @@ BOOL WINAPI CPAcquireContext( HCRYPTPROV *ret_prov, LPSTR container, DWORD flags
     {
     case 0:
     case 0 | CRYPT_MACHINE_KEYSET:
-        if (!(ret = read_key_container( name, flags, vtable->dwProvType )))
+        if (!(ret = read_key_container( name, flags, vtable->dwProvType, &closed )))
             SetLastError( NTE_BAD_KEYSET );
+        else if (closed)
+        {
+            /* WineExplorer (BXSRV-12): the key set does not open then, as on Windows (as in rsaenh) */
+            destroy_container( ret );
+            ret = NULL;
+            SetLastError( NTE_BAD_KEY_STATE );
+        }
         break;
 
     case CRYPT_NEWKEYSET:
     case CRYPT_NEWKEYSET | CRYPT_MACHINE_KEYSET:
-        if ((ret = read_key_container( name, flags, vtable->dwProvType )))
+        if ((ret = read_key_container( name, flags, vtable->dwProvType, &closed )))
         {
-            free( ret );
+            destroy_container( ret );
             SetLastError( NTE_EXISTS );
             return FALSE;
         }
