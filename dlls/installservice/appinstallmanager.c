@@ -329,12 +329,20 @@ static HRESULT WINAPI manager_IsStoreBlockedByPolicyAsync( IAppInstallManager *i
     return async_bool_completed( FALSE, S_OK, operation );
 }
 
+/* May a product or package of the Store be installed? This is the one place that decides it. "No" as long as this manager
+ * installs nothing: "yes" would offer an installation that cannot follow. When it installs, the policies decide
+ * (WineExplorer docs/OPEN_STEPS.md OS-148: RemoveWindowsStore, RequirePrivateStoreOnly). */
+static HRESULT allowed_to_install_async( IAsyncOperation_boolean **operation )
+{
+    return async_bool_completed( FALSE, S_OK, operation );
+}
+
 static HRESULT WINAPI manager_GetIsAppAllowedToInstallAsync( IAppInstallManager *iface, HSTRING product_id,
                                                              IAsyncOperation_boolean **operation )
 {
-    FIXME( "iface %p, product_id %s, operation %p stub!\n",
+    TRACE( "iface %p, product_id %s, operation %p.\n",
            iface, debugstr_hstring( product_id ), operation );
-    return E_NOTIMPL;    /* the Store's servers know, nobody here */
+    return allowed_to_install_async( operation );
 }
 
 static const struct IAppInstallManagerVtbl manager_vtbl =
@@ -419,10 +427,10 @@ static HRESULT WINAPI manager2_GetIsAppAllowedToInstallWithTelemetryAsync( IAppI
                                                                            HSTRING correlation_vector,
                                                                            IAsyncOperation_boolean **operation )
 {
-    FIXME( "iface %p, product_id %s, sku_id %s, catalog_id %s, cv %s, operation %p stub!\n",
+    TRACE( "iface %p, product_id %s, sku_id %s, catalog_id %s, cv %s, operation %p.\n",
            iface, debugstr_hstring( product_id ), debugstr_hstring( sku_id ),
            debugstr_hstring( catalog_id ), debugstr_hstring( correlation_vector ), operation );
-    return E_NOTIMPL;    /* the Store's servers know, nobody here */
+    return allowed_to_install_async( operation );
 }
 
 static HRESULT WINAPI manager2_CancelWithTelemetry( IAppInstallManager2 *iface, HSTRING product_id,
@@ -534,10 +542,10 @@ static HRESULT WINAPI manager3_GetIsAppAllowedToInstallForUserAsync( IAppInstall
                                                                      HSTRING catalog_id, HSTRING correlation_vector,
                                                                      IAsyncOperation_boolean **operation )
 {
-    FIXME( "iface %p, user %p, product_id %s, sku_id %s, catalog_id %s, cv %s, operation %p stub!\n",
+    TRACE( "iface %p, user %p, product_id %s, sku_id %s, catalog_id %s, cv %s, operation %p.\n",
            iface, user, debugstr_hstring( product_id ), debugstr_hstring( sku_id ),
            debugstr_hstring( catalog_id ), debugstr_hstring( correlation_vector ), operation );
-    return E_NOTIMPL;    /* the Store's servers know, nobody here */
+    return allowed_to_install_async( operation );
 }
 
 static HRESULT WINAPI manager3_GetIsApplicableForUserAsync( IAppInstallManager3 *iface, IUser *user,
@@ -726,20 +734,20 @@ static HRESULT WINAPI manager6_GetIsPackageIdentityAllowedToInstallAsync(
     IAppInstallManager6 *iface, HSTRING correlation_vector, HSTRING package_identity_name,
     HSTRING publisher_certificate_name, IAsyncOperation_boolean **operation )
 {
-    FIXME( "iface %p, cv %s, identity %s, publisher %s, operation %p stub!\n",
+    TRACE( "iface %p, cv %s, identity %s, publisher %s, operation %p.\n",
            iface, debugstr_hstring( correlation_vector ), debugstr_hstring( package_identity_name ),
            debugstr_hstring( publisher_certificate_name ), operation );
-    return E_NOTIMPL;    /* the Store's servers know, nobody here */
+    return allowed_to_install_async( operation );
 }
 
 static HRESULT WINAPI manager6_GetIsPackageIdentityAllowedToInstallForUserAsync(
     IAppInstallManager6 *iface, IUser *user, HSTRING correlation_vector, HSTRING package_identity_name,
     HSTRING publisher_certificate_name, IAsyncOperation_boolean **operation )
 {
-    FIXME( "iface %p, user %p, cv %s, identity %s, publisher %s, operation %p stub!\n",
+    TRACE( "iface %p, user %p, cv %s, identity %s, publisher %s, operation %p.\n",
            iface, user, debugstr_hstring( correlation_vector ), debugstr_hstring( package_identity_name ),
            debugstr_hstring( publisher_certificate_name ), operation );
-    return E_NOTIMPL;    /* the Store's servers know, nobody here */
+    return allowed_to_install_async( operation );
 }
 
 static const struct IAppInstallManager6Vtbl manager6_vtbl =
