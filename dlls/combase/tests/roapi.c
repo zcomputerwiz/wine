@@ -939,7 +939,7 @@ static void test_RoTransformError(void)
     ok(ret == TRUE, "Got %d.\n", ret);
     info = NULL;
     hr = GetErrorInfo(0, &info);
-    todo_wine ok(hr == S_OK && info, "Got hr %#lx, info %p.\n", hr, info);
+    ok(hr == S_OK && info, "Got hr %#lx, info %p.\n", hr, info);
     if (info) IErrorInfo_Release(info);
     ret = RoTransformError(E_FAIL, E_INVALIDARG, NULL);
     ok(ret == TRUE, "Got %d.\n", ret);
@@ -957,6 +957,242 @@ static void test_RoTransformError(void)
     WindowsDeleteString(message);
 }
 
+#define check_details(info, error, description, restricted) check_details_(__LINE__, info, error, description, restricted)
+static void check_details_(unsigned int line, IRestrictedErrorInfo *info, HRESULT error, const WCHAR *description,
+        const WCHAR *restricted)
+{
+    BSTR text = NULL, restricted_text = NULL, sid = (BSTR)0xdeadbeef, reference = (BSTR)0xdeadbeef;
+    HRESULT hr, found = 0xdeadbeef;
+
+    hr = IRestrictedErrorInfo_GetErrorDetails(info, &text, &found, &restricted_text, &sid);
+    ok_(__FILE__, line)(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok_(__FILE__, line)(found == error, "Got error %#lx.\n", found);
+    ok_(__FILE__, line)(text && *text, "Got no text.\n");
+    if (description) ok_(__FILE__, line)(!wcscmp(text, description), "Got %s.\n", debugstr_w(text));
+    if (restricted) ok_(__FILE__, line)(!wcscmp(restricted_text, restricted), "Got %s.\n", debugstr_w(restricted_text));
+    else ok_(__FILE__, line)(!wcscmp(restricted_text, text), "Got %s.\n", debugstr_w(restricted_text));
+    ok_(__FILE__, line)(!sid, "Got a capability.\n");
+    hr = IRestrictedErrorInfo_GetReference(info, &reference);
+    ok_(__FILE__, line)(hr == S_OK && !reference, "Got hr %#lx, %p.\n", hr, reference);
+    SysFreeString(text);
+    SysFreeString(restricted_text);
+}
+
+static void test_free_threaded_marshaler(void)
+{
+    static const GUID *const iids[] = { &IID_IMarshal, &IID_IMarshal2, &IID_IAgileObject };
+    IUnknown *marshaler, *unk, *first = NULL;
+    unsigned int i;
+    HRESULT hr;
+
+    hr = CoCreateFreeThreadedMarshaler(NULL, &marshaler);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    for (i = 0; i < ARRAY_SIZE(iids); ++i)
+    {
+        winetest_push_context("%s", debugstr_guid(iids[i]));
+        unk = NULL;
+        hr = IUnknown_QueryInterface(marshaler, iids[i], (void **)&unk);
+        ok(hr == S_OK && unk, "Got hr %#lx, %p.\n", hr, unk);
+        if (!first) first = unk;
+        ok(unk == first, "Got %p, expected %p.\n", unk, first);
+        if (unk) IUnknown_Release(unk);
+        winetest_pop_context();
+    }
+    unk = (void *)0xdeadbeef;
+    hr = IUnknown_QueryInterface(marshaler, &IID_INoMarshal, (void **)&unk);
+    ok(hr == E_NOINTERFACE && !unk, "Got hr %#lx, %p.\n", hr, unk);
+    ok(!IUnknown_Release(marshaler), "The object is not gone.\n");
+}
+
+static void test_restricted_error_info(void)
+{
+    ILanguageExceptionErrorInfo2 *language, *head, *previous;
+    ILanguageExceptionErrorInfo *language1;
+    IRestrictedErrorInfo *info, *again;
+    ICreateErrorInfo *create, *create2;
+    IErrorInfo *error_info;
+    IUnknown *exception;
+    WCHAR large[700];
+    HSTRING message;
+    IMarshal *marshal;
+    UINT32 flags, i;
+    HRESULT hr;
+    BSTR text;
+    BOOL ret;
+
+    WindowsCreateString(L"text", 4, &message);
+    SetErrorInfo(0, NULL);
+    info = (void *)0xdeadbeef;
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE && !info, "Got hr %#lx, %p.\n", hr, info);
+    ret = IsErrorPropagationEnabled();
+    ok(!ret, "Got %d.\n", ret);
+
+    /* taken once; IErrorInfo is the same object */
+    ret = RoOriginateError(E_FAIL, message);
+    ok(ret, "Got %d.\n", ret);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK && info, "Got hr %#lx, %p.\n", hr, info);
+    check_details(info, E_FAIL, NULL, L"text");
+    hr = GetRestrictedErrorInfo(&again);
+    ok(hr == S_FALSE && !again, "Got hr %#lx, %p.\n", hr, again);
+    hr = SetRestrictedErrorInfo(info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = GetErrorInfo(0, &error_info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IErrorInfo_QueryInterface(error_info, &IID_IRestrictedErrorInfo, (void **)&again);
+    ok(hr == S_OK && again == info, "Got hr %#lx, %p, expected %p.\n", hr, again, info);
+    IRestrictedErrorInfo_Release(again);
+    text = NULL;
+    hr = IErrorInfo_GetDescription(error_info, &text);
+    ok(hr == S_OK && text && wcscmp(text, L"text"), "Got hr %#lx, %s.\n", hr, debugstr_w(text));
+    SysFreeString(text);
+    text = (BSTR)0xdeadbeef;
+    hr = IErrorInfo_GetSource(error_info, &text);
+    ok(hr == S_OK && !text, "Got hr %#lx, %p.\n", hr, text);
+    IErrorInfo_Release(error_info);
+    hr = IRestrictedErrorInfo_QueryInterface(info, &IID_IMarshal, (void **)&marshal);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    IMarshal_Release(marshal);
+    hr = IRestrictedErrorInfo_QueryInterface(info, &IID_ILanguageExceptionErrorInfo, (void **)&language1);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    exception = (void *)0xdeadbeef;
+    hr = ILanguageExceptionErrorInfo_GetLanguageException(language1, &exception);
+    ok(hr == S_OK && !exception, "Got hr %#lx, %p.\n", hr, exception);
+    ILanguageExceptionErrorInfo_Release(language1);
+    IRestrictedErrorInfo_Release(info);
+
+    /* the texts */
+    ret = RoOriginateError(S_OK, message);
+    ok(!ret, "Got %d.\n", ret);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE && !info, "Got hr %#lx, %p.\n", hr, info);
+    ret = RoOriginateError(E_FAIL, NULL);
+    ok(ret, "Got %d.\n", ret);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    check_details(info, E_FAIL, NULL, NULL);
+    IRestrictedErrorInfo_Release(info);
+    ret = RoOriginateError(0x80131500, NULL);
+    ok(ret, "Got %d.\n", ret);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    check_details(info, 0x80131500, PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ENGLISH ?
+            L"The text associated with this error code could not be found.\r\n" : NULL, NULL);
+    IRestrictedErrorInfo_Release(info);
+    ret = RoOriginateErrorW(E_FAIL, 3, L"abcdef");
+    ok(ret, "Got %d.\n", ret);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    check_details(info, E_FAIL, NULL, L"abc");
+    IRestrictedErrorInfo_Release(info);
+    for (i = 0; i < ARRAY_SIZE(large); ++i) large[i] = 'q';
+    large[ARRAY_SIZE(large) - 1] = 0;
+    ret = RoOriginateErrorW(E_FAIL, 0, large);
+    ok(ret, "Got %d.\n", ret);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    large[512] = 0;
+    check_details(info, E_FAIL, NULL, large);
+    IRestrictedErrorInfo_Release(info);
+
+    /* error information of another kind is taken as well, and not given */
+    hr = CreateErrorInfo(&create);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ICreateErrorInfo_QueryInterface(create, &IID_IErrorInfo, (void **)&error_info);
+    SetErrorInfo(0, error_info);
+    IErrorInfo_Release(error_info);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE && !info, "Got hr %#lx, %p.\n", hr, info);
+    hr = GetErrorInfo(0, &error_info);
+    ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
+
+    /* an exception of a language, and the places it went through */
+    hr = CreateErrorInfo(&create2);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ret = RoOriginateLanguageException(E_INVALIDARG, message, (IUnknown *)create);
+    ok(ret, "Got %d.\n", ret);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    check_details(info, E_INVALIDARG, NULL, L"text");
+    hr = IRestrictedErrorInfo_QueryInterface(info, &IID_ILanguageExceptionErrorInfo2, (void **)&language);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = ILanguageExceptionErrorInfo2_GetLanguageException(language, &exception);
+    ok(hr == S_OK && exception == (IUnknown *)create, "Got hr %#lx, %p.\n", hr, exception);
+    IUnknown_Release(exception);
+    previous = head = (void *)0xdeadbeef;
+    hr = ILanguageExceptionErrorInfo2_GetPreviousLanguageExceptionErrorInfo(language, &previous);
+    ok(hr == S_OK && !previous, "Got hr %#lx, %p.\n", hr, previous);
+    hr = ILanguageExceptionErrorInfo2_GetPropagationContextHead(language, &head);
+    ok(hr == S_OK && !head, "Got hr %#lx, %p.\n", hr, head);
+    hr = ILanguageExceptionErrorInfo2_CapturePropagationContext(language, (IUnknown *)create2);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = ILanguageExceptionErrorInfo2_GetPropagationContextHead(language, &head);
+    ok(hr == S_OK && head && head != language, "Got hr %#lx, %p.\n", hr, head);
+    hr = ILanguageExceptionErrorInfo2_GetLanguageException(head, &exception);
+    ok(hr == S_OK && exception == (IUnknown *)create2, "Got hr %#lx, %p.\n", hr, exception);
+    IUnknown_Release(exception);
+    previous = (void *)0xdeadbeef;
+    hr = ILanguageExceptionErrorInfo2_GetPreviousLanguageExceptionErrorInfo(head, &previous);
+    ok(hr == S_OK && !previous, "Got hr %#lx, %p.\n", hr, previous);
+    ILanguageExceptionErrorInfo2_Release(head);
+    ILanguageExceptionErrorInfo2_Release(language);
+    ok(!IRestrictedErrorInfo_Release(info), "The object is not gone.\n");
+    ok(!ICreateErrorInfo_Release(create2), "The object is not gone.\n");
+    ok(!ICreateErrorInfo_Release(create), "The object is not gone.\n");
+
+    /* another error for one that is there, and the one that matches */
+    RoOriginateError(E_FAIL, message);
+    ret = RoTransformError(E_FAIL, E_ACCESSDENIED, NULL);
+    ok(ret, "Got %d.\n", ret);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    check_details(info, E_ACCESSDENIED, NULL, NULL);
+    IRestrictedErrorInfo_Release(info);
+    RoOriginateError(E_FAIL, message);
+    hr = RoGetMatchingRestrictedErrorInfo(E_FAIL, &info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    check_details(info, E_FAIL, NULL, L"text");
+    IRestrictedErrorInfo_Release(info);
+    RoOriginateError(E_FAIL, message);
+    hr = RoGetMatchingRestrictedErrorInfo(E_ACCESSDENIED, &info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    check_details(info, E_ACCESSDENIED, NULL, NULL);
+    IRestrictedErrorInfo_Release(info);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
+    RoOriginateError(E_FAIL, message);
+    hr = RoCaptureErrorContext(E_FAIL);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    check_details(info, E_FAIL, NULL, L"text");
+    hr = RoReportUnhandledError(info);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    IRestrictedErrorInfo_Release(info);
+    RoOriginateError(E_FAIL, message);
+    RoClearError();
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
+
+    /* nothing is kept without the flag, and with the one against it */
+    hr = RoSetErrorReportingFlags(RO_ERROR_REPORTING_SUPPRESSSETERRORINFO);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = RoGetErrorReportingFlags(&flags);
+    ok(hr == S_OK && flags == RO_ERROR_REPORTING_SUPPRESSSETERRORINFO, "Got hr %#lx, %#x.\n", hr, flags);
+    ret = RoOriginateError(E_FAIL, message);
+    ok(ret, "Got %d.\n", ret);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
+    RoSetErrorReportingFlags(RO_ERROR_REPORTING_NONE);
+    ret = RoOriginateError(E_FAIL, message);
+    ok(ret, "Got %d.\n", ret);
+    hr = GetRestrictedErrorInfo(&info);
+    ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
+    RoSetErrorReportingFlags(RO_ERROR_REPORTING_USESETERRORINFO);
+    WindowsDeleteString(message);
+}
+
 START_TEST(roapi)
 {
     BOOL ret;
@@ -968,6 +1204,8 @@ START_TEST(roapi)
     test_RoGetAgileReference();
     test_RoGetErrorReportingFlags();
     test_RoTransformError();
+    test_free_threaded_marshaler();
+    test_restricted_error_info();
 
     SetLastError(0xdeadbeef);
     ret = DeleteFileW(L"wine.combase.test.dll");

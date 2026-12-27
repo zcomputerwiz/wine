@@ -181,8 +181,8 @@ static HRESULT WINAPI ftmarshaler_inner_QueryInterface(IUnknown *iface, REFIID r
 
     if (IsEqualIID(&IID_IUnknown, riid))
         *obj = &marshaler->IUnknown_inner;
-    else if (IsEqualIID(&IID_IMarshal, riid))
-        *obj = &marshaler->IMarshal_iface;
+    else if (IsEqualIID(&IID_IMarshal, riid) || IsEqualIID(&IID_IMarshal2, riid) || IsEqualIID(&IID_IAgileObject, riid))
+        *obj = &marshaler->IMarshal_iface; /* neither IMarshal2 nor IAgileObject has methods of its own */
     else
     {
         FIXME("No interface for %s\n", debugstr_guid(riid));
