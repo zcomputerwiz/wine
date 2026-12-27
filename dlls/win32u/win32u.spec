@@ -1022,7 +1022,7 @@
 @ stub -syscall NtUserGetGestureConfig
 @ stub -syscall NtUserGetGestureExtArgs
 @ stub -syscall NtUserGetGestureInfo
-@ stub -syscall NtUserGetGuiResources
+@ stdcall -syscall NtUserGetGuiResources(ptr long)
 @ stub -syscall NtUserGetHDevName
 @ stub -syscall NtUserGetHimetricScaleFactorFromPixelLocation
 @ stub -syscall NtUserGetIMEShowStatus

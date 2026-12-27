@@ -2653,6 +2653,14 @@ NTSTATUS WINAPI wow64_NtUserGetGUIThreadInfo( UINT *args )
     return TRUE;
 }
 
+NTSTATUS WINAPI wow64_NtUserGetGuiResources( UINT *args )
+{
+    HANDLE process = get_handle( &args );
+    DWORD flags = get_ulong( &args );
+
+    return NtUserGetGuiResources( process, flags );
+}
+
 NTSTATUS WINAPI wow64_NtUserGetIconInfo( UINT *args )
 {
     HICON icon = get_handle( &args );

@@ -1634,6 +1634,247 @@ static void test_folder_flags(void)
     destroy_interfaces(desktop, shellview);
 }
 
+#define TEST_IDC_FPROP_SIZE       13011
+#define TEST_IDC_FPROP_SIZEONDISK 13023
+#define TEST_IDC_FPROP_CONTAINS   13025
+
+struct fprop_watch_ctx
+{
+    WCHAR title[MAX_PATH];
+    WCHAR size_text[128];
+    WCHAR disk_text[128];
+    WCHAR contains_text[128];
+    BOOL found;
+    BOOL has_disk_ctrl;
+    BOOL has_contains_ctrl;
+    HANDLE ready;
+};
+
+static BOOL CALLBACK find_prop_page_cb(HWND hwnd, LPARAM lparam)
+{
+    WCHAR cls[32];
+    if (GetClassNameW(hwnd, cls, ARRAY_SIZE(cls)) && !lstrcmpW(cls, L"#32770") &&
+        GetDlgItem(hwnd, TEST_IDC_FPROP_SIZE))
+    {
+        *(HWND *)lparam = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL CALLBACK find_prop_sheet_cb(HWND hwnd, LPARAM lparam)
+{
+    DWORD pid = 0;
+    WCHAR cls[32];
+    HWND page = NULL;
+
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return TRUE;
+    if (GetClassNameW(hwnd, cls, ARRAY_SIZE(cls)) && !lstrcmpW(cls, L"#32770"))
+    {
+        EnumChildWindows(hwnd, find_prop_page_cb, (LPARAM)&page);
+        if (page)
+        {
+            *(HWND *)lparam = hwnd;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static DWORD WINAPI fprop_watch_thread(void *arg)
+{
+    struct fprop_watch_ctx *ctx = arg;
+    HWND sheet = NULL, page = NULL;
+    DWORD start = GetTickCount();
+
+    while (GetTickCount() - start < 5000)
+    {
+        sheet = NULL;
+        EnumWindows(find_prop_sheet_cb, (LPARAM)&sheet);
+        if (sheet)
+        {
+            EnumChildWindows(sheet, find_prop_page_cb, (LPARAM)&page);
+            if (page) break;
+        }
+        Sleep(20);
+    }
+    if (!sheet || !page) return 0;
+
+    ctx->found = TRUE;
+    ctx->has_disk_ctrl = GetDlgItem(page, TEST_IDC_FPROP_SIZEONDISK) != NULL;
+    ctx->has_contains_ctrl = GetDlgItem(page, TEST_IDC_FPROP_CONTAINS) != NULL;
+
+    /* Wait until counting finishes (no longer "(unknown)" / "Calculating..." / empty contains) */
+    start = GetTickCount();
+    while (GetTickCount() - start < 5000)
+    {
+        GetDlgItemTextW(page, TEST_IDC_FPROP_SIZE, ctx->size_text, ARRAY_SIZE(ctx->size_text));
+        if (ctx->has_disk_ctrl)
+            GetDlgItemTextW(page, TEST_IDC_FPROP_SIZEONDISK, ctx->disk_text, ARRAY_SIZE(ctx->disk_text));
+        if (ctx->has_contains_ctrl)
+            GetDlgItemTextW(page, TEST_IDC_FPROP_CONTAINS, ctx->contains_text, ARRAY_SIZE(ctx->contains_text));
+
+        if (ctx->contains_text[0] && wcsstr(ctx->size_text, L"bytes") && wcsstr(ctx->disk_text, L"bytes"))
+            break;
+        if (!ctx->has_contains_ctrl && ctx->size_text[0])
+            break;
+        Sleep(25);
+    }
+
+    /* Let any final message settle briefly if still counting */
+    if (ctx->has_contains_ctrl && (!ctx->contains_text[0] || wcsstr(ctx->size_text, L"Calculating")))
+        Sleep(200);
+    GetDlgItemTextW(page, TEST_IDC_FPROP_SIZE, ctx->size_text, ARRAY_SIZE(ctx->size_text));
+    if (ctx->has_disk_ctrl)
+        GetDlgItemTextW(page, TEST_IDC_FPROP_SIZEONDISK, ctx->disk_text, ARRAY_SIZE(ctx->disk_text));
+    if (ctx->has_contains_ctrl)
+        GetDlgItemTextW(page, TEST_IDC_FPROP_CONTAINS, ctx->contains_text, ARRAY_SIZE(ctx->contains_text));
+
+    PostMessageW(sheet, WM_CLOSE, 0, 0);
+    return 0;
+}
+
+static void write_test_file(const WCHAR *path, DWORD size)
+{
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    BYTE buf[512];
+    DWORD written;
+
+    ok(h != INVALID_HANDLE_VALUE, "failed to create %s: %lu\n", wine_dbgstr_w(path), GetLastError());
+    if (h == INVALID_HANDLE_VALUE) return;
+    memset(buf, 'A', sizeof(buf));
+    while (size)
+    {
+        DWORD chunk = min(size, (DWORD)sizeof(buf));
+        WriteFile(h, buf, chunk, &written, NULL);
+        size -= chunk;
+    }
+    CloseHandle(h);
+}
+
+static void test_folder_properties(void)
+{
+    WCHAR tmp[MAX_PATH], base[MAX_PATH], sub[MAX_PATH], outdir[MAX_PATH], fpath[MAX_PATH], linkpath[MAX_PATH];
+    IShellFolder *desktop = NULL, *parent = NULL;
+    LPITEMIDLIST parent_pidl = NULL, item_pidl = NULL, child_pidls[2] = {NULL, NULL};
+    IContextMenu *cm = NULL;
+    CMINVOKECOMMANDINFO ici;
+    struct fprop_watch_ctx ctx;
+    HANDLE thread;
+    HRESULT hr;
+
+    GetTempPathW(ARRAY_SIZE(tmp), tmp);
+    swprintf(base, ARRAY_SIZE(base), L"%swex_fprop_test", tmp);
+    swprintf(sub, ARRAY_SIZE(sub), L"%s\\sub", base);
+    swprintf(outdir, ARRAY_SIZE(outdir), L"%swex_fprop_out", tmp);
+
+    CreateDirectoryW(base, NULL);
+    CreateDirectoryW(sub, NULL);
+    CreateDirectoryW(outdir, NULL);
+
+    swprintf(fpath, ARRAY_SIZE(fpath), L"%s\\a.bin", base);
+    write_test_file(fpath, 100);
+    swprintf(fpath, ARRAY_SIZE(fpath), L"%s\\b.bin", sub);
+    write_test_file(fpath, 200);
+    swprintf(fpath, ARRAY_SIZE(fpath), L"%s\\c.bin", sub);
+    write_test_file(fpath, 5000);
+    swprintf(fpath, ARRAY_SIZE(fpath), L"%s\\outside.bin", outdir);
+    write_test_file(fpath, 9999);
+
+    /* Symlink out of folder: must not be followed */
+    swprintf(linkpath, ARRAY_SIZE(linkpath), L"%s\\link_out", base);
+    CreateSymbolicLinkW(linkpath, outdir, SYMBOLIC_LINK_FLAG_DIRECTORY);
+
+    hr = SHGetDesktopFolder(&desktop);
+    ok(hr == S_OK, "SHGetDesktopFolder failed: %#lx\n", hr);
+    hr = IShellFolder_ParseDisplayName(desktop, NULL, NULL, tmp, NULL, &parent_pidl, NULL);
+    ok(hr == S_OK, "ParseDisplayName(tmp) failed: %#lx\n", hr);
+    hr = IShellFolder_BindToObject(desktop, parent_pidl, NULL, &IID_IShellFolder, (void **)&parent);
+    ok(hr == S_OK, "BindToObject failed: %#lx\n", hr);
+    hr = IShellFolder_ParseDisplayName(parent, NULL, NULL, (WCHAR *)L"wex_fprop_test", NULL, &item_pidl, NULL);
+    ok(hr == S_OK, "ParseDisplayName(wex_fprop_test) failed: %#lx\n", hr);
+
+    /* 1. Single folder properties */
+    hr = IShellFolder_GetUIObjectOf(parent, NULL, 1, (LPCITEMIDLIST *)&item_pidl, &IID_IContextMenu, NULL, (void **)&cm);
+    ok(hr == S_OK, "GetUIObjectOf(IContextMenu) failed: %#lx\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        memset(&ctx, 0, sizeof(ctx));
+        lstrcpyW(ctx.title, L"wex_fprop_test Properties");
+        thread = CreateThread(NULL, 0, fprop_watch_thread, &ctx, 0, NULL);
+        memset(&ici, 0, sizeof(ici));
+        ici.cbSize = sizeof(ici);
+        ici.lpVerb = "properties";
+        hr = IContextMenu_InvokeCommand(cm, &ici);
+        ok(hr == S_OK, "InvokeCommand(properties) failed: %#lx\n", hr);
+        WaitForSingleObject(thread, 10000);
+        CloseHandle(thread);
+        IContextMenu_Release(cm);
+
+        ok(ctx.found, "Folder properties dialog not found\n");
+        ok(ctx.has_disk_ctrl, "IDC_FPROP_SIZEONDISK missing from IDD_FOLDER_PROPERTIES\n");
+        ok(ctx.has_contains_ctrl, "IDC_FPROP_CONTAINS missing from IDD_FOLDER_PROPERTIES\n");
+        ok(wcsstr(ctx.size_text, L"5,300 bytes") != NULL,
+           "unexpected folder size text: %s\n", wine_dbgstr_w(ctx.size_text));
+        ok(wcsstr(ctx.disk_text, L"bytes") != NULL,
+           "unexpected folder size-on-disk text: %s\n", wine_dbgstr_w(ctx.disk_text));
+        ok(!lstrcmpW(ctx.contains_text, L"3 Files, 1 Folder"),
+           "unexpected contains text: %s\n", wine_dbgstr_w(ctx.contains_text));
+    }
+
+    /* 2. Multi-selection properties (a.bin + sub) */
+    ILFree(item_pidl);
+    IShellFolder_Release(parent);
+    ILFree(parent_pidl);
+    hr = IShellFolder_ParseDisplayName(desktop, NULL, NULL, base, NULL, &parent_pidl, NULL);
+    ok(hr == S_OK, "ParseDisplayName(base) failed: %#lx\n", hr);
+    hr = IShellFolder_BindToObject(desktop, parent_pidl, NULL, &IID_IShellFolder, (void **)&parent);
+    ok(hr == S_OK, "BindToObject(base) failed: %#lx\n", hr);
+    hr = IShellFolder_ParseDisplayName(parent, NULL, NULL, (WCHAR *)L"a.bin", NULL, &child_pidls[0], NULL);
+    ok(hr == S_OK, "ParseDisplayName(a.bin) failed: %#lx\n", hr);
+    hr = IShellFolder_ParseDisplayName(parent, NULL, NULL, (WCHAR *)L"sub", NULL, &child_pidls[1], NULL);
+    ok(hr == S_OK, "ParseDisplayName(sub) failed: %#lx\n", hr);
+
+    hr = IShellFolder_GetUIObjectOf(parent, NULL, 2, (LPCITEMIDLIST *)child_pidls, &IID_IContextMenu, NULL, (void **)&cm);
+    ok(hr == S_OK, "GetUIObjectOf(multi IContextMenu) failed: %#lx\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        memset(&ctx, 0, sizeof(ctx));
+        lstrcpyW(ctx.title, L"a.bin Properties");
+        thread = CreateThread(NULL, 0, fprop_watch_thread, &ctx, 0, NULL);
+        memset(&ici, 0, sizeof(ici));
+        ici.cbSize = sizeof(ici);
+        ici.lpVerb = "properties";
+        hr = IContextMenu_InvokeCommand(cm, &ici);
+        ok(hr == S_OK, "InvokeCommand(multi properties) failed: %#lx\n", hr);
+        WaitForSingleObject(thread, 10000);
+        CloseHandle(thread);
+        IContextMenu_Release(cm);
+
+        ok(ctx.found, "Multi-item properties dialog not found\n");
+        ok(wcsstr(ctx.size_text, L"5,300 bytes") != NULL,
+           "unexpected multi size text: %s\n", wine_dbgstr_w(ctx.size_text));
+        ok(!lstrcmpW(ctx.contains_text, L"3 Files, 1 Folder"),
+           "unexpected multi contains text: %s\n", wine_dbgstr_w(ctx.contains_text));
+    }
+
+    ILFree(child_pidls[0]);
+    ILFree(child_pidls[1]);
+    IShellFolder_Release(parent);
+    ILFree(parent_pidl);
+    IShellFolder_Release(desktop);
+
+    RemoveDirectoryW(linkpath);
+    swprintf(fpath, ARRAY_SIZE(fpath), L"%s\\a.bin", base); DeleteFileW(fpath);
+    swprintf(fpath, ARRAY_SIZE(fpath), L"%s\\b.bin", sub); DeleteFileW(fpath);
+    swprintf(fpath, ARRAY_SIZE(fpath), L"%s\\c.bin", sub); DeleteFileW(fpath);
+    swprintf(fpath, ARRAY_SIZE(fpath), L"%s\\outside.bin", outdir); DeleteFileW(fpath);
+    RemoveDirectoryW(sub);
+    RemoveDirectoryW(base);
+    RemoveDirectoryW(outdir);
+}
+
 START_TEST(shlview)
 {
     OleInitialize(NULL);
@@ -1651,6 +1892,7 @@ START_TEST(shlview)
     test_SHCreateShellFolderViewEx();
     test_newmenu();
     test_folder_flags();
+    test_folder_properties();
 
     OleUninitialize();
 }

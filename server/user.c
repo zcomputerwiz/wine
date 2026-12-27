@@ -72,6 +72,26 @@ static user_handle_t entry_to_handle( const user_entry_t *entry )
     return (index << 1) + FIRST_USER_HANDLE + (entry->generation << 16);
 }
 
+static void user_handle_inc( struct process *process )
+{
+    if (!process) return;
+    process->user_handles++;
+    if (process->user_handles > process->user_handles_peak)
+        process->user_handles_peak = process->user_handles;
+}
+
+static void user_handle_dec( unsigned int pid )
+{
+    unsigned int saved_error = get_error();
+    struct process *process = get_process_from_id( pid );
+
+    /* Do not let a missing/exited owner clobber the caller's request status with STATUS_INVALID_CID. */
+    set_error( saved_error );
+    if (!process) return;
+    if (process->user_handles) process->user_handles--;
+    release_object( process );
+}
+
 static const user_entry_t *alloc_user_entry( struct obj_locator locator, unsigned short type )
 {
     user_entry_t *entry, *handles = shared_session->user_entries;
@@ -97,14 +117,17 @@ static const user_entry_t *alloc_user_entry( struct obj_locator locator, unsigne
     entry->pid = get_process_id( current->process );
     entry->id = locator.id;
     WriteRelease64( &entry->uniq, MAKELONG(type, generation) );
+    user_handle_inc( current->process );
     return entry;
 }
 
 static void free_user_entry( user_entry_t *entry )
 {
     user_entry_t *handles = shared_session->user_entries;
+    unsigned int pid = entry->pid;
     size_t index = entry - handles;
 
+    user_handle_dec( pid );
     WriteRelease64( &entry->uniq, MAKELONG(0, entry->generation) );
     entry->offset = freelist;
     freelist = index;
@@ -127,10 +150,16 @@ user_handle_t alloc_user_handle( void *ptr, volatile void *shared, unsigned shor
 void set_user_handle_owner( user_handle_t handle, struct thread *thread )
 {
     user_entry_t *entry = handle_to_entry( handle );
+    unsigned int new_pid = get_process_id( thread->process );
 
     if (!entry) return;
+    if (entry->pid != new_pid)
+    {
+        user_handle_dec( entry->pid );
+        user_handle_inc( thread->process );
+    }
     entry->tid = get_thread_id( thread );
-    entry->pid = get_process_id( thread->process );
+    entry->pid = new_pid;
 }
 
 /* return a pointer to a user object from its handle */
@@ -245,4 +274,47 @@ DECL_HANDLER(free_user_handle)
         free_user_entry( entry );
     else
         set_error( STATUS_INVALID_HANDLE );
+}
+
+/* query a process's GUI object counts and peaks (GetGuiResources) */
+DECL_HANDLER(get_gui_resources)
+{
+    struct process *process;
+
+    if (!(process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION )))
+        return;
+    switch (req->flags)
+    {
+    case 0: /* GR_GDIOBJECTS */
+    case 2: /* GR_GDIOBJECTS_PEAK */
+        reply->count = 0;
+        if (process->gdi_handles_addr && process->running_threads && !process->is_terminating)
+        {
+            unsigned int counts[2] = { 0, 0 };
+
+            if (read_process_memory_vm_only( process, process->gdi_handles_addr, sizeof(counts), (char *)counts ))
+            {
+                if (counts[0] > counts[1]) counts[1] = counts[0];
+                reply->count = (req->flags == 0) ? counts[0] : counts[1];
+            }
+        }
+        break;
+    case 1: /* GR_USEROBJECTS */      reply->count = process->user_handles; break;
+    case 4: /* GR_USEROBJECTS_PEAK */ reply->count = process->user_handles_peak; break;
+    default: set_error( STATUS_INVALID_PARAMETER ); break;
+    }
+    release_object( process );
+}
+
+/* register the calling process's GDI object count/peak address once (from win32u) */
+DECL_HANDLER(set_gdi_handles_addr)
+{
+    if (current->process->gdi_handles_addr) return;
+    if (!req->addr || (req->addr & (sizeof(unsigned int) - 1)) ||
+        req->addr + 2 * sizeof(unsigned int) <= req->addr)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    current->process->gdi_handles_addr = req->addr;
 }

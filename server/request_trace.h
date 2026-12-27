@@ -4201,6 +4201,22 @@ static void dump_set_low_folders_request( const struct set_low_folders_request *
     fprintf( stderr, ", package=%d", req->package );
 }
 
+static void dump_get_gui_resources_request( const struct get_gui_resources_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", flags=%08x", req->flags );
+}
+
+static void dump_get_gui_resources_reply( const struct get_gui_resources_reply *req )
+{
+    fprintf( stderr, " count=%08x", req->count );
+}
+
+static void dump_set_gdi_handles_addr_request( const struct set_gdi_handles_addr_request *req )
+{
+    dump_uint64( " addr=", &req->addr );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4569,6 +4585,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_protect_key_request,
     (dump_func)dump_get_protect_key_result_request,
     (dump_func)dump_set_low_folders_request,
+    (dump_func)dump_get_gui_resources_request,
+    (dump_func)dump_set_gdi_handles_addr_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4936,6 +4954,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_get_protect_key_reply,
     (dump_func)dump_get_protect_key_result_reply,
+    NULL,
+    (dump_func)dump_get_gui_resources_reply,
     NULL,
 };
 
@@ -5305,6 +5325,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_protect_key",
     "get_protect_key_result",
     "set_low_folders",
+    "get_gui_resources",
+    "set_gdi_handles_addr",
 };
 
 static const struct
