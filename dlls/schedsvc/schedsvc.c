@@ -242,7 +242,9 @@ HRESULT __cdecl SchRpcRegisterTask(const WCHAR *path, const WCHAR *xml, DWORD fl
     /* FIXME: assume that validation is performed on the client side */
     if (flags & TASK_VALIDATE_ONLY) return S_OK;
 
-    /* the service writes with its own rights: administrators only, until a task records whose it is (B413) */
+    /* the service writes with its own rights: administrators only, until a task records whose it is (B413). Every
+     * call of this interface that changes a task or a folder needs this line: SchRpcCreateFolder and SchRpcDelete have
+     * it; SchRpcRun, SchRpcStop, SchRpcRename, SchRpcEnableTask and SchRpcSetSecurity are stubs and get it when filled in */
     if (!wex_rpc_caller_is_administrator()) return E_ACCESSDENIED;
 
     if (path)
