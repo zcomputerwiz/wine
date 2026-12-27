@@ -141,6 +141,120 @@ static const struct IActivationFactoryVtbl factory_vtbl =
     factory_ActivateInstance,
 };
 
+/* ---- StoreHardwareManufacturerInfo ---- */
+
+/* without state: what Windows answers is the system's model and manufacturer, and two catalog ids that are empty
+ * unless the manufacturer has set them */
+
+static HRESULT WINAPI hardware_info_QueryInterface( IStoreHardwareManufacturerInfo *iface, REFIID iid, void **out )
+{
+    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+        IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IStoreHardwareManufacturerInfo ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+
+    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI hardware_info_AddRef( IStoreHardwareManufacturerInfo *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI hardware_info_Release( IStoreHardwareManufacturerInfo *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI hardware_info_GetIids( IStoreHardwareManufacturerInfo *iface, ULONG *iid_count, IID **iids )
+{
+    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
+
+    if (!(*iids = CoTaskMemAlloc( sizeof(**iids) ))) return E_OUTOFMEMORY;
+    **iids = IID_IStoreHardwareManufacturerInfo;
+    *iid_count = 1;
+    return S_OK;
+}
+
+static HRESULT WINAPI hardware_info_GetRuntimeClassName( IStoreHardwareManufacturerInfo *iface, HSTRING *class_name )
+{
+    const WCHAR *name = RuntimeClass_Windows_ApplicationModel_Store_Preview_StoreHardwareManufacturerInfo;
+
+    TRACE( "iface %p, class_name %p.\n", iface, class_name );
+    return WindowsCreateString( name, wcslen( name ), class_name );
+}
+
+static HRESULT WINAPI hardware_info_GetTrustLevel( IStoreHardwareManufacturerInfo *iface, TrustLevel *trust_level )
+{
+    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
+    *trust_level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI hardware_info_get_HardwareManufacturerId( IStoreHardwareManufacturerInfo *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = NULL;
+    return S_OK;
+}
+
+static HRESULT WINAPI hardware_info_get_StoreContentModifierId( IStoreHardwareManufacturerInfo *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = NULL;
+    return S_OK;
+}
+
+static HRESULT get_bios_string( const WCHAR *name, HSTRING *value )
+{
+    WCHAR buffer[256];
+    DWORD size = sizeof(buffer);
+
+    *value = NULL;
+    if (RegGetValueW( HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\BIOS", name, RRF_RT_REG_SZ,
+                      NULL, buffer, &size ))
+        return S_OK;
+    return WindowsCreateString( buffer, wcslen( buffer ), value );
+}
+
+static HRESULT WINAPI hardware_info_get_ModelName( IStoreHardwareManufacturerInfo *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_bios_string( L"SystemProductName", value );
+}
+
+static HRESULT WINAPI hardware_info_get_ManufacturerName( IStoreHardwareManufacturerInfo *iface, HSTRING *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return get_bios_string( L"SystemManufacturer", value );
+}
+
+static const struct IStoreHardwareManufacturerInfoVtbl hardware_info_vtbl =
+{
+    hardware_info_QueryInterface,
+    hardware_info_AddRef,
+    hardware_info_Release,
+    /* IInspectable methods */
+    hardware_info_GetIids,
+    hardware_info_GetRuntimeClassName,
+    hardware_info_GetTrustLevel,
+    /* IStoreHardwareManufacturerInfo methods */
+    hardware_info_get_HardwareManufacturerId,
+    hardware_info_get_StoreContentModifierId,
+    hardware_info_get_ModelName,
+    hardware_info_get_ManufacturerName,
+};
+
+static IStoreHardwareManufacturerInfo hardware_info = {&hardware_info_vtbl};
+
 /* ---- IStoreConfigurationStatics ---- */
 
 DEFINE_IINSPECTABLE( statics, IStoreConfigurationStatics, struct store_configuration, IActivationFactory_iface )
@@ -183,10 +297,11 @@ static HRESULT WINAPI statics_IsStoreWebAccountId( IStoreConfigurationStatics *i
     return S_OK;
 }
 
-static HRESULT WINAPI statics_get_HardwareManufacturerInfo( IStoreConfigurationStatics *iface, IInspectable **value )
+static HRESULT WINAPI statics_get_HardwareManufacturerInfo( IStoreConfigurationStatics *iface,
+                                                              IStoreHardwareManufacturerInfo **value )
 {
     TRACE( "iface %p, value %p.\n", iface, value );
-    *value = NULL;
+    *value = &hardware_info;
     return S_OK;
 }
 
@@ -216,6 +331,28 @@ static const struct IStoreConfigurationStaticsVtbl statics_vtbl =
     statics_FilterUnsupportedSystemFeaturesAsync,
 };
 
+/* 0 is what Windows has while nobody is signed in to the Store and nobody has set another policy */
+static HRESULT get_default_purchase_policy( IReference_UINT32 **value )
+{
+    static const WCHAR *name = RuntimeClass_Windows_Foundation_PropertyValue;
+    IPropertyValueStatics *statics;
+    IInspectable *inspectable;
+    HSTRING_HEADER header;
+    HSTRING str;
+    HRESULT hr;
+
+    *value = NULL;
+    if (FAILED(hr = WindowsCreateStringReference( name, wcslen( name ), &header, &str ))) return hr;
+    if (FAILED(hr = RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics ))) return hr;
+    if (SUCCEEDED(hr = IPropertyValueStatics_CreateUInt32( statics, 0, &inspectable )))
+    {
+        hr = IInspectable_QueryInterface( inspectable, &IID_IReference_UINT32, (void **)value );
+        IInspectable_Release( inspectable );
+    }
+    IPropertyValueStatics_Release( statics );
+    return hr;
+}
+
 /* ---- IStoreConfigurationStatics2 ---- */
 
 DEFINE_IINSPECTABLE( statics2, IStoreConfigurationStatics2, struct store_configuration, IActivationFactory_iface )
@@ -224,8 +361,7 @@ static HRESULT WINAPI statics2_get_PurchasePromptingPolicy( IStoreConfigurationS
                                                               IReference_UINT32 **value )
 {
     TRACE( "iface %p, value %p.\n", iface, value );
-    *value = NULL;
-    return S_OK;
+    return get_default_purchase_policy( value );
 }
 
 static HRESULT WINAPI statics2_put_PurchasePromptingPolicy( IStoreConfigurationStatics2 *iface,
@@ -295,8 +431,7 @@ static HRESULT WINAPI statics3_GetPurchasePromptingPolicyForUser( IStoreConfigur
                                                                     IUser *user, IReference_UINT32 **value )
 {
     TRACE( "iface %p, user %p, value %p.\n", iface, user, value );
-    *value = NULL;
-    return S_OK;
+    return get_default_purchase_policy( value );
 }
 
 static HRESULT WINAPI statics3_SetPurchasePromptingPolicyForUser( IStoreConfigurationStatics3 *iface,

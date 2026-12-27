@@ -1,5 +1,5 @@
 TESTDLL = windows.applicationmodel.store.dll
-IMPORTS = combase
+IMPORTS = combase advapi32
 
 SOURCES = \
 	store.c

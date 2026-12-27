@@ -21,6 +21,7 @@
 
 #include "windef.h"
 #include "winbase.h"
+#include "winreg.h"
 #include "winstring.h"
 
 #include "roapi.h"
@@ -49,6 +50,33 @@ static void check_interface_( unsigned int line, void *obj, const IID *iid )
     if (SUCCEEDED( hr )) IUnknown_Release( unk );
 }
 
+/* what Windows 10 and 11 answer: the model and manufacturer of the BIOS */
+static void check_bios_string_( unsigned int line, const WCHAR *name, HSTRING str )
+{
+    WCHAR buffer[256];
+    DWORD size = sizeof(buffer);
+
+    if (RegGetValueW( HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\BIOS", name, RRF_RT_REG_SZ,
+                      NULL, buffer, &size ))
+        buffer[0] = 0;
+    ok_(__FILE__, line)( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), buffer ), "got %s, expected %s.\n",
+                         debugstr_hstring( str ), debugstr_w( buffer ) );
+}
+#define check_bios_string( name, str ) check_bios_string_( __LINE__, name, str )
+
+#define check_policy( policy ) check_policy_( __LINE__, policy )
+static void check_policy_( unsigned int line, IReference_UINT32 *policy )
+{
+    UINT32 value = 0xdeadbeef;
+    HRESULT hr;
+
+    ok_(__FILE__, line)( !!policy, "got no policy.\n" );
+    if (!policy) return;
+    hr = IReference_UINT32_get_Value( policy, &value );
+    ok_(__FILE__, line)( hr == S_OK && !value, "got hr %#lx, value %u.\n", hr, value );
+    IReference_UINT32_Release( policy );
+}
+
 static void test_StoreConfiguration(void)
 {
     static const WCHAR *class_name = RuntimeClass_Windows_ApplicationModel_Store_Preview_StoreConfiguration;
@@ -59,7 +87,7 @@ static void test_StoreConfiguration(void)
     IStoreConfigurationStatics *statics;
     IActivationFactory *factory;
     IReference_UINT32 *policy;
-    IInspectable *hw_info;
+    IStoreHardwareManufacturerInfo *hw_info;
     DateTime expiration;
     HSTRING str, id;
     boolean flag;
@@ -114,11 +142,32 @@ static void test_StoreConfiguration(void)
 
     hw_info = (void *)0xdeadbeef;
     hr = IStoreConfigurationStatics_get_HardwareManufacturerInfo( statics, &hw_info );
-    ok( hr == S_OK && !hw_info, "got hr %#lx, hw_info %p.\n", hr, hw_info );
+    ok( hr == S_OK && !!hw_info, "got hr %#lx, hw_info %p.\n", hr, hw_info );
+    check_interface( hw_info, &IID_IUnknown );
+    check_interface( hw_info, &IID_IInspectable );
+    check_interface( hw_info, &IID_IAgileObject );
+    str = (void *)0xdeadbeef;
+    hr = IStoreHardwareManufacturerInfo_get_HardwareManufacturerId( hw_info, &str );
+    ok( hr == S_OK && !str, "got hr %#lx, str %p.\n", hr, str );
+    str = (void *)0xdeadbeef;
+    hr = IStoreHardwareManufacturerInfo_get_StoreContentModifierId( hw_info, &str );
+    ok( hr == S_OK && !str, "got hr %#lx, str %p.\n", hr, str );
+    str = NULL;
+    hr = IStoreHardwareManufacturerInfo_get_ModelName( hw_info, &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_bios_string( L"SystemProductName", str );
+    WindowsDeleteString( str );
+    str = NULL;
+    hr = IStoreHardwareManufacturerInfo_get_ManufacturerName( hw_info, &str );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_bios_string( L"SystemManufacturer", str );
+    WindowsDeleteString( str );
+    IStoreHardwareManufacturerInfo_Release( hw_info );
 
     policy = (void *)0xdeadbeef;
     hr = IStoreConfigurationStatics2_get_PurchasePromptingPolicy( statics2, &policy );
-    ok( hr == S_OK && !policy, "got hr %#lx, policy %p.\n", hr, policy );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_policy( policy );
     hr = IStoreConfigurationStatics2_put_PurchasePromptingPolicy( statics2, NULL );
     ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
 
@@ -135,7 +184,8 @@ static void test_StoreConfiguration(void)
     ok( hr == S_OK && !flag, "got hr %#lx, flag %d.\n", hr, flag );
     policy = (void *)0xdeadbeef;
     hr = IStoreConfigurationStatics3_GetPurchasePromptingPolicyForUser( statics3, NULL, &policy );
-    ok( hr == S_OK && !policy, "got hr %#lx, policy %p.\n", hr, policy );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_policy( policy );
     hr = IStoreConfigurationStatics3_SetPurchasePromptingPolicyForUser( statics3, NULL, NULL );
     ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
 
