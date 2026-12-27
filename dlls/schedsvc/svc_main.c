@@ -38,17 +38,22 @@ static const WCHAR scheduleW[] = {'S','c','h','e','d','u','l','e',0};
 static SERVICE_STATUS_HANDLE schedsvc_handle;
 BOOL schedsvc_per_session;
 
-/* whether this process is a session's instance of the service: its token has the marker group S-1-87-1 */
+/* whether this process is a user session's instance of the service: its token has the marker group S-1-87-1 and it
+ * does not run in session 0. The marker belongs to the service, "one in every session": session 0's instance has it
+ * too, and that one runs the jobs */
 static BOOL is_per_session_instance(void)
 {
     SID_IDENTIFIER_AUTHORITY authority = { { 0, 0, 0, 0, 0, WEX_SESSION_SERVICE_AUTHORITY } };
+    DWORD session = 0;
     BOOL member = FALSE;
     PSID sid;
 
     if (!AllocateAndInitializeSid( &authority, 1, WEX_SESSION_SERVICE_RID, 0, 0, 0, 0, 0, 0, 0, &sid )) return FALSE;
     if (!CheckTokenMembership( NULL, sid, &member )) member = FALSE;
     FreeSid( sid );
-    return member;
+    if (!member) return FALSE;
+    /* a session that cannot be told counts as a user's */
+    return !ProcessIdToSessionId( GetCurrentProcessId(), &session ) || session;
 }
 static HANDLE done_event, hjob_queue;
 
