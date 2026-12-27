@@ -173,12 +173,6 @@ static HRESULT WINAPI TaskFolder_GetFolders(ITaskFolder *iface, LONG flags, ITas
     return TaskFolderCollection_create(folder->path, folders);
 }
 
-static inline BOOL is_variant_null(const VARIANT *var)
-{
-    return V_VT(var) == VT_EMPTY || V_VT(var) == VT_NULL ||
-          (V_VT(var) == VT_BSTR && (V_BSTR(var) == NULL || !*V_BSTR(var)));
-}
-
 static HRESULT WINAPI TaskFolder_CreateFolder(ITaskFolder *iface, BSTR path, VARIANT sddl, ITaskFolder **new_folder)
 {
     TaskFolder *folder = impl_from_ITaskFolder(iface);

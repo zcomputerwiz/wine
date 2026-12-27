@@ -27,6 +27,7 @@
 #include "xmllite.h"
 #include "taskschd.h"
 #include "winsvc.h"
+#include "sddl.h"
 #include "schrpc.h"
 #include "taskschd_private.h"
 
@@ -241,7 +242,7 @@ static const IRepetitionPatternVtbl RepetitionPattern_vtbl = {
     RepetitionPattern_put_StopAtDurationEnd
 };
 
-static HRESULT RepetitionPattern_create(IRepetitionPattern **out)
+HRESULT RepetitionPattern_create(IRepetitionPattern **out)
 {
     RepetitionPattern *pattern;
 
@@ -258,1095 +259,11 @@ static HRESULT RepetitionPattern_create(IRepetitionPattern **out)
     return S_OK;
 }
 
-typedef struct {
-    IDailyTrigger IDailyTrigger_iface;
-    LONG ref;
-    short interval;
-    WCHAR *start_boundary;
-    WCHAR *end_boundary;
-    BOOL enabled;
-} DailyTrigger;
-
-static inline DailyTrigger *impl_from_IDailyTrigger(IDailyTrigger *iface)
-{
-    return CONTAINING_RECORD(iface, DailyTrigger, IDailyTrigger_iface);
-}
-
-static HRESULT WINAPI DailyTrigger_QueryInterface(IDailyTrigger *iface, REFIID riid, void **ppv)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-
-    TRACE("(%p)->(%s %p)\n", This, debugstr_guid(riid), ppv);
-
-    if(IsEqualGUID(&IID_IUnknown, riid) ||
-       IsEqualGUID(&IID_IDispatch, riid) ||
-       IsEqualGUID(&IID_ITrigger, riid) ||
-       IsEqualGUID(&IID_IDailyTrigger, riid))
-    {
-        *ppv = &This->IDailyTrigger_iface;
-    }
-    else
-    {
-        FIXME("unsupported riid %s\n", debugstr_guid(riid));
-        *ppv = NULL;
-        return E_NOINTERFACE;
-    }
-
-    IUnknown_AddRef((IUnknown*)*ppv);
-    return S_OK;
-}
-
-static ULONG WINAPI DailyTrigger_AddRef(IDailyTrigger *iface)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    LONG ref = InterlockedIncrement(&This->ref);
-
-    TRACE("(%p) ref=%ld\n", This, ref);
-
-    return ref;
-}
-
-static ULONG WINAPI DailyTrigger_Release(IDailyTrigger *iface)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    LONG ref = InterlockedDecrement(&This->ref);
-
-    TRACE("(%p) ref=%ld\n", This, ref);
-
-    if(!ref)
-    {
-        TRACE("destroying %p\n", iface);
-        free(This->start_boundary);
-        free(This->end_boundary);
-        free(This);
-    }
-
-    return ref;
-}
-
-static HRESULT WINAPI DailyTrigger_GetTypeInfoCount(IDailyTrigger *iface, UINT *count)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, count);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI DailyTrigger_GetTypeInfo(IDailyTrigger *iface, UINT index, LCID lcid, ITypeInfo **info)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%u %lu %p)\n", This, index, lcid, info);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI DailyTrigger_GetIDsOfNames(IDailyTrigger *iface, REFIID riid, LPOLESTR *names,
-                                            UINT count, LCID lcid, DISPID *dispid)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%s %p %u %lu %p)\n", This, debugstr_guid(riid), names, count, lcid, dispid);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI DailyTrigger_Invoke(IDailyTrigger *iface, DISPID dispid, REFIID riid, LCID lcid, WORD flags,
-                                     DISPPARAMS *params, VARIANT *result, EXCEPINFO *excepinfo, UINT *argerr)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%ld %s %lx %x %p %p %p %p)\n", This, dispid, debugstr_guid(riid), lcid, flags,
-          params, result, excepinfo, argerr);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI DailyTrigger_get_Type(IDailyTrigger *iface, TASK_TRIGGER_TYPE2 *type)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, type);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI DailyTrigger_get_Id(IDailyTrigger *iface, BSTR *id)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, id);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI DailyTrigger_put_Id(IDailyTrigger *iface, BSTR id)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_w(id));
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI DailyTrigger_get_Repetition(IDailyTrigger *iface, IRepetitionPattern **repeat)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, repeat);
-
-    if (!repeat) return E_POINTER;
-
-    return RepetitionPattern_create(repeat);
-}
-
-static HRESULT WINAPI DailyTrigger_put_Repetition(IDailyTrigger *iface, IRepetitionPattern *repeat)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, repeat);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI DailyTrigger_get_ExecutionTimeLimit(IDailyTrigger *iface, BSTR *limit)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, limit);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI DailyTrigger_put_ExecutionTimeLimit(IDailyTrigger *iface, BSTR limit)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_w(limit));
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI DailyTrigger_get_StartBoundary(IDailyTrigger *iface, BSTR *start)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, start);
-
-    if (!start) return E_POINTER;
-
-    if (!This->start_boundary) *start = NULL;
-    else if (!(*start = SysAllocString(This->start_boundary))) return E_OUTOFMEMORY;
-
-    return S_OK;
-}
-
-static HRESULT WINAPI DailyTrigger_put_StartBoundary(IDailyTrigger *iface, BSTR start)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    WCHAR *str = NULL;
-
-    TRACE("(%p)->(%s)\n", This, debugstr_w(start));
-
-    if (start && !(str = wcsdup(start))) return E_OUTOFMEMORY;
-    free(This->start_boundary);
-    This->start_boundary = str;
-
-    return S_OK;
-}
-
-static HRESULT WINAPI DailyTrigger_get_EndBoundary(IDailyTrigger *iface, BSTR *end)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, end);
-
-    if (!end) return E_POINTER;
-
-    if (!This->end_boundary) *end = NULL;
-    else if (!(*end = SysAllocString(This->end_boundary))) return E_OUTOFMEMORY;
-
-    return S_OK;
-}
-
-static HRESULT WINAPI DailyTrigger_put_EndBoundary(IDailyTrigger *iface, BSTR end)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    WCHAR *str = NULL;
-
-    TRACE("(%p)->(%s)\n", This, debugstr_w(end));
-
-    if (end && !(str = wcsdup(end))) return E_OUTOFMEMORY;
-    free(This->end_boundary);
-    This->end_boundary = str;
-
-    return S_OK;
-}
-
-static HRESULT WINAPI DailyTrigger_get_Enabled(IDailyTrigger *iface, VARIANT_BOOL *enabled)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, enabled);
-
-    if (!enabled) return E_POINTER;
-
-    *enabled = This->enabled ? VARIANT_TRUE : VARIANT_FALSE;
-    return S_OK;
-}
-
-static HRESULT WINAPI DailyTrigger_put_Enabled(IDailyTrigger *iface, VARIANT_BOOL enabled)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-
-    TRACE("(%p)->(%x)\n", This, enabled);
-
-    This->enabled = !!enabled;
-    return S_OK;
-}
-
-static HRESULT WINAPI DailyTrigger_get_DaysInterval(IDailyTrigger *iface, short *days)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, days);
-
-    *days = This->interval;
-    return S_OK;
-}
-
-static HRESULT WINAPI DailyTrigger_put_DaysInterval(IDailyTrigger *iface, short days)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-
-    TRACE("(%p)->(%d)\n", This, days);
-
-    if(days <= 0)
-        return E_INVALIDARG;
-
-    This->interval = days;
-    return S_OK;
-}
-
-static HRESULT WINAPI DailyTrigger_get_RandomDelay(IDailyTrigger *iface, BSTR *pRandomDelay)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, pRandomDelay);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI DailyTrigger_put_RandomDelay(IDailyTrigger *iface, BSTR randomDelay)
-{
-    DailyTrigger *This = impl_from_IDailyTrigger(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_w(randomDelay));
-    return E_NOTIMPL;
-}
-
-static const IDailyTriggerVtbl DailyTrigger_vtbl = {
-    DailyTrigger_QueryInterface,
-    DailyTrigger_AddRef,
-    DailyTrigger_Release,
-    DailyTrigger_GetTypeInfoCount,
-    DailyTrigger_GetTypeInfo,
-    DailyTrigger_GetIDsOfNames,
-    DailyTrigger_Invoke,
-    DailyTrigger_get_Type,
-    DailyTrigger_get_Id,
-    DailyTrigger_put_Id,
-    DailyTrigger_get_Repetition,
-    DailyTrigger_put_Repetition,
-    DailyTrigger_get_ExecutionTimeLimit,
-    DailyTrigger_put_ExecutionTimeLimit,
-    DailyTrigger_get_StartBoundary,
-    DailyTrigger_put_StartBoundary,
-    DailyTrigger_get_EndBoundary,
-    DailyTrigger_put_EndBoundary,
-    DailyTrigger_get_Enabled,
-    DailyTrigger_put_Enabled,
-    DailyTrigger_get_DaysInterval,
-    DailyTrigger_put_DaysInterval,
-    DailyTrigger_get_RandomDelay,
-    DailyTrigger_put_RandomDelay
-};
-
-static HRESULT DailyTrigger_create(ITrigger **trigger)
-{
-    DailyTrigger *daily_trigger;
-
-    daily_trigger = malloc(sizeof(*daily_trigger));
-    if (!daily_trigger)
-        return E_OUTOFMEMORY;
-
-    daily_trigger->IDailyTrigger_iface.lpVtbl = &DailyTrigger_vtbl;
-    daily_trigger->ref = 1;
-    daily_trigger->interval = 1;
-    daily_trigger->start_boundary = NULL;
-    daily_trigger->end_boundary = NULL;
-    daily_trigger->enabled = TRUE;
-
-    *trigger = (ITrigger*)&daily_trigger->IDailyTrigger_iface;
-    return S_OK;
-}
-
-typedef struct {
-    IRegistrationTrigger IRegistrationTrigger_iface;
-    BOOL enabled;
-    LONG ref;
-} RegistrationTrigger;
-
-static inline RegistrationTrigger *impl_from_IRegistrationTrigger(IRegistrationTrigger *iface)
-{
-    return CONTAINING_RECORD(iface, RegistrationTrigger, IRegistrationTrigger_iface);
-}
-
-static HRESULT WINAPI RegistrationTrigger_QueryInterface(IRegistrationTrigger *iface, REFIID riid, void **ppv)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-
-    TRACE("(%p)->(%s %p)\n", This, debugstr_guid(riid), ppv);
-
-    if(IsEqualGUID(&IID_IUnknown, riid) ||
-       IsEqualGUID(&IID_IDispatch, riid) ||
-       IsEqualGUID(&IID_ITrigger, riid) ||
-       IsEqualGUID(&IID_IRegistrationTrigger, riid))
-    {
-        *ppv = &This->IRegistrationTrigger_iface;
-    }
-    else
-    {
-        FIXME("unsupported riid %s\n", debugstr_guid(riid));
-        *ppv = NULL;
-        return E_NOINTERFACE;
-    }
-
-    IUnknown_AddRef((IUnknown*)*ppv);
-    return S_OK;
-}
-
-static ULONG WINAPI RegistrationTrigger_AddRef(IRegistrationTrigger *iface)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    LONG ref = InterlockedIncrement(&This->ref);
-
-    TRACE("(%p) ref=%ld\n", This, ref);
-
-    return ref;
-}
-
-static ULONG WINAPI RegistrationTrigger_Release(IRegistrationTrigger *iface)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    LONG ref = InterlockedDecrement(&This->ref);
-
-    TRACE("(%p) ref=%ld\n", This, ref);
-
-    if(!ref)
-    {
-        TRACE("destroying %p\n", iface);
-        free(This);
-    }
-
-    return ref;
-}
-
-static HRESULT WINAPI RegistrationTrigger_GetTypeInfoCount(IRegistrationTrigger *iface, UINT *count)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, count);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_GetTypeInfo(IRegistrationTrigger *iface, UINT index, LCID lcid, ITypeInfo **info)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%u %lu %p)\n", This, index, lcid, info);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_GetIDsOfNames(IRegistrationTrigger *iface, REFIID riid, LPOLESTR *names,
-                                            UINT count, LCID lcid, DISPID *dispid)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%s %p %u %lu %p)\n", This, debugstr_guid(riid), names, count, lcid, dispid);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_Invoke(IRegistrationTrigger *iface, DISPID dispid, REFIID riid, LCID lcid, WORD flags,
-                                     DISPPARAMS *params, VARIANT *result, EXCEPINFO *excepinfo, UINT *argerr)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%ld %s %lx %x %p %p %p %p)\n", This, dispid, debugstr_guid(riid), lcid, flags,
-          params, result, excepinfo, argerr);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_get_Type(IRegistrationTrigger *iface, TASK_TRIGGER_TYPE2 *type)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, type);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_get_Id(IRegistrationTrigger *iface, BSTR *id)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, id);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_put_Id(IRegistrationTrigger *iface, BSTR id)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_w(id));
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_get_Repetition(IRegistrationTrigger *iface, IRepetitionPattern **repeat)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, repeat);
-
-    if (!repeat) return E_POINTER;
-
-    return RepetitionPattern_create(repeat);
-}
-
-static HRESULT WINAPI RegistrationTrigger_put_Repetition(IRegistrationTrigger *iface, IRepetitionPattern *repeat)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, repeat);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_get_ExecutionTimeLimit(IRegistrationTrigger *iface, BSTR *limit)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, limit);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_put_ExecutionTimeLimit(IRegistrationTrigger *iface, BSTR limit)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_w(limit));
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_get_StartBoundary(IRegistrationTrigger *iface, BSTR *start)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, start);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_put_StartBoundary(IRegistrationTrigger *iface, BSTR start)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_w(start));
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_get_EndBoundary(IRegistrationTrigger *iface, BSTR *end)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, end);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_put_EndBoundary(IRegistrationTrigger *iface, BSTR end)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_w(end));
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_get_Enabled(IRegistrationTrigger *iface, VARIANT_BOOL *enabled)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, enabled);
-
-    if (!enabled) return E_POINTER;
-
-    *enabled = This->enabled ? VARIANT_TRUE : VARIANT_FALSE;
-    return S_OK;
-}
-
-static HRESULT WINAPI RegistrationTrigger_put_Enabled(IRegistrationTrigger *iface, VARIANT_BOOL enabled)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-
-    TRACE("(%p)->(%x)\n", This, enabled);
-
-    This->enabled = !!enabled;
-    return S_OK;
-}
-
-static HRESULT WINAPI RegistrationTrigger_get_Delay(IRegistrationTrigger *iface, BSTR *pDelay)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, pDelay);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI RegistrationTrigger_put_Delay(IRegistrationTrigger *iface, BSTR delay)
-{
-    RegistrationTrigger *This = impl_from_IRegistrationTrigger(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_w(delay));
-    return E_NOTIMPL;
-}
-
-static const IRegistrationTriggerVtbl RegistrationTrigger_vtbl = {
-    RegistrationTrigger_QueryInterface,
-    RegistrationTrigger_AddRef,
-    RegistrationTrigger_Release,
-    RegistrationTrigger_GetTypeInfoCount,
-    RegistrationTrigger_GetTypeInfo,
-    RegistrationTrigger_GetIDsOfNames,
-    RegistrationTrigger_Invoke,
-    RegistrationTrigger_get_Type,
-    RegistrationTrigger_get_Id,
-    RegistrationTrigger_put_Id,
-    RegistrationTrigger_get_Repetition,
-    RegistrationTrigger_put_Repetition,
-    RegistrationTrigger_get_ExecutionTimeLimit,
-    RegistrationTrigger_put_ExecutionTimeLimit,
-    RegistrationTrigger_get_StartBoundary,
-    RegistrationTrigger_put_StartBoundary,
-    RegistrationTrigger_get_EndBoundary,
-    RegistrationTrigger_put_EndBoundary,
-    RegistrationTrigger_get_Enabled,
-    RegistrationTrigger_put_Enabled,
-    RegistrationTrigger_get_Delay,
-    RegistrationTrigger_put_Delay
-};
-
-static HRESULT RegistrationTrigger_create(ITrigger **trigger)
-{
-    RegistrationTrigger *registration_trigger;
-
-    registration_trigger = malloc(sizeof(*registration_trigger));
-    if (!registration_trigger)
-        return E_OUTOFMEMORY;
-
-    registration_trigger->IRegistrationTrigger_iface.lpVtbl = &RegistrationTrigger_vtbl;
-    registration_trigger->ref = 1;
-    registration_trigger->enabled = TRUE;
-
-    *trigger = (ITrigger*)&registration_trigger->IRegistrationTrigger_iface;
-    return S_OK;
-}
-
-typedef struct {
-    ILogonTrigger ILogonTrigger_iface;
-    BOOL enabled;
-    LONG ref;
-    WCHAR *user_id;
-    WCHAR *id;
-    WCHAR *execution_time_limit;
-    WCHAR *start_boundary;
-    WCHAR *end_boundary;
-    WCHAR *delay;
-} LogonTrigger;
-
-static inline LogonTrigger *impl_from_ILogonTrigger(ILogonTrigger *iface)
-{
-    return CONTAINING_RECORD(iface, LogonTrigger, ILogonTrigger_iface);
-}
-
-static HRESULT WINAPI LogonTrigger_QueryInterface(ILogonTrigger *iface, REFIID riid, void **ppv)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-
-    TRACE("(%p)->(%s %p)\n", This, debugstr_guid(riid), ppv);
-
-    if(IsEqualGUID(&IID_IUnknown, riid) ||
-       IsEqualGUID(&IID_IDispatch, riid) ||
-       IsEqualGUID(&IID_ITrigger, riid) ||
-       IsEqualGUID(&IID_ILogonTrigger, riid))
-    {
-        *ppv = &This->ILogonTrigger_iface;
-    }
-    else
-    {
-        FIXME("unsupported riid %s\n", debugstr_guid(riid));
-        *ppv = NULL;
-        return E_NOINTERFACE;
-    }
-
-    IUnknown_AddRef((IUnknown*)*ppv);
-    return S_OK;
-}
-
-static ULONG WINAPI LogonTrigger_AddRef(ILogonTrigger *iface)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    LONG ref = InterlockedIncrement(&This->ref);
-    TRACE("(%p) ref=%ld\n", This, ref);
-
-    return ref;
-}
-
-static ULONG WINAPI LogonTrigger_Release(ILogonTrigger *iface)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    LONG ref = InterlockedDecrement(&This->ref);
-
-    TRACE("(%p) ref=%ld\n", This, ref);
-
-    if(!ref)
-    {
-        TRACE("destroying %p\n", iface);
-        free(This->user_id);
-        free(This->id);
-        free(This->execution_time_limit);
-        free(This->start_boundary);
-        free(This->end_boundary);
-        free(This->delay);
-        free(This);
-    }
-
-    return ref;
-}
-
-static HRESULT WINAPI LogonTrigger_GetTypeInfoCount(ILogonTrigger *iface, UINT *count)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, count);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI LogonTrigger_GetTypeInfo(ILogonTrigger *iface, UINT index, LCID lcid, ITypeInfo **info)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    FIXME("(%p)->(%u %lu %p)\n", This, index, lcid, info);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI LogonTrigger_GetIDsOfNames(ILogonTrigger *iface, REFIID riid, LPOLESTR *names,
-                                        UINT count, LCID lcid, DISPID *dispid)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    FIXME("(%p)->(%s %p %u %lu %p)\n", This, debugstr_guid(riid), names, count, lcid, dispid);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI LogonTrigger_Invoke(ILogonTrigger *iface, DISPID dispid, REFIID riid, LCID lcid, WORD flags,
-                                 DISPPARAMS *params, VARIANT *result, EXCEPINFO *excepinfo, UINT *argerr)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    FIXME("(%p)->(%ld %s %lx %x %p %p %p %p)\n", This, dispid, debugstr_guid(riid), lcid, flags,
-          params, result, excepinfo, argerr);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI LogonTrigger_get_Type(ILogonTrigger *iface, TASK_TRIGGER_TYPE2 *type)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, type);
-
-    if (!type) return E_POINTER;
-
-    *type = TASK_TRIGGER_LOGON;
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_get_Id(ILogonTrigger *iface, BSTR *id)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, id);
-
-    if (!id) return E_POINTER;
-
-    if (!This->id) *id = NULL;
-    else if (!(*id = SysAllocString(This->id))) return E_OUTOFMEMORY;
-
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_put_Id(ILogonTrigger *iface, BSTR id)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    WCHAR *str = NULL;
-
-    TRACE("(%p)->(%s)\n", This, debugstr_w(id));
-
-    if (id && !(str = wcsdup(id))) return E_OUTOFMEMORY;
-    free(This->id);
-    This->id = str;
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_get_Repetition(ILogonTrigger *iface, IRepetitionPattern **repeat)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, repeat);
-
-    if (!repeat) return E_POINTER;
-
-    return RepetitionPattern_create(repeat);
-}
-
-static HRESULT WINAPI LogonTrigger_put_Repetition(ILogonTrigger *iface, IRepetitionPattern *repeat)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    FIXME("(%p)->(%p)\n", This, repeat);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI LogonTrigger_get_ExecutionTimeLimit(ILogonTrigger *iface, BSTR *limit)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, limit);
-
-    if (!limit) return E_POINTER;
-
-    if (!This->execution_time_limit) *limit = NULL;
-    else if (!(*limit = SysAllocString(This->execution_time_limit))) return E_OUTOFMEMORY;
-
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_put_ExecutionTimeLimit(ILogonTrigger *iface, BSTR limit)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    WCHAR *str = NULL;
-
-    TRACE("(%p)->(%s)\n", This, debugstr_w(limit));
-
-    if (limit && !(str = wcsdup(limit))) return E_OUTOFMEMORY;
-    free(This->execution_time_limit);
-    This->execution_time_limit = str;
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_get_StartBoundary(ILogonTrigger *iface, BSTR *start)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, start);
-
-    if (!start) return E_POINTER;
-
-    if (!This->start_boundary) *start = NULL;
-    else if (!(*start = SysAllocString(This->start_boundary))) return E_OUTOFMEMORY;
-
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_put_StartBoundary(ILogonTrigger *iface, BSTR start)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    WCHAR *str = NULL;
-
-    TRACE("(%p)->(%s)\n", This, debugstr_w(start));
-
-    if (start && !(str = wcsdup(start))) return E_OUTOFMEMORY;
-    free(This->start_boundary);
-    This->start_boundary = str;
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_get_EndBoundary(ILogonTrigger *iface, BSTR *end)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, end);
-
-    if (!end) return E_POINTER;
-
-    if (!This->end_boundary) *end = NULL;
-    else if (!(*end = SysAllocString(This->end_boundary))) return E_OUTOFMEMORY;
-
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_put_EndBoundary(ILogonTrigger *iface, BSTR end)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    WCHAR *str = NULL;
-
-    TRACE("(%p)->(%s)\n", This, debugstr_w(end));
-
-    if (end && !(str = wcsdup(end))) return E_OUTOFMEMORY;
-    free(This->end_boundary);
-    This->end_boundary = str;
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_get_Enabled(ILogonTrigger *iface, VARIANT_BOOL *enabled)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, enabled);
-
-    if (!enabled) return E_POINTER;
-
-    *enabled = This->enabled ? VARIANT_TRUE : VARIANT_FALSE;
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_put_Enabled(ILogonTrigger *iface, VARIANT_BOOL enabled)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-
-    TRACE("(%p)->(%x)\n", This, enabled);
-
-    This->enabled = !!enabled;
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_get_Delay(ILogonTrigger *iface, BSTR *pDelay)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, pDelay);
-
-    if (!pDelay) return E_POINTER;
-
-    if (!This->delay) *pDelay = NULL;
-    else if (!(*pDelay = SysAllocString(This->delay))) return E_OUTOFMEMORY;
-
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_put_Delay(ILogonTrigger *iface, BSTR delay)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    WCHAR *str = NULL;
-
-    TRACE("(%p)->(%s)\n", This, debugstr_w(delay));
-
-    if (delay && !(str = wcsdup(delay))) return E_OUTOFMEMORY;
-    free(This->delay);
-    This->delay = str;
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_get_UserId(ILogonTrigger *iface, BSTR *pUser)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-
-    TRACE("(%p)->(%p)\n", This, pUser);
-
-    if (!pUser) return E_POINTER;
-
-    if (!This->user_id) *pUser = NULL;
-    else if (!(*pUser = SysAllocString(This->user_id))) return E_OUTOFMEMORY;
-
-    return S_OK;
-}
-
-static HRESULT WINAPI LogonTrigger_put_UserId(ILogonTrigger *iface, BSTR user)
-{
-    LogonTrigger *This = impl_from_ILogonTrigger(iface);
-    WCHAR *str = NULL;
-
-    TRACE("(%p)->(%s)\n", This, debugstr_w(user));
-
-    if (user && !(str = wcsdup(user))) return E_OUTOFMEMORY;
-    free(This->user_id);
-    This->user_id = str;
-    return S_OK;
-}
-
-static const ILogonTriggerVtbl LogonTrigger_vtbl = {
-    LogonTrigger_QueryInterface,
-    LogonTrigger_AddRef,
-    LogonTrigger_Release,
-    LogonTrigger_GetTypeInfoCount,
-    LogonTrigger_GetTypeInfo,
-    LogonTrigger_GetIDsOfNames,
-    LogonTrigger_Invoke,
-    LogonTrigger_get_Type,
-    LogonTrigger_get_Id,
-    LogonTrigger_put_Id,
-    LogonTrigger_get_Repetition,
-    LogonTrigger_put_Repetition,
-    LogonTrigger_get_ExecutionTimeLimit,
-    LogonTrigger_put_ExecutionTimeLimit,
-    LogonTrigger_get_StartBoundary,
-    LogonTrigger_put_StartBoundary,
-    LogonTrigger_get_EndBoundary,
-    LogonTrigger_put_EndBoundary,
-    LogonTrigger_get_Enabled,
-    LogonTrigger_put_Enabled,
-    LogonTrigger_get_Delay,
-    LogonTrigger_put_Delay,
-    LogonTrigger_get_UserId,
-    LogonTrigger_put_UserId
-};
-
-static HRESULT LogonTrigger_create(ITrigger **trigger)
-{
-    LogonTrigger *logon_trigger;
-
-    logon_trigger = malloc(sizeof(*logon_trigger));
-    if (!logon_trigger)
-        return E_OUTOFMEMORY;
-
-    logon_trigger->ILogonTrigger_iface.lpVtbl = &LogonTrigger_vtbl;
-    logon_trigger->ref = 1;
-    logon_trigger->enabled = TRUE;
-    logon_trigger->user_id = NULL;
-    logon_trigger->id = NULL;
-    logon_trigger->execution_time_limit = NULL;
-    logon_trigger->start_boundary = NULL;
-    logon_trigger->end_boundary = NULL;
-    logon_trigger->delay = NULL;
-
-    *trigger = (ITrigger*)&logon_trigger->ILogonTrigger_iface;
-    return S_OK;
-}
-
-typedef struct
-{
-    ITriggerCollection ITriggerCollection_iface;
-    LONG ref;
-} trigger_collection;
-
-static inline trigger_collection *impl_from_ITriggerCollection(ITriggerCollection *iface)
-{
-    return CONTAINING_RECORD(iface, trigger_collection, ITriggerCollection_iface);
-}
-
-static HRESULT WINAPI TriggerCollection_QueryInterface(ITriggerCollection *iface, REFIID riid, void **ppv)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-
-    TRACE("(%p)->(%s %p)\n", This, debugstr_guid(riid), ppv);
-
-    if(IsEqualGUID(&IID_IUnknown, riid) ||
-       IsEqualGUID(&IID_IDispatch, riid) ||
-       IsEqualGUID(&IID_ITriggerCollection, riid)) {
-        *ppv = &This->ITriggerCollection_iface;
-    }else {
-        FIXME("unimplemented interface %s\n", debugstr_guid(riid));
-        *ppv = NULL;
-        return E_NOINTERFACE;
-    }
-
-    IUnknown_AddRef((IUnknown*)*ppv);
-    return S_OK;
-}
-
-static ULONG WINAPI TriggerCollection_AddRef(ITriggerCollection *iface)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-    LONG ref = InterlockedIncrement(&This->ref);
-
-    TRACE("(%p) ref=%ld\n", This, ref);
-
-    return ref;
-}
-
-static ULONG WINAPI TriggerCollection_Release(ITriggerCollection *iface)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-    LONG ref = InterlockedDecrement(&This->ref);
-
-    TRACE("(%p) ref=%ld\n", This, ref);
-
-    if(!ref)
-        free(This);
-
-    return ref;
-}
-
-static HRESULT WINAPI TriggerCollection_GetTypeInfoCount(ITriggerCollection *iface, UINT *count)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-    FIXME("(%p)->(%p)\n", This, count);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI TriggerCollection_GetTypeInfo(ITriggerCollection *iface, UINT index, LCID lcid, ITypeInfo **info)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-    FIXME("(%p)->(%u %lu %p)\n", This, index, lcid, info);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI TriggerCollection_GetIDsOfNames(ITriggerCollection *iface, REFIID riid, LPOLESTR *names,
-                                                   UINT count, LCID lcid, DISPID *dispid)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-    FIXME("(%p)->(%s %p %u %lu %p)\n", This, debugstr_guid(riid), names, count, lcid, dispid);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI TriggerCollection_Invoke(ITriggerCollection *iface, DISPID dispid, REFIID riid, LCID lcid, WORD flags,
-                                               DISPPARAMS *params, VARIANT *result, EXCEPINFO *excepinfo, UINT *argerr)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-    FIXME("(%p)->(%ld %s %lx %x %p %p %p %p)\n", This, dispid, debugstr_guid(riid), lcid, flags,
-          params, result, excepinfo, argerr);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI TriggerCollection_get_Count(ITriggerCollection *iface, LONG *count)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-    FIXME("(%p)->(%p)\n", This, count);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI TriggerCollection_get_Item(ITriggerCollection *iface, LONG index, ITrigger **trigger)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-    FIXME("(%p)->(%ld %p)\n", This, index, trigger);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI TriggerCollection_get__NewEnum(ITriggerCollection *iface, IUnknown **penum)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-    FIXME("(%p)->(%p)\n", This, penum);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI TriggerCollection_Create(ITriggerCollection *iface, TASK_TRIGGER_TYPE2 type, ITrigger **trigger)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-
-    TRACE("(%p)->(%d %p)\n", This, type, trigger);
-
-    switch(type) {
-    case TASK_TRIGGER_DAILY:
-        return DailyTrigger_create(trigger);
-    case TASK_TRIGGER_REGISTRATION:
-        return RegistrationTrigger_create(trigger);
-    case TASK_TRIGGER_LOGON:
-        return LogonTrigger_create(trigger);
-    default:
-        FIXME("Unimplemented type %d\n", type);
-        return E_NOTIMPL;
-    }
-
-    return S_OK;
-}
-
-static HRESULT WINAPI TriggerCollection_Remove(ITriggerCollection *iface, VARIANT index)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-    FIXME("(%p)->(%s)\n", This, debugstr_variant(&index));
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI TriggerCollection_Clear(ITriggerCollection *iface)
-{
-    trigger_collection *This = impl_from_ITriggerCollection(iface);
-    FIXME("(%p)\n", This);
-    return E_NOTIMPL;
-}
-
-static const ITriggerCollectionVtbl TriggerCollection_vtbl = {
-    TriggerCollection_QueryInterface,
-    TriggerCollection_AddRef,
-    TriggerCollection_Release,
-    TriggerCollection_GetTypeInfoCount,
-    TriggerCollection_GetTypeInfo,
-    TriggerCollection_GetIDsOfNames,
-    TriggerCollection_Invoke,
-    TriggerCollection_get_Count,
-    TriggerCollection_get_Item,
-    TriggerCollection_get__NewEnum,
-    TriggerCollection_Create,
-    TriggerCollection_Remove,
-    TriggerCollection_Clear
-};
-
 typedef struct
 {
     IRegistrationInfo IRegistrationInfo_iface;
     LONG ref;
-    WCHAR *description, *author, *version, *date, *documentation, *uri, *source;
+    WCHAR *description, *author, *version, *date, *documentation, *uri, *source, *sddl;
 } registration_info;
 
 static inline registration_info *impl_from_IRegistrationInfo(IRegistrationInfo *iface)
@@ -1375,6 +292,7 @@ static ULONG WINAPI RegistrationInfo_Release(IRegistrationInfo *iface)
         free(reginfo->documentation);
         free(reginfo->uri);
         free(reginfo->source);
+        free(reginfo->sddl);
         free(reginfo);
     }
 
@@ -1604,14 +522,30 @@ static HRESULT WINAPI RegistrationInfo_put_URI(IRegistrationInfo *iface, BSTR ur
 
 static HRESULT WINAPI RegistrationInfo_get_SecurityDescriptor(IRegistrationInfo *iface, VARIANT *sddl)
 {
-    FIXME("%p,%p: stub\n", iface, sddl);
-    return E_NOTIMPL;
+    registration_info *reginfo = impl_from_IRegistrationInfo(iface);
+
+    TRACE("%p,%p\n", iface, sddl);
+
+    if (!sddl) return E_POINTER;
+
+    VariantInit(sddl);
+    if (reginfo->sddl)
+    {
+        if (!(V_BSTR(sddl) = SysAllocString(reginfo->sddl))) return E_OUTOFMEMORY;
+        V_VT(sddl) = VT_BSTR;
+    }
+    return S_OK;
 }
 
 static HRESULT WINAPI RegistrationInfo_put_SecurityDescriptor(IRegistrationInfo *iface, VARIANT sddl)
 {
-    FIXME("%p,%s: stub\n", iface, debugstr_variant(&sddl));
-    return S_OK;
+    registration_info *reginfo = impl_from_IRegistrationInfo(iface);
+
+    TRACE("%p,%s\n", iface, debugstr_variant(&sddl));
+
+    if (is_variant_null(&sddl)) return put_string_property(&reginfo->sddl, NULL);
+    if (V_VT(&sddl) != VT_BSTR) return E_INVALIDARG;
+    return put_string_property(&reginfo->sddl, V_BSTR(&sddl));
 }
 
 static HRESULT WINAPI RegistrationInfo_get_Source(IRegistrationInfo *iface, BSTR *source)
@@ -1693,6 +627,7 @@ typedef struct
     WCHAR *restart_interval;
     WCHAR *execution_time_limit;
     WCHAR *delete_expired_task_after;
+    IIdleSettings *idle_settings;
     int restart_count;
     int priority;
     TASK_INSTANCES_POLICY policy;
@@ -1731,6 +666,7 @@ static ULONG WINAPI TaskSettings_Release(ITaskSettings *iface)
         free(taskset->restart_interval);
         free(taskset->execution_time_limit);
         free(taskset->delete_expired_task_after);
+        IIdleSettings_Release(taskset->idle_settings);
         free(taskset);
     }
 
@@ -2182,14 +1118,28 @@ static HRESULT WINAPI TaskSettings_put_Hidden(ITaskSettings *iface, VARIANT_BOOL
 
 static HRESULT WINAPI TaskSettings_get_IdleSettings(ITaskSettings *iface, IIdleSettings **settings)
 {
-    FIXME("%p,%p: stub\n", iface, settings);
-    return E_NOTIMPL;
+    TaskSettings *taskset = impl_from_ITaskSettings(iface);
+
+    TRACE("%p,%p\n", iface, settings);
+
+    if (!settings) return E_POINTER;
+
+    IIdleSettings_AddRef(*settings = taskset->idle_settings);
+    return S_OK;
 }
 
 static HRESULT WINAPI TaskSettings_put_IdleSettings(ITaskSettings *iface, IIdleSettings *settings)
 {
-    FIXME("%p,%p: stub\n", iface, settings);
-    return E_NOTIMPL;
+    TaskSettings *taskset = impl_from_ITaskSettings(iface);
+
+    TRACE("%p,%p\n", iface, settings);
+
+    if (!settings) return E_POINTER;
+
+    IIdleSettings_AddRef(settings);
+    IIdleSettings_Release(taskset->idle_settings);
+    taskset->idle_settings = settings;
+    return S_OK;
 }
 
 static HRESULT WINAPI TaskSettings_get_RunOnlyIfIdle(ITaskSettings *iface, VARIANT_BOOL *run)
@@ -2306,9 +1256,16 @@ static const ITaskSettingsVtbl TaskSettings_vtbl =
 static HRESULT TaskSettings_create(ITaskSettings **obj)
 {
     TaskSettings *taskset;
+    HRESULT hr;
 
     taskset = malloc(sizeof(*taskset));
     if (!taskset) return E_OUTOFMEMORY;
+
+    if (FAILED(hr = IdleSettings_create(&taskset->idle_settings)))
+    {
+        free(taskset);
+        return hr;
+    }
 
     taskset->ITaskSettings_iface.lpVtbl = &TaskSettings_vtbl;
     taskset->ref = 1;
@@ -2342,6 +1299,12 @@ typedef struct
 {
     IPrincipal IPrincipal_iface;
     LONG ref;
+    WCHAR *id;
+    WCHAR *display_name;
+    WCHAR *user_id;
+    WCHAR *group_id;
+    TASK_LOGON_TYPE logon_type;
+    TASK_RUNLEVEL_TYPE run_level;
 } Principal;
 
 static inline Principal *impl_from_IPrincipal(IPrincipal *iface)
@@ -2363,6 +1326,10 @@ static ULONG WINAPI Principal_Release(IPrincipal *iface)
     if (!ref)
     {
         TRACE("destroying %p\n", iface);
+        free(principal->id);
+        free(principal->display_name);
+        free(principal->user_id);
+        free(principal->group_id);
         free(principal);
     }
 
@@ -2418,73 +1385,96 @@ static HRESULT WINAPI Principal_Invoke(IPrincipal *iface, DISPID dispid, REFIID 
 
 static HRESULT WINAPI Principal_get_Id(IPrincipal *iface, BSTR *id)
 {
-    FIXME("%p,%p: stub\n", iface, id);
-    return E_NOTIMPL;
+    TRACE("%p,%p\n", iface, id);
+
+    return get_string_property(impl_from_IPrincipal(iface)->id, id);
 }
 
 static HRESULT WINAPI Principal_put_Id(IPrincipal *iface, BSTR id)
 {
-    FIXME("%p,%s: stub\n", iface, debugstr_w(id));
-    return S_OK;
+    TRACE("%p,%s\n", iface, debugstr_w(id));
+
+    return put_string_property(&impl_from_IPrincipal(iface)->id, id);
 }
 
 static HRESULT WINAPI Principal_get_DisplayName(IPrincipal *iface, BSTR *name)
 {
-    FIXME("%p,%p: stub\n", iface, name);
-    return E_NOTIMPL;
+    TRACE("%p,%p\n", iface, name);
+
+    return get_string_property(impl_from_IPrincipal(iface)->display_name, name);
 }
 
 static HRESULT WINAPI Principal_put_DisplayName(IPrincipal *iface, BSTR name)
 {
-    FIXME("%p,%s: stub\n", iface, debugstr_w(name));
-    return E_NOTIMPL;
+    TRACE("%p,%s\n", iface, debugstr_w(name));
+
+    return put_string_property(&impl_from_IPrincipal(iface)->display_name, name);
 }
 
 static HRESULT WINAPI Principal_get_UserId(IPrincipal *iface, BSTR *user_id)
 {
-    FIXME("%p,%p: stub\n", iface, user_id);
-    return E_NOTIMPL;
+    TRACE("%p,%p\n", iface, user_id);
+
+    return get_string_property(impl_from_IPrincipal(iface)->user_id, user_id);
 }
 
 static HRESULT WINAPI Principal_put_UserId(IPrincipal *iface, BSTR user_id)
 {
-    FIXME("%p,%s: stub\n", iface, debugstr_w(user_id));
-    return S_OK;
+    TRACE("%p,%s\n", iface, debugstr_w(user_id));
+
+    return put_string_property(&impl_from_IPrincipal(iface)->user_id, user_id);
 }
 
 static HRESULT WINAPI Principal_get_LogonType(IPrincipal *iface, TASK_LOGON_TYPE *logon_type)
 {
-    FIXME("%p,%p: stub\n", iface, logon_type);
-    return E_NOTIMPL;
+    TRACE("%p,%p\n", iface, logon_type);
+
+    if (!logon_type) return E_POINTER;
+
+    *logon_type = impl_from_IPrincipal(iface)->logon_type;
+    return S_OK;
 }
 
 static HRESULT WINAPI Principal_put_LogonType(IPrincipal *iface, TASK_LOGON_TYPE logon_type)
 {
-    FIXME("%p,%u: stub\n", iface, logon_type);
-    return E_NOTIMPL;
+    TRACE("%p,%u\n", iface, logon_type);
+
+    if (logon_type == TASK_LOGON_NONE) return E_INVALIDARG;
+
+    /* (one that a text cannot say fails when the text is made, as on Windows) */
+    impl_from_IPrincipal(iface)->logon_type = logon_type;
+    return S_OK;
 }
 
 static HRESULT WINAPI Principal_get_GroupId(IPrincipal *iface, BSTR *group_id)
 {
-    FIXME("%p,%p: stub\n", iface, group_id);
-    return E_NOTIMPL;
+    TRACE("%p,%p\n", iface, group_id);
+
+    return get_string_property(impl_from_IPrincipal(iface)->group_id, group_id);
 }
 
 static HRESULT WINAPI Principal_put_GroupId(IPrincipal *iface, BSTR group_id)
 {
-    FIXME("%p,%s: stub\n", iface, debugstr_w(group_id));
-    return E_NOTIMPL;
+    TRACE("%p,%s\n", iface, debugstr_w(group_id));
+
+    return put_string_property(&impl_from_IPrincipal(iface)->group_id, group_id);
 }
 
 static HRESULT WINAPI Principal_get_RunLevel(IPrincipal *iface, TASK_RUNLEVEL_TYPE *run_level)
 {
-    FIXME("%p,%p: stub\n", iface, run_level);
-    return E_NOTIMPL;
+    TRACE("%p,%p\n", iface, run_level);
+
+    if (!run_level) return E_POINTER;
+
+    *run_level = impl_from_IPrincipal(iface)->run_level;
+    return S_OK;
 }
 
 static HRESULT WINAPI Principal_put_RunLevel(IPrincipal *iface, TASK_RUNLEVEL_TYPE run_level)
 {
-    FIXME("%p,%u: stub\n", iface, run_level);
+    TRACE("%p,%u\n", iface, run_level);
+
+    impl_from_IPrincipal(iface)->run_level = run_level;
     return S_OK;
 }
 
@@ -2515,11 +1505,12 @@ static HRESULT Principal_create(IPrincipal **obj)
 {
     Principal *principal;
 
-    principal = malloc(sizeof(*principal));
+    principal = calloc(1, sizeof(*principal));
     if (!principal) return E_OUTOFMEMORY;
 
     principal->IPrincipal_iface.lpVtbl = &Principal_vtbl;
     principal->ref = 1;
+    principal->logon_type = TASK_LOGON_INTERACTIVE_TOKEN;
 
     *obj = &principal->IPrincipal_iface;
 
@@ -2783,6 +1774,8 @@ typedef struct
 {
     IActionCollection IActionCollection_iface;
     LONG ref;
+    struct object_list list;
+    WCHAR *context;
 } Actions;
 
 static inline Actions *impl_from_IActionCollection(IActionCollection *iface)
@@ -2804,6 +1797,8 @@ static ULONG WINAPI Actions_Release(IActionCollection *iface)
     if (!ref)
     {
         TRACE("destroying %p\n", iface);
+        object_list_clear(&actions->list);
+        free(actions->context);
         free(actions);
     }
 
@@ -2859,20 +1854,26 @@ static HRESULT WINAPI Actions_Invoke(IActionCollection *iface, DISPID dispid, RE
 
 static HRESULT WINAPI Actions_get_Count(IActionCollection *iface, LONG *count)
 {
-    FIXME("%p,%p: stub\n", iface, count);
-    return E_NOTIMPL;
+    TRACE("%p,%p\n", iface, count);
+
+    if (!count) return E_POINTER;
+
+    *count = impl_from_IActionCollection(iface)->list.count;
+    return S_OK;
 }
 
 static HRESULT WINAPI Actions_get_Item(IActionCollection *iface, LONG index, IAction **action)
 {
-    FIXME("%p,%ld,%p: stub\n", iface, index, action);
-    return E_NOTIMPL;
+    TRACE("%p,%ld,%p\n", iface, index, action);
+
+    return object_list_get(&impl_from_IActionCollection(iface)->list, index, (void **)action);
 }
 
 static HRESULT WINAPI Actions_get__NewEnum(IActionCollection *iface, IUnknown **penum)
 {
-    FIXME("%p,%p: stub\n", iface, penum);
-    return E_NOTIMPL;
+    TRACE("%p,%p\n", iface, penum);
+
+    return object_list_enum(&impl_from_IActionCollection(iface)->list, penum);
 }
 
 static HRESULT WINAPI Actions_get_XmlText(IActionCollection *iface, BSTR *xml)
@@ -2889,41 +1890,65 @@ static HRESULT WINAPI Actions_put_XmlText(IActionCollection *iface, BSTR xml)
 
 static HRESULT WINAPI Actions_Create(IActionCollection *iface, TASK_ACTION_TYPE type, IAction **action)
 {
+    HRESULT hr;
+
     TRACE("%p,%u,%p\n", iface, type, action);
+
+    if (!action) return E_POINTER;
+    *action = NULL;
 
     switch (type)
     {
     case TASK_ACTION_EXEC:
-        return ExecAction_create((IExecAction **)action);
+        hr = ExecAction_create((IExecAction **)action);
+        break;
 
-    default:
+    case TASK_ACTION_COM_HANDLER:
+    case TASK_ACTION_SEND_EMAIL:
+    case TASK_ACTION_SHOW_MESSAGE:
         FIXME("unimplemented type %u\n", type);
         return E_NOTIMPL;
+
+    default:
+        return E_INVALIDARG;
     }
+    if (FAILED(hr)) return hr;
+
+    if (FAILED(hr = object_list_add(&impl_from_IActionCollection(iface)->list, (IDispatch *)*action)))
+    {
+        IAction_Release(*action);
+        *action = NULL;
+    }
+    return hr;
 }
 
 static HRESULT WINAPI Actions_Remove(IActionCollection *iface, VARIANT index)
 {
-    FIXME("%p,%s: stub\n", iface, debugstr_variant(&index));
-    return E_NOTIMPL;
+    TRACE("%p,%s\n", iface, debugstr_variant(&index));
+
+    return object_list_remove(&impl_from_IActionCollection(iface)->list, &index);
 }
 
 static HRESULT WINAPI Actions_Clear(IActionCollection *iface)
 {
-    FIXME("%p: stub\n", iface);
-    return E_NOTIMPL;
+    TRACE("%p\n", iface);
+
+    object_list_clear(&impl_from_IActionCollection(iface)->list);
+    return S_OK;
 }
 
 static HRESULT WINAPI Actions_get_Context(IActionCollection *iface, BSTR *ctx)
 {
-    FIXME("%p,%p: stub\n", iface, ctx);
-    return E_NOTIMPL;
+    TRACE("%p,%p\n", iface, ctx);
+
+    return get_string_property(impl_from_IActionCollection(iface)->context, ctx);
 }
 
 static HRESULT WINAPI Actions_put_Context(IActionCollection *iface, BSTR ctx)
 {
-    FIXME("%p,%s: stub\n", iface, debugstr_w(ctx));
-    return S_OK;
+    TRACE("%p,%s\n", iface, debugstr_w(ctx));
+
+    return put_string_property(&impl_from_IActionCollection(iface)->context, ctx);
 }
 
 static const IActionCollectionVtbl Actions_vtbl =
@@ -2951,7 +1976,7 @@ static HRESULT Actions_create(IActionCollection **obj)
 {
     Actions *actions;
 
-    actions = malloc(sizeof(*actions));
+    actions = calloc(1, sizeof(*actions));
     if (!actions) return E_OUTOFMEMORY;
 
     actions->IActionCollection_iface.lpVtbl = &Actions_vtbl;
@@ -2974,6 +1999,9 @@ typedef struct
     IPrincipal *principal;
     IActionCollection *actions;
     BSTR data;
+    WCHAR *given_xml;   /* the text it was read from, and what it made of that then */
+    WCHAR *made_xml;
+    BOOL incomplete;    /* the given text has parts that the objects do not keep */
 } TaskDefinition;
 
 static inline TaskDefinition *impl_from_ITaskDefinition(ITaskDefinition *iface)
@@ -3008,6 +2036,8 @@ static ULONG WINAPI TaskDefinition_Release(ITaskDefinition *iface)
             IActionCollection_Release(taskdef->actions);
         if (taskdef->data)
             SysFreeString(taskdef->data);
+        free(taskdef->given_xml);
+        free(taskdef->made_xml);
 
         free(taskdef);
     }
@@ -3103,20 +2133,13 @@ static HRESULT WINAPI TaskDefinition_put_RegistrationInfo(ITaskDefinition *iface
 static HRESULT WINAPI TaskDefinition_get_Triggers(ITaskDefinition *iface, ITriggerCollection **triggers)
 {
     TaskDefinition *This = impl_from_ITaskDefinition(iface);
+    HRESULT hr;
 
     TRACE("%p,%p\n", This, triggers);
 
-    if (!This->triggers)
-    {
-        trigger_collection *collection;
+    if (!triggers) return E_POINTER;
 
-        collection = malloc(sizeof(*collection));
-        if (!collection) return E_OUTOFMEMORY;
-
-        collection->ITriggerCollection_iface.lpVtbl = &TriggerCollection_vtbl;
-        collection->ref = 1;
-        This->triggers = &collection->ITriggerCollection_iface;
-    }
+    if (!This->triggers && FAILED(hr = TriggerCollection_create(&This->triggers))) return hr;
 
     ITriggerCollection_AddRef(*triggers = This->triggers);
     return S_OK;
@@ -3292,1199 +2315,1448 @@ static HRESULT WINAPI TaskDefinition_put_Actions(ITaskDefinition *iface, IAction
     return S_OK;
 }
 
-static int xml_indent;
-
-static inline void push_indent(void)
+/* A text as Windows writes it: UTF-16, CRLF, elements without content as <Name />, no line end after the last tag.
+ * The first error stays, and everything after it does nothing. */
+struct xml_writer
 {
-    xml_indent += 2;
+    WCHAR *text;
+    size_t len, size;
+    size_t opened;      /* where the text ended after the last start tag */
+    int indent;
+    HRESULT hr;
+};
+
+static void write_chars(struct xml_writer *w, const WCHAR *str, size_t len)
+{
+    if (FAILED(w->hr)) return;
+    if (w->len + len + 1 > w->size)
+    {
+        size_t size = max(w->size * 2, w->len + len + 1024);
+        WCHAR *text = realloc(w->text, size * sizeof(WCHAR));
+
+        if (!text)
+        {
+            w->hr = E_OUTOFMEMORY;
+            return;
+        }
+        w->text = text;
+        w->size = size;
+    }
+    memcpy(w->text + w->len, str, len * sizeof(WCHAR));
+    w->len += len;
+    w->text[w->len] = 0;
 }
 
-static inline void pop_indent(void)
+static void write_string(struct xml_writer *w, const WCHAR *str)
 {
-    xml_indent -= 2;
+    write_chars(w, str, wcslen(str));
 }
 
-static inline HRESULT write_stringW(IStream *stream, const WCHAR *str)
+/* every text and attribute that comes from outside goes through here */
+static void write_escaped(struct xml_writer *w, const WCHAR *str, BOOL attribute)
 {
-    return IStream_Write(stream, str, lstrlenW(str) * sizeof(WCHAR), NULL);
+    const WCHAR *stop = attribute ? L"&<\"" : L"&<>";
+
+    while (*str)
+    {
+        size_t len = wcscspn(str, stop);
+
+        write_chars(w, str, len);
+        str += len;
+        if (!*str) break;
+        switch (*str++)
+        {
+        case '&': write_string(w, L"&amp;"); break;
+        case '<': write_string(w, L"&lt;"); break;
+        case '>': write_string(w, L"&gt;"); break;
+        case '"': write_string(w, L"&quot;"); break;
+        }
+    }
 }
 
-static void write_indent(IStream *stream)
+static void write_indent(struct xml_writer *w)
 {
     int i;
-    for (i = 0; i < xml_indent; i += 2)
-        write_stringW(stream, L"  ");
+
+    for (i = 0; i < w->indent; i++) write_string(w, L"  ");
 }
 
-static inline HRESULT write_empty_element(IStream *stream, const WCHAR *name)
+/* the attribute is written when it has a value */
+static void open_element(struct xml_writer *w, const WCHAR *name, const WCHAR *attr, const WCHAR *value)
 {
-    write_indent(stream);
-    write_stringW(stream, L"<");
-    write_stringW(stream, name);
-    return write_stringW(stream, L"/>\n");
+    write_indent(w);
+    write_string(w, L"<");
+    write_string(w, name);
+    if (value && *value)
+    {
+        write_string(w, L" ");
+        write_string(w, attr);
+        write_string(w, L"=\"");
+        write_escaped(w, value, TRUE);
+        write_string(w, L"\"");
+    }
+    write_string(w, L">\r\n");
+    w->indent++;
+    w->opened = w->len;
 }
 
-static inline HRESULT write_element(IStream *stream, const WCHAR *name)
+static void close_element(struct xml_writer *w, const WCHAR *name)
 {
-    write_indent(stream);
-    write_stringW(stream, L"<");
-    write_stringW(stream, name);
-    return write_stringW(stream, L">\n");
+    w->indent--;
+    if (SUCCEEDED(w->hr) && w->opened == w->len)
+    {
+        w->len -= 3;    /* the start tag's end */
+        write_string(w, L" />\r\n");
+        return;
+    }
+    write_indent(w);
+    write_string(w, L"</");
+    write_string(w, name);
+    write_string(w, L">\r\n");
 }
 
-static inline HRESULT write_element_end(IStream *stream, const WCHAR *name)
+static void write_text_value(struct xml_writer *w, const WCHAR *name, const WCHAR *value)
 {
-    write_indent(stream);
-    write_stringW(stream, L"</");
-    write_stringW(stream, name);
-    return write_stringW(stream, L">\n");
+    write_indent(w);
+    write_string(w, L"<");
+    write_string(w, name);
+    write_string(w, L">");
+    write_escaped(w, value, FALSE);
+    write_string(w, L"</");
+    write_string(w, name);
+    write_string(w, L">\r\n");
 }
 
-static inline HRESULT write_text_value(IStream *stream, const WCHAR *name, const WCHAR *value)
+/* The writers below read every object through its interface, because a program may have put one of its own. A value
+ * that cannot be read fails the whole text. */
+static BOOL check_read(struct xml_writer *w, HRESULT hr)
 {
-    write_indent(stream);
-    write_stringW(stream, L"<");
-    write_stringW(stream, name);
-    write_stringW(stream, L">");
-    write_stringW(stream, value);
-    write_stringW(stream, L"</");
-    write_stringW(stream, name);
-    return write_stringW(stream, L">\n");
+    if (SUCCEEDED(w->hr) && FAILED(hr)) w->hr = hr;
+    return SUCCEEDED(w->hr);
 }
 
-static HRESULT write_bool_value(IStream *stream, const WCHAR *name, VARIANT_BOOL value)
+/* what a getter gave: written when it is set and not empty; freed */
+static void write_string_property(struct xml_writer *w, const WCHAR *name, HRESULT hr, BSTR *str)
 {
-    return write_text_value(stream, name, value ? L"true" : L"false");
+    if (check_read(w, hr) && *str && **str) write_text_value(w, name, *str);
+    if (SUCCEEDED(hr)) SysFreeString(*str);
+    *str = NULL;
 }
 
-static HRESULT write_int_value(IStream *stream, const WCHAR *name, int val)
+static void write_bool_property(struct xml_writer *w, const WCHAR *name, HRESULT hr, const VARIANT_BOOL *value)
+{
+    if (check_read(w, hr)) write_text_value(w, name, *value ? L"true" : L"false");
+}
+
+static void write_int_property(struct xml_writer *w, const WCHAR *name, HRESULT hr, int value)
 {
     WCHAR s[32];
 
-    swprintf(s, ARRAY_SIZE(s), L"%d", val);
-    return write_text_value(stream, name, s);
+    if (!check_read(w, hr)) return;
+    swprintf(s, ARRAY_SIZE(s), L"%d", value);
+    write_text_value(w, name, s);
 }
 
-static HRESULT write_task_attributes(IStream *stream, ITaskDefinition *taskdef)
+static void write_registration_info(struct xml_writer *w, IRegistrationInfo *info)
 {
-    HRESULT hr;
-    ITaskSettings *taskset;
-    TASK_COMPATIBILITY level;
-    const WCHAR *compatibility;
-
-    hr = ITaskDefinition_get_Settings(taskdef, &taskset);
-    if (hr != S_OK) return hr;
-
-    hr = ITaskSettings_get_Compatibility(taskset, &level);
-    if (hr != S_OK) level = TASK_COMPATIBILITY_V2_1;
-
-    ITaskSettings_Release(taskset);
-
-    switch (level)
-    {
-    case TASK_COMPATIBILITY_AT:
-        compatibility = L"1.0";
-        break;
-    case TASK_COMPATIBILITY_V1:
-        compatibility = L"1.1";
-        break;
-    case TASK_COMPATIBILITY_V2:
-        compatibility = L"1.2";
-        break;
-    default:
-        compatibility = L"1.3";
-        break;
-    }
-
-    write_stringW(stream, L"<Task version=\"");
-    write_stringW(stream, compatibility);
-    write_stringW(stream, L"\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">");
-    return write_stringW(stream, L"\n");
-}
-
-static HRESULT write_registration_info(IStream *stream, IRegistrationInfo *reginfo)
-{
-    HRESULT hr;
-    BSTR bstr;
+    BSTR str = NULL;
     VARIANT var;
+    HRESULT hr;
 
-    if (!reginfo)
-        return write_empty_element(stream, L"RegistrationInfo");
-
-    hr = write_element(stream, L"RegistrationInfo");
-    if (hr != S_OK) return hr;
-
-    push_indent();
-
-    hr = IRegistrationInfo_get_Source(reginfo, &bstr);
-    if (hr == S_OK && bstr)
+    open_element(w, L"RegistrationInfo", NULL, NULL);
+    if (info)
     {
-        hr = write_text_value(stream, L"Source", bstr);
-        SysFreeString(bstr);
-        if (hr != S_OK) return hr;
-    }
-    hr = IRegistrationInfo_get_Date(reginfo, &bstr);
-    if (hr == S_OK && bstr)
-    {
-        hr = write_text_value(stream, L"Date", bstr);
-        SysFreeString(bstr);
-        if (hr != S_OK) return hr;
-    }
-    hr = IRegistrationInfo_get_Author(reginfo, &bstr);
-    if (hr == S_OK && bstr)
-    {
-        hr = write_text_value(stream, L"Author", bstr);
-        SysFreeString(bstr);
-        if (hr != S_OK) return hr;
-    }
-    hr = IRegistrationInfo_get_Version(reginfo, &bstr);
-    if (hr == S_OK && bstr)
-    {
-        hr = write_text_value(stream, L"Version", bstr);
-        SysFreeString(bstr);
-        if (hr != S_OK) return hr;
-    }
-    hr = IRegistrationInfo_get_Description(reginfo, &bstr);
-    if (hr == S_OK && bstr)
-    {
-        hr = write_text_value(stream, L"Description", bstr);
-        SysFreeString(bstr);
-        if (hr != S_OK) return hr;
-    }
-    hr = IRegistrationInfo_get_Documentation(reginfo, &bstr);
-    if (hr == S_OK && bstr)
-    {
-        hr = write_text_value(stream, L"Documentation", bstr);
-        SysFreeString(bstr);
-        if (hr != S_OK) return hr;
-    }
-    hr = IRegistrationInfo_get_URI(reginfo, &bstr);
-    if (hr == S_OK && bstr)
-    {
-        hr = write_text_value(stream, L"URI", bstr);
-        SysFreeString(bstr);
-        if (hr != S_OK) return hr;
-    }
-    hr = IRegistrationInfo_get_SecurityDescriptor(reginfo, &var);
-    if (hr == S_OK)
-    {
-        if (V_VT(&var) == VT_BSTR)
+        hr = IRegistrationInfo_get_Source(info, &str);
+        write_string_property(w, L"Source", hr, &str);
+        hr = IRegistrationInfo_get_Date(info, &str);
+        write_string_property(w, L"Date", hr, &str);
+        hr = IRegistrationInfo_get_Author(info, &str);
+        write_string_property(w, L"Author", hr, &str);
+        hr = IRegistrationInfo_get_Version(info, &str);
+        write_string_property(w, L"Version", hr, &str);
+        hr = IRegistrationInfo_get_Description(info, &str);
+        write_string_property(w, L"Description", hr, &str);
+        hr = IRegistrationInfo_get_Documentation(info, &str);
+        write_string_property(w, L"Documentation", hr, &str);
+        hr = IRegistrationInfo_get_URI(info, &str);
+        write_string_property(w, L"URI", hr, &str);
+        VariantInit(&var);
+        hr = IRegistrationInfo_get_SecurityDescriptor(info, &var);
+        if (check_read(w, hr) && !is_variant_null(&var))
         {
-            hr = write_text_value(stream, L"SecurityDescriptor", V_BSTR(&var));
-            VariantClear(&var);
-            if (hr != S_OK) return hr;
+            if (V_VT(&var) == VT_BSTR) write_text_value(w, L"SecurityDescriptor", V_BSTR(&var));
+            else check_read(w, E_INVALIDARG);
         }
-        else
-            FIXME("SecurityInfo variant type %d is not supported\n", V_VT(&var));
+        VariantClear(&var);
     }
-
-    pop_indent();
-
-    return write_element_end(stream, L"RegistrationInfo");
+    close_element(w, L"RegistrationInfo");
 }
 
-static HRESULT write_principal(IStream *stream, IPrincipal *principal)
+static void write_repetition(struct xml_writer *w, ITrigger *trigger)
 {
+    IRepetitionPattern *repetition;
+    VARIANT_BOOL stop;
+    BSTR str = NULL;
     HRESULT hr;
-    BSTR bstr;
-    TASK_LOGON_TYPE logon;
-    TASK_RUNLEVEL_TYPE level;
 
-    if (!principal)
-        return write_empty_element(stream, L"Principals");
+    if (!check_read(w, ITrigger_get_Repetition(trigger, &repetition))) return;
 
-    hr = write_element(stream, L"Principals");
-    if (hr != S_OK) return hr;
-
-    push_indent();
-
-    hr = IPrincipal_get_Id(principal, &bstr);
-    if (hr == S_OK)
+    /* a repetition is there when it has an interval, whatever else is set */
+    hr = IRepetitionPattern_get_Interval(repetition, &str);
+    if (check_read(w, hr) && str && *str)
     {
-        write_indent(stream);
-        write_stringW(stream, L"<Principal id=\"");
-        write_stringW(stream, bstr);
-        write_stringW(stream, L"\">\n");
-        SysFreeString(bstr);
+        open_element(w, L"Repetition", NULL, NULL);
+        write_string_property(w, L"Interval", hr, &str);
+        hr = IRepetitionPattern_get_Duration(repetition, &str);
+        write_string_property(w, L"Duration", hr, &str);
+        hr = IRepetitionPattern_get_StopAtDurationEnd(repetition, &stop);
+        write_bool_property(w, L"StopAtDurationEnd", hr, &stop);
+        close_element(w, L"Repetition");
+    }
+    else if (SUCCEEDED(hr)) SysFreeString(str);
+    IRepetitionPattern_Release(repetition);
+}
+
+static void write_time_trigger(struct xml_writer *w, ITrigger *trigger)
+{
+    ITimeTrigger *time;
+    BSTR str = NULL;
+    HRESULT hr;
+
+    if (!check_read(w, ITrigger_QueryInterface(trigger, &IID_ITimeTrigger, (void **)&time))) return;
+    hr = ITimeTrigger_get_RandomDelay(time, &str);
+    write_string_property(w, L"RandomDelay", hr, &str);
+    ITimeTrigger_Release(time);
+}
+
+static void write_daily_trigger(struct xml_writer *w, ITrigger *trigger)
+{
+    IDailyTrigger *daily;
+    BSTR str = NULL;
+    short days = 0;
+    HRESULT hr;
+
+    if (!check_read(w, ITrigger_QueryInterface(trigger, &IID_IDailyTrigger, (void **)&daily))) return;
+    hr = IDailyTrigger_get_RandomDelay(daily, &str);
+    write_string_property(w, L"RandomDelay", hr, &str);
+    open_element(w, L"ScheduleByDay", NULL, NULL);
+    hr = IDailyTrigger_get_DaysInterval(daily, &days);
+    write_int_property(w, L"DaysInterval", hr, days);
+    close_element(w, L"ScheduleByDay");
+    IDailyTrigger_Release(daily);
+}
+
+static void write_registration_trigger(struct xml_writer *w, ITrigger *trigger)
+{
+    IRegistrationTrigger *registration;
+    BSTR str = NULL;
+    HRESULT hr;
+
+    if (!check_read(w, ITrigger_QueryInterface(trigger, &IID_IRegistrationTrigger, (void **)&registration))) return;
+    hr = IRegistrationTrigger_get_Delay(registration, &str);
+    write_string_property(w, L"Delay", hr, &str);
+    IRegistrationTrigger_Release(registration);
+}
+
+static void write_logon_trigger(struct xml_writer *w, ITrigger *trigger)
+{
+    ILogonTrigger *logon;
+    BSTR str = NULL;
+    HRESULT hr;
+
+    if (!check_read(w, ITrigger_QueryInterface(trigger, &IID_ILogonTrigger, (void **)&logon))) return;
+    hr = ILogonTrigger_get_UserId(logon, &str);
+    write_string_property(w, L"UserId", hr, &str);
+    hr = ILogonTrigger_get_Delay(logon, &str);
+    write_string_property(w, L"Delay", hr, &str);
+    ILogonTrigger_Release(logon);
+}
+
+static void write_trigger(struct xml_writer *w, ITrigger *trigger)
+{
+    static const struct
+    {
+        TASK_TRIGGER_TYPE2 type;
+        const WCHAR *name;
+        void (*write)(struct xml_writer *w, ITrigger *trigger);
+    } kinds[] =
+    {
+        { TASK_TRIGGER_TIME, L"TimeTrigger", write_time_trigger },
+        { TASK_TRIGGER_DAILY, L"CalendarTrigger", write_daily_trigger },
+        { TASK_TRIGGER_REGISTRATION, L"RegistrationTrigger", write_registration_trigger },
+        { TASK_TRIGGER_LOGON, L"LogonTrigger", write_logon_trigger },
+    };
+    TASK_TRIGGER_TYPE2 type;
+    VARIANT_BOOL enabled;
+    BSTR str = NULL;
+    HRESULT hr;
+    int i;
+
+    if (!check_read(w, ITrigger_get_Type(trigger, &type))) return;
+    for (i = 0; i < ARRAY_SIZE(kinds); i++) if (kinds[i].type == type) break;
+    if (i == ARRAY_SIZE(kinds))
+    {
+        FIXME("trigger type %d is not supported\n", type);
+        check_read(w, E_NOTIMPL);
+        return;
+    }
+
+    if (!check_read(w, ITrigger_get_Id(trigger, &str))) return;
+    open_element(w, kinds[i].name, L"id", str);
+    SysFreeString(str);
+    str = NULL;
+    write_repetition(w, trigger);
+    hr = ITrigger_get_StartBoundary(trigger, &str);
+    write_string_property(w, L"StartBoundary", hr, &str);
+    hr = ITrigger_get_EndBoundary(trigger, &str);
+    write_string_property(w, L"EndBoundary", hr, &str);
+    hr = ITrigger_get_ExecutionTimeLimit(trigger, &str);
+    write_string_property(w, L"ExecutionTimeLimit", hr, &str);
+    hr = ITrigger_get_Enabled(trigger, &enabled);
+    write_bool_property(w, L"Enabled", hr, &enabled);
+    kinds[i].write(w, trigger);
+    close_element(w, kinds[i].name);
+}
+
+static void write_triggers(struct xml_writer *w, ITriggerCollection *triggers)
+{
+    LONG i, count = 0;
+    ITrigger *trigger;
+
+    open_element(w, L"Triggers", NULL, NULL);
+    if (triggers) check_read(w, ITriggerCollection_get_Count(triggers, &count));
+    for (i = 1; i <= count && SUCCEEDED(w->hr); i++)
+    {
+        if (!check_read(w, ITriggerCollection_get_Item(triggers, i, &trigger))) break;
+        write_trigger(w, trigger);
+        ITrigger_Release(trigger);
+    }
+    close_element(w, L"Triggers");
+}
+
+/* the names of TASK_LOGON_TYPE; the others have none */
+static const WCHAR * const logon_types[] =
+{
+    NULL,                           /* TASK_LOGON_NONE */
+    L"Password",
+    L"S4U",
+    L"InteractiveToken",
+    NULL,                           /* TASK_LOGON_GROUP */
+    NULL,                           /* TASK_LOGON_SERVICE_ACCOUNT */
+    L"InteractiveTokenOrPassword",
+};
+
+static const WCHAR * const run_levels[] =
+{
+    L"LeastPrivilege",              /* TASK_RUNLEVEL_LUA */
+    L"HighestAvailable",            /* TASK_RUNLEVEL_HIGHEST */
+};
+
+static const WCHAR * const instances_policies[] =
+{
+    L"Parallel",                    /* TASK_INSTANCES_PARALLEL */
+    L"Queue",                       /* TASK_INSTANCES_QUEUE */
+    L"IgnoreNew",                   /* TASK_INSTANCES_IGNORE_NEW */
+    L"StopExisting",                /* TASK_INSTANCES_STOP_EXISTING */
+};
+
+/* Written when anything differs from a new definition; the logon type only belongs to a user. */
+static void write_principal(struct xml_writer *w, IPrincipal *principal)
+{
+    BSTR id = NULL, name = NULL, user = NULL, group = NULL;
+    TASK_LOGON_TYPE logon = TASK_LOGON_NONE;
+    TASK_RUNLEVEL_TYPE level = TASK_RUNLEVEL_LUA;
+
+    if (!principal) return;
+
+    if (check_read(w, IPrincipal_get_Id(principal, &id)) &&
+        check_read(w, IPrincipal_get_DisplayName(principal, &name)) &&
+        check_read(w, IPrincipal_get_UserId(principal, &user)) &&
+        check_read(w, IPrincipal_get_GroupId(principal, &group)) &&
+        check_read(w, IPrincipal_get_LogonType(principal, &logon)) &&
+        check_read(w, IPrincipal_get_RunLevel(principal, &level)) &&
+        ((id && *id) || (name && *name) || (user && *user) || (group && *group) || level != TASK_RUNLEVEL_LUA))
+    {
+        open_element(w, L"Principals", NULL, NULL);
+        open_element(w, L"Principal", L"id", id);
+        if (group && *group)
+        {
+            /* a task runs as a user or for a group */
+            if (user && *user) check_read(w, E_INVALIDARG);
+            write_text_value(w, L"GroupId", group);
+        }
+        if (user && *user) write_text_value(w, L"UserId", user);
+        if (user && *user && logon != TASK_LOGON_SERVICE_ACCOUNT)
+        {
+            if ((unsigned int)logon < ARRAY_SIZE(logon_types) && logon_types[logon])
+                write_text_value(w, L"LogonType", logon_types[logon]);
+            else
+                check_read(w, E_INVALIDARG);
+        }
+        if (name && *name) write_text_value(w, L"DisplayName", name);
+        if ((unsigned int)level < ARRAY_SIZE(run_levels)) write_text_value(w, L"RunLevel", run_levels[level]);
+        else check_read(w, E_INVALIDARG);
+        close_element(w, L"Principal");
+        close_element(w, L"Principals");
+    }
+    SysFreeString(id);
+    SysFreeString(name);
+    SysFreeString(user);
+    SysFreeString(group);
+}
+
+static void write_idle_settings(struct xml_writer *w, ITaskSettings *settings)
+{
+    IIdleSettings *idle;
+    VARIANT_BOOL value;
+    BSTR str = NULL;
+    HRESULT hr;
+
+    if (!check_read(w, ITaskSettings_get_IdleSettings(settings, &idle))) return;
+    open_element(w, L"IdleSettings", NULL, NULL);
+    hr = IIdleSettings_get_IdleDuration(idle, &str);
+    write_string_property(w, L"Duration", hr, &str);
+    hr = IIdleSettings_get_WaitTimeout(idle, &str);
+    write_string_property(w, L"WaitTimeout", hr, &str);
+    hr = IIdleSettings_get_StopOnIdleEnd(idle, &value);
+    write_bool_property(w, L"StopOnIdleEnd", hr, &value);
+    hr = IIdleSettings_get_RestartOnIdle(idle, &value);
+    write_bool_property(w, L"RestartOnIdle", hr, &value);
+    close_element(w, L"IdleSettings");
+    IIdleSettings_Release(idle);
+}
+
+static void write_settings(struct xml_writer *w, ITaskSettings *settings, TASK_COMPATIBILITY level)
+{
+    TASK_INSTANCES_POLICY policy;
+    INT count = 0, priority = 0;
+    VARIANT_BOOL value;
+    BSTR str = NULL;
+    HRESULT hr;
+
+    open_element(w, L"Settings", NULL, NULL);
+    if (check_read(w, ITaskSettings_get_MultipleInstances(settings, &policy)))
+    {
+        if ((unsigned int)policy < ARRAY_SIZE(instances_policies))
+            write_text_value(w, L"MultipleInstancesPolicy", instances_policies[policy]);
+        else
+            check_read(w, E_INVALIDARG);
+    }
+    hr = ITaskSettings_get_DisallowStartIfOnBatteries(settings, &value);
+    write_bool_property(w, L"DisallowStartIfOnBatteries", hr, &value);
+    hr = ITaskSettings_get_StopIfGoingOnBatteries(settings, &value);
+    write_bool_property(w, L"StopIfGoingOnBatteries", hr, &value);
+    hr = ITaskSettings_get_AllowHardTerminate(settings, &value);
+    write_bool_property(w, L"AllowHardTerminate", hr, &value);
+    hr = ITaskSettings_get_StartWhenAvailable(settings, &value);
+    write_bool_property(w, L"StartWhenAvailable", hr, &value);
+    hr = ITaskSettings_get_RunOnlyIfNetworkAvailable(settings, &value);
+    write_bool_property(w, L"RunOnlyIfNetworkAvailable", hr, &value);
+    write_idle_settings(w, settings);
+    hr = ITaskSettings_get_AllowDemandStart(settings, &value);
+    write_bool_property(w, L"AllowStartOnDemand", hr, &value);
+    hr = ITaskSettings_get_Enabled(settings, &value);
+    write_bool_property(w, L"Enabled", hr, &value);
+    hr = ITaskSettings_get_Hidden(settings, &value);
+    write_bool_property(w, L"Hidden", hr, &value);
+    hr = ITaskSettings_get_RunOnlyIfIdle(settings, &value);
+    write_bool_property(w, L"RunOnlyIfIdle", hr, &value);
+    if (level >= TASK_COMPATIBILITY_V2_1)
+    {
+        /* ITaskSettings2, which we do not have: a text with another value is marked incomplete */
+        write_text_value(w, L"DisallowStartOnRemoteAppSession", L"false");
+        write_text_value(w, L"UseUnifiedSchedulingEngine", L"false");
+    }
+    hr = ITaskSettings_get_WakeToRun(settings, &value);
+    write_bool_property(w, L"WakeToRun", hr, &value);
+    hr = ITaskSettings_get_ExecutionTimeLimit(settings, &str);
+    write_string_property(w, L"ExecutionTimeLimit", hr, &str);
+    hr = ITaskSettings_get_DeleteExpiredTaskAfter(settings, &str);
+    write_string_property(w, L"DeleteExpiredTaskAfter", hr, &str);
+    hr = ITaskSettings_get_Priority(settings, &priority);
+    write_int_property(w, L"Priority", hr, priority);
+    hr = ITaskSettings_get_RestartInterval(settings, &str);
+    if (check_read(w, hr) && str && *str)
+    {
+        open_element(w, L"RestartOnFailure", NULL, NULL);
+        write_string_property(w, L"Interval", hr, &str);
+        hr = ITaskSettings_get_RestartCount(settings, &count);
+        if (FAILED(hr) || count) write_int_property(w, L"Count", hr, count);
+        close_element(w, L"RestartOnFailure");
+    }
+    else if (SUCCEEDED(hr)) SysFreeString(str);
+    close_element(w, L"Settings");
+}
+
+static void write_data(struct xml_writer *w, const WCHAR *data)
+{
+    const WCHAR *end;
+
+    if (!data || !*data) return;
+    write_indent(w);
+    write_string(w, L"<Data><![CDATA[");
+    /* the end of a section cannot stand inside one: it is divided between two */
+    while ((end = wcsstr(data, L"]]>")))
+    {
+        write_chars(w, data, end + 2 - data);
+        write_string(w, L"]]><![CDATA[");
+        data = end + 2;
+    }
+    write_string(w, data);
+    write_string(w, L"]]></Data>\r\n");
+}
+
+static void write_action(struct xml_writer *w, IAction *action)
+{
+    TASK_ACTION_TYPE type;
+    IExecAction *exec;
+    BSTR str = NULL;
+    HRESULT hr;
+
+    if (!check_read(w, IAction_get_Type(action, &type))) return;
+    if (type != TASK_ACTION_EXEC)
+    {
+        FIXME("action type %d is not supported\n", type);
+        check_read(w, E_NOTIMPL);
+        return;
+    }
+    if (!check_read(w, IAction_QueryInterface(action, &IID_IExecAction, (void **)&exec))) return;
+    if (check_read(w, IExecAction_get_Id(exec, &str)))
+    {
+        open_element(w, L"Exec", L"id", str);
+        SysFreeString(str);
+        str = NULL;
+        hr = IExecAction_get_Path(exec, &str);
+        write_string_property(w, L"Command", hr, &str);
+        hr = IExecAction_get_Arguments(exec, &str);
+        write_string_property(w, L"Arguments", hr, &str);
+        hr = IExecAction_get_WorkingDirectory(exec, &str);
+        write_string_property(w, L"WorkingDirectory", hr, &str);
+        close_element(w, L"Exec");
+    }
+    IExecAction_Release(exec);
+}
+
+static void write_actions(struct xml_writer *w, IActionCollection *actions)
+{
+    LONG i, count = 0;
+    BSTR context = NULL;
+    IAction *action;
+
+    if (actions)
+    {
+        check_read(w, IActionCollection_get_Count(actions, &count));
+        if (!check_read(w, IActionCollection_get_Context(actions, &context))) context = NULL;
+    }
+    open_element(w, L"Actions", L"Context", context);
+    SysFreeString(context);
+    for (i = 1; i <= count && SUCCEEDED(w->hr); i++)
+    {
+        if (!check_read(w, IActionCollection_get_Item(actions, i, &action))) break;
+        write_action(w, action);
+        IAction_Release(action);
+    }
+    close_element(w, L"Actions");
+}
+
+/* The version is 1.N, with the same N as TASK_COMPATIBILITY. */
+#define MAX_COMPATIBILITY 6
+
+/* the definition's own text, without what its reader could not keep */
+static HRESULT make_xml(TaskDefinition *taskdef, WCHAR **xml)
+{
+    struct xml_writer w = { NULL };
+    TASK_COMPATIBILITY level = TASK_COMPATIBILITY_V2;
+    ITaskSettings *settings;
+    WCHAR version[16];
+
+    *xml = NULL;
+    if (!check_read(&w, ITaskDefinition_get_Settings(&taskdef->ITaskDefinition_iface, &settings))) return w.hr;
+    if (check_read(&w, ITaskSettings_get_Compatibility(settings, &level)) && (unsigned int)level > MAX_COMPATIBILITY)
+        check_read(&w, E_INVALIDARG);
+
+    swprintf(version, ARRAY_SIZE(version), L"1.%u", level);
+    write_string(&w, L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"");
+    write_string(&w, version);
+    write_string(&w, L"\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n");
+    w.indent = 1;
+    write_registration_info(&w, taskdef->reginfo);
+    write_triggers(&w, taskdef->triggers);
+    write_principal(&w, taskdef->principal);
+    write_settings(&w, settings, level);
+    write_data(&w, taskdef->data);
+    write_actions(&w, taskdef->actions);
+    write_string(&w, L"</Task>");
+    ITaskSettings_Release(settings);
+
+    if (FAILED(w.hr))
+    {
+        free(w.text);
+        return w.hr;
+    }
+    *xml = w.text;
+    return S_OK;
+}
+
+/* A definition read from a text knows that text and what it made of it then. As long as it still makes the same,
+ * nothing was changed, and the given text says everything. */
+static HRESULT get_xml(TaskDefinition *taskdef, BOOL prefer_given, BSTR *ret)
+{
+    BOOL unchanged;
+    WCHAR *xml;
+    HRESULT hr;
+
+    *ret = NULL;
+    if (FAILED(hr = make_xml(taskdef, &xml))) return hr;
+    unchanged = taskdef->given_xml && !wcscmp(taskdef->made_xml, xml);
+    if (taskdef->incomplete && !unchanged)
+    {
+        FIXME("the definition was changed and has parts that are not supported\n");
+        hr = E_NOTIMPL;
     }
     else
-        write_element(stream, L"Principal");
-
-    push_indent();
-
-    hr = IPrincipal_get_GroupId(principal, &bstr);
-    if (hr == S_OK)
     {
-        hr = write_text_value(stream, L"GroupId", bstr);
-        SysFreeString(bstr);
-        if (hr != S_OK) return hr;
+        BOOL given = unchanged && (prefer_given || taskdef->incomplete);
+        if (!(*ret = SysAllocString(given ? taskdef->given_xml : xml))) hr = E_OUTOFMEMORY;
     }
-    hr = IPrincipal_get_DisplayName(principal, &bstr);
-    if (hr == S_OK)
-    {
-        hr = write_text_value(stream, L"DisplayName", bstr);
-        SysFreeString(bstr);
-        if (hr != S_OK) return hr;
-    }
-    hr = IPrincipal_get_UserId(principal, &bstr);
-    if (hr == S_OK && lstrlenW(bstr))
-    {
-        hr = write_text_value(stream, L"UserId", bstr);
-        SysFreeString(bstr);
-        if (hr != S_OK) return hr;
-    }
-    hr = IPrincipal_get_RunLevel(principal, &level);
-    if (hr == S_OK)
-    {
-        const WCHAR *level_str = NULL;
-
-        switch (level)
-        {
-        case TASK_RUNLEVEL_HIGHEST:
-            level_str = L"HighestAvailable";
-            break;
-        case TASK_RUNLEVEL_LUA:
-            level_str = L"LeastPrivilege";
-            break;
-        default:
-            FIXME("Principal run level %d\n", level);
-            break;
-        }
-
-        if (level_str)
-        {
-            hr = write_text_value(stream, L"RunLevel", level_str);
-            if (hr != S_OK) return hr;
-        }
-    }
-    hr = IPrincipal_get_LogonType(principal, &logon);
-    if (hr == S_OK)
-    {
-        const WCHAR *logon_str = NULL;
-
-        switch (logon)
-        {
-        case TASK_LOGON_PASSWORD:
-            logon_str = L"Password";
-            break;
-        case TASK_LOGON_S4U:
-            logon_str = L"S4U";
-            break;
-        case TASK_LOGON_INTERACTIVE_TOKEN:
-            logon_str = L"InteractiveToken";
-            break;
-        default:
-            FIXME("Principal logon type %d\n", logon);
-            break;
-        }
-
-        if (logon_str)
-        {
-            hr = write_text_value(stream, L"LogonType", logon_str);
-            if (hr != S_OK) return hr;
-        }
-    }
-
-    pop_indent();
-    write_element_end(stream, L"Principal");
-
-    pop_indent();
-    return write_element_end(stream, L"Principals");
-}
-
-const WCHAR *string_from_instances_policy(TASK_INSTANCES_POLICY policy)
-{
-    switch (policy)
-    {
-        case TASK_INSTANCES_PARALLEL:       return L"Parallel";
-        case TASK_INSTANCES_QUEUE:          return L"Queue";
-        case TASK_INSTANCES_IGNORE_NEW:     return L"IgnoreNew";
-        case TASK_INSTANCES_STOP_EXISTING : return L"StopExisting";
-    }
-    return L"<error>";
-}
-
-static HRESULT write_settings(IStream *stream, ITaskSettings *settings)
-{
-    INetworkSettings *network_settings;
-    TASK_INSTANCES_POLICY policy;
-    IIdleSettings *idle_settings;
-    VARIANT_BOOL bval;
-    HRESULT hr;
-    INT ival;
-    BSTR s;
-
-    if (!settings)
-        return write_empty_element(stream, L"Settings");
-
-    if (FAILED(hr = write_element(stream, L"Settings")))
-        return hr;
-
-    push_indent();
-
-#define WRITE_BOOL_OPTION(name) \
-    { \
-        if (FAILED(hr = ITaskSettings_get_##name(settings, &bval))) \
-            return hr; \
-        if (FAILED(hr = write_bool_value(stream, L ## #name, bval))) \
-            return hr; \
-    }
-
-
-    if (FAILED(hr = ITaskSettings_get_AllowDemandStart(settings, &bval)))
-        return hr;
-    if (FAILED(hr = write_bool_value(stream, L"AllowStartOnDemand", bval)))
-        return hr;
-
-    if (SUCCEEDED(hr = TaskSettings_get_RestartInterval(settings, &s)) && s)
-    {
-        FIXME("RestartInterval not handled.\n");
-        SysFreeString(s);
-    }
-    if (FAILED(hr = ITaskSettings_get_MultipleInstances(settings, &policy)))
-        return hr;
-    if (FAILED(hr = write_text_value(stream, L"MultipleInstancesPolicy", string_from_instances_policy(policy))))
-        return hr;
-
-    WRITE_BOOL_OPTION(DisallowStartIfOnBatteries);
-    WRITE_BOOL_OPTION(StopIfGoingOnBatteries);
-    WRITE_BOOL_OPTION(AllowHardTerminate);
-    WRITE_BOOL_OPTION(StartWhenAvailable);
-    WRITE_BOOL_OPTION(RunOnlyIfNetworkAvailable);
-    WRITE_BOOL_OPTION(WakeToRun);
-    WRITE_BOOL_OPTION(Enabled);
-    WRITE_BOOL_OPTION(Hidden);
-
-    if (SUCCEEDED(hr = TaskSettings_get_DeleteExpiredTaskAfter(settings, &s)) && s)
-    {
-        hr = write_text_value(stream, L"DeleteExpiredTaskAfter", s);
-        SysFreeString(s);
-        if (FAILED(hr))
-            return hr;
-    }
-    if (SUCCEEDED(hr = TaskSettings_get_IdleSettings(settings, &idle_settings)))
-    {
-        FIXME("IdleSettings not handled.\n");
-        IIdleSettings_Release(idle_settings);
-    }
-    if (SUCCEEDED(hr = TaskSettings_get_NetworkSettings(settings, &network_settings)))
-    {
-        FIXME("NetworkSettings not handled.\n");
-        INetworkSettings_Release(network_settings);
-    }
-    if (SUCCEEDED(hr = TaskSettings_get_ExecutionTimeLimit(settings, &s)) && s)
-    {
-        hr = write_text_value(stream, L"ExecutionTimeLimit", s);
-        SysFreeString(s);
-        if (FAILED(hr))
-            return hr;
-    }
-    if (FAILED(hr = ITaskSettings_get_Priority(settings, &ival)))
-        return hr;
-    if (FAILED(hr = write_int_value(stream, L"Priority", ival)))
-        return hr;
-
-    WRITE_BOOL_OPTION(RunOnlyIfIdle);
-#undef WRITE_BOOL_OPTION
-
-    pop_indent();
-    write_element_end(stream, L"Settings");
-
-    return S_OK;
-}
-
-static HRESULT write_triggers(IStream *stream, ITriggerCollection *triggers)
-{
-    if (!triggers)
-        return write_empty_element(stream, L"Triggers");
-
-    FIXME("stub\n");
-    return S_OK;
-}
-
-static HRESULT write_actions(IStream *stream, IActionCollection *actions)
-{
-    if (!actions)
-    {
-        write_element(stream, L"Actions");
-        push_indent();
-        write_empty_element(stream, L"Exec");
-        pop_indent();
-        return write_element_end(stream, L"Actions");
-    }
-
-    FIXME("stub\n");
-    return S_OK;
+    free(xml);
+    return hr;
 }
 
 static HRESULT WINAPI TaskDefinition_get_XmlText(ITaskDefinition *iface, BSTR *xml)
 {
-    TaskDefinition *taskdef = impl_from_ITaskDefinition(iface);
-    HRESULT hr;
-    IStream *stream;
-    HGLOBAL hmem;
-    void *p;
-
     TRACE("%p,%p\n", iface, xml);
 
-    hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_NODISCARD, 16);
-    if (!hmem) return E_OUTOFMEMORY;
+    if (!xml) return E_POINTER;
+    return get_xml(impl_from_ITaskDefinition(iface), FALSE, xml);
+}
 
-    hr = CreateStreamOnHGlobal(hmem, TRUE, &stream);
-    if (hr != S_OK)
+/* The reader. What it does not keep goes through skip_element() or skip_attribute(), which mark the definition as
+ * incomplete. Nothing else may pass over a part of the text. */
+struct xml_input
+{
+    IXmlReader *reader;
+    BOOL incomplete;
+    BOOL stored;        /* a task of the store: may lack what a new one must have */
+};
+
+/* the next element inside the current one: S_OK, or S_FALSE at its end */
+static HRESULT next_element(struct xml_input *in, const WCHAR **name)
+{
+    XmlNodeType type;
+
+    while (IXmlReader_Read(in->reader, &type) == S_OK)
     {
-        GlobalFree(hmem);
+        switch (type)
+        {
+        case XmlNodeType_Element:
+            return IXmlReader_GetLocalName(in->reader, name, NULL);
+        case XmlNodeType_EndElement:
+            return S_FALSE;
+        case XmlNodeType_Whitespace:
+        case XmlNodeType_Comment:
+        case XmlNodeType_ProcessingInstruction:
+            break;
+        default:
+            WARN("unexpected node type %d\n", type);
+            return SCHED_E_UNEXPECTEDNODE;
+        }
+    }
+    WARN("the text ends inside an element\n");
+    return SCHED_E_MALFORMEDXML;
+}
+
+/* the current element with everything in it, not kept */
+static HRESULT skip_element(struct xml_input *in, const WCHAR *name)
+{
+    XmlNodeType type;
+    int depth = 1;
+
+    FIXME("%s is not supported\n", debugstr_w(name));
+    in->incomplete = TRUE;
+    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
+    while (IXmlReader_Read(in->reader, &type) == S_OK)
+    {
+        if (type == XmlNodeType_Element && !IXmlReader_IsEmptyElement(in->reader)) depth++;
+        else if (type == XmlNodeType_EndElement && !--depth) return S_OK;
+    }
+    return SCHED_E_MALFORMEDXML;
+}
+
+static void skip_attribute(struct xml_input *in, const WCHAR *name)
+{
+    FIXME("attribute %s is not supported\n", debugstr_w(name));
+    in->incomplete = TRUE;
+}
+
+/* The one attribute that an element may have; NULL when it is not there. The reader is back at the element. */
+static HRESULT read_attribute(struct xml_input *in, const WCHAR *wanted, BSTR *ret)
+{
+    const WCHAR *name, *value;
+    HRESULT hr = S_OK, next;
+
+    *ret = NULL;
+    for (next = IXmlReader_MoveToFirstAttribute(in->reader); next == S_OK; next = IXmlReader_MoveToNextAttribute(in->reader))
+    {
+        if (FAILED(hr = IXmlReader_GetLocalName(in->reader, &name, NULL))) break;
+        if (wcscmp(name, wanted))
+        {
+            skip_attribute(in, name);
+            continue;
+        }
+        if (FAILED(hr = IXmlReader_GetValue(in->reader, &value, NULL))) break;
+        SysFreeString(*ret);
+        if (!(*ret = SysAllocString(value)))
+        {
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+    }
+    IXmlReader_MoveToElement(in->reader);
+    if (FAILED(hr))
+    {
+        SysFreeString(*ret);
+        *ret = NULL;
         return hr;
     }
+    return S_OK;
+}
 
-    hr = write_task_attributes(stream, &taskdef->ITaskDefinition_iface);
-    if (hr != S_OK) goto failed;
+/* the current element's text without the space around it */
+static HRESULT read_text(struct xml_input *in, BSTR *ret)
+{
+    WCHAR *text = NULL, *start, *new_text;
+    XmlNodeType type;
+    const WCHAR *value;
+    UINT value_len;
+    size_t len = 0;
+    HRESULT hr = S_OK;
+    BOOL done;
 
-    push_indent();
-
-    hr = write_registration_info(stream, taskdef->reginfo);
-    if (hr != S_OK) goto failed;
-
-    hr = write_triggers(stream, taskdef->triggers);
-    if (hr != S_OK) goto failed;
-
-    hr = write_principal(stream, taskdef->principal);
-    if (hr != S_OK) goto failed;
-
-    hr = write_settings(stream, taskdef->taskset);
-    if (hr != S_OK) goto failed;
-
-    hr = write_actions(stream, taskdef->actions);
-    if (hr != S_OK) goto failed;
-
-    if (taskdef->data)
+    *ret = NULL;
+    done = IXmlReader_IsEmptyElement(in->reader);
+    while (!done && SUCCEEDED(hr))
     {
-        hr = write_text_value(stream, L"Data", taskdef->data);
-        if (hr != S_OK) goto failed;
+        if (IXmlReader_Read(in->reader, &type) != S_OK)
+        {
+            hr = SCHED_E_MALFORMEDXML;
+            break;
+        }
+        switch (type)
+        {
+        case XmlNodeType_EndElement:
+            done = TRUE;
+            break;
+        case XmlNodeType_Text:
+        case XmlNodeType_CDATA:
+        case XmlNodeType_Whitespace:
+            if (FAILED(hr = IXmlReader_GetValue(in->reader, &value, &value_len))) break;
+            if (!(new_text = realloc(text, (len + value_len + 1) * sizeof(WCHAR))))
+            {
+                hr = E_OUTOFMEMORY;
+                break;
+            }
+            text = new_text;
+            memcpy(text + len, value, value_len * sizeof(WCHAR));
+            len += value_len;
+            text[len] = 0;
+            break;
+        case XmlNodeType_Comment:
+        case XmlNodeType_ProcessingInstruction:
+            break;
+        default:
+            WARN("unexpected node type %d\n", type);
+            hr = SCHED_E_UNEXPECTEDNODE;
+            break;
+        }
     }
-
-    pop_indent();
-
-    write_element_end(stream, L"Task");
-    IStream_Write(stream, "\0\0", 2, NULL);
-
-    p = GlobalLock(hmem);
-    *xml = SysAllocString(p);
-    GlobalUnlock(hmem);
-
-    IStream_Release(stream);
-
-    return *xml ? S_OK : E_OUTOFMEMORY;
-
-failed:
-    IStream_Release(stream);
+    if (SUCCEEDED(hr))
+    {
+        start = text;
+        if (text)
+        {
+            while (iswspace(*start)) start++, len--;
+            while (len && iswspace(start[len - 1])) len--;
+        }
+        if (!(*ret = SysAllocStringLen(start, len))) hr = E_OUTOFMEMORY;
+        TRACE("%s\n", debugstr_w(*ret));
+    }
+    free(text);
     return hr;
 }
 
-static HRESULT read_text_value(IXmlReader *reader, WCHAR **value)
+static HRESULT read_bool(struct xml_input *in, VARIANT_BOOL *value)
 {
     HRESULT hr;
-    XmlNodeType type;
+    BSTR text;
 
-    while (IXmlReader_Read(reader, &type) == S_OK)
-    {
-        switch (type)
-        {
-        case XmlNodeType_Text:
-            hr = IXmlReader_GetValue(reader, (const WCHAR **)value, NULL);
-            if (hr != S_OK) return hr;
-            TRACE("%s\n", debugstr_w(*value));
-            return S_OK;
-
-        case XmlNodeType_Whitespace:
-        case XmlNodeType_Comment:
-            break;
-
-        default:
-            FIXME("unexpected node type %d\n", type);
-            return E_FAIL;
-        }
-    }
-
-    return E_FAIL;
-}
-
-static HRESULT read_variantbool_value(IXmlReader *reader, VARIANT_BOOL *vbool)
-{
-    HRESULT hr;
-    WCHAR *value;
-
-    hr = read_text_value(reader, &value);
-    if (hr != S_OK) return hr;
-
-    if (!lstrcmpW(value, L"true"))
-        *vbool = VARIANT_TRUE;
-    else if (!lstrcmpW(value, L"false"))
-        *vbool = VARIANT_FALSE;
+    if (FAILED(hr = read_text(in, &text))) return hr;
+    if (!wcscmp(text, L"true") || !wcscmp(text, L"1")) *value = VARIANT_TRUE;
+    else if (!wcscmp(text, L"false") || !wcscmp(text, L"0")) *value = VARIANT_FALSE;
     else
     {
-        WARN("unexpected bool value %s\n", debugstr_w(value));
-        return SCHED_E_INVALIDVALUE;
+        WARN("unexpected bool value %s\n", debugstr_w(text));
+        hr = SCHED_E_INVALIDVALUE;
     }
-
-    return S_OK;
+    SysFreeString(text);
+    return hr;
 }
 
-static HRESULT read_int_value(IXmlReader *reader, int *int_val)
+static HRESULT read_int(struct xml_input *in, int *value)
 {
+    WCHAR *end;
     HRESULT hr;
-    WCHAR *value;
+    BSTR text;
 
-    hr = read_text_value(reader, &value);
-    if (hr != S_OK) return hr;
-
-    *int_val = wcstol(value, NULL, 10);
-
-    return S_OK;
-}
-
-static HRESULT read_triggers(IXmlReader *reader, ITaskDefinition *taskdef)
-{
-    FIXME("stub\n");
-    return S_OK;
-}
-
-static HRESULT read_principal_attributes(IXmlReader *reader, IPrincipal *principal)
-{
-    HRESULT hr;
-    const WCHAR *name;
-    const WCHAR *value;
-
-    hr = IXmlReader_MoveToFirstAttribute(reader);
-
-    while (hr == S_OK)
+    if (FAILED(hr = read_text(in, &text))) return hr;
+    *value = wcstol(text, &end, 10);
+    if (end == text || *end)
     {
-        hr = IXmlReader_GetLocalName(reader, &name, NULL);
-        if (hr != S_OK) break;
+        WARN("unexpected number %s\n", debugstr_w(text));
+        hr = SCHED_E_INVALIDVALUE;
+    }
+    SysFreeString(text);
+    return hr;
+}
 
-        hr = IXmlReader_GetValue(reader, &value, NULL);
-        if (hr != S_OK) break;
+/* one of the names in LIST */
+static HRESULT read_name(struct xml_input *in, const WCHAR * const *list, unsigned int count, int *index)
+{
+    unsigned int i;
+    HRESULT hr;
+    BSTR text;
 
-        TRACE("%s=%s\n", debugstr_w(name), debugstr_w(value));
+    if (FAILED(hr = read_text(in, &text))) return hr;
+    for (i = 0; i < count; i++) if (list[i] && !wcscmp(text, list[i])) break;
+    if (i == count)
+    {
+        WARN("unexpected value %s\n", debugstr_w(text));
+        hr = SCHED_E_INVALIDVALUE;
+    }
+    *index = i;
+    SysFreeString(text);
+    return hr;
+}
 
-        if (!lstrcmpW(name, L"id"))
-            IPrincipal_put_Id(principal, (BSTR)value);
+/* give an object the current element's text or value; IN, HR, TEXT and VALUE are the caller's */
+#define PUT_TEXT(put, obj) \
+    do { if (SUCCEEDED(hr = read_text(in, &text))) { hr = put(obj, text); SysFreeString(text); } } while (0)
+#define PUT_BOOL(put, obj) \
+    do { if (SUCCEEDED(hr = read_bool(in, &value))) hr = put(obj, value); } while (0)
+
+struct trigger_values
+{
+    BSTR id, start, end, limit, delay, user, interval, duration;
+    VARIANT_BOOL enabled, stop;
+    int days;
+    BOOL by_day;        /* a calendar trigger's kind: daily, or one that is not supported */
+    BOOL by_other;
+};
+
+static void free_trigger_values(struct trigger_values *v)
+{
+    SysFreeString(v->id);
+    SysFreeString(v->start);
+    SysFreeString(v->end);
+    SysFreeString(v->limit);
+    SysFreeString(v->delay);
+    SysFreeString(v->user);
+    SysFreeString(v->interval);
+    SysFreeString(v->duration);
+}
+
+/* a value given twice: the last one counts */
+static HRESULT read_value(struct xml_input *in, BSTR *value)
+{
+    SysFreeString(*value);
+    return read_text(in, value);
+}
+
+static HRESULT read_repetition(struct xml_input *in, struct trigger_values *v)
+{
+    const WCHAR *name;
+    HRESULT hr;
+
+    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
+    while ((hr = next_element(in, &name)) == S_OK)
+    {
+        if (!wcscmp(name, L"Interval")) hr = read_value(in, &v->interval);
+        else if (!wcscmp(name, L"Duration")) hr = read_value(in, &v->duration);
+        else if (!wcscmp(name, L"StopAtDurationEnd")) hr = read_bool(in, &v->stop);
+        else hr = SCHED_E_UNEXPECTEDNODE;
+        if (FAILED(hr)) return hr;
+    }
+    return hr;
+}
+
+static HRESULT read_schedule_by_day(struct xml_input *in, struct trigger_values *v)
+{
+    const WCHAR *name;
+    HRESULT hr;
+
+    v->by_day = TRUE;
+    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
+    while ((hr = next_element(in, &name)) == S_OK)
+    {
+        if (!wcscmp(name, L"DaysInterval")) hr = read_int(in, &v->days);
+        else hr = SCHED_E_UNEXPECTEDNODE;
+        if (FAILED(hr)) return hr;
+        if (v->days < 1 || v->days > SHRT_MAX) return SCHED_E_INVALIDVALUE;
+    }
+    return hr;
+}
+
+static HRESULT read_trigger_values(struct xml_input *in, TASK_TRIGGER_TYPE2 type, struct trigger_values *v)
+{
+    const WCHAR *delay = type == TASK_TRIGGER_TIME || type == TASK_TRIGGER_DAILY ? L"RandomDelay" : L"Delay";
+    const WCHAR *name;
+    HRESULT hr;
+
+    if (FAILED(hr = read_attribute(in, L"id", &v->id))) return hr;
+    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
+    while ((hr = next_element(in, &name)) == S_OK)
+    {
+        if (!wcscmp(name, L"Repetition")) hr = read_repetition(in, v);
+        else if (!wcscmp(name, L"StartBoundary")) hr = read_value(in, &v->start);
+        else if (!wcscmp(name, L"EndBoundary")) hr = read_value(in, &v->end);
+        else if (!wcscmp(name, L"ExecutionTimeLimit")) hr = read_value(in, &v->limit);
+        else if (!wcscmp(name, L"Enabled")) hr = read_bool(in, &v->enabled);
+        else if (!wcscmp(name, delay)) hr = read_value(in, &v->delay);
+        else if (type == TASK_TRIGGER_LOGON && !wcscmp(name, L"UserId")) hr = read_value(in, &v->user);
+        else if (type == TASK_TRIGGER_DAILY && !wcscmp(name, L"ScheduleByDay")) hr = read_schedule_by_day(in, v);
+        else if (type == TASK_TRIGGER_DAILY && (!wcscmp(name, L"ScheduleByWeek") || !wcscmp(name, L"ScheduleByMonth") ||
+                                                !wcscmp(name, L"ScheduleByMonthDayOfWeek")))
+        {
+            v->by_other = TRUE;
+            hr = skip_element(in, name);
+        }
         else
-            FIXME("unhandled Principal attribute %s\n", debugstr_w(name));
-
-        hr = IXmlReader_MoveToNextAttribute(reader);
+        {
+            WARN("unexpected element %s\n", debugstr_w(name));
+            hr = SCHED_E_UNEXPECTEDNODE;
+        }
+        if (FAILED(hr)) return hr;
     }
-
-    return S_OK;
+    return hr;
 }
 
-static HRESULT read_principal(IXmlReader *reader, IPrincipal *principal)
+/* (the trigger is one of ours, made by Create() a moment ago) */
+static HRESULT set_trigger_values(ITrigger *trigger, TASK_TRIGGER_TYPE2 type, const struct trigger_values *v)
 {
+    IRepetitionPattern *repetition;
     HRESULT hr;
-    XmlNodeType type;
-    const WCHAR *name;
-    WCHAR *value;
 
-    if (IXmlReader_IsEmptyElement(reader))
+    if (FAILED(hr = ITrigger_put_Id(trigger, v->id)) ||
+        FAILED(hr = ITrigger_put_StartBoundary(trigger, v->start)) ||
+        FAILED(hr = ITrigger_put_EndBoundary(trigger, v->end)) ||
+        FAILED(hr = ITrigger_put_ExecutionTimeLimit(trigger, v->limit)) ||
+        FAILED(hr = ITrigger_put_Enabled(trigger, v->enabled)) ||
+        FAILED(hr = ITrigger_get_Repetition(trigger, &repetition))) return hr;
+    if (SUCCEEDED(hr = IRepetitionPattern_put_Interval(repetition, v->interval)) &&
+        SUCCEEDED(hr = IRepetitionPattern_put_Duration(repetition, v->duration)))
+        hr = IRepetitionPattern_put_StopAtDurationEnd(repetition, v->stop);
+    IRepetitionPattern_Release(repetition);
+    if (FAILED(hr)) return hr;
+
+    switch (type)
     {
-        TRACE("Principal is empty\n");
+    case TASK_TRIGGER_TIME:
+        return ITimeTrigger_put_RandomDelay((ITimeTrigger *)trigger, v->delay);
+    case TASK_TRIGGER_DAILY:
+        if (FAILED(hr = IDailyTrigger_put_DaysInterval((IDailyTrigger *)trigger, v->days))) return hr;
+        return IDailyTrigger_put_RandomDelay((IDailyTrigger *)trigger, v->delay);
+    case TASK_TRIGGER_REGISTRATION:
+        return IRegistrationTrigger_put_Delay((IRegistrationTrigger *)trigger, v->delay);
+    case TASK_TRIGGER_LOGON:
+        if (FAILED(hr = ILogonTrigger_put_UserId((ILogonTrigger *)trigger, v->user))) return hr;
+        return ILogonTrigger_put_Delay((ILogonTrigger *)trigger, v->delay);
+    default:
+        return E_NOTIMPL;
+    }
+}
+
+static HRESULT read_trigger(struct xml_input *in, TASK_TRIGGER_TYPE2 type, ITriggerCollection *triggers)
+{
+    struct trigger_values v = { .enabled = VARIANT_TRUE, .stop = VARIANT_FALSE, .days = 1 };
+    ITrigger *trigger;
+    HRESULT hr;
+
+    hr = read_trigger_values(in, type, &v);
+    if (SUCCEEDED(hr) && !in->stored)
+    {
+        if ((type == TASK_TRIGGER_TIME || type == TASK_TRIGGER_DAILY) && !v.start) hr = SCHED_E_MISSINGNODE;
+        if (type == TASK_TRIGGER_DAILY && !v.by_day && !v.by_other) hr = SCHED_E_MISSINGNODE;
+    }
+    /* (one that is not supported stays in the given text only: skip_element() marked it) */
+    if (SUCCEEDED(hr) && !v.by_other && SUCCEEDED(hr = ITriggerCollection_Create(triggers, type, &trigger)))
+    {
+        hr = set_trigger_values(trigger, type, &v);
+        ITrigger_Release(trigger);
+    }
+    free_trigger_values(&v);
+    return FAILED(hr) ? hr : S_OK;
+}
+
+static BOOL is_one_of(const WCHAR *name, const WCHAR * const *list, unsigned int count)
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++) if (!wcscmp(name, list[i])) return TRUE;
+    return FALSE;
+}
+
+static HRESULT read_triggers(struct xml_input *in, ITaskDefinition *taskdef)
+{
+    static const WCHAR * const unsupported[] =
+    {
+        L"BootTrigger", L"IdleTrigger", L"EventTrigger", L"SessionStateChangeTrigger", L"WnfStateChangeTrigger",
+    };
+    ITriggerCollection *triggers;
+    const WCHAR *name;
+    HRESULT hr;
+
+    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
+    if (FAILED(hr = ITaskDefinition_get_Triggers(taskdef, &triggers))) return hr;
+    while ((hr = next_element(in, &name)) == S_OK)
+    {
+        if (!wcscmp(name, L"TimeTrigger")) hr = read_trigger(in, TASK_TRIGGER_TIME, triggers);
+        else if (!wcscmp(name, L"CalendarTrigger")) hr = read_trigger(in, TASK_TRIGGER_DAILY, triggers);
+        else if (!wcscmp(name, L"RegistrationTrigger")) hr = read_trigger(in, TASK_TRIGGER_REGISTRATION, triggers);
+        else if (!wcscmp(name, L"LogonTrigger")) hr = read_trigger(in, TASK_TRIGGER_LOGON, triggers);
+        else if (is_one_of(name, unsupported, ARRAY_SIZE(unsupported))) hr = skip_element(in, name);
+        else hr = SCHED_E_UNEXPECTEDNODE;
+        if (FAILED(hr)) break;
+    }
+    ITriggerCollection_Release(triggers);
+    return FAILED(hr) ? hr : S_OK;
+}
+
+/* A service account has a logon type of its own, whatever the text says, and is kept by its SID. */
+static HRESULT set_account_logon_type(Principal *principal)
+{
+    BYTE buffer[SECURITY_MAX_SID_SIZE];
+    PSID sid = buffer, str_sid = NULL;
+    DWORD size = sizeof(buffer), domain_len = 256;
+    WCHAR domain[256], *str;
+    SID_NAME_USE use;
+    HRESULT hr = S_OK;
+
+    if (principal->group_id)
+    {
+        /* a task runs as a user or for a group */
+        if (principal->user_id) return SCHED_E_UNEXPECTEDNODE;
+        principal->logon_type = TASK_LOGON_GROUP;
         return S_OK;
     }
+    if (!principal->user_id) return S_OK;
 
-    read_principal_attributes(reader, principal);
+    if (ConvertStringSidToSidW(principal->user_id, &str_sid)) sid = str_sid;
+    else if (!LookupAccountNameW(NULL, principal->user_id, sid, &size, domain, &domain_len, &use)) return S_OK;
 
-    while (IXmlReader_Read(reader, &type) == S_OK)
+    if (IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinLocalServiceSid) ||
+        IsWellKnownSid(sid, WinNetworkServiceSid))
     {
-        switch (type)
+        principal->logon_type = TASK_LOGON_SERVICE_ACCOUNT;
+        if (ConvertSidToStringSidW(sid, &str))
         {
-        case XmlNodeType_EndElement:
-            hr = IXmlReader_GetLocalName(reader, &name, NULL);
-            if (hr != S_OK) return hr;
+            hr = put_string_property(&principal->user_id, str);
+            LocalFree(str);
+        }
+        else hr = HRESULT_FROM_WIN32(GetLastError());
+    }
+    LocalFree(str_sid);
+    return hr;
+}
 
-            TRACE("/%s\n", debugstr_w(name));
+static HRESULT read_principal(struct xml_input *in, ITaskDefinition *taskdef)
+{
+    IPrincipal *principal;
+    const WCHAR *name;
+    HRESULT hr;
+    int index;
+    BSTR text;
 
-            if (!lstrcmpW(name, L"Principal"))
-                return S_OK;
-
-            break;
-
-        case XmlNodeType_Element:
-            hr = IXmlReader_GetLocalName(reader, &name, NULL);
-            if (hr != S_OK) return hr;
-
-            TRACE("Element: %s\n", debugstr_w(name));
-
-            if (!lstrcmpW(name, L"UserId"))
+    /* (it is ours: put_xml() removed what was there) */
+    if (FAILED(hr = ITaskDefinition_get_Principal(taskdef, &principal))) return hr;
+    if (SUCCEEDED(hr = read_attribute(in, L"id", &text)) && text)
+    {
+        hr = IPrincipal_put_Id(principal, text);
+        SysFreeString(text);
+    }
+    if (SUCCEEDED(hr) && !IXmlReader_IsEmptyElement(in->reader))
+    {
+        while ((hr = next_element(in, &name)) == S_OK)
+        {
+            if (!wcscmp(name, L"UserId")) PUT_TEXT(IPrincipal_put_UserId, principal);
+            else if (!wcscmp(name, L"GroupId")) PUT_TEXT(IPrincipal_put_GroupId, principal);
+            else if (!wcscmp(name, L"DisplayName")) PUT_TEXT(IPrincipal_put_DisplayName, principal);
+            else if (!wcscmp(name, L"LogonType"))
             {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                    IPrincipal_put_UserId(principal, value);
+                if (SUCCEEDED(hr = read_name(in, logon_types, ARRAY_SIZE(logon_types), &index)))
+                    hr = IPrincipal_put_LogonType(principal, index);
             }
-            else if (!lstrcmpW(name, L"LogonType"))
+            else if (!wcscmp(name, L"RunLevel"))
             {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                {
-                    TASK_LOGON_TYPE logon = TASK_LOGON_NONE;
-
-                    if (!lstrcmpW(value, L"InteractiveToken"))
-                        logon = TASK_LOGON_INTERACTIVE_TOKEN;
-                    else
-                        FIXME("unhandled LogonType %s\n", debugstr_w(value));
-
-                    IPrincipal_put_LogonType(principal, logon);
-                }
+                if (SUCCEEDED(hr = read_name(in, run_levels, ARRAY_SIZE(run_levels), &index)))
+                    hr = IPrincipal_put_RunLevel(principal, index);
             }
-            else if (!lstrcmpW(name, L"RunLevel"))
-            {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                {
-                    TASK_RUNLEVEL_TYPE level = TASK_RUNLEVEL_LUA;
-
-                    if (!lstrcmpW(value, L"LeastPrivilege"))
-                        level = TASK_RUNLEVEL_LUA;
-                    else
-                        FIXME("unhandled RunLevel %s\n", debugstr_w(value));
-
-                    IPrincipal_put_RunLevel(principal, level);
-                }
-            }
-            else
-                FIXME("unhandled Principal element %s\n", debugstr_w(name));
-
-            break;
-
-        case XmlNodeType_Whitespace:
-        case XmlNodeType_Comment:
-            break;
-
-        default:
-            FIXME("unhandled Principal node type %d\n", type);
-            break;
+            else hr = skip_element(in, name);
+            if (FAILED(hr)) break;
         }
     }
-
-    WARN("Principal was not terminated\n");
-    return E_FAIL;
+    if (SUCCEEDED(hr)) hr = set_account_logon_type(impl_from_IPrincipal(principal));
+    IPrincipal_Release(principal);
+    return FAILED(hr) ? hr : S_OK;
 }
 
-static HRESULT read_principals(IXmlReader *reader, ITaskDefinition *taskdef)
+static HRESULT read_principals(struct xml_input *in, ITaskDefinition *taskdef)
 {
-    HRESULT hr;
-    XmlNodeType type;
+    BOOL have_one = FALSE;
     const WCHAR *name;
+    HRESULT hr;
 
-    if (IXmlReader_IsEmptyElement(reader))
+    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
+    while ((hr = next_element(in, &name)) == S_OK)
     {
-        TRACE("Principals is empty\n");
-        return S_OK;
+        if (!wcscmp(name, L"Principal") && !have_one) hr = read_principal(in, taskdef);
+        else hr = skip_element(in, name);
+        have_one = TRUE;
+        if (FAILED(hr)) return hr;
     }
+    return hr;
+}
 
-    while (IXmlReader_Read(reader, &type) == S_OK)
+static HRESULT read_idle_settings(struct xml_input *in, ITaskSettings *taskset)
+{
+    IIdleSettings *idle;
+    VARIANT_BOOL value;
+    const WCHAR *name;
+    HRESULT hr;
+    BSTR text;
+
+    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
+    if (FAILED(hr = ITaskSettings_get_IdleSettings(taskset, &idle))) return hr;
+    while ((hr = next_element(in, &name)) == S_OK)
     {
-        switch (type)
+        if (!wcscmp(name, L"Duration")) PUT_TEXT(IIdleSettings_put_IdleDuration, idle);
+        else if (!wcscmp(name, L"WaitTimeout")) PUT_TEXT(IIdleSettings_put_WaitTimeout, idle);
+        else if (!wcscmp(name, L"StopOnIdleEnd")) PUT_BOOL(IIdleSettings_put_StopOnIdleEnd, idle);
+        else if (!wcscmp(name, L"RestartOnIdle")) PUT_BOOL(IIdleSettings_put_RestartOnIdle, idle);
+        else hr = skip_element(in, name);
+        if (FAILED(hr)) break;
+    }
+    IIdleSettings_Release(idle);
+    return FAILED(hr) ? hr : S_OK;
+}
+
+static HRESULT read_restart_on_failure(struct xml_input *in, ITaskSettings *taskset)
+{
+    const WCHAR *name;
+    HRESULT hr;
+    BSTR text;
+    int count;
+
+    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
+    while ((hr = next_element(in, &name)) == S_OK)
+    {
+        if (!wcscmp(name, L"Interval")) PUT_TEXT(ITaskSettings_put_RestartInterval, taskset);
+        else if (!wcscmp(name, L"Count"))
         {
-        case XmlNodeType_EndElement:
-            hr = IXmlReader_GetLocalName(reader, &name, NULL);
-            if (hr != S_OK) return hr;
+            if (SUCCEEDED(hr = read_int(in, &count))) hr = ITaskSettings_put_RestartCount(taskset, count);
+        }
+        else hr = skip_element(in, name);
+        if (FAILED(hr)) return hr;
+    }
+    return hr;
+}
 
-            TRACE("/%s\n", debugstr_w(name));
+static HRESULT read_settings(struct xml_input *in, ITaskSettings *taskset)
+{
+    VARIANT_BOOL value;
+    const WCHAR *name;
+    HRESULT hr;
+    BSTR text;
+    int number;
 
-            if (!lstrcmpW(name, L"Principals"))
-                return S_OK;
+    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
+    while ((hr = next_element(in, &name)) == S_OK)
+    {
+        TRACE("Element: %s\n", debugstr_w(name));
 
-            break;
-
-        case XmlNodeType_Element:
-            hr = IXmlReader_GetLocalName(reader, &name, NULL);
-            if (hr != S_OK) return hr;
-
-            TRACE("Element: %s\n", debugstr_w(name));
-
-            if (!lstrcmpW(name, L"Principal"))
+        if (!wcscmp(name, L"MultipleInstancesPolicy"))
+        {
+            if (SUCCEEDED(hr = read_name(in, instances_policies, ARRAY_SIZE(instances_policies), &number)))
+                hr = ITaskSettings_put_MultipleInstances(taskset, number);
+        }
+        else if (!wcscmp(name, L"Priority"))
+        {
+            if (SUCCEEDED(hr = read_int(in, &number))) hr = ITaskSettings_put_Priority(taskset, number);
+        }
+        else if (!wcscmp(name, L"DisallowStartIfOnBatteries")) PUT_BOOL(ITaskSettings_put_DisallowStartIfOnBatteries, taskset);
+        else if (!wcscmp(name, L"StopIfGoingOnBatteries")) PUT_BOOL(ITaskSettings_put_StopIfGoingOnBatteries, taskset);
+        else if (!wcscmp(name, L"AllowHardTerminate")) PUT_BOOL(ITaskSettings_put_AllowHardTerminate, taskset);
+        else if (!wcscmp(name, L"StartWhenAvailable")) PUT_BOOL(ITaskSettings_put_StartWhenAvailable, taskset);
+        else if (!wcscmp(name, L"RunOnlyIfNetworkAvailable")) PUT_BOOL(ITaskSettings_put_RunOnlyIfNetworkAvailable, taskset);
+        else if (!wcscmp(name, L"AllowStartOnDemand")) PUT_BOOL(ITaskSettings_put_AllowDemandStart, taskset);
+        else if (!wcscmp(name, L"Enabled")) PUT_BOOL(ITaskSettings_put_Enabled, taskset);
+        else if (!wcscmp(name, L"Hidden")) PUT_BOOL(ITaskSettings_put_Hidden, taskset);
+        else if (!wcscmp(name, L"RunOnlyIfIdle")) PUT_BOOL(ITaskSettings_put_RunOnlyIfIdle, taskset);
+        else if (!wcscmp(name, L"WakeToRun")) PUT_BOOL(ITaskSettings_put_WakeToRun, taskset);
+        else if (!wcscmp(name, L"DisallowStartOnRemoteAppSession") || !wcscmp(name, L"UseUnifiedSchedulingEngine"))
+        {
+            /* write_settings() writes them as false */
+            if (SUCCEEDED(hr = read_bool(in, &value)) && value)
             {
-                IPrincipal *principal;
-
-                hr = ITaskDefinition_get_Principal(taskdef, &principal);
-                if (hr != S_OK) return hr;
-                hr = read_principal(reader, principal);
-                IPrincipal_Release(principal);
+                FIXME("a setting of ITaskSettings2 is not supported\n");
+                in->incomplete = TRUE;
             }
-            else
-                FIXME("unhandled Principals element %s\n", debugstr_w(name));
+        }
+        else if (!wcscmp(name, L"ExecutionTimeLimit")) PUT_TEXT(ITaskSettings_put_ExecutionTimeLimit, taskset);
+        else if (!wcscmp(name, L"DeleteExpiredTaskAfter")) PUT_TEXT(ITaskSettings_put_DeleteExpiredTaskAfter, taskset);
+        else if (!wcscmp(name, L"IdleSettings")) hr = read_idle_settings(in, taskset);
+        else if (!wcscmp(name, L"RestartOnFailure")) hr = read_restart_on_failure(in, taskset);
+        /* the later versions have more of them: one that we do not know is not refused */
+        else hr = skip_element(in, name);
+        if (FAILED(hr)) return hr;
+    }
+    return hr;
+}
 
-            break;
+static HRESULT read_registration_info(struct xml_input *in, IRegistrationInfo *info)
+{
+    const WCHAR *name;
+    VARIANT var;
+    HRESULT hr;
+    BSTR text;
 
-        case XmlNodeType_Whitespace:
-        case XmlNodeType_Comment:
-            break;
+    if (IXmlReader_IsEmptyElement(in->reader)) return S_OK;
+    while ((hr = next_element(in, &name)) == S_OK)
+    {
+        TRACE("Element: %s\n", debugstr_w(name));
 
-        default:
-            FIXME("unhandled Principals node type %d\n", type);
-            break;
+        if (!wcscmp(name, L"Author")) PUT_TEXT(IRegistrationInfo_put_Author, info);
+        else if (!wcscmp(name, L"Description")) PUT_TEXT(IRegistrationInfo_put_Description, info);
+        else if (!wcscmp(name, L"Version")) PUT_TEXT(IRegistrationInfo_put_Version, info);
+        else if (!wcscmp(name, L"Date")) PUT_TEXT(IRegistrationInfo_put_Date, info);
+        else if (!wcscmp(name, L"Documentation")) PUT_TEXT(IRegistrationInfo_put_Documentation, info);
+        else if (!wcscmp(name, L"URI")) PUT_TEXT(IRegistrationInfo_put_URI, info);
+        else if (!wcscmp(name, L"Source")) PUT_TEXT(IRegistrationInfo_put_Source, info);
+        else if (!wcscmp(name, L"SecurityDescriptor"))
+        {
+            if (SUCCEEDED(hr = read_text(in, &text)))
+            {
+                V_VT(&var) = VT_BSTR;
+                V_BSTR(&var) = text;
+                hr = IRegistrationInfo_put_SecurityDescriptor(info, var);
+                SysFreeString(text);
+            }
+        }
+        else hr = skip_element(in, name);
+        if (FAILED(hr)) return hr;
+    }
+    return hr;
+}
+
+static HRESULT read_exec_action(struct xml_input *in, IActionCollection *actions)
+{
+    BOOL have_command = FALSE;
+    const WCHAR *name;
+    IExecAction *exec;
+    IAction *action;
+    HRESULT hr;
+    BSTR text;
+
+    if (FAILED(hr = IActionCollection_Create(actions, TASK_ACTION_EXEC, &action))) return hr;
+    hr = IAction_QueryInterface(action, &IID_IExecAction, (void **)&exec);
+    IAction_Release(action);
+    if (FAILED(hr)) return hr;
+
+    if (SUCCEEDED(hr = read_attribute(in, L"id", &text)) && text)
+    {
+        hr = IExecAction_put_Id(exec, text);
+        SysFreeString(text);
+    }
+    if (SUCCEEDED(hr) && !IXmlReader_IsEmptyElement(in->reader))
+    {
+        while ((hr = next_element(in, &name)) == S_OK)
+        {
+            if (!wcscmp(name, L"Command"))
+            {
+                have_command = TRUE;
+                PUT_TEXT(IExecAction_put_Path, exec);
+            }
+            else if (!wcscmp(name, L"Arguments")) PUT_TEXT(IExecAction_put_Arguments, exec);
+            else if (!wcscmp(name, L"WorkingDirectory")) PUT_TEXT(IExecAction_put_WorkingDirectory, exec);
+            else hr = SCHED_E_UNEXPECTEDNODE;
+            if (FAILED(hr)) break;
         }
     }
-
-    WARN("Principals was not terminated\n");
-    return E_FAIL;
+    IExecAction_Release(exec);
+    if (FAILED(hr)) return hr;
+    return have_command || in->stored ? S_OK : SCHED_E_MISSINGNODE;
 }
 
-static HRESULT read_actions(IXmlReader *reader, ITaskDefinition *taskdef)
+static HRESULT read_actions(struct xml_input *in, ITaskDefinition *taskdef)
 {
-    FIXME("stub\n");
-    return S_OK;
-}
-
-static HRESULT read_idle_settings(IXmlReader *reader, ITaskSettings *taskset)
-{
-    FIXME("stub\n");
-    return S_OK;
-}
-
-static HRESULT read_settings(IXmlReader *reader, ITaskSettings *taskset)
-{
-    HRESULT hr;
-    XmlNodeType type;
+    static const WCHAR * const unsupported[] = { L"ComHandler", L"SendEmail", L"ShowMessage" };
+    IActionCollection *actions;
     const WCHAR *name;
-    WCHAR *value;
-    VARIANT_BOOL bool_val;
-    int int_val;
+    BOOL have_one = FALSE;
+    HRESULT hr;
+    BSTR text;
 
-    if (IXmlReader_IsEmptyElement(reader))
+    if (FAILED(hr = ITaskDefinition_get_Actions(taskdef, &actions))) return hr;
+    if (SUCCEEDED(hr = read_attribute(in, L"Context", &text)) && text)
     {
-        TRACE("Settings is empty\n");
-        return S_OK;
+        hr = IActionCollection_put_Context(actions, text);
+        SysFreeString(text);
     }
-
-    while (IXmlReader_Read(reader, &type) == S_OK)
+    if (SUCCEEDED(hr) && !IXmlReader_IsEmptyElement(in->reader))
     {
-        switch (type)
+        while ((hr = next_element(in, &name)) == S_OK)
         {
-        case XmlNodeType_EndElement:
-            hr = IXmlReader_GetLocalName(reader, &name, NULL);
-            if (hr != S_OK) return hr;
-
-            TRACE("/%s\n", debugstr_w(name));
-
-            if (!lstrcmpW(name, L"Settings"))
-                return S_OK;
-
-            break;
-
-        case XmlNodeType_Element:
-            hr = IXmlReader_GetLocalName(reader, &name, NULL);
-            if (hr != S_OK) return hr;
-
-            TRACE("Element: %s\n", debugstr_w(name));
-
-            if (!lstrcmpW(name, L"MultipleInstancesPolicy"))
-            {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                {
-                    int_val = TASK_INSTANCES_IGNORE_NEW;
-
-                    if (!lstrcmpW(value, L"IgnoreNew"))
-                        int_val = TASK_INSTANCES_IGNORE_NEW;
-                    else
-                        FIXME("unhandled MultipleInstancesPolicy %s\n", debugstr_w(value));
-
-                    ITaskSettings_put_MultipleInstances(taskset, int_val);
-                }
-            }
-            else if (!lstrcmpW(name, L"DisallowStartIfOnBatteries"))
-            {
-                hr = read_variantbool_value(reader, &bool_val);
-                if (hr != S_OK) return hr;
-                ITaskSettings_put_DisallowStartIfOnBatteries(taskset, bool_val);
-            }
-            else if (!lstrcmpW(name, L"AllowStartOnDemand"))
-            {
-                hr = read_variantbool_value(reader, &bool_val);
-                if (hr != S_OK) return hr;
-                ITaskSettings_put_AllowDemandStart(taskset, bool_val);
-            }
-            else if (!lstrcmpW(name, L"StopIfGoingOnBatteries"))
-            {
-                hr = read_variantbool_value(reader, &bool_val);
-                if (hr != S_OK) return hr;
-                ITaskSettings_put_StopIfGoingOnBatteries(taskset, bool_val);
-            }
-            else if (!lstrcmpW(name, L"AllowHardTerminate"))
-            {
-                hr = read_variantbool_value(reader, &bool_val);
-                if (hr != S_OK) return hr;
-                ITaskSettings_put_AllowHardTerminate(taskset, bool_val);
-            }
-            else if (!lstrcmpW(name, L"StartWhenAvailable"))
-            {
-                hr = read_variantbool_value(reader, &bool_val);
-                if (hr != S_OK) return hr;
-                ITaskSettings_put_StartWhenAvailable(taskset, bool_val);
-            }
-            else if (!lstrcmpW(name, L"RunOnlyIfNetworkAvailable"))
-            {
-                hr = read_variantbool_value(reader, &bool_val);
-                if (hr != S_OK) return hr;
-                ITaskSettings_put_RunOnlyIfNetworkAvailable(taskset, bool_val);
-            }
-            else if (!lstrcmpW(name, L"Enabled"))
-            {
-                hr = read_variantbool_value(reader, &bool_val);
-                if (hr != S_OK) return hr;
-                ITaskSettings_put_Enabled(taskset, bool_val);
-            }
-            else if (!lstrcmpW(name, L"Hidden"))
-            {
-                hr = read_variantbool_value(reader, &bool_val);
-                if (hr != S_OK) return hr;
-                ITaskSettings_put_Hidden(taskset, bool_val);
-            }
-            else if (!lstrcmpW(name, L"RunOnlyIfIdle"))
-            {
-                hr = read_variantbool_value(reader, &bool_val);
-                if (hr != S_OK) return hr;
-                ITaskSettings_put_RunOnlyIfIdle(taskset, bool_val);
-            }
-            else if (!lstrcmpW(name, L"WakeToRun"))
-            {
-                hr = read_variantbool_value(reader, &bool_val);
-                if (hr != S_OK) return hr;
-                ITaskSettings_put_WakeToRun(taskset, bool_val);
-            }
-            else if (!lstrcmpW(name, L"ExecutionTimeLimit"))
-            {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                    ITaskSettings_put_ExecutionTimeLimit(taskset, value);
-            }
-            else if (!lstrcmpW(name, L"Priority"))
-            {
-                hr = read_int_value(reader, &int_val);
-                if (hr == S_OK)
-                    ITaskSettings_put_Priority(taskset, int_val);
-            }
-            else if (!lstrcmpW(name, L"IdleSettings"))
-            {
-                hr = read_idle_settings(reader, taskset);
-                if (hr != S_OK) return hr;
-            }
-            else
-                FIXME("unhandled Settings element %s\n", debugstr_w(name));
-
-            break;
-
-        case XmlNodeType_Whitespace:
-        case XmlNodeType_Comment:
-            break;
-
-        default:
-            FIXME("unhandled Settings node type %d\n", type);
-            break;
+            have_one = TRUE;
+            if (!wcscmp(name, L"Exec")) hr = read_exec_action(in, actions);
+            else if (is_one_of(name, unsupported, ARRAY_SIZE(unsupported))) hr = skip_element(in, name);
+            else hr = SCHED_E_UNEXPECTEDNODE;
+            if (FAILED(hr)) break;
         }
     }
-
-    WARN("Settings was not terminated\n");
-    return SCHED_E_MALFORMEDXML;
+    IActionCollection_Release(actions);
+    if (FAILED(hr)) return hr;
+    return have_one || in->stored ? S_OK : SCHED_E_MISSINGNODE;
 }
 
-static HRESULT read_registration_info(IXmlReader *reader, IRegistrationInfo *info)
+static HRESULT read_data(struct xml_input *in, ITaskDefinition *taskdef)
 {
     HRESULT hr;
-    XmlNodeType type;
-    const WCHAR *name;
-    WCHAR *value;
+    BSTR text;
 
-    if (IXmlReader_IsEmptyElement(reader))
-    {
-        TRACE("RegistrationInfo is empty\n");
-        return S_OK;
-    }
-
-    while (IXmlReader_Read(reader, &type) == S_OK)
-    {
-        switch (type)
-        {
-        case XmlNodeType_EndElement:
-            hr = IXmlReader_GetLocalName(reader, &name, NULL);
-            if (hr != S_OK) return hr;
-
-            TRACE("/%s\n", debugstr_w(name));
-
-            if (!lstrcmpW(name, L"RegistrationInfo"))
-                return S_OK;
-
-            break;
-
-        case XmlNodeType_Element:
-            hr = IXmlReader_GetLocalName(reader, &name, NULL);
-            if (hr != S_OK) return hr;
-
-            TRACE("Element: %s\n", debugstr_w(name));
-
-            if (!lstrcmpW(name, L"Author"))
-            {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                    IRegistrationInfo_put_Author(info, value);
-            }
-            else if (!lstrcmpW(name, L"Description"))
-            {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                    IRegistrationInfo_put_Description(info, value);
-            }
-            else if (!lstrcmpW(name, L"Version"))
-            {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                    IRegistrationInfo_put_Version(info, value);
-            }
-            else if (!lstrcmpW(name, L"Date"))
-            {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                    IRegistrationInfo_put_Date(info, value);
-            }
-            else if (!lstrcmpW(name, L"Documentation"))
-            {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                    IRegistrationInfo_put_Documentation(info, value);
-            }
-            else if (!lstrcmpW(name, L"URI"))
-            {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                    IRegistrationInfo_put_URI(info, value);
-            }
-            else if (!lstrcmpW(name, L"Source"))
-            {
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                    IRegistrationInfo_put_Source(info, value);
-            }
-            else
-                FIXME("unhandled RegistrationInfo element %s\n", debugstr_w(name));
-
-            break;
-
-        case XmlNodeType_Whitespace:
-        case XmlNodeType_Comment:
-            break;
-
-        default:
-            FIXME("unhandled RegistrationInfo node type %d\n", type);
-            break;
-        }
-    }
-
-    WARN("RegistrationInfo was not terminated\n");
-    return SCHED_E_MALFORMEDXML;
+    /* (elements inside it fail here with SCHED_E_UNEXPECTEDNODE) */
+    if (FAILED(hr = read_text(in, &text))) return hr;
+    hr = ITaskDefinition_put_Data(taskdef, text);
+    SysFreeString(text);
+    return hr;
 }
 
-static HRESULT read_task_attributes(IXmlReader *reader, ITaskDefinition *taskdef)
+static HRESULT read_task_attributes(struct xml_input *in, ITaskSettings *taskset)
 {
-    HRESULT hr;
-    ITaskSettings *taskset;
-    const WCHAR *name;
-    const WCHAR *value;
+    const WCHAR *name, *value;
     BOOL xmlns_ok = FALSE;
+    HRESULT hr, next;
 
-    TRACE("\n");
-
-    hr = ITaskDefinition_get_Settings(taskdef, &taskset);
-    if (hr != S_OK) return hr;
-
-    hr = IXmlReader_MoveToFirstAttribute(reader);
-
-    while (hr == S_OK)
+    for (next = IXmlReader_MoveToFirstAttribute(in->reader); next == S_OK; next = IXmlReader_MoveToNextAttribute(in->reader))
     {
-        hr = IXmlReader_GetLocalName(reader, &name, NULL);
-        if (hr != S_OK) break;
-
-        hr = IXmlReader_GetValue(reader, &value, NULL);
-        if (hr != S_OK) break;
+        if (FAILED(hr = IXmlReader_GetLocalName(in->reader, &name, NULL))) return hr;
+        if (FAILED(hr = IXmlReader_GetValue(in->reader, &value, NULL))) return hr;
 
         TRACE("%s=%s\n", debugstr_w(name), debugstr_w(value));
 
-        if (!lstrcmpW(name, L"version"))
+        if (!wcscmp(name, L"version"))
         {
-            TASK_COMPATIBILITY compatibility = TASK_COMPATIBILITY_V2;
-
-            if (!lstrcmpW(value, L"1.0"))
-                compatibility = TASK_COMPATIBILITY_AT;
-            else if (!lstrcmpW(value, L"1.1"))
-                compatibility = TASK_COMPATIBILITY_V1;
-            else if (!lstrcmpW(value, L"1.2"))
-                compatibility = TASK_COMPATIBILITY_V2;
-            else if (!lstrcmpW(value, L"1.3"))
-                compatibility = TASK_COMPATIBILITY_V2_1;
-            else
-                FIXME("unknown version %s\n", debugstr_w(value));
-
-            ITaskSettings_put_Compatibility(taskset, compatibility);
-        }
-        else if (!lstrcmpW(name, L"xmlns"))
-        {
-            if (lstrcmpW(value, L"http://schemas.microsoft.com/windows/2004/02/mit/task"))
+            if (!wcsncmp(value, L"1.", 2) && value[2] >= '0' && value[2] <= '0' + MAX_COMPATIBILITY && !value[3])
             {
-                FIXME("unknown namespace %s\n", debugstr_w(value));
-                break;
+                if (FAILED(hr = ITaskSettings_put_Compatibility(taskset, value[2] - '0'))) return hr;
             }
-            xmlns_ok = TRUE;
+            else
+            {
+                FIXME("unknown version %s\n", debugstr_w(value));
+                in->incomplete = TRUE;
+            }
         }
+        else if (!wcscmp(name, L"xmlns"))
+            xmlns_ok = !wcscmp(value, L"http://schemas.microsoft.com/windows/2004/02/mit/task");
         else
-            FIXME("unhandled Task attribute %s\n", debugstr_w(name));
-
-        hr = IXmlReader_MoveToNextAttribute(reader);
+            skip_attribute(in, name);
     }
-
-    ITaskSettings_Release(taskset);
+    IXmlReader_MoveToElement(in->reader);
     return xmlns_ok ? S_OK : SCHED_E_NAMESPACE;
 }
 
-static HRESULT read_task(IXmlReader *reader, ITaskDefinition *taskdef)
+static HRESULT read_task(struct xml_input *in, ITaskDefinition *taskdef)
 {
-    HRESULT hr;
-    XmlNodeType type;
+    BOOL have_actions = FALSE;
+    IRegistrationInfo *info;
+    ITaskSettings *taskset;
+    IIdleSettings *idle;
     const WCHAR *name;
+    HRESULT hr;
 
-    if (IXmlReader_IsEmptyElement(reader))
+    if (FAILED(hr = ITaskDefinition_get_Settings(taskdef, &taskset))) return hr;
+    /* a new definition has these two set, one that is read has them only from its text */
+    if (SUCCEEDED(hr = ITaskSettings_get_IdleSettings(taskset, &idle)))
     {
-        TRACE("Task is empty\n");
-        return S_OK;
+        IIdleSettings_put_IdleDuration(idle, NULL);
+        IIdleSettings_put_WaitTimeout(idle, NULL);
+        IIdleSettings_Release(idle);
+        hr = read_task_attributes(in, taskset);
     }
-
-    while (IXmlReader_Read(reader, &type) == S_OK)
+    if (SUCCEEDED(hr) && !IXmlReader_IsEmptyElement(in->reader))
     {
-        switch (type)
+        while ((hr = next_element(in, &name)) == S_OK)
         {
-        case XmlNodeType_EndElement:
-            hr = IXmlReader_GetLocalName(reader, &name, NULL);
-            if (hr != S_OK) return hr;
-
-            TRACE("/%s\n", debugstr_w(name));
-
-            if (!lstrcmpW(name, L"Task"))
-                return S_OK;
-
-            break;
-
-        case XmlNodeType_Element:
-            hr = IXmlReader_GetLocalName(reader, &name, NULL);
-            if (hr != S_OK) return hr;
-
             TRACE("Element: %s\n", debugstr_w(name));
 
-            if (!lstrcmpW(name, L"RegistrationInfo"))
+            if (!wcscmp(name, L"RegistrationInfo"))
             {
-                IRegistrationInfo *info;
-
-                hr = ITaskDefinition_get_RegistrationInfo(taskdef, &info);
-                if (hr != S_OK) return hr;
-                hr = read_registration_info(reader, info);
+                if (FAILED(hr = ITaskDefinition_get_RegistrationInfo(taskdef, &info))) break;
+                hr = read_registration_info(in, info);
                 IRegistrationInfo_Release(info);
             }
-            else if (!lstrcmpW(name, L"Settings"))
+            else if (!wcscmp(name, L"Settings")) hr = read_settings(in, taskset);
+            else if (!wcscmp(name, L"Triggers")) hr = read_triggers(in, taskdef);
+            else if (!wcscmp(name, L"Principals")) hr = read_principals(in, taskdef);
+            else if (!wcscmp(name, L"Data")) hr = read_data(in, taskdef);
+            else if (!wcscmp(name, L"Actions"))
             {
-                ITaskSettings *taskset;
-
-                hr = ITaskDefinition_get_Settings(taskdef, &taskset);
-                if (hr != S_OK) return hr;
-                hr = read_settings(reader, taskset);
-                ITaskSettings_Release(taskset);
+                have_actions = TRUE;
+                hr = read_actions(in, taskdef);
             }
-            else if (!lstrcmpW(name, L"Triggers"))
-                hr = read_triggers(reader, taskdef);
-            else if (!lstrcmpW(name, L"Principals"))
-                hr = read_principals(reader, taskdef);
-            else if (!lstrcmpW(name, L"Actions"))
-                hr = read_actions(reader, taskdef);
-            else if (!lstrcmpW(name, L"Data"))
-            {
-                WCHAR *value;
-                hr = read_text_value(reader, &value);
-                if (hr == S_OK)
-                    ITaskDefinition_put_Data(taskdef, value);
-            }
-            else
-                FIXME("unhandled Task element %s\n", debugstr_w(name));
-
-            if (hr != S_OK) return hr;
-            break;
-
-        case XmlNodeType_Comment:
-        case XmlNodeType_Whitespace:
-            break;
-
-        default:
-            FIXME("unhandled Task node type %d\n", type);
-            break;
+            else hr = SCHED_E_UNEXPECTEDNODE;
+            if (FAILED(hr)) break;
         }
     }
-
-    WARN("Task was not terminated\n");
-    return SCHED_E_MALFORMEDXML;
+    ITaskSettings_Release(taskset);
+    if (FAILED(hr)) return hr;
+    return have_actions || in->stored ? S_OK : SCHED_E_MISSINGNODE;
 }
+#undef PUT_TEXT
+#undef PUT_BOOL
 
-static HRESULT read_xml(IXmlReader *reader, ITaskDefinition *taskdef)
+static HRESULT read_xml(struct xml_input *in, ITaskDefinition *taskdef)
 {
-    HRESULT hr;
     XmlNodeType type;
     const WCHAR *name;
+    HRESULT hr;
 
-    while (IXmlReader_Read(reader, &type) == S_OK)
+    while (IXmlReader_Read(in->reader, &type) == S_OK)
     {
-        switch (type)
-        {
-        case XmlNodeType_XmlDeclaration:
-            TRACE("XmlDeclaration\n");
-            break;
-
-        case XmlNodeType_Element:
-            hr = IXmlReader_GetLocalName(reader, &name, NULL);
-            if (hr != S_OK) return hr;
-
-            TRACE("Element: %s\n", debugstr_w(name));
-
-            if (!lstrcmpW(name, L"Task"))
-            {
-                hr = read_task_attributes(reader, taskdef);
-                if (hr != S_OK) return hr;
-
-                return read_task(reader, taskdef);
-            }
-            else
-                FIXME("unhandled XML element %s\n", debugstr_w(name));
-
-            break;
-
-        case XmlNodeType_Comment:
-        case XmlNodeType_Whitespace:
-            break;
-
-        default:
-            FIXME("unhandled XML node type %d\n", type);
-            break;
-        }
+        if (type != XmlNodeType_Element) continue;  /* declaration, comments, space */
+        if (FAILED(hr = IXmlReader_GetLocalName(in->reader, &name, NULL))) return hr;
+        if (!wcscmp(name, L"Task")) return read_task(in, taskdef);
+        WARN("unexpected element %s\n", debugstr_w(name));
+        return SCHED_E_UNEXPECTEDNODE;
     }
 
     WARN("Task definition was not found\n");
     return SCHED_E_MALFORMEDXML;
 }
 
-static HRESULT WINAPI TaskDefinition_put_XmlText(ITaskDefinition *iface, BSTR xml)
+static void forget_given_xml(TaskDefinition *taskdef)
 {
-    TaskDefinition *taskdef = impl_from_ITaskDefinition(iface);
+    free(taskdef->given_xml);
+    free(taskdef->made_xml);
+    taskdef->given_xml = taskdef->made_xml = NULL;
+    taskdef->incomplete = FALSE;
+}
+
+static HRESULT put_xml(TaskDefinition *taskdef, const WCHAR *xml, BOOL stored)
+{
+    struct xml_input in = { .stored = stored };
     HRESULT hr;
     IStream *stream;
-    IXmlReader *reader;
     HGLOBAL hmem;
     void *buf;
-
-    TRACE("%p,%s\n", iface, debugstr_w(xml));
 
     if (!xml) return E_INVALIDARG;
 
@@ -4502,16 +3774,17 @@ static HRESULT WINAPI TaskDefinition_put_XmlText(ITaskDefinition *iface, BSTR xm
         return hr;
     }
 
-    hr = CreateXmlReader(&IID_IXmlReader, (void **)&reader, NULL);
+    hr = CreateXmlReader(&IID_IXmlReader, (void **)&in.reader, NULL);
     if (hr != S_OK)
     {
         IStream_Release(stream);
         return hr;
     }
 
-    hr = IXmlReader_SetInput(reader, (IUnknown *)stream);
+    hr = IXmlReader_SetInput(in.reader, (IUnknown *)stream);
     if (hr == S_OK)
     {
+        forget_given_xml(taskdef);
         if (taskdef->reginfo)
         {
             IRegistrationInfo_Release(taskdef->reginfo);
@@ -4543,13 +3816,27 @@ static HRESULT WINAPI TaskDefinition_put_XmlText(ITaskDefinition *iface, BSTR xm
             taskdef->data = NULL;
         }
 
-        hr = read_xml(reader, iface);
+        hr = read_xml(&in, &taskdef->ITaskDefinition_iface);
+        if (SUCCEEDED(hr))
+        {
+            taskdef->incomplete = in.incomplete;
+            if (!(taskdef->given_xml = wcsdup(xml))) hr = E_OUTOFMEMORY;
+            else hr = make_xml(taskdef, &taskdef->made_xml);
+            if (FAILED(hr)) forget_given_xml(taskdef);
+        }
     }
 
-    IXmlReader_Release(reader);
+    IXmlReader_Release(in.reader);
     IStream_Release(stream);
 
     return hr;
+}
+
+static HRESULT WINAPI TaskDefinition_put_XmlText(ITaskDefinition *iface, BSTR xml)
+{
+    TRACE("%p,%s\n", iface, debugstr_w(xml));
+
+    return put_xml(impl_from_ITaskDefinition(iface), xml, FALSE);
 }
 
 static const ITaskDefinitionVtbl TaskDefinition_vtbl =
@@ -4576,6 +3863,26 @@ static const ITaskDefinitionVtbl TaskDefinition_vtbl =
     TaskDefinition_get_XmlText,
     TaskDefinition_put_XmlText
 };
+
+/* DEFINITION may be an object of the program's own */
+static TaskDefinition *unsafe_impl_from_ITaskDefinition(ITaskDefinition *definition)
+{
+    return definition->lpVtbl == &TaskDefinition_vtbl ? impl_from_ITaskDefinition(definition) : NULL;
+}
+
+/* the text to register: the one the definition was read from, unless it was changed since */
+HRESULT TaskDefinition_get_registration_xml(ITaskDefinition *definition, BSTR *xml)
+{
+    TaskDefinition *taskdef = unsafe_impl_from_ITaskDefinition(definition);
+
+    return taskdef ? get_xml(taskdef, TRUE, xml) : ITaskDefinition_get_XmlText(definition, xml);
+}
+
+/* A task from the store. Earlier versions stored tasks without an action: these can be opened too. */
+HRESULT TaskDefinition_load(ITaskDefinition *definition, const WCHAR *xml)
+{
+    return put_xml(unsafe_impl_from_ITaskDefinition(definition), xml, TRUE);
+}
 
 HRESULT TaskDefinition_create(ITaskDefinition **obj)
 {
@@ -4706,12 +4013,6 @@ static HRESULT WINAPI TaskService_NewTask(ITaskService *iface, DWORD flags, ITas
         FIXME("unsupported flags %lx\n", flags);
 
     return TaskDefinition_create(definition);
-}
-
-static inline BOOL is_variant_null(const VARIANT *var)
-{
-    return V_VT(var) == VT_EMPTY || V_VT(var) == VT_NULL ||
-          (V_VT(var) == VT_BSTR && (V_BSTR(var) == NULL || !*V_BSTR(var)));
 }
 
 static HRESULT start_schedsvc(void)
