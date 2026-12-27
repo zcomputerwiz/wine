@@ -707,7 +707,8 @@ static NET_API_STATUS set_two( WORD op, const WCHAR *name, const WCHAR *text )
     return ret;
 }
 
-static NET_API_STATUS set_password( const WCHAR *name, const WCHAR *password )
+/* locked: the account is disabled or enabled in the same request; -1 leaves it as it is */
+static NET_API_STATUS set_password( const WCHAR *name, const WCHAR *password, int locked )
 {
     struct frame *f;
     char hash[WEXA_HASH_MAX];
@@ -726,7 +727,11 @@ static NET_API_STATUS set_password( const WCHAR *name, const WCHAR *password )
     }
     f->len = 0;
     if (!put_wstr( f, name ) || !put_str( f, hash, strlen( hash ) )) ret = ERROR_INVALID_PARAMETER;
-    else ret = simple_call( WEXA_SET_PASSWORD, f, NERR_UserNotFound, ERROR_INVALID_PARAMETER );
+    else
+    {
+        if (locked != -1) put_u32( f, locked );
+        ret = simple_call( WEXA_SET_PASSWORD, f, NERR_UserNotFound, ERROR_INVALID_PARAMETER );
+    }
     SecureZeroMemory( f, sizeof(*f) );
     HeapFree( GetProcessHeap(), 0, f );
     SecureZeroMemory( hash, sizeof(hash) );
@@ -763,15 +768,15 @@ NET_API_STATUS wexa_user_setinfo( const WCHAR *username, DWORD level, BYTE *buf,
     case 1:     /* the password, if there is one, and the flags */
     {
         USER_INFO_1 *info = (USER_INFO_1 *)buf;
-        NET_API_STATUS ret = NERR_Success;
+        BOOL locked = (info->usri1_flags & UF_ACCOUNTDISABLE) != 0;
 
-        if (info->usri1_password && *info->usri1_password) ret = set_password( username, info->usri1_password );
-        if (!ret) ret = set_locked( username, (info->usri1_flags & UF_ACCOUNTDISABLE) != 0 );
-        return ret;
+        if (!info->usri1_password || !*info->usri1_password) return set_locked( username, locked );
+        /* one request and one write: a refusal of either comes before the password is changed */
+        return set_password( username, info->usri1_password, locked );
     }
     case 1003:  /* the password */
     {
-        NET_API_STATUS ret = set_password( username, ((USER_INFO_1003 *)buf)->usri1003_password );
+        NET_API_STATUS ret = set_password( username, ((USER_INFO_1003 *)buf)->usri1003_password, -1 );
 
         if (ret == NERR_PasswordTooShort && parm_err) *parm_err = USER_PASSWORD_PARMNUM;
         return ret;
