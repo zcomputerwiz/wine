@@ -1,6 +1,8 @@
 MODULE  = windows.applicationmodel.store.dll
-IMPORTS = combase advapi32
+IMPORTS = combase advapi32 dxguid uuid
+DELAYIMPORTS = d3d11 d3d12 dxgi
 
 SOURCES = \
 	classes.idl \
+	features.c \
 	main.c

@@ -38,6 +38,55 @@ namespace Windows.ApplicationModel.Store.Preview
     interface IStoreHardwareManufacturerInfo;
     runtimeclass StoreConfiguration;
     runtimeclass StoreHardwareManufacturerInfo;
+    typedef enum StoreSystemFeature StoreSystemFeature;
+
+    declare {
+        interface Windows.Foundation.Collections.IIterator<Windows.ApplicationModel.Store.Preview.StoreSystemFeature>;
+        interface Windows.Foundation.Collections.IIterable<Windows.ApplicationModel.Store.Preview.StoreSystemFeature>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.Store.Preview.StoreSystemFeature>;
+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.Store.Preview.StoreSystemFeature> *>;
+        interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.Store.Preview.StoreSystemFeature> *>;
+    }
+
+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+    enum StoreSystemFeature
+    {
+        ArchitectureX86      = 0,
+        ArchitectureX64      = 1,
+        ArchitectureArm      = 2,
+        DirectX9             = 3,
+        DirectX10            = 4,
+        DirectX11            = 5,
+        D3D12HardwareFL11    = 6,
+        D3D12HardwareFL12    = 7,
+        Memory300MB          = 8,
+        Memory750MB          = 9,
+        Memory1GB            = 10,
+        Memory2GB            = 11,
+        CameraFront          = 12,
+        CameraRear           = 13,
+        Gyroscope            = 14,
+        Hover                = 15,
+        Magnetometer         = 16,
+        Nfc                  = 17,
+        Resolution720P       = 18,
+        ResolutionWvga       = 19,
+        ResolutionWvgaOr720P = 20,
+        ResolutionWxga       = 21,
+        ResolutionWvgaOrWxga = 22,
+        ResolutionWxgaOr720P = 23,
+        Memory4GB            = 24,
+        Memory6GB            = 25,
+        Memory8GB            = 26,
+        Memory12GB           = 27,
+        Memory16GB           = 28,
+        Memory20GB           = 29,
+        VideoMemory2GB       = 30,
+        VideoMemory4GB       = 31,
+        VideoMemory6GB       = 32,
+        VideoMemory1GB       = 33,
+        ArchitectureArm64    = 34
+    };
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
@@ -58,10 +107,9 @@ namespace Windows.ApplicationModel.Store.Preview
         HRESULT SetStoreWebAccountId([in] HSTRING webAccountId);
         HRESULT IsStoreWebAccountId([in] HSTRING webAccountId, [out, retval] boolean *value);
         [propget] HRESULT HardwareManufacturerInfo([out, retval] Windows.ApplicationModel.Store.Preview.StoreHardwareManufacturerInfo **value);
-        /* Windows has a list of the enum StoreSystemFeature. */
         HRESULT FilterUnsupportedSystemFeaturesAsync(
-            [in] IInspectable *systemFeatures,
-            [out, retval] IInspectable **operation);
+            [in] Windows.Foundation.Collections.IIterable<Windows.ApplicationModel.Store.Preview.StoreSystemFeature> *systemFeatures,
+            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.Store.Preview.StoreSystemFeature> *> **operation);
     }
 
     [

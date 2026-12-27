@@ -306,11 +306,11 @@ static HRESULT WINAPI statics_get_HardwareManufacturerInfo( IStoreConfigurationS
 }
 
 static HRESULT WINAPI statics_FilterUnsupportedSystemFeaturesAsync( IStoreConfigurationStatics *iface,
-                                                                      IInspectable *system_features,
-                                                                      IInspectable **operation )
+                                                                      IIterable_StoreSystemFeature *system_features,
+                                                                      IAsyncOperation_IVectorView_StoreSystemFeature **operation )
 {
-    FIXME( "iface %p, system_features %p, operation %p stub!\n", iface, system_features, operation );
-    return E_NOTIMPL;
+    TRACE( "iface %p, system_features %p, operation %p.\n", iface, system_features, operation );
+    return filter_system_features_async( system_features, operation );
 }
 
 static const struct IStoreConfigurationStaticsVtbl statics_vtbl =
