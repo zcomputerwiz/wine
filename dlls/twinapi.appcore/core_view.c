@@ -660,6 +660,7 @@ struct core_view
     ICoreApplicationView ICoreApplicationView_iface;
     ICoreApplicationView2 ICoreApplicationView2_iface;
     ICoreApplicationView3 ICoreApplicationView3_iface;
+    ICoreApplicationView5 ICoreApplicationView5_iface;
     struct weak_reference_source weak_reference_source;
 
     struct list entry;       /* the views of the process */
@@ -668,6 +669,7 @@ struct core_view
     ICoreWindow *window;
     ICoreDispatcher *dispatcher;
     ICoreApplicationViewTitleBar *title_bar;   /* made on first use, the same object after */
+    IPropertySet *properties;                  /* as well */
     LONG token;
 
     CRITICAL_SECTION cs;
@@ -703,6 +705,8 @@ static HRESULT view_query( struct core_view *view, REFIID iid, void **out )
         *out = &view->ICoreApplicationView2_iface;
     else if (IsEqualGUID( iid, &IID_ICoreApplicationView3 ))
         *out = &view->ICoreApplicationView3_iface;
+    else if (IsEqualGUID( iid, &IID_ICoreApplicationView5 ))
+        *out = &view->ICoreApplicationView5_iface;
     else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
         *out = &view->weak_reference_source.IWeakReferenceSource_iface;
     else
@@ -728,6 +732,7 @@ static ULONG view_release( struct core_view *view )
     {
         handler_list_clear( &view->activated_handlers );
         if (view->title_bar) ICoreApplicationViewTitleBar_Release( view->title_bar );
+        if (view->properties) IPropertySet_Release( view->properties );
         ICoreDispatcher_Release( view->dispatcher );
         ICoreWindow_Release( view->window );
         DeleteCriticalSection( &view->cs );
@@ -965,6 +970,26 @@ static const ICoreApplicationView3Vtbl view3_vtbl =
     view3_remove_HostedViewClosing,
 };
 
+DEFINE_IINSPECTABLE( view5, ICoreApplicationView5, struct core_view, ICoreApplicationView_iface )
+
+/* WinUI 2 keeps an object of its own here for as long as the view lives, and does without a check that the view has the interface */
+static HRESULT WINAPI view5_get_Properties( ICoreApplicationView5 *iface, IPropertySet **value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return property_bag_get( &impl_from_ICoreApplicationView5( iface )->properties, value );
+}
+
+static const ICoreApplicationView5Vtbl view5_vtbl =
+{
+    view5_QueryInterface,
+    view5_AddRef,
+    view5_Release,
+    view5_GetIids,
+    view5_GetRuntimeClassName,
+    view5_GetTrustLevel,
+    view5_get_Properties,
+};
+
 /* The view of a window; the window's thread is the view's thread. */
 HRESULT core_view_create( ICoreWindow *window, boolean is_main, ICoreApplicationView **out )
 {
@@ -975,6 +1000,7 @@ HRESULT core_view_create( ICoreWindow *window, boolean is_main, ICoreApplication
     view->ICoreApplicationView_iface.lpVtbl = &view_vtbl;
     view->ICoreApplicationView2_iface.lpVtbl = &view2_vtbl;
     view->ICoreApplicationView3_iface.lpVtbl = &view3_vtbl;
+    view->ICoreApplicationView5_iface.lpVtbl = &view5_vtbl;
     view->thread_id = GetCurrentThreadId();
     view->is_main = is_main;
     ICoreWindow_AddRef( view->window = window );

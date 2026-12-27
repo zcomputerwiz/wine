@@ -301,6 +301,9 @@ HRESULT data_store_lookup( struct data_store *store, const WCHAR *format_id, HST
 HRESULT clipboard_data_object_create( struct data_store *store, IDataObject **out );
 void clipboard_render_flush( BOOL start );
 
+/* core_application.c */
+HRESULT property_bag_get( IPropertySet **bag, IPropertySet **value );
+
 /* datapackage_props.c: DataPackagePropertySet and its view */
 HRESULT data_props_create( IDataPackagePropertySet **out );
 HRESULT data_props_view_create( IDataPackagePropertySet *props, IDataPackagePropertySetView **out );
