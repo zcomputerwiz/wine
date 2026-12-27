@@ -1154,6 +1154,7 @@ SOURCES = \
 	wine/appservice_valueset.h \
 	wine/asm.h \
 	wine/atsvc.idl \
+	wine/compat_layer.h \
 	wine/condrv.h \
 	wine/dcetypes.idl \
 	wine/d3d11_update_rect.h \
