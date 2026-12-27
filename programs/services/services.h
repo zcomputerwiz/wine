@@ -26,7 +26,8 @@
 struct scmdatabase
 {
     HKEY root_key;
-    LONG service_start_lock;
+    LONG starting;                     /* starts under way, and */
+    BOOL stopping;                     /* no more of them (the end of services.exe): both under the database lock */
     struct list processes;
     struct list services;
     CRITICAL_SECTION cs;
@@ -39,6 +40,7 @@ struct process_entry
     LONG ref_count;
     LONG use_count;
     DWORD process_id;
+    BOOL connected;           /* the service's program has the other end of control_pipe */
     HANDLE process;
     HANDLE control_mutex;
     HANDLE control_pipe;
@@ -60,6 +62,7 @@ struct service_entry
     LPWSTR dependOnGroups;
     struct process_entry *process;
     BOOL shared_process;
+    const void *starter;               /* the start under way (service_start), under the database lock */
     BOOL force_shutdown;
     BOOL marked_for_delete;
     BOOL is_wow64;
@@ -95,9 +98,6 @@ DWORD service_reload_config(struct service_entry *entry);
 void service_reload_security(struct service_entry *entry);
 DWORD open_service_security_key(HKEY service_key, BOOL create, HKEY *key);
 
-BOOL scmdatabase_lock_startup(struct scmdatabase *db, int timeout);
-void scmdatabase_unlock_startup(struct scmdatabase *db);
-
 void scmdatabase_lock(struct scmdatabase *db);
 void scmdatabase_unlock(struct scmdatabase *db);
 
@@ -116,8 +116,11 @@ void release_service(struct service_entry *service);
 void service_cancel_restart(struct service_entry *service);
 void service_lock(struct service_entry *service);
 void service_unlock(struct service_entry *service);
-DWORD service_start(struct service_entry *service, DWORD service_argc, LPCWSTR *service_argv);
-BOOL safeboot_allows(const struct service_entry *service);
+/* Starts of different services run side by side. A start waits for the service's own program, until its dispatcher has
+ * taken the service; a second start of the same service is refused meanwhile (1056). */
+#define START_CHECKED       1   /* not a service that is disabled, marked for delete or not of Safe Mode */
+#define START_WAIT_STATUS   2   /* until the service has reported its first status, too */
+DWORD service_start(struct service_entry *service, DWORD service_argc, LPCWSTR *service_argv, DWORD flags);
 /* WineExplorer system tier T5.4: services that every session (session 0 included) runs for itself; the others
  * are session 0's while a session forwards (forward_mode). A service's WexSessionService value overrides the
  * default (services.c). */

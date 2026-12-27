@@ -1787,7 +1787,6 @@ DWORD __cdecl svcctl_StartServiceW(
     LPCWSTR *lpServiceArgVectors)
 {
     struct sc_service_handle *service;
-    BOOL running;
     DWORD err;
 
     if (remote_of(hService)) return forward_StartServiceW(remote_of(hService), dwNumServiceArgs, lpServiceArgVectors);
@@ -1796,36 +1795,7 @@ DWORD __cdecl svcctl_StartServiceW(
     if ((err = validate_service_handle(hService, SERVICE_START, &service)) != 0)
         return err;
 
-    if (service->service_entry->config.dwStartType == SERVICE_DISABLED)
-        return ERROR_SERVICE_DISABLED;
-
-    /* as on Windows; services.exe's own winedevice hosts are marked for delete from the start and not started here */
-    if (is_marked_for_delete(service->service_entry))
-        return ERROR_SERVICE_MARKED_FOR_DELETE;
-
-    /* WineExplorer Safe Mode (services.c, safeboot_allows) */
-    if (!safeboot_allows(service->service_entry))
-    {
-        WINE_TRACE("%s is not a Safe Mode service\n", wine_dbgstr_w(service->service_entry->name));
-        return ERROR_NOT_SAFEBOOT_SERVICE;
-    }
-
-    /* A service that runs is answered at once, as on Windows, even while the auto-start services are being
-     * started (the startup lock is held for the whole list). */
-    service_lock(service->service_entry);
-    running = service->service_entry->process &&
-              WaitForSingleObject(service->service_entry->process->process, 0) == WAIT_TIMEOUT;
-    service_unlock(service->service_entry);
-    if (running)
-        return ERROR_SERVICE_ALREADY_RUNNING;
-
-    if (!scmdatabase_lock_startup(service->service_entry->db, 3000))
-        return ERROR_SERVICE_DATABASE_LOCKED;
-
-    err = service_start(service->service_entry, dwNumServiceArgs, lpServiceArgVectors);
-
-    scmdatabase_unlock_startup(service->service_entry->db);
-    return err;
+    return service_start(service->service_entry, dwNumServiceArgs, lpServiceArgVectors, START_CHECKED);
 }
 
 DWORD __cdecl svcctl_ControlService(
