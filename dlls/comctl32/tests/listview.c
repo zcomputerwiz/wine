@@ -7840,6 +7840,51 @@ static LRESULT WINAPI listview_subclass_wmpaint_proc(HWND hwnd, UINT message, WP
     return ret;
 }
 
+/* the heading of a group can be read on a list that a program made dark while the system's colors are light */
+static void test_group_header_color(void)
+{
+    LVGROUP group = { .cbSize = sizeof(group), .mask = LVGF_HEADER | LVGF_GROUPID, .iGroupId = 1 };
+    WCHAR header[] = L"Heading";
+    int x, y, brightest = 0;
+    LVITEMA item = { 0 };
+    LRESULT ret;
+    HWND hwnd;
+    RECT rect;
+    HDC hdc;
+
+    hwnd = create_listview_control(LVS_ICON);
+    SendMessageA(hwnd, LVM_SETBKCOLOR, 0, RGB(0, 0, 0));
+    SendMessageA(hwnd, LVM_SETTEXTBKCOLOR, 0, RGB(0, 0, 0));
+    SendMessageA(hwnd, LVM_SETTEXTCOLOR, 0, RGB(255, 255, 255));
+    group.pszHeader = header;
+    ret = SendMessageW(hwnd, LVM_INSERTGROUP, -1, (LPARAM)&group);
+    ok(!ret, "got %Id\n", ret);
+    ret = SendMessageA(hwnd, LVM_ENABLEGROUPVIEW, TRUE, 0);
+    ok(ret == 1, "got %Id\n", ret);
+    item.mask = LVIF_TEXT | LVIF_GROUPID;
+    item.iGroupId = 1;
+    item.pszText = (char *)"item";
+    ret = SendMessageA(hwnd, LVM_INSERTITEMA, 0, (LPARAM)&item);
+    ok(!ret, "got %Id\n", ret);
+    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+    flush_events();
+
+    SetRectEmpty(&rect);
+    rect.left = LVIR_BOUNDS;
+    SendMessageA(hwnd, LVM_GETITEMRECT, 0, (LPARAM)&rect);
+    ok(rect.top > 8, "no room for the heading, item at %s\n", wine_dbgstr_rect(&rect));
+    hdc = GetDC(hwnd);
+    for (y = 0; y < rect.top; y++)
+        for (x = 0; x < 20; x++)   /* the first letter, and the line where it has not faded yet */
+        {
+            COLORREF color = GetPixel(hdc, x, y);
+            if (color != CLR_INVALID) brightest = max(brightest, GetRValue(color));
+        }
+    ok(brightest > 0xc0, "the heading cannot be read, brightest %#x\n", brightest);
+    ReleaseDC(hwnd, hdc);
+    DestroyWindow(hwnd);
+}
+
 static void test_WM_PAINT(void)
 {
     HWND hwnd, header;
@@ -7963,6 +8008,7 @@ START_TEST(listview)
     test_multiselect();
     test_insertitem();
     test_header_proc();
+    test_group_header_color();
     test_images();
     test_checkboxes();
     test_items();
