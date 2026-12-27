@@ -2236,8 +2236,9 @@ static void scmdatabase_cancel_restarts(struct scmdatabase *db)
 }
 
 /* The service failed (its process ended while it ran): count the failure, restarting the count when the reset
- * period has passed since the last one, and take the action for this failure (the last action repeats). Called with
- * the database locked. */
+ * period has passed since the last one, and take the action for this failure (the last action repeats, and then a
+ * restart waits for a second at least: with a delay of 0 there would be a row of processes without an end). Called
+ * with the database locked. */
 static void service_failed(struct service_entry *service)
 {
     ULONGLONG now = GetTickCount64();
@@ -2245,16 +2246,18 @@ static void service_failed(struct service_entry *service)
     SC_ACTION action;
     TP_TIMER *timer;
     FILETIME ft;
-    DWORD index;
+    DWORD index, last;
 
     if (!service->failure_actions_count || is_marked_for_delete(service) || service->db->stopping) return;
+    last = min(service->failure_count, service->failure_actions_count);
     if (service->failure_count && service->failure_reset_period != INFINITE &&
         now - service->last_failure > (ULONGLONG)service->failure_reset_period * 1000)
         service->failure_count = 0;
     service->failure_count++;
     service->last_failure = now;
-    index = service->failure_count < service->failure_actions_count ? service->failure_count : service->failure_actions_count;
+    index = min(service->failure_count, service->failure_actions_count);
     action = service->failure_actions[index - 1];
+    if (index == last && action.Delay < 1000) action.Delay = 1000;
 
     switch (action.Type)
     {
