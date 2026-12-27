@@ -3458,6 +3458,25 @@ static void init_functions(void)
 #undef X
 }
 
+static void test_WM_SYSKEYDOWN(void)
+{
+    HWND parent, tree;
+    MSG msg;
+
+    /* Alt+F4 in the control closes the window it is in */
+    parent = CreateWindowA(WC_STATICA, "parent", WS_OVERLAPPEDWINDOW, 0, 0, 200, 200, NULL, NULL, NULL, NULL);
+    ok(!!parent, "Failed to create a parent window.\n");
+    tree = CreateWindowA(WC_TREEVIEWA, NULL, WS_CHILD | WS_VISIBLE, 0, 0, 100, 100, parent, NULL, NULL, NULL);
+    ok(!!tree, "Failed to create a tree view.\n");
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+
+    SendMessageA(tree, WM_SYSKEYDOWN, VK_F4, 0x203e0001);
+    ok(PeekMessageA(&msg, parent, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE), "No WM_SYSCOMMAND.\n");
+    ok((msg.wParam & 0xfff0) == SC_CLOSE, "Got command %#Ix.\n", msg.wParam);
+
+    DestroyWindow(parent);
+}
+
 START_TEST(treeview)
 {
     INITCOMMONCONTROLSEX iccex;
@@ -3525,6 +3544,7 @@ START_TEST(treeview)
     test_WM_GETDLGCODE();
     test_customdraw();
     test_WM_KEYDOWN();
+    test_WM_SYSKEYDOWN();
     test_TVS_FULLROWSELECT();
     test_TVM_SORTCHILDREN();
     test_right_click();
@@ -3563,6 +3583,7 @@ START_TEST(treeview)
     test_WM_GETDLGCODE();
     test_customdraw();
     test_WM_KEYDOWN();
+    test_WM_SYSKEYDOWN();
     test_TVS_FULLROWSELECT();
     test_TVM_SORTCHILDREN();
     test_treeview_delete_midclick();
