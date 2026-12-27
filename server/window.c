@@ -432,6 +432,7 @@ static int link_window( struct window *win, struct window *previous )
     {
         list_add_after( &previous->entry, &win->entry );
         if (!is_topmost( previous )) topmost = false;
+        else if (previous->owner == win->handle) topmost = true;  /* WineExplorer: HWND_TOPMOST for the owner, see swp_owner_popups */
         else
         {
             struct window *next = get_next_window( win );
