@@ -51,13 +51,24 @@ static void send_answer( SOCKET s, const char *request )
         if (!strncmp( path, "/whole ", 7 )) extra = "Content-Range: bytes 0-21/22\r\n";
         if (!strncmp( path, "/part ", 6 )) extra = "Content-Range: bytes 0-21/40\r\n";
     }
+    if (!strncmp( path, "/chunked ", 9 ))
+    {
+        /* the first chunk of two */
+        sprintf( head, "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n" );
+        send( s, head, strlen( head ), 0 );
+        if (!body) return;
+        sprintf( head, "%x\r\n%s\r\n", (int)strlen( content ), content );
+        send( s, head, strlen( head ), 0 );
+        return;
+    }
     if (!strncmp( path, "/status/", 8 ))
     {
         status = atoi( path + 8 );
         content = "an error page";
     }
     length = strlen( content );
-    if (!strncmp( path, "/slow ", 6 )) length = 2 * sizeof(half);
+    if (!strncmp( path, "/short ", 7 ) || !strncmp( path, "/slow ", 6 )) length = 2 * sizeof(half);
+    if (!strncmp( path, "/huge ", 6 )) length = 5 * (ULONGLONG)0x40000000;
 
     if (status == 204 || status == 304)
     {
@@ -295,6 +306,72 @@ static void test_partial( const char *path, HRESULT expect )
     winetest_pop_context();
 }
 
+/* a chunked answer without its end; Windows wants the size of a file, and has an error before that */
+static void test_chunked(void)
+{
+    IBackgroundCopyJob *job;
+    BG_JOB_STATE state;
+
+    if (!(job = start_job( "/chunked" ))) return;
+    state = wait_job( job );
+    ok( state == BG_JOB_STATE_ERROR, "got state %d\n", state );
+    IBackgroundCopyJob_Complete( job );
+    check_target( old_content );
+    IBackgroundCopyJob_Release( job );
+}
+
+/* a connection that ends before the announced size; Windows gets a file of more than 2 GB by ranges only,
+ * and has another error for a server without them */
+static void test_short( const char *path, ULONGLONG size )
+{
+    IEnumBackgroundCopyFiles *files;
+    BG_FILE_PROGRESS progress;
+    BG_JOB_PROGRESS total;
+    IBackgroundCopyFile *file;
+    IBackgroundCopyJob *job;
+    BG_JOB_STATE state;
+    HRESULT hr;
+
+    winetest_push_context( "%s", path );
+    if ((job = start_job( path )))
+    {
+        state = wait_job( job );
+        ok( state == BG_JOB_STATE_ERROR || state == BG_JOB_STATE_TRANSIENT_ERROR, "got state %d\n", state );
+        if (size < 0x80000000)
+        {
+            todo_wine ok( state == BG_JOB_STATE_TRANSIENT_ERROR, "got state %d\n", state );
+            check_error( job, BG_E_CONNECTION_CLOSED );
+        }
+
+        hr = IBackgroundCopyJob_EnumFiles( job, &files );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        hr = IEnumBackgroundCopyFiles_Next( files, 1, &file, NULL );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        hr = IBackgroundCopyFile_GetProgress( file, &progress );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        ok( progress.BytesTotal == size, "got size %I64u\n", progress.BytesTotal );
+        ok( progress.BytesTransferred <= 500, "got %I64u bytes\n", progress.BytesTransferred );
+        ok( !progress.Completed, "the file is completed\n" );
+        IBackgroundCopyFile_Release( file );
+        IEnumBackgroundCopyFiles_Release( files );
+
+        /* the bytes of the first attempt are not counted again */
+        hr = IBackgroundCopyJob_Resume( job );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        wait_job( job );
+        hr = IBackgroundCopyJob_GetProgress( job, &total );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        ok( total.BytesTransferred <= 500, "got %I64u bytes\n", total.BytesTransferred );
+        ok( !total.FilesTransferred, "got %lu files\n", total.FilesTransferred );
+
+        hr = IBackgroundCopyJob_Complete( job );
+        ok( hr == BG_S_PARTIAL_COMPLETE, "got %#lx\n", hr );
+        check_target( old_content );
+        IBackgroundCopyJob_Release( job );
+    }
+    winetest_pop_context();
+}
+
 static void test_cancel(void)
 {
     IBackgroundCopyJob *job;
@@ -352,6 +429,9 @@ START_TEST(http)
     test_status();
     test_partial( "/part", BG_E_INVALID_SERVER_RESPONSE );
     test_partial( "/part-unnamed", BG_E_INSUFFICIENT_RANGE_SUPPORT );
+    test_short( "/short", 1000 );
+    test_short( "/huge", 5 * (ULONGLONG)0x40000000 );
+    test_chunked();
 
     closesocket( server );
     WaitForSingleObject( thread, 30000 );

@@ -65,6 +65,7 @@
 #define BG_E_INVALID_AUTH_SCHEME                0x80200028
 #define BG_E_INVALID_RANGE                      0x8020002B
 #define BG_E_OVERLAPPING_RANGES                 0x8020002C
+#define BG_E_CONNECTION_CLOSED                  0x8020002E
 #define BG_E_BLOCKED_BY_POLICY                  0x8020003E
 #define BG_E_INVALID_PROXY_INFO                 0x8020003F
 #define BG_E_INVALID_CREDENTIALS                0x80200040

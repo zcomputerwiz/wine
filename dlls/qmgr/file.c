@@ -244,7 +244,8 @@ static void CALLBACK progress_callback_http(HINTERNET handle, DWORD_PTR context,
     {
     case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
     {
-        DWORD code, len, size;
+        DWORD code, size;
+        UINT64 len;
 
         size = sizeof(code);
         if (WinHttpQueryHeaders(handle, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
@@ -277,7 +278,7 @@ static void CALLBACK progress_callback_http(HINTERNET handle, DWORD_PTR context,
             }
         }
         size = sizeof(len);
-        if (WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER,
+        if (WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64,
                                 NULL, &len, &size, NULL))
         {
             file->fileProgress.BytesTotal = len;
@@ -427,6 +428,22 @@ static BOOL transfer_file_http(BackgroundCopyFileImpl *file, URL_COMPONENTSW *uc
 
     CloseHandle(handle);
 
+    if (ret && file->fileProgress.BytesTotal != BG_SIZE_UNKNOWN &&
+        file->fileProgress.BytesTransferred < file->fileProgress.BytesTotal)
+    {
+        WARN("connection closed after %I64u of %I64u bytes\n", file->fileProgress.BytesTransferred,
+             file->fileProgress.BytesTotal);
+
+        EnterCriticalSection(&job->cs);
+        job->error.code = BG_E_CONNECTION_CLOSED;
+        job->error.context = BG_ERROR_CONTEXT_REMOTE_FILE;
+        if (job->error.file) IBackgroundCopyFile2_Release(job->error.file);
+        job->error.file = &file->IBackgroundCopyFile2_iface;
+        IBackgroundCopyFile2_AddRef(job->error.file);
+        LeaveCriticalSection(&job->cs);
+        ret = FALSE;
+    }
+
 done:
     WinHttpCloseHandle(req);
     WinHttpCloseHandle(con);
@@ -509,6 +526,7 @@ BOOL processFile(BackgroundCopyFileImpl *file, BackgroundCopyJobImpl *job)
 
     EnterCriticalSection(&job->cs);
     file->fileProgress.BytesTotal = BG_SIZE_UNKNOWN;
+    job->jobProgress.BytesTransferred -= file->fileProgress.BytesTransferred; /* of an earlier attempt */
     file->fileProgress.BytesTransferred = 0;
     file->fileProgress.Completed = FALSE;
     LeaveCriticalSection(&job->cs);
