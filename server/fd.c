@@ -1561,7 +1561,7 @@ obj_handle_t lock_fd( struct fd *fd, file_pos_t start, file_pos_t count, int sha
             return 0;
         }
         set_error( STATUS_PENDING );
-        return alloc_handle( current->process, lock, SYNCHRONIZE, 0 );
+        return alloc_handle_no_access_check( current->process, lock, SYNCHRONIZE, 0 );  /* B430 (create_request_async) */
     }
 
     /* not found, add it */

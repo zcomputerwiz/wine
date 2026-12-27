@@ -290,7 +290,8 @@ static struct completion_wait *create_completion_wait( struct thread *thread )
     wait->completion = NULL;
     wait->thread = thread;
     wait->msg = NULL;
-    if (!(wait->handle = alloc_handle( current->process, wait, SYNCHRONIZE, 0 )))
+    /* B430: the server's own wait object (create_request_async) */
+    if (!(wait->handle = alloc_handle_no_access_check( current->process, wait, SYNCHRONIZE, 0 )))
     {
         release_object( &wait->obj );
         return NULL;

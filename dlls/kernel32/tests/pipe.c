@@ -4568,6 +4568,70 @@ static void test_impersonate_level_rules(void)
     CloseHandle(server);
 }
 
+static DWORD WINAPI unlock_later(void *file)
+{
+    Sleep(200);
+    UnlockFile(file, 0, 0, 1, 0);
+    return 0;
+}
+
+/* B430, measured on Windows: a thread impersonating at Identification level opens nothing, but I/O on handles it holds
+ * goes on: a read and a write of a client with static tracking, a lock that waits for another handle, a completion
+ * port's wait */
+static void test_identification_io(void)
+{
+    static const char name[] = "\\\\.\\pipe\\wine_test_pipe_ident_io";
+    char path[MAX_PATH], c = 'x', buf[8];
+    HANDLE server, client, file, other, port, thread;
+    OVERLAPPED ov = {0}, *pov;
+    ULONG_PTR key;
+    DWORD n;
+    BOOL ret;
+
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 64, 64, 0, NULL);
+    ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
+    client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                         SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, NULL);
+    ok(client != INVALID_HANDLE_VALUE, "open failed, error %lu\n", GetLastError());
+    WriteFile(server, &c, 1, &n, NULL);
+    GetTempPathA(sizeof(path), path);
+    strcat(path, "wine_ident_io.tmp");
+    file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                       CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu\n", GetLastError());
+    other = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        OPEN_EXISTING, 0, NULL);
+    ok(other != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu\n", GetLastError());
+    ok(LockFile(other, 0, 0, 1, 0), "LockFile failed, error %lu\n", GetLastError());
+    port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    thread = CreateThread(NULL, 0, unlock_later, other, 0, NULL);
+
+    ret = ImpersonateSelf(SecurityIdentification);
+    ok(ret, "ImpersonateSelf failed, error %lu\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ret = WriteFile(client, &c, 1, &n, NULL);
+    ok(ret, "write failed, error %lu\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ret = ReadFile(client, buf, 1, &n, NULL);
+    ok(ret, "read failed, error %lu\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ret = LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov);
+    ok(ret, "LockFileEx failed, error %lu\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ret = GetQueuedCompletionStatus(port, &n, &key, &pov, 20);
+    ok(!ret && GetLastError() == WAIT_TIMEOUT, "completion wait: ret %d, error %lu\n", ret, GetLastError());
+    RevertToSelf();
+
+    WaitForSingleObject(thread, 5000);
+    UnlockFile(file, 0, 0, 1, 0);
+    CloseHandle(thread);
+    CloseHandle(port);
+    CloseHandle(other);
+    CloseHandle(file);
+    CloseHandle(client);
+    CloseHandle(server);
+}
+
 /* a pipe's descriptor decides who may open a client end (B159) */
 static void test_pipe_descriptor(void)
 {
@@ -5097,4 +5161,5 @@ START_TEST(pipe)
     test_pipe_default_descriptor();
     test_impersonate_low_client();
     test_impersonate_level_rules();
+    test_identification_io();
 }
