@@ -678,23 +678,6 @@ static BOOL parse_proxy_url( proxyinfo_t *info, const WCHAR *url )
     return TRUE;
 }
 
-static WCHAR *get_http_proxy( const WCHAR *proxy )
-{
-    const WCHAR *p, *end;
-    WCHAR *ret;
-
-    p = wcsstr( proxy, L"http=" );
-    if (p) p += 5;
-    else p = proxy;
-    end = wcschr( p, ';' );
-    if (!end) end = p + wcslen( p );
-
-    ret = malloc( (end - p + 1) * sizeof(WCHAR) );
-    memcpy(ret, p, (end - p) * sizeof(WCHAR) );
-    ret[end - p] = 0;
-    return ret;
-}
-
 static LONG connection_settings_read( const connection_settings *settings, DWORD *pos, DWORD size, WCHAR **str)
 {
     int len, wlen;
@@ -944,16 +927,15 @@ static BOOL INTERNET_ConfigureProxy( appinfo_t *lpwai )
     if (INTERNET_GetProxySettings( &wpi ))
         return FALSE;
 
-    if (wpi.flags & PROXY_TYPE_PROXY)
+    if (wpi.flags & PROXY_TYPE_PROXY && wpi.proxy && *wpi.proxy)
     {
         TRACE("http proxy = %s bypass = %s\n", debugstr_w(wpi.proxy), debugstr_w(wpi.proxyBypass));
 
         lpwai->accessType    = INTERNET_OPEN_TYPE_PROXY;
-        lpwai->proxy         = get_http_proxy( wpi.proxy );
+        lpwai->proxy         = wpi.proxy;
         lpwai->proxyBypass   = wpi.proxyBypass;
         lpwai->proxyUsername = wpi.proxyUsername;
         lpwai->proxyPassword = wpi.proxyPassword;
-        free( wpi.proxy );
         return TRUE;
     }
 
@@ -3804,8 +3786,8 @@ BOOL WINAPI InternetSetOptionA(HINTERNET hInternet, DWORD dwOption,
         prby = &prox[proxlen+1];
         MultiByteToWideChar( CP_ACP, 0, pi->lpszProxy, -1, prox, proxlen);
         MultiByteToWideChar( CP_ACP, 0, pi->lpszProxyBypass, -1, prby, prbylen);
-        piw->lpszProxy = prox;
-        piw->lpszProxyBypass = prby;
+        piw->lpszProxy = pi->lpszProxy ? prox : NULL;
+        piw->lpszProxyBypass = pi->lpszProxyBypass ? prby : NULL;
         }
         break;
     case INTERNET_OPTION_USER_AGENT:

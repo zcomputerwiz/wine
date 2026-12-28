@@ -3614,6 +3614,133 @@ static void test_proxy_list(int port)
     }
 }
 
+/* runs in a process of its own, because the settings are those of the process on Wine */
+static void test_proxy_settings_child(int port)
+{
+    static const struct
+    {
+        const char *list; /* %u is the port of the test server, 1 a port that isn't used */
+        BOOL proxy;
+        DWORD type;
+    }
+    tests[] =
+    {
+        { NULL, FALSE, INTERNET_OPEN_TYPE_DIRECT },
+        { "", FALSE, INTERNET_OPEN_TYPE_DIRECT },
+        { "localhost:%u", TRUE, INTERNET_OPEN_TYPE_PROXY },
+        { "http=localhost:%u", TRUE, INTERNET_OPEN_TYPE_PROXY },
+        { "http=localhost:%u;https=localhost:1", TRUE, INTERNET_OPEN_TYPE_PROXY },
+        { "https=localhost:1;http=localhost:%u", TRUE, INTERNET_OPEN_TYPE_PROXY },
+        { "https=localhost:1;HTTP=localhost:%u", TRUE, INTERNET_OPEN_TYPE_PROXY },
+        { "https=localhost:1;localhost:%u", TRUE, INTERNET_OPEN_TYPE_PROXY },
+        { "http=;localhost:%u", TRUE, INTERNET_OPEN_TYPE_PROXY },
+        { "https=localhost:1", FALSE, INTERNET_OPEN_TYPE_PROXY },
+    };
+    INTERNET_PER_CONN_OPTIONA options[2];
+    INTERNET_PER_CONN_OPTION_LISTA option_list = { sizeof(option_list), NULL, ARRAY_SIZE(options), 0, options };
+    HINTERNET session, con, req;
+    char list[64], buf[512];
+    INTERNET_PROXY_INFOA *info = (INTERNET_PROXY_INFOA *)buf;
+    unsigned int i;
+    DWORD size;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        if (tests[i].list) sprintf(list, tests[i].list, port);
+        winetest_push_context("%s", debugstr_a(tests[i].list ? list : NULL));
+
+        session = InternetOpenA("winetest", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        ok(session != NULL, "got error %lu\n", GetLastError());
+
+        options[0].dwOption = INTERNET_PER_CONN_FLAGS;
+        options[0].Value.dwValue = PROXY_TYPE_PROXY;
+        options[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
+        options[1].Value.pszValue = tests[i].list ? list : NULL;
+        ret = InternetSetOptionA(session, INTERNET_OPTION_PER_CONNECTION_OPTION, &option_list, sizeof(option_list));
+        ok(ret, "got error %lu\n", GetLastError());
+
+        if (winetest_platform_is_wine)
+        {
+            /* the session keeps what it was opened with */
+            InternetCloseHandle(session);
+            session = InternetOpenA("winetest", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+            ok(session != NULL, "got error %lu\n", GetLastError());
+        }
+
+        size = sizeof(buf);
+        ret = InternetQueryOptionA(session, INTERNET_OPTION_PROXY, buf, &size);
+        ok(ret, "got error %lu\n", GetLastError());
+        ok(info->dwAccessType == tests[i].type, "got type %lu\n", info->dwAccessType);
+        if (info->dwAccessType != INTERNET_OPEN_TYPE_PROXY)
+            ok(!info->lpszProxy, "got %s\n", debugstr_a(info->lpszProxy));
+        else if (strstr(list, "https="))
+            ok(info->lpszProxy && strstr(info->lpszProxy, "https=localhost:1"), "got %s\n", debugstr_a(info->lpszProxy));
+
+        con = InternetConnectA(session, "winetest.invalid", 80, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+        ok(con != NULL, "got error %lu\n", GetLastError());
+        req = HttpOpenRequestA(con, NULL, "/test2", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
+        ok(req != NULL, "got error %lu\n", GetLastError());
+        SetLastError(0xdeadbeef);
+        ret = HttpSendRequestA(req, NULL, 0, NULL, 0);
+        if (tests[i].proxy)
+        {
+            ok(ret, "got error %lu\n", GetLastError());
+            if (ret) test_status_code(req, 407);
+        }
+        else ok(!ret && (GetLastError() == ERROR_INTERNET_NAME_NOT_RESOLVED ||
+                broken(GetLastError() == ERROR_INTERNET_CANNOT_CONNECT) /* Win11 */),
+                "got %d, error %lu\n", ret, GetLastError());
+
+        InternetCloseHandle(req);
+        InternetCloseHandle(con);
+        InternetCloseHandle(session);
+        winetest_pop_context();
+    }
+
+    if (winetest_platform_is_wine)
+    {
+        INTERNET_PROXY_INFOA set = { INTERNET_OPEN_TYPE_PROXY, "https=localhost:1;localhost:2", NULL };
+
+        ret = InternetSetOptionA(NULL, INTERNET_OPTION_PROXY, &set, sizeof(set));
+        ok(ret, "got error %lu\n", GetLastError());
+        size = sizeof(buf);
+        ret = InternetQueryOptionA(NULL, INTERNET_OPTION_PROXY, buf, &size);
+        ok(ret, "got error %lu\n", GetLastError());
+        ok(info->dwAccessType == INTERNET_OPEN_TYPE_PROXY, "got type %lu\n", info->dwAccessType);
+        ok(!lstrcmpA(info->lpszProxy, set.lpszProxy), "got %s\n", debugstr_a(info->lpszProxy));
+        ok(!info->lpszProxyBypass, "got %s\n", debugstr_a(info->lpszProxyBypass));
+
+        set.lpszProxy = NULL;
+        ret = InternetSetOptionA(NULL, INTERNET_OPTION_PROXY, &set, sizeof(set));
+        ok(ret, "got error %lu\n", GetLastError());
+        size = sizeof(buf);
+        ret = InternetQueryOptionA(NULL, INTERNET_OPTION_PROXY, buf, &size);
+        ok(ret, "got error %lu\n", GetLastError());
+        ok(info->dwAccessType == INTERNET_OPEN_TYPE_DIRECT, "got type %lu\n", info->dwAccessType);
+        ok(!info->lpszProxy, "got %s\n", debugstr_a(info->lpszProxy));
+        ok(!info->lpszProxyBypass, "got %s\n", debugstr_a(info->lpszProxyBypass));
+    }
+}
+
+static void test_proxy_settings(int port)
+{
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    char cmdline[MAX_PATH + 40];
+    char **argv;
+    BOOL ret;
+
+    winetest_get_mainargs(&argv);
+    sprintf(cmdline, "\"%s\" http proxy_settings %d", argv[0], port);
+    ret = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    ok(ret, "got error %lu\n", GetLastError());
+    if (!ret) return;
+    wait_child_process(&pi);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
 static void test_header_handling_order(int port)
 {
     static const char authorization[] = "Authorization: Basic dXNlcjpwd2Q=";
@@ -7315,6 +7442,7 @@ static void test_http_connection(void)
     test_basic_request(si.port, "GET", "/test1");
     test_proxy_indirect(si.port);
     test_proxy_list(si.port);
+    test_proxy_settings(si.port);
     test_proxy_direct(si.port);
     test_header_handling_order(si.port);
     test_basic_request(si.port, "POST", "/test5");
@@ -9086,6 +9214,13 @@ static void test_cert_string(void)
 START_TEST(http)
 {
     HMODULE hdll;
+    char **argv;
+
+    if(winetest_get_mainargs(&argv) == 4 && !strcmp(argv[2], "proxy_settings")) {
+        test_proxy_settings_child(atoi(argv[3]));
+        return;
+    }
+
     hdll = GetModuleHandleA("wininet.dll");
 
     if(!GetProcAddress(hdll, "InternetGetCookieExW")) {
