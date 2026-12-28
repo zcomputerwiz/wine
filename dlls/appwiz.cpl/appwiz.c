@@ -39,6 +39,7 @@
 
 #include "wine/list.h"
 #include "wine/debug.h"
+#include "wine/wex_command_image.h"
 #include "appwiz.h"
 #include "res.h"
 
@@ -55,6 +56,10 @@ typedef struct APPINFO
     LPWSTR title;
     LPWSTR path;
     LPWSTR path_modify;
+
+    BOOL machine;            /* installed for all users: the entry is below HKEY_LOCAL_MACHINE */
+    BOOL installer;          /* a package of the Windows Installer, which asks for the rights it needs itself */
+    BOOL modify_as_is;       /* NoElevateOnModify */
 
     LPWSTR icon;
     int iconIdx;
@@ -136,9 +141,10 @@ static WCHAR *get_reg_str(HKEY hkey, const WCHAR *value)
  * Description: Creates a linked list of uninstallable applications from the
  *              registry.
  * Parameters : root    - Which registry root to read from
+ *              machine - The root is the machine's list, not the user's own
  * Returns    : TRUE if successful, FALSE otherwise
  */
-static BOOL ReadApplicationsFromRegistry(HKEY root)
+static BOOL ReadApplicationsFromRegistry(HKEY root, BOOL machine)
 {
     HKEY hkeyApp;
     int i;
@@ -191,6 +197,14 @@ static BOOL ReadApplicationsFromRegistry(HKEY root)
 
             info = calloc(1, sizeof(*info));
             if (!info) goto err;
+
+            info->machine = machine;
+            size = sizeof(value);
+            info->installer = !RegQueryValueExW(hkeyApp, L"WindowsInstaller", NULL, &dwType, (BYTE *)&value, &size)
+                    && dwType == REG_DWORD && value == 1;
+            size = sizeof(value);
+            info->modify_as_is = !RegQueryValueExW(hkeyApp, L"NoElevateOnModify", NULL, &dwType, (BYTE *)&value, &size)
+                    && dwType == REG_DWORD && value == 1;
 
             info->title = malloc(displen);
 
@@ -452,14 +466,45 @@ static void InstallProgram(HWND hWnd)
     }
 }
 
-static HANDLE run_uninstaller(int id, DWORD button)
+/* Starts the command of an entry. Measured on Windows 10: for an entry of the machine's list the panel asks for
+ * administrator rights, whatever the program's manifest says; for one of the user's own list the program decides.
+ * Without the rights the command of a program that is installed for all users fails, often without a word. */
+static DWORD start_command(HWND hwnd, WCHAR *cmd, BOOL as_admin, HANDLE *process)
+{
+    SHELLEXECUTEINFOW sei = { sizeof(sei) };
+    WCHAR image[MAX_PATH];
+
+    if (!as_admin)
+    {
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION info;
+
+        si.wShowWindow = SW_NORMAL;
+        if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &info))
+        {
+            CloseHandle(info.hThread);
+            *process = info.hProcess;
+            return ERROR_SUCCESS;
+        }
+        if (GetLastError() != ERROR_ELEVATION_REQUIRED) return GetLastError();
+    }
+
+    if (!wex_command_image(cmd, image, ARRAY_SIZE(image), &sei.lpParameters)) return ERROR_FILE_NOT_FOUND;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    sei.hwnd = hwnd;
+    sei.lpVerb = L"runas";
+    sei.lpFile = image;
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) return GetLastError();
+    *process = sei.hProcess;
+    return ERROR_SUCCESS;
+}
+
+static HANDLE run_uninstaller(HWND hwnd, int id, DWORD button)
 {
     APPINFO *iter;
-    STARTUPINFOW si;
-    PROCESS_INFORMATION info;
     WCHAR errormsg[MAX_STRING_LEN];
     WCHAR sUninstallFailed[MAX_STRING_LEN];
-    BOOL res;
 
     LoadStringW(hInst, IDS_UNINSTALL_FAILED, sUninstallFailed,
         ARRAY_SIZE(sUninstallFailed));
@@ -468,24 +513,32 @@ static HANDLE run_uninstaller(int id, DWORD button)
     {
         if (iter->id == id)
         {
+            BOOL modify = button == IDC_MODIFY;
+            WCHAR *cmd = modify ? iter->path_modify : iter->path;
+            WCHAR image[MAX_PATH];
+            HANDLE process = NULL;
+            DWORD err;
+
             TRACE("Uninstalling %s (%s)\n", wine_dbgstr_w(iter->title),
                 wine_dbgstr_w(iter->path));
 
-            memset(&si, 0, sizeof(STARTUPINFOW));
-            si.cb = sizeof(STARTUPINFOW);
-            si.wShowWindow = SW_NORMAL;
+            err = start_command(hwnd, cmd, iter->machine && !iter->installer && !(modify && iter->modify_as_is), &process);
+            if (!err) return process;
+            /* the user said no to the question for the rights: nothing more to say, as on Windows */
+            if (err == ERROR_CANCELLED) break;
 
-            res = CreateProcessW(NULL, (button == IDC_MODIFY) ? iter->path_modify : iter->path,
-                NULL, NULL, FALSE, 0, NULL, NULL, &si, &info);
-
-            if (res)
+            if (wex_command_image(cmd, image, ARRAY_SIZE(image), NULL))
             {
-                CloseHandle(info.hThread);
-                return info.hProcess;
+                /* the program is there, so its entry has to stay. CreateProcess does not find a program that the user
+                 * may not read */
+                if (err == ERROR_FILE_NOT_FOUND) err = ERROR_ACCESS_DENIED;
+                if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, 0,
+                        errormsg, ARRAY_SIZE(errormsg), NULL))
+                    MessageBoxW(hwnd, errormsg, iter->title, MB_OK | MB_ICONSTOP);
             }
             else
             {
-                wsprintfW(errormsg, sUninstallFailed, iter->path);
+                wsprintfW(errormsg, sUninstallFailed, cmd);
 
                 if (MessageBoxW(0, errormsg, iter->title, MB_YESNO |
                     MB_ICONQUESTION) == IDYES)
@@ -744,18 +797,18 @@ static HIMAGELIST ResetApplicationList(BOOL bFirstRun, HWND hWnd, HIMAGELIST hIm
 
     if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, PathUninstallW, 0, KEY_READ, &hkey))
     {
-        ReadApplicationsFromRegistry(hkey);
+        ReadApplicationsFromRegistry(hkey, TRUE);
         RegCloseKey(hkey);
     }
     if (is_64bit &&
         !RegOpenKeyExW(HKEY_LOCAL_MACHINE, PathUninstallW, 0, KEY_READ|KEY_WOW64_32KEY, &hkey))
     {
-        ReadApplicationsFromRegistry(hkey);
+        ReadApplicationsFromRegistry(hkey, TRUE);
         RegCloseKey(hkey);
     }
     if (!RegOpenKeyExW(HKEY_CURRENT_USER, PathUninstallW, 0, KEY_READ, &hkey))
     {
-        ReadApplicationsFromRegistry(hkey);
+        ReadApplicationsFromRegistry(hkey, FALSE);
         RegCloseKey(hkey);
     }
 
@@ -849,7 +902,7 @@ static INT_PTR CALLBACK MainDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
                         if (SendDlgItemMessageW(hWnd, IDL_PROGRAMS, LVM_GETITEMW, 0, (LPARAM)&lvItem))
                         {
-                            uninstaller = run_uninstaller(lvItem.lParam, LOWORD(wParam));
+                            uninstaller = run_uninstaller(hWnd, lvItem.lParam, LOWORD(wParam));
                             while (MsgWaitForMultipleObjects(1, &uninstaller, FALSE, INFINITE, QS_ALLINPUT) == 1)
                             {
                                 MSG message;

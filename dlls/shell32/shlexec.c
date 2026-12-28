@@ -43,6 +43,7 @@
 #include "shresdef.h"
 
 #include "wine/debug.h"
+#include "wine/wex_command_image.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(exec);
 
@@ -416,49 +417,6 @@ static BOOL is_elevated_token(void)
             && elevation.TokenIsElevated;
 }
 
-/* The image CreateProcess would run for this command line: a quoted name, or the shortest prefix up to a blank
- * that names a file (".exe" added when there is no extension). */
-static BOOL get_command_image(const WCHAR *cmd, WCHAR *path, DWORD size)
-{
-    WCHAR *name;
-    const WCHAR *p;
-    BOOL found = FALSE;
-    DWORD len;
-
-    while (*cmd == ' ' || *cmd == '\t') cmd++;
-    if (!(name = malloc((lstrlenW(cmd) + 1) * sizeof(WCHAR)))) return FALSE;
-    if (*cmd == '"')
-    {
-        for (p = cmd + 1; *p && *p != '"'; p++) ;
-        len = p - (cmd + 1);
-        memcpy(name, cmd + 1, len * sizeof(WCHAR));
-        name[len] = 0;
-        found = SearchPathW(NULL, name, L".exe", size, path, NULL) != 0;
-    }
-    else
-    {
-        for (p = cmd; ; p++)
-        {
-            if (*p && *p != ' ' && *p != '\t') continue;
-            len = p - cmd;
-            memcpy(name, cmd, len * sizeof(WCHAR));
-            name[len] = 0;
-            if (len && SearchPathW(NULL, name, L".exe", size, path, NULL) != 0)
-            {
-                DWORD attr = GetFileAttributesW(path);
-                if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
-                {
-                    found = TRUE;
-                    break;
-                }
-            }
-            if (!*p) break;
-        }
-    }
-    free(name);
-    return found;
-}
-
 /* Hand the launch to the elevation broker (docs/ELEVATION_CALLERS_WORKORDER.md, E1/E2). The broker is reached
  * through wexhost.dll, loaded only here; if it is not there the launch fails, it never falls back to a linked
  * token. The broker's error code is the error of ShellExecuteEx; hInstApp is the SE_ERR_ value that fits it.
@@ -491,7 +449,7 @@ static UINT_PTR execute_with_broker(const WCHAR *cmd, const SHELLEXECUTEINFOW *p
         return SE_ERR_ACCESSDENIED;
     }
 
-    if (!get_command_image(cmd, image, ARRAY_SIZE(image)))
+    if (!wex_command_image(cmd, image, ARRAY_SIZE(image), NULL))
     {
         err = ERROR_FILE_NOT_FOUND;
         ret = SE_ERR_FNF;
