@@ -69,6 +69,15 @@ WCHAR *file_drop_paths(IDataObject *data)
     return list;
 }
 
+/* Is a whole drive among them, or the root of the Linux file system? It is not copied, moved or thrown away by a drop. */
+BOOL file_drop_has_drive(const WCHAR *paths)
+{
+    for (; *paths; paths += wcslen(paths) + 1)
+        if (PathIsRootW(paths) || (paths[1] == ':' && !paths[2]) || !wcsicmp(paths, L"\\\\?\\unix") || !wcsicmp(paths, L"\\\\?\\unix\\"))
+            return TRUE;
+    return FALSE;
+}
+
 /* The menu after a drag with the right button. Returns the chosen effect, or DROPEFFECT_NONE. */
 DWORD file_drop_menu(POINTL pt, DWORD allowed, DWORD preferred)
 {
@@ -80,8 +89,8 @@ DWORD file_drop_menu(POINTL pt, DWORD allowed, DWORD preferred)
     };
     HMENU menu = CreatePopupMenu();
     POINT point = { pt.x, pt.y };
-    HWND owner = WindowFromPoint(point), created = NULL;
-    DWORD thread = GetCurrentThreadId(), source = GetWindowThreadProcessId(GetForegroundWindow(), NULL);
+    HWND owner = WindowFromPoint(point), created = NULL, front = GetForegroundWindow();
+    DWORD thread = GetCurrentThreadId(), source = GetWindowThreadProcessId(front, NULL);
     WCHAR text[64];
     DWORD ret;
     UINT i;
@@ -101,7 +110,7 @@ DWORD file_drop_menu(POINTL pt, DWORD allowed, DWORD preferred)
     if (GetWindowThreadProcessId(owner, NULL) != thread)
         owner = created = CreateWindowExW(WS_EX_TOOLWINDOW, L"Static", NULL, WS_POPUP, pt.x, pt.y, 0, 0, NULL, NULL, NULL, NULL);
     /* the program that the files come from had the mouse until now, so that nobody else may take the foreground from it */
-    if (source == thread || !AttachThreadInput(thread, source, TRUE)) source = 0;
+    if (source == thread || IsHungAppWindow(front) || !AttachThreadInput(thread, source, TRUE)) source = 0;
     SetForegroundWindow(GetAncestor(owner, GA_ROOT));
     ret = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, NULL);
     if (source) AttachThreadInput(thread, source, FALSE);
@@ -164,10 +173,45 @@ static DWORD effect_for_source(const struct file_drop *drop)
     return drop->effect == DROPEFFECT_MOVE ? DROPEFFECT_NONE : drop->effect;
 }
 
+static void tell_source(struct file_drop *drop)
+{
+    IAsyncOperation *source;
+
+    if (SUCCEEDED(CoGetInterfaceAndReleaseStream(drop->source, &IID_IAsyncOperation, (void **)&source)))
+    {
+        IAsyncOperation_EndOperation(source, drop->ok ? S_OK : E_ABORT, NULL, drop->ok ? effect_for_source(drop) : DROPEFFECT_NONE);
+        IAsyncOperation_Release(source);
+    }
+    drop->source = NULL;
+}
+
+/* The source waits for the end, but not the windows of this thread: on the desktop's there is the taskbar, too */
+static void wait_for_drop(HANDLE done)
+{
+    BOOL quit = FALSE;
+    MSG msg;
+
+    while (MsgWaitForMultipleObjects(1, &done, FALSE, INFINITE, quit ? QS_SENDMESSAGE : QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
+    {
+        if (quit) PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        while (!quit && PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+        {
+            if (msg.message == WM_QUIT)
+            {
+                PostQuitMessage(msg.wParam);
+                quit = TRUE;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    WaitForSingleObject(done, INFINITE);   /* in case the wait above failed: the thread uses the drop */
+}
+
 static DWORD WINAPI file_drop_thread(void *arg)
 {
     struct file_drop *drop = arg;
-    IAsyncOperation *source;
 
     do_file_drop(drop);
     if (drop->done)
@@ -175,12 +219,7 @@ static DWORD WINAPI file_drop_thread(void *arg)
         SetEvent(drop->done);
         return 0;
     }
-    if (SUCCEEDED(CoGetInterfaceAndReleaseStream(drop->source, &IID_IAsyncOperation, (void **)&source)))
-    {
-        IAsyncOperation_EndOperation(source, drop->ok ? S_OK : E_ABORT, NULL, drop->ok ? effect_for_source(drop) : DROPEFFECT_NONE);
-        IAsyncOperation_Release(source);
-    }
-    drop->source = NULL;
+    tell_source(drop);
     free_file_drop(drop);
     return 0;
 }
@@ -214,7 +253,7 @@ static IStream *get_async_source(IDataObject *data)
 DWORD file_drop_start(IDataObject *data, WCHAR *paths, const WCHAR *folder, DWORD effect, FILEOP_FLAGS flags)
 {
     struct file_drop *drop;
-    DWORD ret, index;
+    DWORD ret;
 
     if (!(drop = calloc(1, sizeof(*drop))))
     {
@@ -239,9 +278,10 @@ DWORD file_drop_start(IDataObject *data, WCHAR *paths, const WCHAR *folder, DWOR
     {
         if (SHCreateThread(file_drop_thread, drop, CTF_COINIT | CTF_PROCESS_REF, NULL)) return ret;
         do_file_drop(drop);
+        tell_source(drop);
     }
     else if ((drop->done = CreateEventW(NULL, TRUE, FALSE, NULL)) && SHCreateThread(file_drop_thread, drop, CTF_COINIT, NULL))
-        CoWaitForMultipleHandles(0, INFINITE, 1, &drop->done, &index);   /* the windows of this thread are painted meanwhile */
+        wait_for_drop(drop->done);
     else do_file_drop(drop);
     if (!drop->ok) ret = DROPEFFECT_NONE;
     free_file_drop(drop);

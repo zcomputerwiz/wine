@@ -1262,10 +1262,10 @@ static HRESULT WINAPI RecycleBin_DragOver(IDropTarget *iface, DWORD keys, POINTL
 
 static HRESULT WINAPI RecycleBin_DragEnter(IDropTarget *iface, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect)
 {
-    FORMATETC format;
+    WCHAR *paths = file_drop_paths(data);
 
-    InitFormatEtc(format, CF_HDROP, TYMED_HGLOBAL);
-    impl_from_IDropTarget(iface)->drop_files = IDataObject_QueryGetData(data, &format) == S_OK;
+    impl_from_IDropTarget(iface)->drop_files = paths && !file_drop_has_drive(paths);
+    free(paths);
     return RecycleBin_DragOver(iface, keys, pt, effect);
 }
 
@@ -1282,9 +1282,10 @@ static HRESULT WINAPI RecycleBin_Drop(IDropTarget *iface, IDataObject *data, DWO
     RecycleBin_DragOver(iface, keys, pt, effect);
     if (!*effect) return S_OK;
     *effect = DROPEFFECT_NONE;
-    if ((paths = file_drop_paths(data)))
+    if ((paths = file_drop_paths(data)) && !file_drop_has_drive(paths))
         *effect = file_drop_start(data, paths, NULL, DROPEFFECT_MOVE,
                                   keys & MK_SHIFT ? FOF_NOCONFIRMATION : FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING);
+    else free(paths);
     return S_OK;
 }
 

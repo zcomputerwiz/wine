@@ -47,9 +47,18 @@ struct undo_op
 
 static struct undo_op stack[MAX_UNDO];
 static UINT depth;
-static struct undo_op recording;
-static int recording_level;   /* SHFileOperation calls itself for directories */
-static BOOL undoing;          /* the undo's own operations are not recorded */
+
+/* What a thread is doing: a drop copies on a thread of its own, and other operations go on beside it */
+struct undo_thread
+{
+    struct undo_thread *next;
+    DWORD id;
+    struct undo_op recording;
+    int level;       /* SHFileOperation calls itself for directories */
+    BOOL undoing;    /* the undo's own operations are not recorded */
+};
+
+static struct undo_thread *threads;
 
 static CRITICAL_SECTION undo_cs;
 static CRITICAL_SECTION_DEBUG undo_cs_debug =
@@ -74,32 +83,56 @@ static void free_op(struct undo_op *op)
     memset(op, 0, sizeof(*op));
 }
 
+/* The entry of the current thread, with undo_cs held */
+static struct undo_thread *get_thread(BOOL create)
+{
+    struct undo_thread *thread;
+    DWORD id = GetCurrentThreadId();
+
+    for (thread = threads; thread; thread = thread->next) if (thread->id == id) return thread;
+    if (!create || !(thread = calloc(1, sizeof(*thread)))) return NULL;
+    thread->id = id;
+    thread->next = threads;
+    threads = thread;
+    return thread;
+}
+
+static void remove_thread(struct undo_thread *thread)
+{
+    struct undo_thread **ptr = &threads;
+
+    while (*ptr != thread) ptr = &(*ptr)->next;
+    *ptr = thread->next;
+    free_op(&thread->recording);
+    free(thread);
+}
+
 void undo_begin(enum undo_kind kind)
 {
+    struct undo_thread *thread;
+
     EnterCriticalSection(&undo_cs);
-    if (!undoing && !recording_level++)
-    {
-        free_op(&recording);
-        recording.kind = kind;
-    }
+    if ((thread = get_thread(TRUE)) && !thread->undoing && !thread->level++) thread->recording.kind = kind;
     LeaveCriticalSection(&undo_cs);
 }
 
 void undo_add(const WCHAR *from, const WCHAR *to)
 {
+    struct undo_thread *thread;
     WCHAR **new_from, **new_to;
+    struct undo_op *op;
 
     EnterCriticalSection(&undo_cs);
-    if (!undoing && recording_level == 1 && recording.kind != UNDO_NONE &&
-        (new_from = realloc(recording.from, (recording.count + 1) * sizeof(WCHAR *))))
+    if ((thread = get_thread(FALSE)) && !thread->undoing && thread->level == 1 && (op = &thread->recording)->kind != UNDO_NONE &&
+        (new_from = realloc(op->from, (op->count + 1) * sizeof(WCHAR *))))
     {
-        recording.from = new_from;
-        if ((new_to = realloc(recording.to, (recording.count + 1) * sizeof(WCHAR *))))
+        op->from = new_from;
+        if ((new_to = realloc(op->to, (op->count + 1) * sizeof(WCHAR *))))
         {
-            recording.to = new_to;
-            recording.from[recording.count] = wcsdup(from);
-            recording.to[recording.count] = to ? wcsdup(to) : NULL;
-            recording.count++;
+            op->to = new_to;
+            op->from[op->count] = wcsdup(from);
+            op->to[op->count] = to ? wcsdup(to) : NULL;
+            op->count++;
         }
     }
     LeaveCriticalSection(&undo_cs);
@@ -107,18 +140,24 @@ void undo_add(const WCHAR *from, const WCHAR *to)
 
 void undo_end(void)
 {
+    struct undo_thread *thread;
+
     EnterCriticalSection(&undo_cs);
-    if (!undoing && recording_level && !--recording_level && recording.count)
+    if ((thread = get_thread(FALSE)) && !thread->undoing && thread->level && !--thread->level)
     {
-        if (depth == MAX_UNDO)
+        if (thread->recording.count)
         {
-            free_op(&stack[0]);
-            memmove(stack, stack + 1, (MAX_UNDO - 1) * sizeof(*stack));
-            memset(&stack[MAX_UNDO - 1], 0, sizeof(*stack));
-            depth--;
+            if (depth == MAX_UNDO)
+            {
+                free_op(&stack[0]);
+                memmove(stack, stack + 1, (MAX_UNDO - 1) * sizeof(*stack));
+                memset(&stack[MAX_UNDO - 1], 0, sizeof(*stack));
+                depth--;
+            }
+            stack[depth++] = thread->recording;
+            memset(&thread->recording, 0, sizeof(thread->recording));
         }
-        stack[depth++] = recording;
-        memset(&recording, 0, sizeof(recording));
+        remove_thread(thread);
     }
     LeaveCriticalSection(&undo_cs);
 }
@@ -155,20 +194,21 @@ static void move_back(const WCHAR *from, const WCHAR *to, HWND hwnd)
 /* Revert the newest operation.  Windows asks before it deletes the copies of an undone copy. */
 BOOL undo_run(HWND hwnd)
 {
+    struct undo_thread *thread;
     struct undo_op op;
     WCHAR *list, *p;
     UINT i, len = 1;
     BOOL ret = TRUE;
 
     EnterCriticalSection(&undo_cs);
-    if (!depth || undoing)
+    if (!depth || !(thread = get_thread(TRUE)) || thread->undoing || thread->level)
     {
         LeaveCriticalSection(&undo_cs);
         return FALSE;
     }
     op = stack[--depth];
     memset(&stack[depth], 0, sizeof(stack[depth]));
-    undoing = TRUE;
+    thread->undoing = TRUE;
     LeaveCriticalSection(&undo_cs);
 
     TRACE("undoing kind %u, %u items\n", op.kind, op.count);
@@ -199,7 +239,7 @@ BOOL undo_run(HWND hwnd)
     }
 
     EnterCriticalSection(&undo_cs);
-    undoing = FALSE;
+    remove_thread(thread);
     LeaveCriticalSection(&undo_cs);
     free_op(&op);
     return ret;

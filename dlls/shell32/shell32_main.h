@@ -145,6 +145,7 @@ DWORD file_drop_menu(POINTL pt, DWORD allowed, DWORD preferred);
 DWORD file_drop_start(IDataObject *data, WCHAR *paths, const WCHAR *folder, DWORD effect, FILEOP_FLAGS flags);
 HRESULT get_item_drop_target(IShellFolder2 *parent, HWND hwnd, LPCITEMIDLIST item, void **out);
 BOOL drop_passes_file(const WCHAR *path);
+BOOL file_drop_has_drive(const WCHAR *paths);
 void set_moved_in_place(IDataObject *data);
 
 /* undo.c: Edit > Undo of the shell's file operations */

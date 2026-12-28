@@ -70,6 +70,7 @@ typedef struct {
     DWORD drop_effects_mask;
     DWORD drop_default;    /* the effect without keys: a move on the same drive, else a copy */
     BOOL drop_menu;        /* dragged with the right button */
+    BOOL in_place;         /* what is dragged is in this folder already */
 } IGenericSFImpl;
 
 static UINT cfShellIDList;
@@ -1723,20 +1724,23 @@ static ULONG WINAPI ISFDropTarget_Release(IDropTarget *iface)
 #define HIDA_GetPIDLFolder(pida) (LPCITEMIDLIST)(((LPBYTE)pida)+(pida)->aoffset[0])
 #define HIDA_GetPIDLItem(pida, i) (LPCITEMIDLIST)(((LPBYTE)pida)+(pida)->aoffset[i+1])
 
-/* The effect of a drop for the keys held, as on Windows: Ctrl copies, Shift moves, both make shortcuts */
-static DWORD drop_effect(const IGenericSFImpl *This, DWORD keys)
+/* The effect of a drop for the keys held, as on Windows: Ctrl copies, Shift moves, both make shortcuts. Without a key it is another
+ * than the usual one when the source or this folder does not allow that: a browser lets its files only be copied. */
+static DWORD drop_effect(const IGenericSFImpl *This, DWORD keys, DWORD allowed)
 {
-    DWORD effect;
+    DWORD effect, possible = allowed & (This->drop_effects_mask | (This->in_place ? DROPEFFECT_MOVE : 0)), other;
+
+    if (!(allowed & This->drop_effects_mask)) return DROPEFFECT_NONE;
+    other = possible & DROPEFFECT_COPY ? DROPEFFECT_COPY : possible & DROPEFFECT_LINK ? DROPEFFECT_LINK : DROPEFFECT_MOVE;
 
     if ((keys & (MK_CONTROL | MK_SHIFT)) == (MK_CONTROL | MK_SHIFT) || (keys & MK_ALT)) effect = DROPEFFECT_LINK;
     else if (keys & MK_CONTROL) effect = DROPEFFECT_COPY;
     else if (keys & MK_SHIFT) effect = DROPEFFECT_MOVE;
-    else effect = This->drop_default;
-    /* a move of what is here already: nothing is done, and nothing is wrong */
-    if (effect == DROPEFFECT_MOVE && This->drop_effects_mask) return effect;
+    else effect = possible & This->drop_default ? This->drop_default : other;
     /* the menu offers more than the keys say */
-    if (This->drop_menu && This->drop_effects_mask) return effect;
-    return effect & This->drop_effects_mask;
+    if (This->drop_menu && !(effect & possible)) return other;
+    /* a move of what is here already: nothing is done, and nothing is wrong */
+    return effect & possible;
 }
 
 static HRESULT WINAPI
@@ -1757,6 +1761,7 @@ ISFDropTarget_DragEnter (IDropTarget * iface, IDataObject * pDataObject,
     This->drop_effects_mask = DROPEFFECT_NONE;
     This->drop_default = DROPEFFECT_MOVE;
     This->drop_menu = !!(dwKeyState & MK_RBUTTON);
+    This->in_place = FALSE;
     if (This->sPathTarget && PathIsDirectoryW(This->sPathTarget) && (paths = file_drop_paths(pDataObject)))
     {
         This->drop_effects_mask = DROPEFFECT_COPY | DROPEFFECT_LINK;
@@ -1769,12 +1774,19 @@ ISFDropTarget_DragEnter (IDropTarget * iface, IDataObject * pDataObject,
             len = wcslen(p);
             if (!wcsnicmp(p, This->sPathTarget, len) && (!This->sPathTarget[len] || This->sPathTarget[len] == '\\')) into_itself = TRUE;
         }
+        This->in_place = !(This->drop_effects_mask & DROPEFFECT_MOVE);
         if (into_itself) This->drop_effects_mask = DROPEFFECT_NONE;   /* a folder, dropped on itself or in one of its own */
         if (!same_drive) This->drop_default = DROPEFFECT_COPY;
+        if (file_drop_has_drive(paths))
+        {
+            /* a whole drive is never copied or moved */
+            This->drop_effects_mask = DROPEFFECT_LINK;
+            This->in_place = FALSE;
+        }
         free(paths);
     }
 
-    *pdwEffect = drop_effect(This, dwKeyState);
+    *pdwEffect = drop_effect(This, dwKeyState, *pdwEffect);
 
     return S_OK;
 }
@@ -1791,7 +1803,7 @@ ISFDropTarget_DragOver (IDropTarget * iface, DWORD dwKeyState, POINTL pt,
         return E_INVALIDARG;
 
     This->drop_menu = !!(dwKeyState & MK_RBUTTON);
-    *pdwEffect = drop_effect(This, dwKeyState);
+    *pdwEffect = drop_effect(This, dwKeyState, *pdwEffect);
 
     return S_OK;
 }
@@ -1811,21 +1823,20 @@ ISFDropTarget_Drop (IDropTarget * iface, IDataObject * pDataObject,
                     DWORD dwKeyState, POINTL pt, DWORD * pdwEffect)
 {
     IGenericSFImpl *This = impl_from_IDropTarget(iface);
+    BOOL in_place = This->in_place;
     DWORD allowed, effect;
-    BOOL in_place;
     WCHAR *paths;
 
     TRACE("(%p)->(%p %ld {.x=%ld, .y=%ld} %p)\n", This, pDataObject, dwKeyState, pt.x, pt.y, pdwEffect);
 
     if (!pdwEffect || !pDataObject) return E_INVALIDARG;
     allowed = *pdwEffect & This->drop_effects_mask;
-    effect = drop_effect(This, dwKeyState) & allowed;   /* OLE gives the keys of the moment the button went up, without the button */
-    in_place = !(This->drop_effects_mask & DROPEFFECT_MOVE);
+    effect = drop_effect(This, dwKeyState, *pdwEffect);   /* OLE gives the keys of the moment the button went up, without the button */
     if (This->drop_menu && allowed)
     {
         /* items that are in this folder already can be moved in it: that is the business of the view */
         if (in_place) allowed |= *pdwEffect & DROPEFFECT_MOVE;
-        effect = file_drop_menu(pt, allowed, This->drop_default & allowed ? This->drop_default : DROPEFFECT_COPY);
+        effect = file_drop_menu(pt, allowed, drop_effect(This, 0, *pdwEffect));
     }
     This->drop_effects_mask = DROPEFFECT_NONE;
     *pdwEffect = DROPEFFECT_NONE;
