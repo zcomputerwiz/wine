@@ -106,7 +106,7 @@ extern DWORD WINAPI WNetGetCachedPassword(LPSTR,WORD,LPSTR,LPWORD,BYTE);
 static BOOL WININET_GetSetPassword( HWND hdlg, LPCWSTR szServer, 
                                     LPCWSTR szRealm, BOOL bSet )
 {
-    WCHAR *szResource, szUserPass[0x40];
+    WCHAR *szResource, szUserPass[INTERNET_MAX_USER_NAME_LENGTH + INTERNET_MAX_PASSWORD_LENGTH + 2];
     LPWSTR p;
     HWND hUserItem, hPassItem;
     DWORD r, dwMagic = 19;
@@ -132,7 +132,7 @@ static BOOL WININET_GetSetPassword( HWND hdlg, LPCWSTR szServer,
     if( bSet )
     {
         szUserPass[0] = 0;
-        GetWindowTextW( hUserItem, szUserPass, ARRAY_SIZE( szUserPass ) - 1 );
+        GetWindowTextW( hUserItem, szUserPass, INTERNET_MAX_USER_NAME_LENGTH + 1 );
         lstrcatW(szUserPass, L":");
         u_len = lstrlenW( szUserPass );
         GetWindowTextW( hPassItem, szUserPass+u_len, ARRAY_SIZE( szUserPass ) - u_len );
@@ -265,7 +265,7 @@ static INT_PTR WINAPI WININET_ProxyPasswordDialog(
     case WM_COMMAND:
         if( wParam == IDOK )
         {
-            WCHAR username[0x20], password[0x20];
+            WCHAR username[INTERNET_MAX_USER_NAME_LENGTH + 1], password[INTERNET_MAX_PASSWORD_LENGTH + 1];
 
             username[0] = 0;
             hitem = GetDlgItem( hdlg, IDC_USERNAME );
@@ -342,7 +342,7 @@ static INT_PTR WINAPI WININET_PasswordDialog(
     case WM_COMMAND:
         if( wParam == IDOK )
         {
-            WCHAR username[0x20], password[0x20];
+            WCHAR username[INTERNET_MAX_USER_NAME_LENGTH + 1], password[INTERNET_MAX_PASSWORD_LENGTH + 1];
 
             username[0] = 0;
             hitem = GetDlgItem( hdlg, IDC_USERNAME );
