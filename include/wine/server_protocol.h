@@ -7326,6 +7326,61 @@ struct set_gdi_handles_addr_reply
 };
 
 
+
+struct set_thread_execution_state_request
+{
+    struct request_header __header;
+    unsigned int   state;
+};
+struct set_thread_execution_state_reply
+{
+    struct reply_header __header;
+    unsigned int   old_state;
+    char __pad_12[4];
+};
+
+
+struct get_session_execution_state_request
+{
+    struct request_header __header;
+    int            open_event;
+};
+struct get_session_execution_state_reply
+{
+    struct reply_header __header;
+    unsigned int   state;
+    unsigned int   display_seq;
+    unsigned int   system_seq;
+    obj_handle_t   event;
+};
+
+
+struct create_power_request_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct create_power_request_reply
+{
+    struct reply_header __header;
+    obj_handle_t   handle;
+    char __pad_12[4];
+};
+
+
+struct set_power_request_request
+{
+    struct request_header __header;
+    obj_handle_t   handle;
+    unsigned int   type;
+    int            set;
+};
+struct set_power_request_reply
+{
+    struct reply_header __header;
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7694,6 +7749,10 @@ enum request
     REQ_set_low_folders,
     REQ_get_gui_resources,
     REQ_set_gdi_handles_addr,
+    REQ_set_thread_execution_state,
+    REQ_get_session_execution_state,
+    REQ_create_power_request,
+    REQ_set_power_request,
     REQ_NB_REQUESTS
 };
 
@@ -8067,6 +8126,10 @@ union generic_request
     struct set_low_folders_request set_low_folders_request;
     struct get_gui_resources_request get_gui_resources_request;
     struct set_gdi_handles_addr_request set_gdi_handles_addr_request;
+    struct set_thread_execution_state_request set_thread_execution_state_request;
+    struct get_session_execution_state_request get_session_execution_state_request;
+    struct create_power_request_request create_power_request_request;
+    struct set_power_request_request set_power_request_request;
 };
 union generic_reply
 {
@@ -8438,8 +8501,12 @@ union generic_reply
     struct set_low_folders_reply set_low_folders_reply;
     struct get_gui_resources_reply get_gui_resources_reply;
     struct set_gdi_handles_addr_reply set_gdi_handles_addr_reply;
+    struct set_thread_execution_state_reply set_thread_execution_state_reply;
+    struct get_session_execution_state_reply get_session_execution_state_reply;
+    struct create_power_request_reply create_power_request_reply;
+    struct set_power_request_reply set_power_request_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1024
+#define SERVER_PROTOCOL_VERSION 1025
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

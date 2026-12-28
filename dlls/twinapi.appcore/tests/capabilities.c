@@ -27,6 +27,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winuser.h"
+#include "winternl.h"
 
 #define COBJMACROS
 #include "winstring.h"
@@ -196,12 +197,25 @@ static void test_capabilities(void)
     if (factory) IActivationFactory_Release( factory );
 }
 
+static DWORD WINAPI display_req_thread( void *arg )
+{
+    IDisplayRequest *request = arg;
+    HRESULT hr = IDisplayRequest_RequestActive( request );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    return 0;
+}
+
 static void test_DisplayRequest(void)
 {
+    NTSTATUS (WINAPI *pNtPowerInformation)( POWER_INFORMATION_LEVEL, PVOID, ULONG, PVOID, ULONG );
     IActivationFactory *factory;
     IDisplayRequest *request;
     IInspectable *instance;
+    ULONG sys_state = 0;
+    HANDLE thread;
     HRESULT hr;
+
+    pNtPowerInformation = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtPowerInformation" );
 
     if (!(instance = activate( L"Windows.System.Display.DisplayRequest" )))
     {
@@ -214,6 +228,18 @@ static void test_DisplayRequest(void)
 
     hr = IDisplayRequest_RequestRelease( request );
     ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
+
+    /* a request activated on a thread that exits must stay active until released */
+    thread = CreateThread( NULL, 0, display_req_thread, request, 0, NULL );
+    ok( thread != NULL, "CreateThread failed.\n" );
+    WaitForSingleObject( thread, 5000 );
+    CloseHandle( thread );
+    if (pNtPowerInformation && !pNtPowerInformation( SystemExecutionState, NULL, 0, &sys_state, sizeof(sys_state) ))
+        ok( (sys_state & ES_DISPLAY_REQUIRED) != 0, "DisplayRequest dropped after thread exit: %#lx.\n", sys_state );
+    hr = IDisplayRequest_RequestRelease( request );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (pNtPowerInformation && !pNtPowerInformation( SystemExecutionState, NULL, 0, &sys_state, sizeof(sys_state) ))
+        ok( (sys_state & ES_DISPLAY_REQUIRED) == 0, "DisplayRequest not cleared on release: %#lx.\n", sys_state );
     hr = IDisplayRequest_RequestActive( request );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IDisplayRequest_RequestActive( request );
@@ -224,6 +250,18 @@ static void test_DisplayRequest(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IDisplayRequest_RequestRelease( request );
     ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
+
+    /* a request activated on a thread that exits must stay active until released */
+    thread = CreateThread( NULL, 0, display_req_thread, request, 0, NULL );
+    ok( thread != NULL, "CreateThread failed.\n" );
+    WaitForSingleObject( thread, 5000 );
+    CloseHandle( thread );
+    if (pNtPowerInformation && !pNtPowerInformation( SystemExecutionState, NULL, 0, &sys_state, sizeof(sys_state) ))
+        ok( (sys_state & ES_DISPLAY_REQUIRED) != 0, "DisplayRequest dropped after thread exit: %#lx.\n", sys_state );
+    hr = IDisplayRequest_RequestRelease( request );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (pNtPowerInformation && !pNtPowerInformation( SystemExecutionState, NULL, 0, &sys_state, sizeof(sys_state) ))
+        ok( (sys_state & ES_DISPLAY_REQUIRED) == 0, "DisplayRequest not cleared on release: %#lx.\n", sys_state );
 
     /* a request that is still active when the object goes away is released with it */
     hr = IDisplayRequest_RequestActive( request );

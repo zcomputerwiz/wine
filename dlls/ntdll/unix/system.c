@@ -4745,11 +4745,18 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input, 
     case SystemExecutionState:
     {
         ULONG *state = output;
-        WARN("semi-stub: SystemExecutionState\n"); /* Needed for .NET Framework, but using a FIXME is really noisy. */
-        if (input != NULL) return STATUS_INVALID_PARAMETER;
-        /* FIXME: The actual state should be the value set by SetThreadExecutionState which is not currently implemented. */
-        *state = ES_USER_PRESENT;
-        return STATUS_SUCCESS;
+        NTSTATUS status;
+
+        if (input || !output) return STATUS_INVALID_PARAMETER;
+        if (out_size < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
+        SERVER_START_REQ( get_session_execution_state )
+        {
+            req->open_event = 0;
+            /* ES_USER_PRESENT stays set for .NET callers; Windows does not show the away mode */
+            if (!(status = wine_server_call( req ))) *state = (reply->state & ~ES_AWAYMODE_REQUIRED) | ES_USER_PRESENT;
+        }
+        SERVER_END_REQ;
+        return status;
     }
 
     case ProcessorInformation:
@@ -4931,10 +4938,14 @@ NTSTATUS WINAPI NtInitiatePowerAction( POWER_ACTION action, SYSTEM_POWER_STATE s
  */
 NTSTATUS WINAPI NtSetThreadExecutionState( EXECUTION_STATE new_state, EXECUTION_STATE *old_state )
 {
-    static EXECUTION_STATE current = ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_USER_PRESENT;
+    NTSTATUS status;
 
-    WARN( "(0x%x, %p): stub, harmless.\n", new_state, old_state );
-    *old_state = current;
-    if (!(current & ES_CONTINUOUS) || (new_state & ES_CONTINUOUS)) current = new_state;
-    return STATUS_SUCCESS;
+    if (!old_state) return STATUS_INVALID_PARAMETER;
+    SERVER_START_REQ( set_thread_execution_state )
+    {
+        req->state = new_state;
+        if (!(status = wine_server_call( req ))) *old_state = reply->old_state;
+    }
+    SERVER_END_REQ;
+    return status;
 }
