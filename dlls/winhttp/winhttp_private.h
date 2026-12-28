@@ -179,6 +179,7 @@ struct authinfo
     char *data;
     unsigned int data_len;
     BOOL finished; /* finished authenticating */
+    BOOL unasked;  /* begun before the server has named what it takes */
 };
 
 struct queue

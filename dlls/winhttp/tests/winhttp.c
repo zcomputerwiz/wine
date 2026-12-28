@@ -5042,7 +5042,7 @@ static DWORD CALLBACK login_server_thread(void *arg)
     return 0;
 }
 
-static DWORD get_login_answer(HINTERNET ses, int port, const WCHAR *path, const WCHAR *user, char *answer, DWORD answer_size)
+static DWORD get_login_answer(HINTERNET ses, int port, const WCHAR *path, const WCHAR *user, BOOL set, char *answer, DWORD answer_size)
 {
     DWORD status, size, level = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH; /* not as the user who runs this */
     HINTERNET con, req;
@@ -5054,7 +5054,12 @@ static DWORD get_login_answer(HINTERNET ses, int port, const WCHAR *path, const 
     ok(req != NULL, "got error %lu\n", GetLastError());
     ret = WinHttpSetOption(req, WINHTTP_OPTION_AUTOLOGON_POLICY, &level, sizeof(level));
     ok(ret, "got error %lu\n", GetLastError());
-    if (user)
+    if (user && set)
+    {
+        ret = WinHttpSetCredentials(req, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_NTLM, user, L"any", NULL);
+        ok(ret, "got error %lu\n", GetLastError());
+    }
+    else if (user)
     {
         ret = WinHttpSetOption(req, WINHTTP_OPTION_USERNAME, (void *)user, wcslen(user));
         ok(ret, "got error %lu\n", GetLastError());
@@ -5082,6 +5087,7 @@ static void test_connection_login(void)
         const WCHAR *path, *user;
         BOOL same_connection;
         const char *expect;
+        BOOL set; /* the credentials with WinHttpSetCredentials(), and not as options */
     }
     tests[] =
     {
@@ -5093,6 +5099,13 @@ static void test_connection_login(void)
         { "nobody, login", TRUE, L"/login", NULL, FALSE, "-" },
         { "same", TRUE, L"/login", L"ann", FALSE, "ann" },
         { "another", TRUE, L"/login", L"bob", FALSE, "bob" },
+        /* these begin the login themselves, and so change the user */
+        { "nobody, set", FALSE, L"/login", NULL, TRUE, "ann", TRUE },
+        { "same, set", FALSE, L"/login", L"ann", TRUE, "ann", TRUE },
+        { "another, set", FALSE, L"/login", L"bob", TRUE, "bob", TRUE },
+        { "another, set, no login", FALSE, L"/", L"bob", TRUE, "bob", TRUE },
+        { "nobody, set", TRUE, L"/login", NULL, FALSE, "-", TRUE },
+        { "another, set", TRUE, L"/login", L"bob", FALSE, "bob", TRUE },
     };
     struct sockaddr_in addr = { AF_INET };
     int size = sizeof(addr), number, number2;
@@ -5117,8 +5130,8 @@ static void test_connection_login(void)
         ok(ses != NULL, "got error %lu\n", GetLastError());
         ses2 = tests[i].two_sessions ? WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0) : ses;
 
-        status = get_login_answer(ses, ntohs(addr.sin_port), L"/login", L"ann", answer, sizeof(answer));
-        if (status == 401 && strcmp(winetest_platform, "windows"))
+        status = get_login_answer(ses, ntohs(addr.sin_port), L"/login", L"ann", tests[i].set, answer, sizeof(answer));
+        if (!i && status == 401 && strcmp(winetest_platform, "windows"))
         {
             skip("no NTLM\n");
             if (ses2 != ses) WinHttpCloseHandle(ses2);
@@ -5129,7 +5142,8 @@ static void test_connection_login(void)
         ok(status == 200, "got status %lu\n", status);
         ok(sscanf(answer, "%d %31s", &number, user) == 2 && !strcmp(user, "ann"), "got %s\n", answer);
 
-        status = get_login_answer(ses2, ntohs(addr.sin_port), tests[i].path, tests[i].user, answer, sizeof(answer));
+        status = get_login_answer(ses2, ntohs(addr.sin_port), tests[i].path, tests[i].user, tests[i].set, answer,
+                                  sizeof(answer));
         ok(status == (wcscmp(tests[i].path, L"/login") || strcmp(tests[i].expect, "-") ? 200 : 401), "got status %lu\n", status);
         ok(sscanf(answer, "%d %31s", &number2, user) == 2 && !strcmp(user, tests[i].expect), "got %s\n", answer);
         ok((number == number2) == tests[i].same_connection, "got connection %d after %d\n", number2, number);

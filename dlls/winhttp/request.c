@@ -1618,6 +1618,7 @@ static struct authinfo *alloc_authinfo(void)
     ret->data      = NULL;
     ret->data_len  = 0;
     ret->finished  = FALSE;
+    ret->unasked   = FALSE;
     return ret;
 }
 
@@ -1653,7 +1654,7 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
     const WCHAR *auth_target, *username, *password;
     WCHAR auth_value[2048], *auth_reply;
     DWORD len = sizeof(auth_value), len_scheme, flags;
-    BOOL ret, has_auth_value;
+    BOOL ret, has_auth_value = TRUE;
 
     if (scheme == SCHEME_INVALID) return FALSE;
 
@@ -1665,7 +1666,8 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
         auth_target = L"Authorization";
         if (request->creds[TARGET_SERVER][scheme].username)
         {
-            if (scheme != SCHEME_BASIC && !has_auth_value) return FALSE;
+            /* as on Windows the login begins without having been asked for */
+            if (!has_auth_value) wcscpy( auth_value, auth_schemes[scheme].str );
             username = request->creds[TARGET_SERVER][scheme].username;
             password = request->creds[TARGET_SERVER][scheme].password;
         }
@@ -1700,6 +1702,14 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
         return FALSE;
     }
     authinfo = *auth_ptr;
+
+    if (authinfo && !authinfo->finished && authinfo->scheme != scheme)
+    {
+        /* the server wants another one than that we began with */
+        if (!username || !password || (scheme != SCHEME_BASIC && !authinfo->unasked)) return FALSE;
+        destroy_authinfo( authinfo );
+        *auth_ptr = authinfo = NULL;
+    }
 
     switch (scheme)
     {
@@ -1781,6 +1791,7 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
                 return FALSE;
             }
             authinfo->scheme = scheme;
+            authinfo->unasked = target == WINHTTP_AUTH_TARGET_SERVER && !has_auth_value;
         }
         else if (authinfo->finished) return FALSE;
 
@@ -2823,12 +2834,12 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     WCHAR buf[21];
     char *wire_req;
     int bytes_sent;
-    BOOL chunked, keep = FALSE;
+    BOOL recursive = request->state == REQUEST_STATE_RECURSIVE_REQUEST, chunked, keep = FALSE;
 
     TRACE( "request state %d.\n", request->state );
 
     /* nobody else gets the connection between the steps of a login */
-    if (request->state != REQUEST_STATE_RECURSIVE_REQUEST) clear_authorization( request );
+    if (!recursive) clear_authorization( request );
     else keep = is_connection_login( request->authinfo ) || is_connection_login( request->proxy_authinfo );
     request->reply_len = 0;
     request->proxy_connect_reply = FALSE;
@@ -2854,17 +2865,23 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     if (connect->hostname)
         add_host_header( request, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW );
 
-    if (request->creds[TARGET_SERVER][SCHEME_NTLM].username)
-        do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_NTLM );
-    else if (request->creds[TARGET_SERVER][SCHEME_BASIC].username)
-        do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC );
-
-    if (request->creds[TARGET_PROXY][SCHEME_NTLM].username)
-        do_authorization( request, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_NTLM );
-    else if (request->creds[TARGET_PROXY][SCHEME_BASIC].username)
-        do_authorization( request, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC );
-
+    if (!recursive) /* handle_authorization() has done the next step */
+    {
+        if (request->creds[TARGET_PROXY][SCHEME_NTLM].username)
+            do_authorization( request, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_NTLM );
+        else if (request->creds[TARGET_PROXY][SCHEME_BASIC].username)
+            do_authorization( request, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC );
+    }
     clear_response_headers( request );
+    if (!recursive)
+    {
+        if (request->creds[TARGET_SERVER][SCHEME_NEGOTIATE].username)
+            do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_NEGOTIATE );
+        else if (request->creds[TARGET_SERVER][SCHEME_NTLM].username)
+            do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_NTLM );
+        else if (request->creds[TARGET_SERVER][SCHEME_BASIC].username)
+            do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC );
+    }
 
     buflen = sizeof(buf);
     chunked = !query_headers( request, WINHTTP_QUERY_FLAG_REQUEST_HEADERS | WINHTTP_QUERY_TRANSFER_ENCODING,
