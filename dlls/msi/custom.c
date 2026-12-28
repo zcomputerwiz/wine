@@ -565,9 +565,9 @@ static UINT custom_proc_wrapper( MsiCustomActionEntryPoint entry, MSIHANDLE hins
 
 UINT CDECL __wine_msi_call_dll_function(DWORD client_pid, const GUID *guid)
 {
-    WCHAR endpoint[12];
+    WCHAR endpoint[MSI_CUSTOM_ENDPOINT_LEN];
 
-    swprintf(endpoint, ARRAY_SIZE(endpoint), L"msi%x", client_pid);
+    swprintf(endpoint, ARRAY_SIZE(endpoint), MSI_CUSTOM_ENDPOINT, client_pid);
     return custom_call_dll_function(endpoint, guid, NULL);
 }
 
@@ -1075,7 +1075,7 @@ static BOOL custom_start_rpc_server( MSIPACKAGE *package )
 {
     PSECURITY_DESCRIPTOR sd;
     RPC_STATUS status;
-    WCHAR endpoint[12];
+    WCHAR endpoint[MSI_CUSTOM_ENDPOINT_LEN];
 
     if (package->rpc_server_started) return TRUE;
 
@@ -1085,7 +1085,7 @@ static BOOL custom_start_rpc_server( MSIPACKAGE *package )
         ERR("no descriptor for the custom action endpoint\n");
         return FALSE;
     }
-    swprintf(endpoint, ARRAY_SIZE(endpoint), L"msi%x", GetCurrentProcessId());
+    swprintf(endpoint, ARRAY_SIZE(endpoint), MSI_CUSTOM_ENDPOINT, GetCurrentProcessId());
     status = RpcServerUseProtseqEpW((WCHAR *)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT, endpoint, sd);
     LocalFree(sd);
     if (status != RPC_S_OK)

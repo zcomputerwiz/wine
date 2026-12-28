@@ -1039,6 +1039,11 @@ extern UINT ACTION_CustomAction(MSIPACKAGE *package, const WCHAR *action);
 extern void custom_stop_server(HANDLE process, HANDLE pipe);
 /* WineExplorer: deferred custom actions without impersonation as SYSTEM in session 0 (syshost.c) */
 extern UINT custom_call_dll_function(const WCHAR *endpoint, const GUID *guid, const WCHAR *dll);
+/* WineExplorer (BXSRV-85): the ncalrpc endpoint of the process that runs a package's custom actions, from its process
+ * id. A name made from a process id begins with LRPC, so session 0's server neither remembers nor bridges it (process
+ * ids are per server; is_lrpc_pipe_name() in server/named_pipe.c) */
+#define MSI_CUSTOM_ENDPOINT L"LRPC-msi%x"
+#define MSI_CUSTOM_ENDPOINT_LEN 20
 extern BOOL custom_action_runs_in_syshost(const GUID *guid);
 extern BOOL msi_syshost_wanted(MSIPACKAGE *package, UINT type);
 extern UINT msi_syshost_connect(MSIPACKAGE *package, DWORD arch);

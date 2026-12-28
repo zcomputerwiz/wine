@@ -104,36 +104,76 @@ static int image_gone( const char *image )
     return image[0] && lstat( image, &st ) == -1 && errno == ENOENT;
 }
 
-/* C1: a full set first drops the names of images that are gone, and those that are no names of a service (COM's got in
- * until BXSRV-35); how many it dropped */
+/* BXSRV-85: lrpc\msi<hex> of msiexec.exe, the custom action endpoint before it was called LRPC-msi<hex> (a name made
+ * from a process id, which no set keeps); such names got into the set until then */
+static int old_msi_endpoint( const WCHAR *name, data_size_t len, const char *image )
+{
+    static const WCHAR prefix[] = {'l','r','p','c','\\','m','s','i'};
+    const char *base = strrchr( image, '/' );
+    size_t i, n;
+
+    base = base ? base + 1 : image;
+    if (strcasecmp( base, "msiexec.exe" )) return 0;
+    if (len <= sizeof(prefix) || memicmp_strW( name, prefix, sizeof(prefix) )) return 0;
+    n = (len - sizeof(prefix)) / sizeof(WCHAR);
+    if (n > 8) return 0;
+    for (i = 0; i < n; i++)
+    {
+        WCHAR c = name[ARRAY_SIZE(prefix) + i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
+    }
+    return 1;
+}
+
+/* C1: a full set first drops the names of images that are gone, those that are no names of a service (COM's got in
+ * until BXSRV-35), and msiexec's endpoints from before BXSRV-85; how many it dropped. It reads every image back, so
+ * it runs when a name is added, and for a lookup at most once a minute (BXSRV-85, C2) */
 static unsigned int evict_gone(void)
 {
     WCHAR name[XP_NAME_MAX];
     char image[XP_IMAGE_MAX];
     unsigned int i = 0, evicted = 0;
     data_size_t len;
+    const char *why;
 
     while (i < lrpc_names_count())
     {
         len = sizeof(name);
-        if (lrpc_names_at( i, name, &len, image, sizeof(image) ) && (image_gone( image ) || !is_lrpc_pipe_name( name, len )))
+        if (lrpc_names_at( i, name, &len, image, sizeof(image) ))
         {
-            log_name( image_gone( image ) ? "its image is gone: it leaves the remembered set"
-                                          : "no name of a service: it leaves the remembered set", name, len );
-            lrpc_names_remove( name, len );
-            evicted++;
-            continue;
+            if (image_gone( image )) why = "its image is gone: it leaves the remembered set";
+            else if (!is_lrpc_pipe_name( name, len )) why = "no name of a service: it leaves the remembered set";
+            else if (old_msi_endpoint( name, len, image )) why = "msiexec's endpoint by process id: it leaves the remembered set";
+            else why = NULL;
+            if (why)
+            {
+                log_name( why, name, len );
+                lrpc_names_remove( name, len );
+                evicted++;
+                continue;
+            }
         }
         i++;
     }
     return evicted;
 }
 
+/* BXSRV-85 (C2): may a lookup run the eviction now? Once a minute at most */
+static int eviction_due(void)
+{
+    static timeout_t last;
+
+    if (last && current_time - last < 60 * (timeout_t)TICKS_PER_SEC) return 0;
+    last = current_time;
+    return 1;
+}
+
 /* may session 0 look for NAME in the linked sessions? Not when a session 0 process made it (the first holder keeps
- * it, as in Windows' one namespace), unless its image is gone */
+ * it, as in Windows' one namespace), unless its image is gone. Nor when the set is full and NAME is not in it: a name
+ * session 0 made then could not be remembered, so a session's copy might be reached in its place (BXSRV-85) */
 int x_pipe_reverse_allowed( const WCHAR *name, data_size_t len )
 {
-    static unsigned int refused;
+    static unsigned int refused, refused_full;
     char image[XP_IMAGE_MAX];
     unsigned int error = get_error();
     struct x_peer *peer;
@@ -154,6 +194,11 @@ int x_pipe_reverse_allowed( const WCHAR *name, data_size_t len )
                                                 name, len );
             ret = 0;
         }
+    }
+    else if (lrpc_names_count() >= XP_SET_MAX && !(eviction_due() && evict_gone()))
+    {
+        if (!(refused_full++ % 1000)) log_name( "the remembered set is full: not looked for in the sessions", name, len );
+        ret = 0;
     }
     set_error( error );
     return ret;

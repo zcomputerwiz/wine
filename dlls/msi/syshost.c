@@ -293,11 +293,12 @@ static DWORD WINAPI relay_pump( void *arg )
 static void open_channel( struct msi_syshost *host, UINT32 id )
 {
     struct relay_channel *channel;
-    WCHAR name[48];
+    WCHAR name[48], endpoint[MSI_CUSTOM_ENDPOINT_LEN];
     DWORD mode = PIPE_READMODE_MESSAGE;
     HANDLE thread;
 
-    swprintf( name, ARRAY_SIZE(name), L"\\\\.\\pipe\\lrpc\\msi%x", GetCurrentProcessId() );
+    swprintf( endpoint, ARRAY_SIZE(endpoint), MSI_CUSTOM_ENDPOINT, GetCurrentProcessId() );
+    swprintf( name, ARRAY_SIZE(name), L"\\\\.\\pipe\\lrpc\\%s", endpoint );
     if (!(channel = calloc( 1, sizeof(*channel) ))) goto refuse;
     channel->host = host;
     channel->id = id;
