@@ -74,6 +74,7 @@ typedef struct
     BOOL   bUnicode;   /* send notifications in Unicode */
     DWORD  dwStyle;    /* styles for this control */
     COLORREF clrBk;    /* background color */
+    BOOL   bBkSet;     /* it is the program's */
     INT    nBorder;    /* border size for the control */
     INT    nButtonSize;/* size of the pager btns */
     INT    nPos;       /* scroll position */
@@ -431,6 +432,7 @@ PAGER_SetBkColor (PAGER_INFO* infoPtr, COLORREF clrBk)
     COLORREF clrTemp = infoPtr->clrBk;
 
     infoPtr->clrBk = clrBk;
+    infoPtr->bBkSet = TRUE;
     TRACE("[%p] %#lx\n", infoPtr->hwndSelf, infoPtr->clrBk);
 
     /* the native control seems to do things this way */
@@ -1137,6 +1139,11 @@ PAGER_WindowProc (HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 
         case WM_THEMECHANGED:
             return PAGER_ThemeChanged (infoPtr);
+
+        case WM_SYSCOLORCHANGE:
+            if (!infoPtr->bBkSet) infoPtr->clrBk = GetSysColor (COLOR_BTNFACE);
+            RedrawWindow (hwnd, NULL, 0, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME);
+            return 0;
 
         default:
             return DefWindowProcW (hwnd, uMsg, wParam, lParam);

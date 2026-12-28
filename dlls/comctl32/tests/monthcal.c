@@ -2081,6 +2081,51 @@ static void init_functions(void)
 #undef X
 }
 
+static void test_system_colors(BOOL is_v6)
+{
+    static const INT index[] = {COLOR_WINDOW, COLOR_WINDOWTEXT, COLOR_ACTIVECAPTION, COLOR_GRAYTEXT};
+    static const COLORREF colors[] = {RGB(1, 2, 3), RGB(0x11, 0x12, 0x13), RGB(0x21, 0x22, 0x23), RGB(0x31, 0x32, 0x33)};
+    static const struct { UINT color; UINT system; } map[] =
+    {
+        {MCSC_BACKGROUND, 0}, {MCSC_TEXT, 1}, {MCSC_TITLEBK, 2}, {MCSC_MONTHBK, 0}, {MCSC_TRAILINGTEXT, 3},
+    };
+    COLORREF old[ARRAY_SIZE(index)], color, expected;
+    HWND hwnd, own;
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(index); i++) old[i] = GetSysColor(index[i]);
+    hwnd = CreateWindowA(MONTHCAL_CLASSA, NULL, WS_CHILD, 0, 0, 300, 300, parent_wnd, NULL, NULL, NULL);
+    ok(!!hwnd, "Failed to create a month calendar, error %lu.\n", GetLastError());
+    own = CreateWindowA(MONTHCAL_CLASSA, NULL, WS_CHILD, 0, 0, 300, 300, parent_wnd, NULL, NULL, NULL);
+    ok(!!own, "Failed to create a month calendar, error %lu.\n", GetLastError());
+    /* the color that it has already */
+    color = SendMessageA(own, MCM_SETCOLOR, MCSC_TRAILINGTEXT, old[3]);
+    ok(color == old[3], "Got color %#lx, expected %#lx.\n", color, old[3]);
+
+    SetSysColors(ARRAY_SIZE(index), index, colors);
+    for (i = 0; i < ARRAY_SIZE(map); i++)
+    {
+        color = SendMessageA(hwnd, MCM_GETCOLOR, map[i].color, 0);
+        ok(color == old[map[i].system], "Color %u: got %#lx, expected %#lx.\n", map[i].color, color, old[map[i].system]);
+    }
+
+    /* version 5 keeps the colors of its creation, version 6 only when the program has set one of them */
+    SendMessageA(hwnd, WM_SYSCOLORCHANGE, 0, 0);
+    SendMessageA(own, WM_SYSCOLORCHANGE, 0, 0);
+    for (i = 0; i < ARRAY_SIZE(map); i++)
+    {
+        expected = is_v6 ? colors[map[i].system] : old[map[i].system];
+        color = SendMessageA(hwnd, MCM_GETCOLOR, map[i].color, 0);
+        ok(color == expected, "Color %u: got %#lx, expected %#lx.\n", map[i].color, color, expected);
+        color = SendMessageA(own, MCM_GETCOLOR, map[i].color, 0);
+        ok(color == old[map[i].system], "Color %u: got %#lx, expected %#lx.\n", map[i].color, color, old[map[i].system]);
+    }
+
+    SetSysColors(ARRAY_SIZE(index), index, old);
+    DestroyWindow(hwnd);
+    DestroyWindow(own);
+}
+
 START_TEST(monthcal)
 {
     INITCOMMONCONTROLSEX iccex;
@@ -2116,6 +2161,7 @@ START_TEST(monthcal)
     test_killfocus();
     test_daystate();
     test_sel_notify();
+    test_system_colors(FALSE);
 
     if (!load_v6_module(&ctx_cookie, &hCtx))
     {
@@ -2127,6 +2173,7 @@ START_TEST(monthcal)
     test_get_set_border();
     test_MCM_SIZERECTTOMIN();
     test_MCM_GETCALENDARCOUNT();
+    test_system_colors(TRUE);
 
     unload_v6_module(ctx_cookie, hCtx);
 
