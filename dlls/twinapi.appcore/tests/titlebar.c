@@ -29,6 +29,7 @@
 #include "roapi.h"
 
 #define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Foundation_Collections
 #define WIDL_using_Windows_UI_Core
 #define WIDL_using_Windows_UI_ViewManagement
 #define WIDL_using_Windows_ApplicationModel
@@ -915,12 +916,43 @@ static HRESULT WINAPI view_GetTrustLevel( IFrameworkView *iface, TrustLevel *lev
     return E_NOTIMPL;
 }
 
+/* the view's own bag: WinUI 2 keeps an object in it, without a check that the view has the interface. That it is empty
+ * at first and the same object each time is not measured on Windows. */
+static void test_view_properties( ICoreApplicationView *view )
+{
+    IPropertySet *set = NULL, *again = NULL;
+    IMap_HSTRING_IInspectable *map;
+    ICoreApplicationView5 *view5;
+    UINT32 size = 0xdead;
+    HRESULT hr;
+
+    hr = ICoreApplicationView_QueryInterface( view, &IID_ICoreApplicationView5, (void **)&view5 );
+    ok( hr == S_OK, "got %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = ICoreApplicationView5_get_Properties( view5, &set );
+    ok( hr == S_OK && set, "got %#lx, %p.\n", hr, set );
+    hr = ICoreApplicationView5_get_Properties( view5, &again );
+    ok( hr == S_OK && again == set, "got %#lx, %p and %p.\n", hr, set, again );
+    if (again) IPropertySet_Release( again );
+    if (set)
+    {
+        hr = IPropertySet_QueryInterface( set, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+        ok( hr == S_OK, "got %#lx.\n", hr );
+        hr = IMap_HSTRING_IInspectable_get_Size( map, &size );
+        ok( hr == S_OK && !size, "got %#lx, size %u.\n", hr, size );
+        IMap_HSTRING_IInspectable_Release( map );
+        IPropertySet_Release( set );
+    }
+    ICoreApplicationView5_Release( view5 );
+}
+
 static HRESULT WINAPI view_Initialize( IFrameworkView *iface, ICoreApplicationView *view )
 {
     ICoreApplicationView3 *view3;
     EventRegistrationToken token;
     HRESULT hr;
 
+    test_view_properties( view );
     hr = ICoreApplicationView_QueryInterface( view, &IID_ICoreApplicationView3, (void **)&view3 );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     if (FAILED(hr)) return hr;

@@ -243,20 +243,17 @@ static HRESULT WINAPI core_application_remove_Resuming( ICoreApplication *iface,
     return lifecycle_remove( LIFECYCLE_RESUMING, token );
 }
 
-static HRESULT WINAPI core_application_get_Properties( ICoreApplication *iface, IPropertySet **value )
+/* a bag of the application or of a view: made empty when it is first asked for, the same one after */
+HRESULT property_bag_get( IPropertySet **bag, IPropertySet **value )
 {
-    /* the application's bag: one for the process, empty at first (measured on Windows 11) */
     static const WCHAR name[] = L"Windows.Foundation.Collections.PropertySet";
-    static IPropertySet *properties;
     IInspectable *inspectable;
     IPropertySet *set;
     HSTRING str;
     HRESULT hr;
 
-    TRACE( "iface %p, value %p.\n", iface, value );
-
     *value = NULL;
-    if (!properties)
+    if (!*bag)
     {
         if (FAILED(hr = WindowsCreateString( name, ARRAY_SIZE(name) - 1, &str ))) return hr;
         hr = RoActivateInstance( str, &inspectable );
@@ -265,10 +262,19 @@ static HRESULT WINAPI core_application_get_Properties( ICoreApplication *iface, 
         hr = IInspectable_QueryInterface( inspectable, &IID_IPropertySet, (void **)&set );
         IInspectable_Release( inspectable );
         if (FAILED(hr)) return hr;
-        if (InterlockedCompareExchangePointer( (void **)&properties, set, NULL )) IPropertySet_Release( set );
+        if (InterlockedCompareExchangePointer( (void **)bag, set, NULL )) IPropertySet_Release( set );
     }
-    IPropertySet_AddRef( (*value = properties) );
+    IPropertySet_AddRef( (*value = *bag) );
     return S_OK;
+}
+
+static HRESULT WINAPI core_application_get_Properties( ICoreApplication *iface, IPropertySet **value )
+{
+    /* one for the process, empty at first (measured on Windows 11) */
+    static IPropertySet *properties;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    return property_bag_get( &properties, value );
 }
 
 static HRESULT WINAPI core_application_GetCurrentView( ICoreApplication *iface, ICoreApplicationView **value )
