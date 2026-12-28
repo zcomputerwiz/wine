@@ -68,7 +68,6 @@ static void test_create_tooltip(BOOL is_v6)
     exp_style = WS_POPUP | WS_CLIPSIBLINGS;
     if (!is_v6)
         exp_style |= WS_BORDER;
-    todo_wine_if(is_v6)
     ok(style == exp_style || broken(style == (exp_style | WS_BORDER)) /* XP */,
         "Unexpected window style %#lx.\n", style);
 
@@ -1396,7 +1395,6 @@ static void test_TTM_ADJUSTRECT(BOOL is_v6)
     ret = SendMessageA(hwnd2, TTM_ADJUSTRECT, TRUE, (LPARAM)&rect2);
     ok(ret, "Got unexpected ret.\n");
     if (is_v6)
-        todo_wine
         ok(EqualRect(&rect2, &rect), "Expected rect %s, got %s.\n", wine_dbgstr_rect(&rect2),
            wine_dbgstr_rect(&rect));
     else
@@ -1426,7 +1424,6 @@ static void test_TTM_ADJUSTRECT(BOOL is_v6)
     ret = SendMessageA(hwnd2, TTM_ADJUSTRECT, FALSE, (LPARAM)&rect2);
     ok(ret, "Got unexpected ret.\n");
     if (is_v6)
-        todo_wine
         ok(EqualRect(&rect2, &rect), "Expected rect %s, got %s.\n", wine_dbgstr_rect(&rect2),
            wine_dbgstr_rect(&rect));
     else
@@ -1455,7 +1452,7 @@ static void test_system_colors(BOOL is_v6)
     static const INT index[] = {COLOR_INFOBK, COLOR_INFOTEXT};
     static const COLORREF colors[] = {RGB(0x33, 0x22, 0x11), RGB(0x66, 0x55, 0x44)};
     COLORREF old[ARRAY_SIZE(index)], color;
-    HWND parent, tip, own;
+    HWND parent, tip, own, half;
 
     old[0] = GetSysColor(COLOR_INFOBK);
     old[1] = GetSysColor(COLOR_INFOTEXT);
@@ -1468,6 +1465,10 @@ static void test_system_colors(BOOL is_v6)
     SendMessageA(own, TTM_SETTIPBKCOLOR, RGB(255, 0, 0), 0);
     SendMessageA(own, TTM_SETTIPTEXTCOLOR, RGB(0, 255, 0), 0);
 
+    half = CreateWindowA(TOOLTIPS_CLASSA, NULL, WS_POPUP, 0, 0, 0, 0, parent, NULL, NULL, NULL);
+    ok(!!half, "Failed to create a tooltip, error %lu.\n", GetLastError());
+    SendMessageA(half, TTM_SETTIPBKCOLOR, RGB(255, 0, 0), 0);
+
     color = SendMessageA(tip, TTM_GETTIPBKCOLOR, 0, 0);
     ok(color == old[0], "Got background %#lx, expected %#lx.\n", color, old[0]);
 
@@ -1476,6 +1477,12 @@ static void test_system_colors(BOOL is_v6)
     color = SendMessageA(tip, TTM_GETTIPBKCOLOR, 0, 0);
     ok(color == colors[0] || broken(is_v6 && color == old[0]) /* with a theme */, "Got background %#lx.\n", color);
     color = SendMessageA(tip, TTM_GETTIPTEXTCOLOR, 0, 0);
+    ok(color == colors[1] || broken(is_v6 && color == old[1]), "Got text %#lx.\n", color);
+
+    /* each color for itself */
+    color = SendMessageA(half, TTM_GETTIPBKCOLOR, 0, 0);
+    ok(color == RGB(255, 0, 0), "Got background %#lx.\n", color);
+    color = SendMessageA(half, TTM_GETTIPTEXTCOLOR, 0, 0);
     ok(color == colors[1] || broken(is_v6 && color == old[1]), "Got text %#lx.\n", color);
 
     /* colors of the program stay */

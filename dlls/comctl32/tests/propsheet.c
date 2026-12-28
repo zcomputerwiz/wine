@@ -1753,6 +1753,56 @@ static void init_uxtheme_functions(void)
 #undef X
 }
 
+static int color_messages[2];
+
+static INT_PTR CALLBACK color_page_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    static const WCHAR prop[] = L"index";
+
+    if (msg == WM_INITDIALOG) SetPropW(hwnd, prop, (HANDLE)(((PROPSHEETPAGEA *)lparam)->lParam + 1));
+    if (msg == WM_SYSCOLORCHANGE) color_messages[(ULONG_PTR)GetPropW(hwnd, prop) - 1]++;
+    if (msg == WM_NCDESTROY) RemovePropW(hwnd, prop);
+    return FALSE;
+}
+
+static void test_system_colors(void)
+{
+    PROPSHEETPAGEA page = {0};
+    HPROPSHEETPAGE pages[2];
+    PROPSHEETHEADERA header = {0};
+    HWND sheet;
+    int i;
+
+    page.dwSize = sizeof(page);
+    page.hInstance = GetModuleHandleA(NULL);
+    page.pszTemplate = (const char *)MAKEINTRESOURCE(IDD_PROP_PAGE_MESSAGE_TEST);
+    page.pfnDlgProc = color_page_proc;
+    for (i = 0; i < ARRAY_SIZE(pages); i++)
+    {
+        page.lParam = i;
+        pages[i] = pCreatePropertySheetPageA(&page);
+        ok(!!pages[i], "Failed to create page %d.\n", i);
+    }
+    header.dwSize = PROPSHEETHEADERA_V1_SIZE;
+    header.dwFlags = PSH_MODELESS;
+    header.nPages = ARRAY_SIZE(pages);
+    header.phpage = pages;
+    sheet = (HWND)pPropertySheetA(&header);
+    ok(!!sheet && sheet != (HWND)-1, "Failed to create the property sheet, error %lu.\n", GetLastError());
+
+    /* pages that were made get it, a hidden one too */
+    SendMessageA(sheet, WM_SYSCOLORCHANGE, 0, 0);
+    ok(color_messages[0] == 1, "Got %d messages.\n", color_messages[0]);
+    ok(!color_messages[1], "Got %d messages.\n", color_messages[1]);
+    SendMessageA(sheet, PSM_SETCURSEL, 1, 0);
+    color_messages[0] = color_messages[1] = 0;
+    SendMessageA(sheet, WM_SYSCOLORCHANGE, 0, 0);
+    ok(color_messages[0] == 1, "Got %d messages.\n", color_messages[0]);
+    ok(color_messages[1] == 1, "Got %d messages.\n", color_messages[1]);
+
+    DestroyWindow(sheet);
+}
+
 START_TEST(propsheet)
 {
     ULONG_PTR ctx_cookie;
@@ -1787,6 +1837,7 @@ START_TEST(propsheet)
     test_init_page_creation();
     test_QueryInitialFocus();
     test_hotkey_navigation();
+    test_system_colors();
 
     if (!load_v6_module(&ctx_cookie, &ctx))
         return;

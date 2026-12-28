@@ -100,6 +100,7 @@ typedef struct
     COLORREF    colors[MCSC_TRAILINGTEXT+1];
     HBRUSH      brushes[BrushLast];
     HPEN        pens[PenLast];
+    BOOL        colorsSet;      /* the program has set a color */
 
     HFONT	hFont;
     HFONT	hBoldFont;
@@ -1290,6 +1291,26 @@ MONTHCAL_GetColor(const MONTHCAL_INFO *infoPtr, UINT index)
   return infoPtr->colors[index];
 }
 
+static void MONTHCAL_GetSysColors(MONTHCAL_INFO *infoPtr)
+{
+  int i;
+
+  infoPtr->colors[MCSC_BACKGROUND]   = comctl32_color.clrWindow;
+  infoPtr->colors[MCSC_TEXT]         = comctl32_color.clrWindowText;
+  infoPtr->colors[MCSC_TITLEBK]      = comctl32_color.clrActiveCaption;
+  infoPtr->colors[MCSC_TITLETEXT]    = comctl32_color.clrWindow;
+  infoPtr->colors[MCSC_MONTHBK]      = comctl32_color.clrWindow;
+  infoPtr->colors[MCSC_TRAILINGTEXT] = comctl32_color.clrGrayText;
+
+  for (i = 0; i < BrushLast; i++) DeleteObject(infoPtr->brushes[i]);
+  infoPtr->brushes[BrushBackground]  = CreateSolidBrush(infoPtr->colors[MCSC_BACKGROUND]);
+  infoPtr->brushes[BrushTitle]       = CreateSolidBrush(infoPtr->colors[MCSC_TITLEBK]);
+  infoPtr->brushes[BrushMonth]       = CreateSolidBrush(infoPtr->colors[MCSC_MONTHBK]);
+
+  DeleteObject(infoPtr->pens[PenText]);
+  infoPtr->pens[PenText] = CreatePen(PS_SOLID, 1, infoPtr->colors[MCSC_TEXT]);
+}
+
 static LRESULT
 MONTHCAL_SetColor(MONTHCAL_INFO *infoPtr, UINT index, COLORREF color)
 {
@@ -1302,6 +1323,7 @@ MONTHCAL_SetColor(MONTHCAL_INFO *infoPtr, UINT index, COLORREF color)
 
   prev = infoPtr->colors[index];
   infoPtr->colors[index] = color;
+  infoPtr->colorsSet = TRUE;
 
   /* update cached brush */
   switch (index)
@@ -2765,19 +2787,8 @@ MONTHCAL_Create(HWND hwnd, LPCREATESTRUCTW lpcs)
 
   infoPtr->maxSelCount   = (infoPtr->dwStyle & MCS_MULTISELECT) ? 7 : 1;
 
-  infoPtr->colors[MCSC_BACKGROUND]   = comctl32_color.clrWindow;
-  infoPtr->colors[MCSC_TEXT]         = comctl32_color.clrWindowText;
-  infoPtr->colors[MCSC_TITLEBK]      = comctl32_color.clrActiveCaption;
-  infoPtr->colors[MCSC_TITLETEXT]    = comctl32_color.clrWindow;
-  infoPtr->colors[MCSC_MONTHBK]      = comctl32_color.clrWindow;
-  infoPtr->colors[MCSC_TRAILINGTEXT] = comctl32_color.clrGrayText;
-
-  infoPtr->brushes[BrushBackground]  = CreateSolidBrush(infoPtr->colors[MCSC_BACKGROUND]);
-  infoPtr->brushes[BrushTitle]       = CreateSolidBrush(infoPtr->colors[MCSC_TITLEBK]);
-  infoPtr->brushes[BrushMonth]       = CreateSolidBrush(infoPtr->colors[MCSC_MONTHBK]);
-
+  MONTHCAL_GetSysColors(infoPtr);
   infoPtr->pens[PenRed]  = CreatePen(PS_SOLID, 1, RGB(255, 0, 0));
-  infoPtr->pens[PenText] = CreatePen(PS_SOLID, 1, infoPtr->colors[MCSC_TEXT]);
 
   infoPtr->minSel = infoPtr->todaysDate;
   infoPtr->maxSel = infoPtr->todaysDate;
@@ -2991,6 +3002,14 @@ MONTHCAL_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 
   case WM_SYSCOLORCHANGE:
     COMCTL32_RefreshSysColors();
+#if __WINE_COMCTL32_VERSION == 6
+    /* one color of the program stops this for all of them; version 5 keeps those of its creation */
+    if (!infoPtr->colorsSet)
+    {
+      MONTHCAL_GetSysColors(infoPtr);
+      InvalidateRect(infoPtr->hwndSelf, NULL, TRUE);
+    }
+#endif
     return 0;
 
   case WM_STYLECHANGED:
