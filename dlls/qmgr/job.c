@@ -1267,16 +1267,13 @@ static HRESULT WINAPI http_options_SetSecurityFlags(
     IBackgroundCopyJobHttpOptions *iface,
     ULONG Flags)
 {
-    static const ULONG ssl_flags = BG_SSL_ENABLE_CRL_CHECK | BG_SSL_IGNORE_CERT_CN_INVALID | BG_SSL_IGNORE_CERT_DATE_INVALID |
-                                   BG_SSL_IGNORE_UNKNOWN_CA | BG_SSL_IGNORE_CERT_WRONG_USAGE;
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJobHttpOptions(iface);
     HRESULT hr = S_OK;
 
     TRACE("(%p)->(0x%08lx)\n", iface, Flags);
 
     /* there are three policies, of which only one can be meant */
-    if ((Flags & ~(ssl_flags | BG_HTTP_REDIRECT_POLICY_ALLOW_REPORT | BG_HTTP_REDIRECT_POLICY_DISALLOW |
-                   BG_HTTP_REDIRECT_POLICY_ALLOW_HTTPS_TO_HTTP)) ||
+    if ((Flags & ~VALID_SECURITY_FLAGS) ||
         (Flags & BG_HTTP_REDIRECT_POLICY_MASK) == (BG_HTTP_REDIRECT_POLICY_ALLOW_REPORT | BG_HTTP_REDIRECT_POLICY_DISALLOW))
         return E_NOTIMPL;
 

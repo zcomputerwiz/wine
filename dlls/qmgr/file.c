@@ -551,22 +551,46 @@ static UINT scheme_from_index(UINT index)
 
 static BOOL set_request_credentials(HINTERNET req, BackgroundCopyJobImpl *job)
 {
+    BOOL ret = TRUE;
     UINT i, j;
 
-    for (i = 0; i < BG_AUTH_TARGET_PROXY; i++)
+    /* the program can change them at any time */
+    EnterCriticalSection(&job->cs);
+    for (i = 0; ret && i < BG_AUTH_TARGET_PROXY; i++)
     {
         UINT target = target_from_index(i);
-        for (j = 0; j < BG_AUTH_SCHEME_PASSPORT; j++)
+        for (j = 0; ret && j < BG_AUTH_SCHEME_PASSPORT; j++)
         {
             UINT scheme = scheme_from_index(j);
             const WCHAR *username = job->http_options.creds[i][j].Credentials.Basic.UserName;
             const WCHAR *password = job->http_options.creds[i][j].Credentials.Basic.Password;
 
             if (!username) continue;
-            if (!WinHttpSetCredentials(req, target, scheme, username, password, NULL)) return FALSE;
+            ret = WinHttpSetCredentials(req, target, scheme, username, password, NULL);
         }
     }
-    return TRUE;
+    LeaveCriticalSection(&job->cs);
+    return ret;
+}
+
+/* The headers of the program. They go with the request, which has copied them when it returns. */
+static BOOL send_request_headers(HINTERNET req, BackgroundCopyJobImpl *job, struct request *request)
+{
+    WCHAR *headers = NULL;
+    BOOL ret;
+
+    EnterCriticalSection(&job->cs);
+    if (job->http_options.headers && !(headers = wcsdup(job->http_options.headers)))
+    {
+        LeaveCriticalSection(&job->cs);
+        SetLastError(ERROR_OUTOFMEMORY);
+        return FALSE;
+    }
+    LeaveCriticalSection(&job->cs);
+
+    ret = WinHttpSendRequest(req, headers, ~0u, NULL, 0, 0, (DWORD_PTR)request);
+    free(headers);
+    return ret;
 }
 
 struct connection
@@ -686,7 +710,7 @@ static HRESULT send_request(BackgroundCopyFileImpl *file, const WCHAR *verb, str
     if (!WinHttpAddRequestHeaders(conn->req, L"Accept-Encoding: identity\r\n", ~0u, WINHTTP_ADDREQ_FLAG_ADD)) goto failed;
     if (!wcscmp(verb, L"GET") && !add_conditions(file, conn->req)) goto failed;
 
-    if (!WinHttpSendRequest(conn->req, job->http_options.headers, ~0u, NULL, 0, 0, (DWORD_PTR)request)) goto failed;
+    if (!send_request_headers(conn->req, job, request)) goto failed;
     if ((hr = wait_for_completion(file, request)) != S_OK) return hr;
     if (!WinHttpReceiveResponse(conn->req, NULL)) goto failed;
     hr = wait_for_completion(file, request);

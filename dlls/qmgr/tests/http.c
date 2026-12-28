@@ -147,6 +147,23 @@ static void send_continue_answer( SOCKET s, BOOL body )
     if (server_waits) WaitForSingleObject( slow_release, 20000 );
 }
 
+/* what test_changing_options gives to the job, always one of the two and always whole */
+static LONG changing_requests, changing_wrong;
+
+static void check_changing_headers( const char *request )
+{
+    char value[2000], auth[64];
+
+    get_header( request, "\r\nX-Winetest: ", value, sizeof(value) );
+    InterlockedIncrement( &changing_requests );
+    if (!(strlen( value ) == 1500 && strspn( value, "a" ) == 1500) && !(strlen( value ) == 20 && strspn( value, "b" ) == 20))
+        InterlockedIncrement( &changing_wrong );
+    get_header( request, "\r\nAuthorization: ", auth, sizeof(auth) );
+    /* user:secret or somebody:else, for a service that sends them unasked */
+    if (auth[0] && strcmp( auth, "Basic dXNlcjpzZWNyZXQ=" ) && strcmp( auth, "Basic c29tZWJvZHk6ZWxzZQ==" ))
+        InterlockedIncrement( &changing_wrong );
+}
+
 static void send_answer( SOCKET s, const char *request )
 {
     BOOL body = strncmp( request, "HEAD ", 5 ), first = TRUE;
@@ -186,6 +203,7 @@ static void send_answer( SOCKET s, const char *request )
             return;
         }
     }
+    if (!strncmp( path, "/headers/", 9 )) check_changing_headers( request );
     if (!strncmp( path, "/chunked ", 9 ))
     {
         /* the first chunk of two */
@@ -1435,6 +1453,65 @@ static void test_two_files(void)
     IBackgroundCopyJob_Release( job );
 }
 
+/* the program can change what goes with the requests while they are sent */
+static void test_changing_options(void)
+{
+    IBackgroundCopyJobHttpOptions *options;
+    WCHAR url[128], name[MAX_PATH], headers[2][1600];
+    BG_AUTH_CREDENTIALS cred;
+    IBackgroundCopyJob2 *job2;
+    IBackgroundCopyJob *job;
+    unsigned int i, count;
+    BG_JOB_STATE state;
+    HRESULT hr;
+
+    for (i = 0; i < 2; i++)
+    {
+        unsigned int j, len = i ? 20 : 1500;
+
+        lstrcpyW( headers[i], L"X-Winetest: " );
+        for (j = 0; j < len; j++) headers[i][12 + j] = i ? 'b' : 'a';
+        headers[i][12 + len] = 0;
+    }
+    if (!(job = create_job( "/headers/0" ))) return;
+    for (i = 1; i < 40; i++)
+    {
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%u/headers/%u", port, i );
+        swprintf( name, ARRAY_SIZE(name), L"%s%u", target, i );
+        hr = IBackgroundCopyJob_AddFile( job, url, name );
+        ok( hr == S_OK, "got %#lx\n", hr );
+    }
+    hr = IBackgroundCopyJob_QueryInterface( job, &IID_IBackgroundCopyJobHttpOptions, (void **)&options );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    hr = IBackgroundCopyJob_QueryInterface( job, &IID_IBackgroundCopyJob2, (void **)&job2 );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    cred.Target = BG_AUTH_TARGET_SERVER;
+    cred.Scheme = BG_AUTH_SCHEME_BASIC;
+    changing_requests = changing_wrong = 0;
+
+    /* Windows begins again after each change */
+    for (count = 0; count < 100; count++)
+    {
+        hr = IBackgroundCopyJobHttpOptions_SetCustomHeaders( options, headers[count % 2] );
+        if (hr != S_OK) break;
+        cred.Credentials.Basic.UserName = (WCHAR *)(count % 2 ? L"somebody" : L"user");
+        cred.Credentials.Basic.Password = (WCHAR *)(count % 2 ? L"else" : L"secret");
+        hr = IBackgroundCopyJob2_SetCredentials( job2, &cred );
+        if (hr != S_OK) break;
+        if (!count) resume_job( job );
+    }
+    ok( hr == S_OK, "got %#lx after %u changes\n", hr, count );
+    state = wait_job( job );
+    ok( state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
+    ok( changing_requests >= 40, "got %ld requests\n", changing_requests );
+    ok( !changing_wrong, "%ld of %ld requests were wrong\n", changing_wrong, changing_requests );
+
+    IBackgroundCopyJob2_Release( job2 );
+    IBackgroundCopyJobHttpOptions_Release( options );
+    IBackgroundCopyJob_Cancel( job );
+    IBackgroundCopyJob_Release( job );
+}
+
 /* The service ends, properly or not, and starts again for the next call. FALSE where only an administrator may do that. */
 static BOOL restart_service( BOOL kill )
 {
@@ -1746,6 +1823,7 @@ START_TEST(http)
     test_other_errors();
     test_suspend();
     test_two_files();
+    test_changing_options();
     test_continue( MODE_RANGES, TRUE, 1, 2 );
     test_continue( MODE_NO_DATE, FALSE, 1, 2 );
     test_continue( MODE_NO_RANGES, TRUE, 1, 2 );
