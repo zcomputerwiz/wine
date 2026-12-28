@@ -35,7 +35,7 @@ static BOOL (WINAPI *pGetDeltaInfoA)( const char *, DELTA_HEADER_INFO * );
 static BOOL (WINAPI *pGetDeltaInfoB)( DELTA_INPUT, DELTA_HEADER_INFO * );
 static BOOL (WINAPI *pGetDeltaInfoW)( const WCHAR *, DELTA_HEADER_INFO * );
 
-/* data that is not a delta: every call fails with the same error, and returns nothing to free */
+/* data that is not a delta: every call fails with the same error, and ApplyDeltaB leaves its output alone */
 static void test_not_a_delta(void)
 {
     static const struct
@@ -57,7 +57,7 @@ static void test_not_a_delta(void)
     WCHAR sourceW[MAX_PATH], deltaW[MAX_PATH], targetW[MAX_PATH];
     DELTA_INPUT source = {{ "source" }, 6, FALSE }, delta = {{ 0 }};
     DELTA_HEADER_INFO info;
-    DELTA_OUTPUT output;
+    DELTA_OUTPUT output, unchanged;
     unsigned int i;
     HANDLE file;
     DWORD size;
@@ -77,12 +77,14 @@ static void test_not_a_delta(void)
         delta.lpcStart = tests[i].data;
         delta.uSize = tests[i].size;
 
-        memset( &output, 0, sizeof(output) );
+        memset( &output, 0xcc, sizeof(output) );
+        unchanged = output;
         SetLastError( 0xdeadbeef );
         ret = pApplyDeltaB( tests[i].flags, source, delta, &output );
         ok( !ret, "ApplyDeltaB succeeded\n" );
         ok( GetLastError() == ERROR_INVALID_DATA, "ApplyDeltaB: got error %lu\n", GetLastError() );
-        ok( !output.lpStart && !output.uSize, "ApplyDeltaB: got %p, %Iu\n", output.lpStart, output.uSize );
+        ok( output.lpStart == unchanged.lpStart && output.uSize == unchanged.uSize, "ApplyDeltaB: got %p, %Iu\n",
+            output.lpStart, output.uSize );
 
         SetLastError( 0xdeadbeef );
         ret = pApplyDeltaProvidedB( tests[i].flags, source, delta, buffer, sizeof(buffer) );
