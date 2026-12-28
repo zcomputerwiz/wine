@@ -746,6 +746,24 @@ static void destroy_authinfo( struct HttpAuthInfo *authinfo )
     free(authinfo);
 }
 
+/* As on Windows the first server that asks gets the name and the password, also after a redirect, and then no other one.
+ * A new name or password can go to any one again. */
+void set_login_server(http_session_t *session, server_t *server)
+{
+    if(session->login_server == server)
+        return;
+    if(server)
+        server_addref(server);
+    if(session->login_server)
+        server_release(session->login_server);
+    session->login_server = server;
+}
+
+static BOOL is_login_for_server(const http_session_t *session, const server_t *server)
+{
+    return !session->login_server || session->login_server == server;
+}
+
 static UINT retrieve_cached_basic_authorization(http_request_t *req, const WCHAR *host, const WCHAR *realm, char **auth_data)
 {
     basicAuthorizationData *ad;
@@ -766,6 +784,10 @@ static UINT retrieve_cached_basic_authorization(http_request_t *req, const WCHAR
             memcpy(*auth_data,ad->authorization,ad->authorizationLen);
             rc = ad->authorizationLen;
 
+            /* those of the session are for another server */
+            if (!is_login_for_server(req->session, req->server))
+                break;
+
             /* update session username and password to reflect current credentials */
             colon = strchr(ad->authorization, ':');
             length = colon - ad->authorization;
@@ -776,6 +798,7 @@ static UINT retrieve_cached_basic_authorization(http_request_t *req, const WCHAR
             req->session->userName = strndupAtoW(ad->authorization, length, &length);
             length++;
             req->session->password = strndupAtoW(&ad->authorization[length], ad->authorizationLen - length, &length);
+            set_login_server(req->session, req->server);
             break;
         }
     }
@@ -1609,7 +1632,8 @@ static BOOL HTTP_InsertAuthorization( http_request_t *request, struct HttpAuthIn
         char *data;
 
         /* Don't use cached credentials when a username or Authorization was specified */
-        if ((request->session->userName && request->session->userName[0]) || wcscmp(header, L"Authorization"))
+        if ((request->session->userName && request->session->userName[0] && is_login_for_server(request->session, request->server))
+            || wcscmp(header, L"Authorization"))
             return TRUE;
 
         if (!(host = get_host_header(request)))
@@ -2423,12 +2447,14 @@ static DWORD HTTPREQ_SetOption(object_header_t *hdr, DWORD option, void *buffer,
 
     case INTERNET_OPTION_USERNAME:
         clear_login(req);
+        set_login_server(req->session, NULL);
         free(req->session->userName);
         if (!(req->session->userName = wcsdup(buffer))) return ERROR_OUTOFMEMORY;
         return ERROR_SUCCESS;
 
     case INTERNET_OPTION_PASSWORD:
         clear_login(req);
+        set_login_server(req->session, NULL);
         free(req->session->password);
         if (!(req->session->password = wcsdup(buffer))) return ERROR_OUTOFMEMORY;
         return ERROR_SUCCESS;
@@ -4242,7 +4268,6 @@ static WCHAR *get_redirect_url(http_request_t *request)
 {
     static WCHAR szHttp[] = L"http";
     static WCHAR szHttps[] = L"https";
-    http_session_t *session = request->session;
     URL_COMPONENTSW urlComponents = { sizeof(urlComponents) };
     WCHAR *orig_url = NULL, *redirect_url = NULL, *combined_url = NULL;
     DWORD url_length = 0, res;
@@ -4271,7 +4296,6 @@ static WCHAR *get_redirect_url(http_request_t *request)
     urlComponents.dwSchemeLength = 0;
     urlComponents.lpszHostName = request->server->name;
     urlComponents.nPort = request->server->port;
-    urlComponents.lpszUserName = session->userName;
     urlComponents.lpszUrlPath = request->path;
 
     b = InternetCreateUrlW(&urlComponents, 0, NULL, &url_length);
@@ -4308,19 +4332,17 @@ static WCHAR *get_redirect_url(http_request_t *request)
 static DWORD HTTP_HandleRedirect(http_request_t *request, WCHAR *url)
 {
     URL_COMPONENTSW urlComponents = { sizeof(urlComponents) };
-    http_session_t *session = request->session;
     size_t url_len = lstrlenW(url);
 
     if(url[0] == '/')
     {
-        /* if it's an absolute path, keep the same session info */
+        /* if it's an absolute path, keep the same server */
         urlComponents.lpszUrlPath = url;
         urlComponents.dwUrlPathLength = url_len;
     }
     else
     {
         urlComponents.dwHostNameLength = 1;
-        urlComponents.dwUserNameLength = 1;
         urlComponents.dwUrlPathLength = 1;
         if(!InternetCrackUrlW(url, url_len, 0, &urlComponents))
             return INTERNET_GetLastError();
@@ -4353,16 +4375,6 @@ static DWORD HTTP_HandleRedirect(http_request_t *request, WCHAR *url)
 
             custom_port = urlComponents.nPort != INTERNET_DEFAULT_HTTPS_PORT;
         }
-
-        free(session->hostName);
-
-        session->hostName = strndupW(urlComponents.lpszHostName, urlComponents.dwHostNameLength);
-        session->hostPort = urlComponents.nPort;
-
-        free(session->userName);
-        session->userName = NULL;
-        if (urlComponents.dwUserNameLength)
-            session->userName = strndupW(urlComponents.lpszUserName, urlComponents.dwUserNameLength);
 
         reset_data_stream(request);
 
@@ -4409,6 +4421,12 @@ static DWORD HTTP_HandleRedirect(http_request_t *request, WCHAR *url)
         }
         free(path);
     }
+
+    /* As on Windows no login goes on to the new address, not even one that the program has written into the headers. Who
+     * wants one has to ask. */
+    destroy_authinfo(request->authInfo);
+    request->authInfo = NULL;
+    remove_header(request, L"Authorization", TRUE);
 
     /* Remove custom content-type/length headers on redirects.  */
     remove_header(request, L"Content-Type", TRUE);
@@ -4967,9 +4985,11 @@ static void http_process_keep_alive(http_request_t *req)
 }
 
 /* The program names somebody, and the connection is another one's. As on Windows, a program that names nobody gets it. */
-static BOOL is_netconn_of_another_user(const netconn_t *netconn, const http_session_t *session)
+static BOOL is_netconn_of_another_user(const netconn_t *netconn, const http_request_t *request)
 {
-    if(!netconn->signed_in || !session->userName || !session->userName[0])
+    const http_session_t *session = request->session;
+
+    if(!netconn->signed_in || !session->userName || !session->userName[0] || !is_login_for_server(session, request->server))
         return FALSE;
     if(!netconn->user || !netconn->password) /* out of memory */
         return TRUE;
@@ -4986,7 +5006,7 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
     {
         if (NETCON_is_alive(request->netconn) && drain_content(request, TRUE) == ERROR_SUCCESS)
         {
-            if (!is_netconn_of_another_user(request->netconn, request->session))
+            if (!is_netconn_of_another_user(request->netconn, request))
             {
                 reset_data_stream(request);
                 *reusing = TRUE;
@@ -5011,7 +5031,7 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
     EnterCriticalSection(&connection_pool_cs);
 
     LIST_FOR_EACH_ENTRY_SAFE(iter, next, &request->server->conn_pool, netconn_t, pool_entry) {
-        if(is_netconn_of_another_user(iter, request->session))
+        if(is_netconn_of_another_user(iter, request))
             continue;
 
         list_remove(&iter->pool_entry);
@@ -5264,17 +5284,24 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                 dwBufferSize=2048;
                 if (request->status_code == HTTP_STATUS_DENIED)
                 {
-                    WCHAR *host = wcsdup(request->server->canon_host_port);
+                    WCHAR *host = wcsdup(request->server->canon_host_port), *user = NULL, *password = NULL;
                     DWORD dwIndex = 0;
+
+                    if (is_login_for_server(request->session, request->server))
+                    {
+                        user = request->session->userName;
+                        password = request->session->password;
+                    }
                     while (HTTP_HttpQueryInfoW(request,HTTP_QUERY_WWW_AUTHENTICATE,szAuthValue,&dwBufferSize,&dwIndex) == ERROR_SUCCESS)
                     {
                         if (HTTP_DoAuthorization(request, szAuthValue,
                                                  &request->authInfo,
-                                                 request->session->userName,
-                                                 request->session->password, host))
+                                                 user, password, host))
                         {
+                            if (user)
+                                set_login_server(request->session, request->server);
                             if (wcsicmp(request->authInfo->scheme, L"Basic") && request->netconn)
-                                netconn_set_user(request->netconn, request->session->userName, request->session->password);
+                                netconn_set_user(request->netconn, user, password);
                             if (drain_content(request, TRUE) != ERROR_SUCCESS)
                             {
                                 FIXME("Could not drain content\n");
@@ -5294,7 +5321,9 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                         request->authInfo = NULL;
                     }
                 }
-                if (request->status_code == HTTP_STATUS_PROXY_AUTH_REQ)
+                /* the login at the proxy is only for an answer of the proxy, and not for one that comes through its tunnel */
+                if (request->status_code == HTTP_STATUS_PROXY_AUTH_REQ && request->proxy &&
+                    (secure_proxy_connect || !(request->hdr.dwFlags & INTERNET_FLAG_SECURE)))
                 {
                     DWORD dwIndex = 0;
                     while (HTTP_HttpQueryInfoW(request,HTTP_QUERY_PROXY_AUTHENTICATE,szAuthValue,&dwBufferSize,&dwIndex) == ERROR_SUCCESS)
@@ -5927,6 +5956,7 @@ static void HTTPSESSION_Destroy(object_header_t *hdr)
 
     WININET_Release(&session->appInfo->hdr);
 
+    set_login_server(session, NULL);
     free(session->hostName);
     free(session->password);
     free(session->userName);
@@ -5957,12 +5987,14 @@ static DWORD HTTPSESSION_SetOption(object_header_t *hdr, DWORD option, void *buf
     switch(option) {
     case INTERNET_OPTION_USERNAME:
     {
+        set_login_server(ses, NULL);
         free(ses->userName);
         if (!(ses->userName = wcsdup(buffer))) return ERROR_OUTOFMEMORY;
         return ERROR_SUCCESS;
     }
     case INTERNET_OPTION_PASSWORD:
     {
+        set_login_server(ses, NULL);
         free(ses->password);
         if (!(ses->password = wcsdup(buffer))) return ERROR_OUTOFMEMORY;
         return ERROR_SUCCESS;

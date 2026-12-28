@@ -213,6 +213,9 @@ static BOOL WININET_SetAuthorization( http_request_t *request, LPWSTR username,
 
         free(session->password);
         session->password = q;
+
+        /* the user was asked for this one */
+        set_login_server(session, request->server);
     }
 
     return TRUE;
@@ -322,9 +325,9 @@ static INT_PTR WINAPI WININET_PasswordDialog(
         }
 
         hitem = GetDlgItem( hdlg, IDC_SERVER );
-        SetWindowTextW( hitem, params->req->session->hostName );
+        SetWindowTextW( hitem, params->req->server->name );
 
-        WININET_GetSetPassword( hdlg, params->req->session->hostName, szRealm, FALSE );
+        WININET_GetSetPassword( hdlg, params->req->server->name, szRealm, FALSE );
 
         return TRUE;
     }
@@ -355,7 +358,7 @@ static INT_PTR WINAPI WININET_PasswordDialog(
                 WININET_GetAuthRealm( params->req->hdr.hInternet,
                                       szRealm, ARRAY_SIZE( szRealm ), FALSE ))
             {
-                WININET_GetSetPassword( hdlg, params->req->session->hostName, szRealm, TRUE );
+                WININET_GetSetPassword( hdlg, params->req->server->name, szRealm, TRUE );
             }
             WININET_SetAuthorization( params->req, username, password, FALSE );
             params->req->clear_auth = TRUE;

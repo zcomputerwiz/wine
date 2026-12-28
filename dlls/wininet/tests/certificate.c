@@ -107,6 +107,7 @@ struct server
     WORD port;
     CredHandle *cred; /* NULL for plain HTTP */
     LONG connections;
+    LONG requests;
 };
 
 struct connection
@@ -169,14 +170,15 @@ static BOOL receive_request( SOCKET s, CtxtHandle *ctx, char *buf, DWORD size )
 }
 
 /* The answer is the number of the connection and its user, or "-". The path "/login" wants an NTLM login, with any password.
- * The answers to its steps have no content. */
+ * The answers to its steps have no content. "/basic" wants a Basic login, with any name and password, and the answer has both.
+ * Both can be followed by "/to=port/path", which is a redirect to that path. "/proxy" is refused as a proxy does it. */
 static DWORD CALLBACK connection_proc( void *arg )
 {
     /* any names, and 0123456789abcdef as the challenge */
     static const char challenge[] = "TlRMTVNTUAACAAAABgAGADgAAAAVgoriASNFZ4mrze8AAAAAAAAAAE4ATgA+AAAACgBhSgAAAA9XAEUAWAACAAYAVwBFAFgAAQAM"
         "AFcARQBYAFMAUgBWAAQAEAB3AGUAeAAuAHQAZQBzAHQAAwAYAHMAcgB2AC4AdwBlAHgALgB0AGUAcwB0AAAAAAA=";
     struct connection conn = *(struct connection *)arg;
-    char buf[4096], response[512], user[32] = "-", body[64], *auth;
+    char buf[4096], response[512], user[32] = "-", basic[32], body[80], *auth, *to;
     SecPkgContext_StreamSizes sizes = { 0 };
     SECURITY_STATUS status;
     CtxtHandle ctx, *tls = NULL;
@@ -197,6 +199,15 @@ static DWORD CALLBACK connection_proc( void *arg )
     }
     while (receive_request( conn.s, tls, buf, sizeof(buf) ))
     {
+        InterlockedIncrement( &conn.server->requests );
+        basic[0] = 0;
+        size = sizeof(basic) - 1;
+        if ((auth = strstr( buf, "\r\nAuthorization: Basic " )))
+        {
+            auth += strlen( "\r\nAuthorization: Basic " );
+            if (!CryptStringToBinaryA( auth, strcspn( auth, "\r" ), CRYPT_STRING_BASE64, (BYTE *)basic, &size, NULL, NULL )) size = 0;
+            basic[size] = 0;
+        }
         size = sizeof(token);
         token[8] = 0;
         if ((auth = strstr( buf, "\r\nAuthorization: NTLM " )))
@@ -219,12 +230,29 @@ static DWORD CALLBACK connection_proc( void *arg )
             if (offset <= size && len <= size - offset)
                 user[WideCharToMultiByte( CP_ACP, 0, (WCHAR *)(token + offset), len / sizeof(WCHAR), user, sizeof(user) - 1, NULL, NULL )] = 0;
         }
-        else if (!strcmp( user, "-" ) && !strncmp( buf, "GET /login ", 11 ))
+        else if (!strcmp( user, "-" ) && !strncmp( buf, "GET /login", 10 ))
         {
             send_response( conn.s, tls, &sizes, "HTTP/1.1 401 Who\r\nWWW-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n" );
             continue;
         }
-        sprintf( body, "%ld %s", conn.number, user );
+        if (!basic[0] && !strncmp( buf, "GET /basic", 10 ))
+        {
+            send_response( conn.s, tls, &sizes, "HTTP/1.1 401 Who\r\nWWW-Authenticate: Basic realm=\"winetest\"\r\nContent-Length: 0\r\n\r\n" );
+            continue;
+        }
+        if (!strncmp( buf, "GET /proxy", 10 ) && !strstr( buf, "\r\nProxy-Authorization: " ))
+        {
+            send_response( conn.s, tls, &sizes, "HTTP/1.1 407 Who\r\nProxy-Authenticate: Basic realm=\"winetest\"\r\nContent-Length: 0\r\n\r\n" );
+            continue;
+        }
+        if ((to = strstr( buf, "/to=" )) && to < strstr( buf, "\r\n" ))
+        {
+            *strchr( to, ' ' ) = 0;
+            sprintf( response, "HTTP/1.1 302 Go\r\nLocation: http://127.0.0.1:%s\r\nContent-Length: 0\r\n\r\n", to + 4 );
+            send_response( conn.s, tls, &sizes, response );
+            continue;
+        }
+        sprintf( body, "%ld %s", conn.number, basic[0] ? basic : user );
         sprintf( response, "HTTP/1.1 200 OK\r\nContent-Length: %u\r\n\r\n%s", (int)strlen( body ), body );
         send_response( conn.s, tls, &sizes, response );
     }
@@ -259,6 +287,7 @@ static HANDLE start_server( struct server *server, CredHandle *cred )
 
     server->cred = cred;
     server->connections = 0;
+    server->requests = 0;
     server->s = socket( AF_INET, SOCK_STREAM, 0 );
     addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
     ok( !bind( server->s, (struct sockaddr *)&addr, sizeof(addr) ), "got %d\n", WSAGetLastError() );
@@ -506,6 +535,98 @@ static void test_login(void)
     stop_server( &server, thread );
 }
 
+static void test_redirect_login(void)
+{
+    static const struct
+    {
+        const char *test;
+        const char *first, *path;
+        BOOL same_server;
+        const char *header;
+        DWORD status;
+        const char *expect;
+    }
+    tests[] =
+    {
+        /* the first server that asks gets the name and the password, and no other one */
+        { "asked, not asked", "/basic", "/", FALSE, NULL, 200, "-" },
+        { "asked, asked", "/basic", "/basic", FALSE, NULL, 401 },
+        { "not asked, asked", "", "/basic", FALSE, NULL, 200, "ann:any" },
+        { "asked, not asked", "/basic", "/", TRUE, NULL, 200, "-" },
+        { "asked, asked", "/basic", "/basic", TRUE, NULL, 200, "ann:any" },
+        { "not asked, asked", "", "/basic", TRUE, NULL, 200, "ann:any" },
+        { "header of the program", "", "/", FALSE, "Authorization: Basic b3duOng=\r\n", 200, "-" },
+        { "header of the program", "", "/", TRUE, "Authorization: Basic b3duOng=\r\n", 200, "-" },
+        { "NTLM, not asked, asked", "", "/login", FALSE, NULL, 200, "ann" },
+        { "NTLM, asked, not asked", "/login", "/", FALSE, NULL, 200, "-" },
+        /* there is no proxy */
+        { "proxy", NULL, "/proxy", FALSE, NULL, 407 },
+    };
+    struct server server, other;
+    HANDLE thread, other_thread;
+    char path[64], answer[64], user[32];
+    DWORD status, size;
+    HINTERNET ses, con, req;
+    unsigned int i;
+    LONG count;
+    int number;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s, %s server", tests[i].test, tests[i].same_server ? "same" : "other" );
+        thread = start_server( &server, NULL );
+        other_thread = start_server( &other, NULL );
+        ses = InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0 );
+        ok( ses != NULL, "got %lu\n", GetLastError() );
+        con = InternetConnectA( ses, "127.0.0.1", server.port, "ann", "any", INTERNET_SERVICE_HTTP, 0, 0 );
+        ok( con != NULL, "got %lu\n", GetLastError() );
+        if (tests[i].first) sprintf( path, "%s/to=%u%s", tests[i].first, tests[i].same_server ? server.port : other.port, tests[i].path );
+        else strcpy( path, tests[i].path );
+        req = HttpOpenRequestA( con, NULL, path, NULL, NULL, NULL, INTERNET_FLAG_KEEP_CONNECTION | INTERNET_FLAG_RELOAD |
+                                INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI, 0 );
+        ok( req != NULL, "got %lu\n", GetLastError() );
+        ret = InternetSetOptionA( req, INTERNET_OPTION_PROXY_USERNAME, (void *)"ann", 3 );
+        ok( ret, "got %lu\n", GetLastError() );
+        ret = InternetSetOptionA( req, INTERNET_OPTION_PROXY_PASSWORD, (void *)"any", 3 );
+        ok( ret, "got %lu\n", GetLastError() );
+        ret = HttpSendRequestA( req, tests[i].header, -1, NULL, 0 );
+        ok( ret, "got %lu\n", GetLastError() );
+        size = sizeof(status);
+        status = 0;
+        ret = HttpQueryInfoA( req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, NULL );
+        ok( ret, "got %lu\n", GetLastError() );
+        size = 0;
+        ret = InternetReadFile( req, answer, sizeof(answer) - 1, &size );
+        ok( ret, "got %lu\n", GetLastError() );
+        answer[size] = 0;
+        if (!strncmp( tests[i].test, "NTLM", 4 ) && !answer[0] && strcmp( winetest_platform, "windows" )) skip( "no NTLM\n" );
+        else
+        {
+            ok( status == tests[i].status, "got %lu\n", status );
+            if (tests[i].expect)
+                ok( sscanf( answer, "%d %31s", &number, user ) == 2 && !strcmp( user, tests[i].expect ), "got %s\n", answer );
+        }
+        InternetCloseHandle( req );
+
+        /* the next one goes to the first server again */
+        count = server.requests;
+        req = HttpOpenRequestA( con, NULL, "/", NULL, NULL, NULL, INTERNET_FLAG_KEEP_CONNECTION | INTERNET_FLAG_RELOAD |
+                                INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI, 0 );
+        ok( req != NULL, "got %lu\n", GetLastError() );
+        ret = HttpSendRequestA( req, NULL, 0, NULL, 0 );
+        ok( ret, "got %lu\n", GetLastError() );
+        ok( server.requests == count + 1, "got %ld requests after %ld\n", server.requests, count );
+        InternetCloseHandle( req );
+
+        InternetCloseHandle( con );
+        InternetCloseHandle( ses );
+        stop_server( &server, thread );
+        stop_server( &other, other_thread );
+        winetest_pop_context();
+    }
+}
+
 START_TEST(certificate)
 {
     WSADATA data;
@@ -514,6 +635,7 @@ START_TEST(certificate)
 
     WSAStartup( MAKEWORD(2, 2), &data );
     test_login();
+    test_redirect_login();
     swprintf( container, ARRAY_SIZE(container), L"winetest-wininet-%lu", GetCurrentProcessId() );
     ret = CryptAcquireContextW( &prov, container, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET );
     if (ret)

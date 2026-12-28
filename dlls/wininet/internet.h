@@ -286,7 +286,10 @@ typedef struct
     LPWSTR  userName;
     LPWSTR  password;
     INTERNET_PORT hostPort; /* the final destination port of the request */
+    server_t *login_server; /* the only one that gets the name and the password, once it has asked for them */
 } http_session_t;
+
+void set_login_server(http_session_t*,server_t*);
 
 #define HDR_ISREQUEST		0x0001
 #define HDR_COMMADELIMITED	0x0002
