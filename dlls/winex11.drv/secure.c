@@ -41,6 +41,7 @@
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/cursorfont.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -124,8 +125,9 @@ static void make_exclusive( Display *display )
 {
     Window root = DefaultRootWindow( display ), overlay;
     int screen = DefaultScreen( display ), width = DisplayWidth( display, screen ), height = DisplayHeight( display, screen );
-    XSetWindowAttributes attr = { .override_redirect = True, .event_mask = 0 };
-    unsigned long mask = CWOverrideRedirect | CWEventMask;
+    /* a window without a cursor of its own has the root's, a cross */
+    XSetWindowAttributes attr = { .override_redirect = True, .event_mask = 0, .cursor = XCreateFontCursor( display, XC_left_ptr ) };
+    unsigned long mask = CWOverrideRedirect | CWEventMask | CWCursor;
     Pixmap pixmap = None;
     int i;
 
@@ -146,6 +148,7 @@ static void make_exclusive( Display *display )
     }
     overlay = XCreateWindow( display, root, 0, 0, width, height, 0, CopyFromParent, InputOutput, CopyFromParent, mask, &attr );
     if (pixmap) XFreePixmap( display, pixmap );
+    XFreeCursor( display, attr.cursor );
     XMapRaised( display, overlay );
     XSync( display, False );
 
@@ -157,7 +160,8 @@ static void make_exclusive( Display *display )
     if (i == 40) WARN( "could not grab the keyboard\n" );
     for (i = 0; i < 40; i++)
     {
-        if (XGrabPointer( display, overlay, True, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+        /* for the root: during a grab only the grab's window and those inside it show their own cursor */
+        if (XGrabPointer( display, root, True, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
                           GrabModeAsync, GrabModeAsync, None, None, CurrentTime ) == GrabSuccess) break;
         usleep( 50000 );
     }
