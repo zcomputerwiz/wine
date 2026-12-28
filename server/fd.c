@@ -2309,9 +2309,95 @@ static void confined_open_done( struct confined_open *c )
     c->leaf = NULL;
 }
 
+#if defined(__linux__) && !defined(SYS_openat2)
+#define SYS_openat2 437  /* the same number on every architecture (S17) */
+#endif
+
+/* what the checks of a confined open answer: open on, refuse, or start again (somebody replaced the object meanwhile) */
+enum confined_check { CONFINED_OK, CONFINED_REFUSED, CONFINED_AGAIN, CONFINED_NOT_ASKED };
+
+/* name once more, with the kernel refusing every magic link on the way: it must lead to the object st describes.
+ * Another object or none is CONFINED_AGAIN: mostly a program that replaces its file in that moment, but also a link taken
+ * away for this lookup only and put back for the open (reviewer's C7), so the open starts again and each round asks
+ * everything anew (S2); every other failure refuses, but ENOSYS (before 5.6), and in session 0, whose server opens by
+ * another way (sysrun_open), the errors of rights that way does not have: CONFINED_NOT_ASKED. Never a fall-back on ENOENT */
+static enum confined_check confined_magic_link_check( const char *name, const struct stat *st )
+{
+#ifdef __linux__
+    struct { unsigned long long flags, mode, resolve; } how = { O_PATH | O_CLOEXEC, 0, 0x02 /* RESOLVE_NO_MAGICLINKS */ };
+    struct stat again;
+    int fd = syscall( SYS_openat2, AT_FDCWD, name, &how, sizeof(how) ), changed;
+
+    if (fd != -1)
+    {
+        changed = fstat( fd, &again ) || again.st_dev != st->st_dev || again.st_ino != st->st_ino;
+        close( fd );
+        return changed ? CONFINED_AGAIN : CONFINED_OK;
+    }
+    if (errno == ENOENT) return CONFINED_AGAIN;
+    if (errno != ENOSYS && !(session0_server && (errno == EACCES || errno == EPERM))) return CONFINED_REFUSED;
+#endif
+    return CONFINED_NOT_ASKED;
+}
+
+/* what a confined token never opens through the server, whatever mode and label say (reviewer's C6, S15; step b):
+ * - a file of procfs: there the kernel asks who opens it, and that is the server ("self" is the wineserver; another process's
+ *   environ, maps or mem as far as the server may), and any name that passes one of procfs's magic links (fd/N, map_files,
+ *   root, cwd, exe, also in the middle, also behind an ordinary link somebody left): that is how another process's deleted
+ *   file, memfd or section is reached. By the file system and by the kernel's own resolution, not by the name;
+ * - a device, but the four that give nothing away: a terminal or a camera the user may read is not the program's */
+static enum confined_check confined_special_file( int pin, const struct stat *st, const char *name )
+{
+    enum confined_check ret;
+    const char *leaf;
+    char *copy;
+    int parent;
+
+    if (sysrun_fs_type( pin, NULL ) == SYSRUN_FS_PROC) return CONFINED_REFUSED;
+    if (S_ISCHR( st->st_mode ) || S_ISBLK( st->st_mode ))
+    {
+        if (!S_ISCHR( st->st_mode ) || major( st->st_rdev ) != 1) return CONFINED_REFUSED;
+        switch (minor( st->st_rdev ))
+        {
+        case 3: case 5: case 8: case 9: break;  /* null, zero, random, urandom */
+        default: return CONFINED_REFUSED;
+        }
+    }
+    if ((ret = confined_magic_link_check( name, st )) != CONFINED_NOT_ASKED) return ret;
+    ret = CONFINED_OK;
+    if ((parent = confined_open_parent( name, &copy, &leaf )) != -1)
+    {
+        if (sysrun_fs_type( parent, NULL ) == SYSRUN_FS_PROC) ret = CONFINED_REFUSED;
+        close( parent );
+    }
+    free( copy );
+    return ret;
+}
+
+/* the folder a new entry goes into (open as c->parent, its name in c->copy before c->leaf): the same question as for an
+ * existing object, so that no entry is made through /proc/<pid>/cwd or root either (reviewer's S1) */
+static enum confined_check confined_special_parent( struct confined_open *c )
+{
+    enum confined_check ret;
+    char *slash = (char *)c->leaf - 1;  /* the leaf follows a slash, unless it is the whole name */
+    struct stat st;
+
+    if (sysrun_fs_type( c->parent, NULL ) == SYSRUN_FS_PROC || fstat( c->parent, &st )) return CONFINED_REFUSED;
+    if (c->leaf == c->copy) ret = confined_magic_link_check( ".", &st );
+    else if (slash == c->copy) ret = confined_magic_link_check( "/", &st );
+    else
+    {
+        *slash = 0;
+        ret = confined_magic_link_check( c->copy, &st );
+        *slash = '/';
+    }
+    return ret == CONFINED_NOT_ASKED ? CONFINED_OK : ret;  /* its file system is asked above */
+}
+
 /* before open_fd opens anything for a confined token: pin what name leads to, check what the request needs, and give
  * the disposition to open with: an existing object is opened (never created), a missing one is created with O_EXCL
- * below its checked parent. 0 with an error when refused; errors of the lookup are left to the open itself */
+ * below its checked parent. 0 with an error when refused, -1 when the object changed under the checks (start again);
+ * errors of the lookup are left to the open itself */
 static int confined_open_prepare( struct confined_open *c, const char *name, unsigned int *access,
                                   unsigned int disposition, unsigned int options, unsigned int *open_disp )
 {
@@ -2324,6 +2410,12 @@ static int confined_open_prepare( struct confined_open *c, const char *name, uns
         {
             file_set_error();
             return 0;
+        }
+        switch (confined_special_file( c->pin, &c->st, name ))
+        {
+        case CONFINED_REFUSED: set_error( STATUS_ACCESS_DENIED ); return 0;
+        case CONFINED_AGAIN: return -1;
+        default: break;
         }
         if (disposition == FILE_CREATE)  /* what O_EXCL and mkdir report */
         {
@@ -2352,6 +2444,12 @@ static int confined_open_prepare( struct confined_open *c, const char *name, uns
         return 0;
     }
     if ((c->parent = confined_open_parent( name, &c->copy, &c->leaf )) == -1) return 1;
+    switch (confined_special_parent( c ))
+    {
+    case CONFINED_REFUSED: set_error( STATUS_ACCESS_DENIED ); return 0;
+    case CONFINED_AGAIN: return -1;
+    default: break;
+    }
     if (stored_sd_is_key_name( c->parent, c->leaf ))  /* step 3: a key of its own */
     {
         set_error( STATUS_ACCESS_DENIED );
@@ -2467,6 +2565,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     int is_confined = current_is_confined();  /* B369: the only cost for everybody else */
     const int startup_open = is_confined && confined_startup_open( access, disposition );
     unsigned int open_disp = disposition;
+    const unsigned int asked = access;  /* every round of the checks starts from it (MAXIMUM_ALLOWED is replaced) */
     char *path;
 
     if ((options & FILE_DELETE_ON_CLOSE) && !(access & DELETE))
@@ -2507,7 +2606,21 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
                                    mode, &e1s_parent )) goto error;
 
 retry:
-    if (is_confined && !confined_open_prepare( &confined, name, &access, disposition, options, &open_disp )) goto error;
+    if (is_confined)
+    {
+        int ready;
+
+        access = asked;
+        ready = confined_open_prepare( &confined, name, &access, disposition, options, &open_disp );
+
+        if (ready == -1)  /* replaced under the checks: as below, at most four rounds */
+        {
+            confined_open_done( &confined );
+            if (++confined.tries < 4) goto retry;
+            set_error( STATUS_ACCESS_DENIED );
+        }
+        if (ready != 1) goto error;
+    }
 
     if (options & FILE_DIRECTORY_FILE)
     {
@@ -2645,6 +2758,13 @@ again:
     fd->unix_name = NULL;
     fstat( fd->unix_fd, &st );
     *mode = st.st_mode;
+    /* a socket file is no file: an O_PATH descriptor of it (B369's query-only open) would let a confined holder connect to it
+     * through /proc/self/fd, past the name's permissions and past the walls that come later (sandbox step c, reviewer's C5) */
+    if (is_confined && S_ISSOCK( st.st_mode ))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        goto error;
+    }
 
     /* S13: enforce the registered descriptor before truncation, disposition
      * or returning a Unix fd. Same-UID native opens remain outside Wine. */

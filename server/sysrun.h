@@ -45,6 +45,10 @@ struct process;
 extern int sysrun_active;
 
 extern void sysrun_init(void);
+#define SYSRUN_FS_PROC  0x9fa0      /* PROC_SUPER_MAGIC */
+#define SYSRUN_FS_SYSFS 0x62656572  /* SYSFS_MAGIC */
+#define SYSRUN_FS_TMPFS 0x01021994  /* TMPFS_MAGIC */
+extern unsigned int sysrun_fs_type( int fd, unsigned long *flags );
 extern const char *sysrun_machine_root(void);
 
 /* One key from the shared protected sysrun.conf reader. */
