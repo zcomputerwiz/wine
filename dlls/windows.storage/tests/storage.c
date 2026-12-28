@@ -2303,6 +2303,47 @@ done:
     remove_tree( path );
 }
 
+/* the entries one after the other with GetMany, which goes on where it was */
+static void check_entry_iterator( IVectorView_AccessListEntry *entries, UINT32 size )
+{
+    IIterable_AccessListEntry *iterable;
+    IIterator_AccessListEntry *iterator;
+    AccessListEntry entry, expected;
+    UINT32 i, count;
+    boolean value;
+    INT32 order;
+    HRESULT hr;
+
+    hr = IVectorView_AccessListEntry_QueryInterface( entries, &IID_IIterable_AccessListEntry, (void **)&iterable );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IIterable_AccessListEntry_First( iterable, &iterator );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    for (i = 0; i < size; i++)
+    {
+        count = 0xdeadbeef;
+        hr = IIterator_AccessListEntry_GetMany( iterator, 1, &entry, &count );
+        ok( hr == S_OK && count == 1, "%u: got hr %#lx, count %u.\n", i, hr, count );
+        if (FAILED(hr) || count != 1) break;
+        hr = IVectorView_AccessListEntry_GetAt( entries, i, &expected );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        order = -1;
+        WindowsCompareStringOrdinal( entry.Token, expected.Token, &order );
+        ok( !order, "%u: got token %s, not %s.\n", i, debugstr_w( WindowsGetStringRawBuffer( entry.Token, NULL ) ),
+            debugstr_w( WindowsGetStringRawBuffer( expected.Token, NULL ) ) );
+        WindowsDeleteString( entry.Token );
+        WindowsDeleteString( entry.Metadata );
+        WindowsDeleteString( expected.Token );
+        WindowsDeleteString( expected.Metadata );
+    }
+    count = 0xdeadbeef;
+    hr = IIterator_AccessListEntry_GetMany( iterator, 1, &entry, &count );
+    ok( hr == S_OK && !count, "at the end: got hr %#lx, count %u.\n", hr, count );
+    hr = IIterator_AccessListEntry_get_HasCurrent( iterator, &value );
+    ok( hr == S_OK && !value, "at the end: got hr %#lx, value %d.\n", hr, value );
+    IIterator_AccessListEntry_Release( iterator );
+    IIterable_AccessListEntry_Release( iterable );
+}
+
 /* the tokens of an access list's entries, in order, joined by spaces */
 static void get_entry_tokens( IStorageItemAccessList *list, WCHAR *out, UINT32 *count )
 {
@@ -2328,6 +2369,7 @@ static void get_entry_tokens( IStorageItemAccessList *list, WCHAR *out, UINT32 *
         WindowsDeleteString( entry.Metadata );
     }
     *count = size;
+    check_entry_iterator( entries, size );
     IVectorView_AccessListEntry_Release( entries );
 }
 

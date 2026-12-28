@@ -76,6 +76,9 @@ static void check_first_string_( unsigned int line, IVectorView_HSTRING *view, c
 
 static void test_GlobalizationPreferences(void)
 {
+    IIterable_HSTRING *iterable;
+    IIterator_HSTRING *iterator;
+    boolean has_current;
     static const WCHAR *class_name = L"Windows.System.UserProfile.GlobalizationPreferences";
 
     IGlobalizationPreferencesStatics *preferences_statics = NULL;
@@ -214,6 +217,28 @@ static void test_GlobalizationPreferences(void)
        len, wine_dbgstr_w(buf), wine_dbgstr_w(locale));
 
     WindowsDeleteString(tmp_str);
+
+    /* an iterator's GetMany goes on where it was, and gives nothing at the end */
+    hr = IVectorView_HSTRING_QueryInterface(languages, &IID_IIterable_HSTRING, (void **)&iterable);
+    ok(hr == S_OK, "got hr %#lx\n", hr);
+    hr = IIterable_HSTRING_First(iterable, &iterator);
+    ok(hr == S_OK, "got hr %#lx\n", hr);
+    for (i = 0; i < size; i++)
+    {
+        UINT32 count = 0xdeadbeef;
+
+        tmp_str = NULL;
+        hr = IIterator_HSTRING_GetMany(iterator, 1, &tmp_str, &count);
+        ok(hr == S_OK && count == 1, "%u: got hr %#lx, count %u\n", i, hr, count);
+        WindowsDeleteString(tmp_str);
+    }
+    i = 0xdeadbeef;
+    hr = IIterator_HSTRING_GetMany(iterator, 1, &tmp_str, &i);
+    ok(hr == S_OK && !i, "at the end: got hr %#lx, count %u\n", hr, i);
+    hr = IIterator_HSTRING_get_HasCurrent(iterator, &has_current);
+    ok(hr == S_OK && !has_current, "at the end: got hr %#lx, value %d\n", hr, has_current);
+    IIterator_HSTRING_Release(iterator);
+    IIterable_HSTRING_Release(iterable);
 
     IVectorView_HSTRING_Release(languages);
 
