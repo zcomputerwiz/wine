@@ -1982,8 +1982,19 @@ static void CRYPT_CheckSimpleChain(CertificateChainEngine *engine,
     CRYPT_CombineTrustStatus(&chain->TrustStatus, &rootElement->TrustStatus);
 }
 
-#define ISSUER_URL_TIMEOUT 15000     /* how long to wait for the certificate of an issuer */
-#define FAILED_URL_LIFETIME 30000    /* and how long not to ask again after that failed */
+/* Certificates of issuers come from addresses that the server chose. These are the limits of Windows. */
+#define ISSUER_URL_TIMEOUT 15000     /* for all of a chain, unless the caller says it */
+#define FAILED_URL_LIFETIME 30000    /* how long an address is not asked again after it failed */
+#define MAX_ISSUER_URLS 5            /* a certificate with more is not followed */
+#define MAX_ISSUER_FAILURES 2        /* the number of addresses that may fail, for each certificate */
+#define MAX_ISSUER_SIZE 100000
+#define REVOCATION_TIMEOUT 20000     /* for all of a chain, with CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT */
+
+struct retrieval
+{
+    DWORD flags;        /* of CertGetCertificateChain */
+    ULONGLONG end_time; /* no certificate is fetched after that */
+};
 
 static struct { WCHAR *url; ULONGLONG until; } failed_urls[16];
 static unsigned int next_failed_url;
@@ -2017,7 +2028,7 @@ static void add_failed_url(const WCHAR *url)
 }
 
 static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, const CERT_CONTEXT *cert,
-        HCERTSTORE store, DWORD type, void *para, DWORD flags, PCCERT_CONTEXT prev_issuer)
+        HCERTSTORE store, DWORD type, void *para, const struct retrieval *retrieval, PCCERT_CONTEXT prev_issuer)
 {
     CRYPT_URL_ARRAY *urls;
     PCCERT_CONTEXT issuer;
@@ -2053,24 +2064,41 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
         return NULL;
 
     res = CryptGetObjectUrl(URL_OID_CERTIFICATE_ISSUER, (void*)cert, 0, urls, &size, NULL, NULL, NULL);
-    if(res)
+    if(res && urls->cUrl > MAX_ISSUER_URLS)
+        WARN("%lu addresses, not used\n", urls->cUrl);
+    else if(res)
     {
+        BOOL cache_only = !!(retrieval->flags & CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL);
+        CRYPT_RETRIEVE_AUX_INFO info = { sizeof(info), NULL, MAX_ISSUER_SIZE };
+        unsigned int i, failures = 0;
         CERT_CONTEXT *new_cert;
         HCERTSTORE new_store;
-        unsigned i;
+        ULONGLONG start;
+        DWORD timeout;
 
-        for(i=0; i < urls->cUrl; i++)
+        for(i=0; i < urls->cUrl && failures < MAX_ISSUER_FAILURES; i++)
         {
             TRACE("Trying URL %s\n", debugstr_w(urls->rgwszUrl[i]));
             if (is_failed_url(urls->rgwszUrl[i])) continue;
 
+            start = GetTickCount64();
+            if (start >= retrieval->end_time)
+            {
+                WARN("no time left for %s\n", debugstr_w(urls->rgwszUrl[i]));
+                break;
+            }
+            timeout = retrieval->end_time - start;
             res = CryptRetrieveObjectByUrlW(urls->rgwszUrl[i], CONTEXT_OID_CERTIFICATE,
-             (flags & CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL) ? CRYPT_CACHE_ONLY_RETRIEVAL : CRYPT_AIA_RETRIEVAL,
-             ISSUER_URL_TIMEOUT, (void**)&new_cert, NULL, NULL, NULL, NULL);
+             cache_only ? CRYPT_CACHE_ONLY_RETRIEVAL : CRYPT_AIA_RETRIEVAL,
+             timeout, (void**)&new_cert, NULL, NULL, NULL, &info);
             if(!res)
             {
                 TRACE("CryptRetrieveObjectByUrlW failed: %lu\n", GetLastError());
-                if (!(flags & CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL)) add_failed_url(urls->rgwszUrl[i]);
+                if (cache_only) continue;
+                failures++;
+                /* an address that got less time than usual may be a good one */
+                if (GetTickCount64() - start < timeout || timeout > ISSUER_URL_TIMEOUT - 1000)
+                    add_failed_url(urls->rgwszUrl[i]);
                 continue;
             }
 
@@ -2094,7 +2122,7 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
 
 static PCCERT_CONTEXT CRYPT_GetIssuer(const CertificateChainEngine *engine,
         HCERTSTORE store, PCCERT_CONTEXT subject, PCCERT_CONTEXT prevIssuer,
-        DWORD flags, DWORD *infoStatus)
+        const struct retrieval *retrieval, DWORD *infoStatus)
 {
     PCCERT_CONTEXT issuer = NULL;
     PCERT_EXTENSION ext;
@@ -2123,7 +2151,7 @@ static PCCERT_CONTEXT CRYPT_GetIssuer(const CertificateChainEngine *engine,
                 memcpy(&id.IssuerSerialNumber.SerialNumber,
                  &info->CertSerialNumber, sizeof(CRYPT_INTEGER_BLOB));
 
-                issuer = CRYPT_FindIssuer(engine, subject, store, CERT_FIND_CERT_ID, &id, flags, prevIssuer);
+                issuer = CRYPT_FindIssuer(engine, subject, store, CERT_FIND_CERT_ID, &id, retrieval, prevIssuer);
                 if (issuer)
                 {
                     TRACE_(chain)("issuer found by issuer/serial number\n");
@@ -2135,7 +2163,7 @@ static PCCERT_CONTEXT CRYPT_GetIssuer(const CertificateChainEngine *engine,
                 id.dwIdChoice = CERT_ID_KEY_IDENTIFIER;
 
                 memcpy(&id.KeyId, &info->KeyId, sizeof(CRYPT_HASH_BLOB));
-                issuer = CRYPT_FindIssuer(engine, subject, store, CERT_FIND_CERT_ID, &id, flags, prevIssuer);
+                issuer = CRYPT_FindIssuer(engine, subject, store, CERT_FIND_CERT_ID, &id, retrieval, prevIssuer);
                 if (issuer)
                 {
                     TRACE_(chain)("issuer found by key id\n");
@@ -2180,7 +2208,7 @@ static PCCERT_CONTEXT CRYPT_GetIssuer(const CertificateChainEngine *engine,
                      &info->AuthorityCertSerialNumber,
                      sizeof(CRYPT_INTEGER_BLOB));
 
-                    issuer = CRYPT_FindIssuer(engine, subject, store, CERT_FIND_CERT_ID, &id, flags, prevIssuer);
+                    issuer = CRYPT_FindIssuer(engine, subject, store, CERT_FIND_CERT_ID, &id, retrieval, prevIssuer);
                     if (issuer)
                     {
                         TRACE_(chain)("issuer found by directory name\n");
@@ -2194,7 +2222,7 @@ static PCCERT_CONTEXT CRYPT_GetIssuer(const CertificateChainEngine *engine,
             {
                 id.dwIdChoice = CERT_ID_KEY_IDENTIFIER;
                 memcpy(&id.KeyId, &info->KeyId, sizeof(CRYPT_HASH_BLOB));
-                issuer = CRYPT_FindIssuer(engine, subject, store, CERT_FIND_CERT_ID, &id, flags, prevIssuer);
+                issuer = CRYPT_FindIssuer(engine, subject, store, CERT_FIND_CERT_ID, &id, retrieval, prevIssuer);
                 if (issuer)
                 {
                     TRACE_(chain)("issuer found by key id\n");
@@ -2207,7 +2235,7 @@ static PCCERT_CONTEXT CRYPT_GetIssuer(const CertificateChainEngine *engine,
     else
     {
         issuer = CRYPT_FindIssuer(engine, subject, store, CERT_FIND_SUBJECT_NAME,
-         &subject->pCertInfo->Issuer, flags, prevIssuer);
+         &subject->pCertInfo->Issuer, retrieval, prevIssuer);
         TRACE_(chain)("issuer found by name\n");
         *infoStatus = CERT_TRUST_HAS_NAME_MATCH_ISSUER;
     }
@@ -2218,7 +2246,7 @@ static PCCERT_CONTEXT CRYPT_GetIssuer(const CertificateChainEngine *engine,
  * until reaching a self-signed cert, or until no issuer can be found.
  */
 static BOOL CRYPT_BuildSimpleChain(const CertificateChainEngine *engine,
- HCERTSTORE world, DWORD flags, PCERT_SIMPLE_CHAIN chain)
+ HCERTSTORE world, const struct retrieval *retrieval, PCERT_SIMPLE_CHAIN chain)
 {
     BOOL ret = TRUE;
     PCCERT_CONTEXT cert = chain->rgpElement[chain->cElement - 1]->pCertContext;
@@ -2226,7 +2254,7 @@ static BOOL CRYPT_BuildSimpleChain(const CertificateChainEngine *engine,
     while (ret && !CRYPT_IsSimpleChainCyclic(chain) &&
      !CRYPT_IsCertificateSelfSigned(cert))
     {
-        PCCERT_CONTEXT issuer = CRYPT_GetIssuer(engine, world, cert, NULL, flags,
+        PCCERT_CONTEXT issuer = CRYPT_GetIssuer(engine, world, cert, NULL, retrieval,
          &chain->rgpElement[chain->cElement - 1]->TrustStatus.dwInfoStatus);
 
         if (issuer)
@@ -2257,7 +2285,7 @@ static LPCSTR debugstr_filetime(LPFILETIME pTime)
 }
 
 static BOOL CRYPT_GetSimpleChainForCert(CertificateChainEngine *engine,
- HCERTSTORE world, PCCERT_CONTEXT cert, LPFILETIME pTime, DWORD flags,
+ HCERTSTORE world, PCCERT_CONTEXT cert, LPFILETIME pTime, const struct retrieval *retrieval,
  PCERT_SIMPLE_CHAIN *ppChain)
 {
     BOOL ret = FALSE;
@@ -2273,7 +2301,7 @@ static BOOL CRYPT_GetSimpleChainForCert(CertificateChainEngine *engine,
         ret = CRYPT_AddCertToSimpleChain(engine, chain, cert, 0);
         if (ret)
         {
-            ret = CRYPT_BuildSimpleChain(engine, world, flags, chain);
+            ret = CRYPT_BuildSimpleChain(engine, world, retrieval, chain);
             if (ret)
                 CRYPT_CheckSimpleChain(engine, chain, pTime);
         }
@@ -2288,8 +2316,8 @@ static BOOL CRYPT_GetSimpleChainForCert(CertificateChainEngine *engine,
 }
 
 static BOOL CRYPT_BuildCandidateChainFromCert(CertificateChainEngine *engine,
- PCCERT_CONTEXT cert, LPFILETIME pTime, HCERTSTORE hAdditionalStore, DWORD flags,
- CertificateChain **ppChain)
+ PCCERT_CONTEXT cert, LPFILETIME pTime, HCERTSTORE hAdditionalStore,
+ const struct retrieval *retrieval, CertificateChain **ppChain)
 {
     PCERT_SIMPLE_CHAIN simpleChain = NULL;
     HCERTSTORE world;
@@ -2303,7 +2331,7 @@ static BOOL CRYPT_BuildCandidateChainFromCert(CertificateChainEngine *engine,
     /* FIXME: only simple chains are supported for now, as CTLs aren't
      * supported yet.
      */
-    if ((ret = CRYPT_GetSimpleChainForCert(engine, world, cert, pTime, flags, &simpleChain)))
+    if ((ret = CRYPT_GetSimpleChainForCert(engine, world, cert, pTime, retrieval, &simpleChain)))
     {
         CertificateChain *chain = CryptMemAlloc(sizeof(CertificateChain));
 
@@ -2480,7 +2508,7 @@ static CertificateChain *CRYPT_CopyChainToElement(CertificateChain *chain,
 
 static CertificateChain *CRYPT_BuildAlternateContextFromChain(
  CertificateChainEngine *engine, LPFILETIME pTime, HCERTSTORE hAdditionalStore,
- DWORD flags, CertificateChain *chain)
+ const struct retrieval *retrieval, CertificateChain *chain)
 {
     CertificateChain *alternate;
 
@@ -2512,7 +2540,7 @@ static CertificateChain *CRYPT_BuildAlternateContextFromChain(
                  chain->context.rgpChain[i]->rgpElement[j + 1]->pCertContext);
 
                 alternateIssuer = CRYPT_GetIssuer(engine, prevIssuer->hCertStore,
-                 subject, prevIssuer, flags, &infoStatus);
+                 subject, prevIssuer, retrieval, &infoStatus);
             }
         if (alternateIssuer)
         {
@@ -2531,7 +2559,7 @@ static CertificateChain *CRYPT_BuildAlternateContextFromChain(
                 if (ret)
                 {
                     ret = CRYPT_BuildSimpleChain(engine, alternate->world,
-                     flags, alternate->context.rgpChain[i]);
+                     retrieval, alternate->context.rgpChain[i]);
                     if (ret)
                         CRYPT_CheckSimpleChain(engine,
                          alternate->context.rgpChain[i], pTime);
@@ -2681,20 +2709,15 @@ static void CRYPT_VerifyChainRevocation(PCERT_CHAIN_CONTEXT chain,
     {
         DWORD i;
 
-        for (i = 0, cContext = 0; i < chain->cChain; i++)
-        {
-            if (i < chain->cChain - 1 ||
-             chainFlags & CERT_CHAIN_REVOCATION_CHECK_CHAIN)
-                cContext += chain->rgpChain[i]->cElement;
-            else
-                cContext += chain->rgpChain[i]->cElement - 1;
-        }
+        /* a root is left out below; the last certificate of a partial chain is none */
+        for (i = 0, cContext = 0; i < chain->cChain; i++) cContext += chain->rgpChain[i]->cElement;
     }
     else
         cContext = 0;
     if (cContext)
     {
         DWORD i, j, iContext, revocationFlags;
+        ULONGLONG now, end_time = 0;
         CERT_REVOCATION_PARA revocationPara = { sizeof(revocationPara), 0 };
         CERT_REVOCATION_STATUS revocationStatus =
          { sizeof(revocationStatus), 0 };
@@ -2721,6 +2744,12 @@ static void CRYPT_VerifyChainRevocation(PCERT_CHAIN_CONTEXT chain,
             revocationPara.dwFreshnessTime =
              pChainPara->dwRevocationFreshnessTime;
         }
+        if (chainFlags & CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT)
+        {
+            /* for all certificates of the chain together */
+            if (!revocationPara.dwUrlRetrievalTimeout) revocationPara.dwUrlRetrievalTimeout = REVOCATION_TIMEOUT;
+            end_time = GetTickCount64() + revocationPara.dwUrlRetrievalTimeout;
+        }
         for (i = 0, iContext = 0; iContext < cContext && i < chain->cChain; i++)
         {
             for (j = 0; iContext < cContext &&
@@ -2734,13 +2763,25 @@ static void CRYPT_VerifyChainRevocation(PCERT_CHAIN_CONTEXT chain,
                      chain->rgpChain[i]->rgpElement[j + 1]->pCertContext;
                 else
                     revocationPara.pIssuerCert = NULL;
-                ret = CertVerifyRevocation(X509_ASN_ENCODING,
+
+                /* nobody could revoke a root, whether it names a list or not */
+                if (CRYPT_IsCertificateSelfSigned(certToCheck)) continue;
+
+                if (end_time)
+                {
+                    now = GetTickCount64();
+                    if (now < end_time) revocationPara.dwUrlRetrievalTimeout = end_time - now;
+                    else revocationFlags |= CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION;
+                }
+                /* the addresses in the certificates of a stranger are not used */
+                if (chain->TrustStatus.dwErrorStatus & (CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_PARTIAL_CHAIN))
+                {
+                    revocationStatus.dwError = CRYPT_E_REVOCATION_OFFLINE;
+                    ret = FALSE;
+                }
+                else ret = CertVerifyRevocation(X509_ASN_ENCODING,
                  CERT_CONTEXT_REVOCATION_TYPE, 1, (void **)&certToCheck,
                  revocationFlags, &revocationPara, &revocationStatus);
-
-                if (!ret && chainFlags & CERT_CHAIN_REVOCATION_CHECK_CHAIN
-                    && revocationStatus.dwError == CRYPT_E_NO_REVOCATION_CHECK && revocationPara.pIssuerCert == NULL)
-                    ret = TRUE;
 
                 if (!ret)
                 {
@@ -2765,7 +2806,8 @@ static void CRYPT_VerifyChainRevocation(PCERT_CHAIN_CONTEXT chain,
                         break;
                     default:
                         WARN("unmapped error %08lx\n", revocationStatus.dwError);
-                        error = 0;
+                        error = CERT_TRUST_REVOCATION_STATUS_UNKNOWN |
+                         CERT_TRUST_IS_OFFLINE_REVOCATION;
                     }
                     if (element)
                     {
@@ -2921,6 +2963,7 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
     CertificateChainEngine *engine;
     BOOL ret;
     CertificateChain *chain = NULL;
+    struct retrieval retrieval = { dwFlags };
 
     TRACE("(%p, %p, %s, %p, %p, %08lx, %p, %p)\n", hChainEngine, pCertContext,
      debugstr_filetime(pTime), hAdditionalStore, pChainPara, dwFlags,
@@ -2945,9 +2988,12 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
 
     if (TRACE_ON(chain))
         dump_chain_para(pChainPara);
+    retrieval.end_time = GetTickCount64() + ISSUER_URL_TIMEOUT;
+    if (pChainPara->cbSize == sizeof(CERT_CHAIN_PARA) && pChainPara->dwUrlRetrievalTimeout)
+        retrieval.end_time = GetTickCount64() + pChainPara->dwUrlRetrievalTimeout;
     /* FIXME: what about HCCE_LOCAL_MACHINE? */
     ret = CRYPT_BuildCandidateChainFromCert(engine, pCertContext, pTime,
-     hAdditionalStore, dwFlags, &chain);
+     hAdditionalStore, &retrieval, &chain);
     if (ret)
     {
         CertificateChain *alternate = NULL;
@@ -2955,7 +3001,7 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
 
         do {
             alternate = CRYPT_BuildAlternateContextFromChain(engine,
-             pTime, hAdditionalStore, dwFlags, chain);
+             pTime, hAdditionalStore, &retrieval, chain);
 
             /* Alternate contexts are added as "lower quality" contexts of
              * chain, to avoid loops in alternate chain creation.
