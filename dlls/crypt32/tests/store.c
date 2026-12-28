@@ -4028,6 +4028,88 @@ static DWORD WINAPI get_property_thread(void *arg)
     return 0;
 }
 
+struct links_data
+{
+    HCERTSTORE store, other;       /* links in store to a certificate of the other one */
+    const CERT_CONTEXT *cert;
+    LONG *stop;
+    LONG missing;
+};
+
+static DWORD WINAPI links_thread(void *arg)
+{
+    struct links_data *data = arg;
+    const CERT_CONTEXT *cert;
+
+    while (!ReadNoFence(data->stop))
+    {
+        if (!(cert = CertFindCertificateInStore(data->other, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, data->cert, NULL)) ||
+            !CertAddCertificateLinkToStore(data->store, cert, CERT_STORE_ADD_ALWAYS, NULL))
+            InterlockedIncrement(&data->missing);
+        /* now only the link holds the certificate, and only the enumeration the link */
+        CertFreeCertificateContext(cert);
+        cert = NULL;
+        while ((cert = CertEnumCertificatesInStore(data->store, cert)))
+        {
+            if (cert->cbCertEncoded == data->cert->cbCertEncoded &&
+                !memcmp(cert->pbCertEncoded, data->cert->pbCertEncoded, cert->cbCertEncoded))
+                CertDeleteCertificateFromStore(CertDuplicateCertificateContext(cert));
+        }
+    }
+    return 0;
+}
+
+/* two stores with links to each other are changed at the same time */
+static void test_threads_links(void)
+{
+    struct links_data data[2] = {{0}};
+    HCERTSTORE stores[2];
+    const CERT_CONTEXT *cert;
+    HANDLE threads[2];
+    unsigned int i, count;
+    LONG stop = 0;
+    DWORD ret;
+
+    for (i = 0; i < 2; i++)
+    {
+        stores[i] = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+        ok(!!stores[i], "got error %#lx\n", GetLastError());
+    }
+    for (i = 0; i < 2; i++)
+    {
+        data[i].store = stores[i];
+        data[i].other = stores[!i];
+        data[i].stop = &stop;
+        data[i].cert = CertCreateCertificateContext(X509_ASN_ENCODING, i ? bigCert2 : bigCert,
+         i ? sizeof(bigCert2) : sizeof(bigCert));
+        ok(!!data[i].cert, "got error %#lx\n", GetLastError());
+        ret = CertAddCertificateContextToStore(stores[!i], data[i].cert, CERT_STORE_ADD_ALWAYS, NULL);
+        ok(ret, "got error %#lx\n", GetLastError());
+    }
+    for (i = 0; i < 2; i++) threads[i] = CreateThread(NULL, 0, links_thread, &data[i], 0, NULL);
+    Sleep(1000);
+    WriteNoFence(&stop, TRUE);
+    ret = WaitForMultipleObjects(2, threads, TRUE, 10000);
+    ok(ret == WAIT_OBJECT_0, "the threads wait for each other, got %#lx\n", ret);
+    for (i = 0; i < 2; i++) CloseHandle(threads[i]);
+    if (ret != WAIT_OBJECT_0) return;
+
+    for (i = 0; i < 2; i++)
+    {
+        ok(!data[i].missing, "%u: %ld errors\n", i, data[i].missing);
+        cert = NULL;
+        count = 0;
+        while ((cert = CertEnumCertificatesInStore(stores[i], cert))) count++;
+        ok(count == 1, "%u: got %u certificates\n", i, count);
+        CertFreeCertificateContext(data[i].cert);
+    }
+    for (i = 0; i < 2; i++)
+    {
+        ret = CertCloseStore(stores[i], CERT_CLOSE_STORE_CHECK_FLAG);
+        ok(ret, "%u: got error %#lx\n", i, GetLastError());
+    }
+}
+
 /* certificates and properties are used while another thread replaces them */
 static void test_threads(void)
 {
@@ -4100,6 +4182,7 @@ START_TEST(store)
     /* various combinations of CertOpenStore */
     testMemStore();
     test_threads();
+    test_threads_links();
     testCollectionStore();
     testStoresInCollection();
 

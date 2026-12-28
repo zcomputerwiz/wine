@@ -172,6 +172,8 @@ BOOL WINAPI I_CertUpdateStore(HCERTSTORE store1, HCERTSTORE store2, DWORD unk0,
     return TRUE;
 }
 
+/* A context may be a link to one of another store, and is then the last to hold that one. So a store must not
+ * hold its lock while it frees or releases a context: the other store may do the same the other way round. */
 static void memstore_free_context(context_t *context)
 {
     WINE_MEMSTORE *store = (WINE_MEMSTORE *)context->store;
@@ -217,12 +219,10 @@ static context_t *MemStore_enumContext(WINE_MEMSTORE *store, struct list *list, 
     context_t *ret;
 
     EnterCriticalSection(&store->cs);
-    if (prev) {
+    if (prev)
         next = list_next(list, &prev->u.entry);
-        Context_Release(prev);
-    }else {
+    else
         next = list_head(list);
-    }
 
     while (next)
     {
@@ -237,6 +237,8 @@ static context_t *MemStore_enumContext(WINE_MEMSTORE *store, struct list *list, 
         Context_AddRef(ret);
     LeaveCriticalSection(&store->cs);
 
+    if (prev)
+        Context_Release(prev);
     if (!ret)
         SetLastError(CRYPT_E_NOT_FOUND);
     return ret;
@@ -244,14 +246,18 @@ static context_t *MemStore_enumContext(WINE_MEMSTORE *store, struct list *list, 
 
 static BOOL MemStore_deleteContext(WINE_MEMSTORE *store, context_t *context)
 {
+    BOOL unused = FALSE;
+
     EnterCriticalSection(&store->cs);
     if (!context->deleted_from_store)
     {
         context->deleted_from_store = TRUE;
-        if (!context->ref)
-            memstore_free_context(context);
+        if ((unused = !context->ref))
+            list_remove(&context->u.entry);
     }
     LeaveCriticalSection(&store->cs);
+
+    if (unused) Context_Free(context);
     return TRUE;
 }
 
