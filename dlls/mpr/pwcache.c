@@ -157,6 +157,8 @@ UINT WINAPI WNetRemoveCachedPassword(
     else
         r = WN_OUT_OF_MEMORY;
 
+    RegCloseKey( hkey );
+
     return r;
 }
 
