@@ -733,6 +733,22 @@ NTSTATUS WINAPI wow64_NtQuerySystemTime( UINT *args )
 
 
 /**********************************************************************
+ *           wow64_NtQueryWnfStateData
+ */
+NTSTATUS WINAPI wow64_NtQueryWnfStateData( UINT *args )
+{
+    const void *state_name = get_ptr( &args );
+    const void *type_id = get_ptr( &args );
+    const void *scope = get_ptr( &args );
+    ULONG *change_stamp = get_ptr( &args );
+    void *buffer = get_ptr( &args );
+    ULONG *size = get_ptr( &args );
+
+    return NtQueryWnfStateData( state_name, type_id, scope, change_stamp, buffer, size );
+}
+
+
+/**********************************************************************
  *           wow64_NtRaiseHardError
  */
 NTSTATUS WINAPI wow64_NtRaiseHardError( UINT *args )

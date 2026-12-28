@@ -2667,6 +2667,7 @@ static void test_syscall_numbers(void)
                 !strncmp( name, "NtdllDialogWndProc", 18 ) ||
                 !strncmp( name, "NtdllDefWindowProc", 18 ))
                 continue;  /* these are special */
+            if (strstr( name, "Wex" )) continue;  /* helpers of WineExplorer, which Windows does not have */
             syscalls[pos].rva  = functions[ordinals[i]];
 #ifdef __arm__
             syscalls[pos].rva &= ~1; /* thumb */
@@ -2886,7 +2887,7 @@ static void test_large_reservation(void)
     ok( info.BaseAddress == base, "Got base %p, expected %p.\n", info.BaseAddress, base );
     ok( info.State == MEM_RESERVE, "Got state %#lx.\n", info.State );
     ok( !info.Protect, "Got protect %#lx.\n", info.Protect );
-    todo_wine ok( info.RegionSize == total, "Got size %p, expected %p.\n", (void *)info.RegionSize, (void *)total );
+    ok( info.RegionSize == total, "Got size %p, expected %p.\n", (void *)info.RegionSize, (void *)total );
 
     addr = base;
     size = 0;

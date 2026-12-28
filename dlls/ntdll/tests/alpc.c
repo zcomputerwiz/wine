@@ -33,7 +33,9 @@ DECL_FUNCPTR(NtAlpcAcceptConnectPort)
 DECL_FUNCPTR(NtAlpcConnectPort)
 DECL_FUNCPTR(NtAlpcCreatePort)
 DECL_FUNCPTR(NtAlpcCreateSecurityContext)
+DECL_FUNCPTR(NtAlpcDeleteSecurityContext)
 DECL_FUNCPTR(NtAlpcImpersonateClientOfPort)
+DECL_FUNCPTR(NtAlpcQueryInformation)
 DECL_FUNCPTR(NtAlpcSendWaitReceivePort)
 DECL_FUNCPTR(NtAssociateWaitCompletionPacket)
 DECL_FUNCPTR(NtCancelWaitCompletionPacket)
@@ -60,7 +62,9 @@ static void init_functions(void)
     LOAD_FUNCPTR(NtAlpcConnectPort)
     LOAD_FUNCPTR(NtAlpcCreatePort)
     LOAD_FUNCPTR(NtAlpcCreateSecurityContext)
+    LOAD_FUNCPTR(NtAlpcDeleteSecurityContext)
     LOAD_FUNCPTR(NtAlpcImpersonateClientOfPort)
+    LOAD_FUNCPTR(NtAlpcQueryInformation)
     LOAD_FUNCPTR(NtAlpcSendWaitReceivePort)
     LOAD_FUNCPTR(NtAssociateWaitCompletionPacket)
     LOAD_FUNCPTR(NtCancelWaitCompletionPacket)
@@ -1168,6 +1172,50 @@ static void test_alpc_nonblocking_receive(void)
     CloseHandle(port);
 }
 
+static void test_port_information(void)
+{
+    SECURITY_QUALITY_OF_SERVICE qos = {sizeof(qos), SecurityImpersonation, SECURITY_STATIC_TRACKING, TRUE};
+    ALPC_BASIC_INFORMATION info[2];
+    ALPC_PORT_ATTRIBUTES port_attr;
+    ALPC_SECURITY_ATTR sec;
+    NTSTATUS status;
+    HANDLE port;
+    ULONG len;
+
+    if (!pNtAlpcCreatePort || !pNtAlpcQueryInformation || !pNtAlpcCreateSecurityContext || !pNtAlpcDeleteSecurityContext)
+    {
+        win_skip("ALPC functions are unavailable.\n");
+        return;
+    }
+
+    init_port_attr(&port_attr, ALPC_PORTFLG_ALLOWIMPERSONATION, 0x1000);
+    status = pNtAlpcCreatePort(&port, NULL, &port_attr);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+
+    memset(info, 0xcc, sizeof(info));
+    len = 0xdeadbeef;
+    status = pNtAlpcQueryInformation(port, AlpcBasicInformation, info, sizeof(info[0]), &len);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+    ok(len == sizeof(info[0]), "Got unexpected length %lu.\n", len);
+    ok(!info[0].PortContext, "Got unexpected context %p.\n", info[0].PortContext);
+    ok(info[1].Flags == 0xcccccccc, "Got unexpected data %#lx behind the structure.\n", info[1].Flags);
+    status = pNtAlpcQueryInformation(port, AlpcBasicInformation, info, sizeof(info[0]) - 1, NULL);
+    ok(status == STATUS_INFO_LENGTH_MISMATCH, "Got unexpected status %#lx.\n", status);
+
+    sec.Flags = 0;
+    sec.QoS = &qos;
+    sec.ContextHandle = NULL;
+    status = pNtAlpcCreateSecurityContext(port, 0, &sec);
+    trace("security context: status %#lx, handle %p.\n", status, sec.ContextHandle);
+    ok(sec.QoS == &qos, "Got unexpected QoS %p.\n", sec.QoS);
+    if (!status)
+    {
+        status = pNtAlpcDeleteSecurityContext(port, 0, sec.ContextHandle);
+        ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+    }
+    NtClose(port);
+}
+
 START_TEST(alpc)
 {
     init_functions();
@@ -1176,6 +1224,7 @@ START_TEST(alpc)
     test_AlpcGetMessageAttribute();
     test_AlpcInitializeMessageAttribute();
     test_NtAlpcCreatePort();
+    test_port_information();
     test_alpc_messages();
     test_alpc_security();
     test_alpc_impersonation_token();

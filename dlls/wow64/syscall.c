@@ -580,6 +580,38 @@ NTSTATUS WINAPI wow64_NtAlpcCreatePort( UINT *args )
 }
 
 /**********************************************************************
+ *           wow64_NtAlpcCreateSecurityContext
+ */
+NTSTATUS WINAPI wow64_NtAlpcCreateSecurityContext( UINT *args )
+{
+    HANDLE handle = get_handle( &args );
+    ULONG flags = get_ulong( &args );
+    ALPC_SECURITY_ATTR32 *attr32 = get_ptr( &args );
+
+    ALPC_SECURITY_ATTR attr = {0};
+    NTSTATUS status;
+
+    if (!attr32) return NtAlpcCreateSecurityContext( handle, flags, NULL );
+
+    attr.Flags = attr32->Flags;
+    status = NtAlpcCreateSecurityContext( handle, flags, &attr );
+    if (!status) attr32->ContextHandle = HandleToULong( attr.ContextHandle );
+    return status;
+}
+
+/**********************************************************************
+ *           wow64_NtAlpcDeleteSecurityContext
+ */
+NTSTATUS WINAPI wow64_NtAlpcDeleteSecurityContext( UINT *args )
+{
+    HANDLE handle = get_handle( &args );
+    ULONG flags = get_ulong( &args );
+    HANDLE context = get_handle( &args );
+
+    return NtAlpcDeleteSecurityContext( handle, flags, context );
+}
+
+/**********************************************************************
  *           wow64_NtAlpcDisconnectPort
  */
 NTSTATUS WINAPI wow64_NtAlpcDisconnectPort( UINT *args )
@@ -602,6 +634,34 @@ NTSTATUS WINAPI wow64_NtAlpcImpersonateClientOfPort( UINT *args )
     ALPC_PORT_MESSAGE *msg;
 
     return NtAlpcImpersonateClientOfPort( handle, alpc_port_message_32to64( &msg, msg32 ? (sizeof(*msg) + msg32->DataLength) : 0, msg32, TRUE ), reserved );
+}
+
+/**********************************************************************
+ *           wow64_NtAlpcQueryInformation
+ */
+NTSTATUS WINAPI wow64_NtAlpcQueryInformation( UINT *args )
+{
+    HANDLE handle = get_handle( &args );
+    ALPC_PORT_INFORMATION_CLASS class = get_ulong( &args );
+    void *ptr = get_ptr( &args );
+    ULONG len = get_ulong( &args );
+    ULONG *retlen = get_ptr( &args );
+
+    ALPC_BASIC_INFORMATION info;
+    ALPC_BASIC_INFORMATION32 *info32 = ptr;
+    NTSTATUS status;
+
+    if (class != AlpcBasicInformation) return STATUS_INVALID_INFO_CLASS;
+    if (len < sizeof(*info32)) return STATUS_INFO_LENGTH_MISMATCH;
+
+    if (!(status = NtAlpcQueryInformation( handle, class, &info, sizeof(info), NULL )))
+    {
+        info32->Flags = info.Flags;
+        info32->SequenceNo = info.SequenceNo;
+        info32->PortContext = PtrToUlong( info.PortContext );
+        if (retlen) *retlen = sizeof(*info32);
+    }
+    return status;
 }
 
 /**********************************************************************
