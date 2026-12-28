@@ -27,6 +27,10 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(qmgr);
 
+/* in seconds, as on Windows */
+#define DEFAULT_RETRY_DELAY         600
+#define DEFAULT_NO_PROGRESS_TIMEOUT 1209600
+
 BOOL transitionJobState(BackgroundCopyJobImpl *job, BG_JOB_STATE from, BG_JOB_STATE to)
 {
     BOOL ret = FALSE;
@@ -39,6 +43,23 @@ BOOL transitionJobState(BackgroundCopyJobImpl *job, BG_JOB_STATE from, BG_JOB_ST
     }
     LeaveCriticalSection(&globalMgr.cs);
     return ret;
+}
+
+/* with the lock of the manager, like all of the error */
+static void clear_error(BackgroundCopyJobImpl *job)
+{
+    job->error.context = 0;
+    job->error.code = S_OK;
+    job->error.file = NULL;
+}
+
+/* The client has changed the job. Not with the lock of the manager. */
+static void save_change(BackgroundCopyJobImpl *job)
+{
+    EnterCriticalSection(&globalMgr.cs);
+    GetSystemTimeAsFileTime(&job->times.ModificationTime);
+    LeaveCriticalSection(&globalMgr.cs);
+    save_job(job);
 }
 
 static void set_job_state(BackgroundCopyJobImpl *job, BG_JOB_STATE state)
@@ -265,6 +286,10 @@ static ULONG WINAPI BackgroundCopyJob_Release(IBackgroundCopyJob4 *iface)
 
     if (!ref)
     {
+        BackgroundCopyFileImpl *file, *next;
+
+        LIST_FOR_EACH_ENTRY_SAFE(file, next, &job->files, BackgroundCopyFileImpl, entryFromJob)
+            IBackgroundCopyFile2_Release(&file->IBackgroundCopyFile2_iface);
         job->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection(&job->cs);
         if (job->callback)
@@ -291,34 +316,50 @@ static ULONG WINAPI BackgroundCopyJob_Release(IBackgroundCopyJob4 *iface)
 
 /*** IBackgroundCopyJob methods ***/
 
+/* All files or none. */
 static HRESULT WINAPI BackgroundCopyJob_AddFileSet(IBackgroundCopyJob4 *iface, ULONG cFileCount, BG_FILE_INFO *pFileSet)
 {
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+    BackgroundCopyFileImpl *file, *next;
+    struct list files = LIST_INIT(files);
     HRESULT hr = S_OK;
     ULONG i;
 
     TRACE("%p, %lu, %p.\n", iface, cFileCount, pFileSet);
 
-    EnterCriticalSection(&job->cs);
+    if (is_job_done(job)) return BG_E_INVALID_STATE;
+    for (i = 0; i < cFileCount; ++i)
+        if (FAILED(hr = check_file_names(&pFileSet[i]))) return hr;
 
     for (i = 0; i < cFileCount; ++i)
     {
-        BackgroundCopyFileImpl *file;
-
-        /* We should return E_INVALIDARG in these cases. */
-        FIXME("Check for valid filenames and supported protocols\n");
-
-        hr = BackgroundCopyFileConstructor(job, pFileSet[i].RemoteName, pFileSet[i].LocalName, &file);
-        if (hr != S_OK) break;
-
-        /* Add a reference to the file to file list */
-        list_add_tail(&job->files, &file->entryFromJob);
-        job->jobProgress.BytesTotal = BG_SIZE_UNKNOWN;
-        ++job->jobProgress.FilesTotal;
+        if (FAILED(hr = BackgroundCopyFileConstructor(job, pFileSet[i].RemoteName, pFileSet[i].LocalName, &file))) break;
+        list_add_tail(&files, &file->entryFromJob);
+        if (FAILED(hr = prepare_target(file))) break;
     }
 
-    LeaveCriticalSection(&job->cs);
+    if (SUCCEEDED(hr))
+    {
+        EnterCriticalSection(&job->cs);
+        if (is_job_done(job)) hr = BG_E_INVALID_STATE;
+        else if (cFileCount)
+        {
+            list_move_tail(&job->files, &files);
+            job->jobProgress.BytesTotal = BG_SIZE_UNKNOWN;
+            job->jobProgress.FilesTotal += cFileCount;
+            /* a job that was ready goes on with the new files */
+            if (transitionJobState(job, BG_JOB_STATE_TRANSFERRED, BG_JOB_STATE_QUEUED)) SetEvent(globalMgr.jobEvent);
+            save_change(job);
+        }
+        LeaveCriticalSection(&job->cs);
+    }
 
+    LIST_FOR_EACH_ENTRY_SAFE(file, next, &files, BackgroundCopyFileImpl, entryFromJob)
+    {
+        list_remove(&file->entryFromJob);
+        delete_temp_file(file);
+        IBackgroundCopyFile2_Release(&file->IBackgroundCopyFile2_iface);
+    }
     return hr;
 }
 
@@ -340,15 +381,10 @@ static HRESULT WINAPI BackgroundCopyJob_EnumFiles(IBackgroundCopyJob4 *iface, IE
     return EnumBackgroundCopyFilesConstructor(job, enum_files);
 }
 
-static HRESULT WINAPI BackgroundCopyJob_Suspend(IBackgroundCopyJob4 *iface)
-{
-    FIXME("(%p): stub\n", iface);
-    return E_NOTIMPL;
-}
-
 static HRESULT WINAPI BackgroundCopyJob_Resume(IBackgroundCopyJob4 *iface)
 {
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+    BOOL changed = FALSE;
     HRESULT hr = S_OK;
 
     TRACE("%p.\n", iface);
@@ -358,111 +394,187 @@ static HRESULT WINAPI BackgroundCopyJob_Resume(IBackgroundCopyJob4 *iface)
     {
         hr = BG_E_INVALID_STATE;
     }
-    else if (job->jobProgress.FilesTransferred == job->jobProgress.FilesTotal)
+    else if (!job->jobProgress.FilesTotal)
     {
         hr = BG_E_EMPTY;
     }
-    else if (job->state != BG_JOB_STATE_CONNECTING
-             && job->state != BG_JOB_STATE_TRANSFERRING)
+    else if (job->state == BG_JOB_STATE_SUSPENDED || job->state == BG_JOB_STATE_ERROR ||
+             job->state == BG_JOB_STATE_TRANSIENT_ERROR)
     {
+        /* the last error can be asked for until there is something better to tell */
         job->state = BG_JOB_STATE_QUEUED;
-        job->error.context = 0;
-        job->error.code = S_OK;
-        if (job->error.file)
-        {
-            IBackgroundCopyFile2_Release(job->error.file);
-            job->error.file = NULL;
-        }
+        job->progress_time = GetTickCount64();
+        job->attempts = 0;
         SetEvent(globalMgr.jobEvent);
+        changed = TRUE;
     }
     LeaveCriticalSection(&globalMgr.cs);
 
+    if (changed) save_change(job);
+    return hr;
+}
+
+/* Takes the job away from the worker, with the lock of the job, which is free while this waits. Afterwards the worker does not
+ * begin a file as long as the lock is held. */
+static void stop_transfer(BackgroundCopyJobImpl *job)
+{
+    while (job->active)
+    {
+        if (transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_SUSPENDED) ||
+            transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_SUSPENDED)) SetEvent(job->cancel);
+        LeaveCriticalSection(&job->cs);
+        WaitForSingleObject(job->done, INFINITE);
+        EnterCriticalSection(&job->cs);
+    }
+}
+
+/* Also a job that has all its files: Resume makes it ready again. */
+static HRESULT WINAPI BackgroundCopyJob_Suspend(IBackgroundCopyJob4 *iface)
+{
+    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+    BackgroundCopyFileImpl *file;
+    HRESULT hr = S_OK;
+
+    TRACE("%p.\n", iface);
+
+    EnterCriticalSection(&job->cs);
+    stop_transfer(job);
+
+    EnterCriticalSection(&globalMgr.cs);
+    if (is_job_done(job)) hr = BG_E_INVALID_STATE;
+    else
+    {
+        job->state = BG_JOB_STATE_SUSPENDED;
+        clear_error(job);
+    }
+    LeaveCriticalSection(&globalMgr.cs);
+
+    if (hr == S_OK)
+    {
+        LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
+            if (file->safe_pos != file->fileProgress.BytesTransferred && SUCCEEDED(flush_temp_file(file)))
+                file->safe_pos = file->fileProgress.BytesTransferred;
+        save_change(job);
+    }
+
+    LeaveCriticalSection(&job->cs);
+    return hr;
+}
+
+/* With the lock. The store knows the end of the job before anything is deleted, so that a crash in between does not leave files that
+ * nobody deletes. */
+static HRESULT cancel_job(BackgroundCopyJobImpl *job)
+{
+    BackgroundCopyFileImpl *file;
+    HRESULT hr = S_OK;
+
+    set_job_state(job, BG_JOB_STATE_CANCELLED);
+    save_job(job);
+    /* Only what the job made. A file with the local name is the user's: the job writes there in Complete. */
+    LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
+        if (FAILED(delete_temp_file(file))) hr = BG_S_UNABLE_TO_DELETE_FILES;
+    remove_job(job);
+    SetEvent(globalMgr.jobEvent);
+    return hr;
+}
+
+/* With the lock. The store knows the beginning, so that a crash between two files does not leave the user with the half of them:
+ * restore_job() goes on. */
+static HRESULT complete_job(BackgroundCopyJobImpl *job)
+{
+    BackgroundCopyFileImpl *file;
+    HRESULT hr = S_OK, res;
+
+    job->completing = TRUE;
+    save_job(job);
+    LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
+    {
+        if (file->renamed) continue;
+        if (!file->transferred) hr = BG_S_PARTIAL_COMPLETE;
+        else if (SUCCEEDED(res = rename_temp_file(file))) file->renamed = file->fileProgress.Completed = TRUE;
+        else
+        {
+            job->completing = FALSE;
+            save_job(job);
+            return res;
+        }
+    }
+    LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
+        if (!file->renamed) delete_temp_file(file);
+    set_job_state(job, BG_JOB_STATE_ACKNOWLEDGED);
+    remove_job(job);
+    SetEvent(globalMgr.jobEvent);
     return hr;
 }
 
 static HRESULT WINAPI BackgroundCopyJob_Cancel(IBackgroundCopyJob4 *iface)
 {
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
-    HRESULT hr = S_OK;
+    HRESULT hr;
 
     TRACE("%p.\n", iface);
 
     EnterCriticalSection(&job->cs);
-
-    if (is_job_done(job))
-    {
-        hr = BG_E_INVALID_STATE;
-    }
-    else
-    {
-        BackgroundCopyFileImpl *file;
-
-        if (transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_CANCELLED) ||
-            transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_CANCELLED))
-        {
-            SetEvent(job->cancel);
-
-            LeaveCriticalSection(&job->cs);
-            WaitForSingleObject(job->done, INFINITE);
-            EnterCriticalSection(&job->cs);
-        }
-
-        /* Only what the job made. A file with the local name is the user's: the job writes there in Complete. */
-        LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
-        {
-            if (file->tempFileName[0] && !DeleteFileW(file->tempFileName))
-            {
-                WARN("Couldn't delete %s (%lu)\n", debugstr_w(file->tempFileName), GetLastError());
-                hr = BG_S_UNABLE_TO_DELETE_FILES;
-            }
-        }
-        set_job_state(job, BG_JOB_STATE_CANCELLED);
-    }
-
+    stop_transfer(job);
+    /* now, and not before: another Complete or Cancel may have finished the job while this one waited */
+    hr = is_job_done(job) ? BG_E_INVALID_STATE : cancel_job(job);
     LeaveCriticalSection(&job->cs);
     return hr;
 }
 
+/* When a file cannot be renamed, the job stays as it is, and Complete can be called again: it goes on with the files that are left. */
 static HRESULT WINAPI BackgroundCopyJob_Complete(IBackgroundCopyJob4 *iface)
 {
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
-    HRESULT hr = S_OK;
+    HRESULT hr;
 
     TRACE("%p.\n", iface);
 
     EnterCriticalSection(&job->cs);
+    stop_transfer(job);
+    hr = is_job_done(job) ? BG_E_INVALID_STATE : complete_job(job);
+    LeaveCriticalSection(&job->cs);
+    return hr;
+}
+
+/* A job of the store, before anybody can call the service. */
+void restore_job(BackgroundCopyJobImpl *job)
+{
+    BackgroundCopyFileImpl *file;
+
+    EnterCriticalSection(&job->cs);
+    job->progress_time = GetTickCount64();
 
     if (is_job_done(job))
     {
-        hr = BG_E_INVALID_STATE;
+        cancel_job(job);
+        LeaveCriticalSection(&job->cs);
+        return;
     }
-    else
+    if (job->completing && SUCCEEDED(complete_job(job)))
     {
-        BackgroundCopyFileImpl *file;
-        LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
-        {
-            if (file->fileProgress.Completed)
-            {
-                if (!MoveFileExW(file->tempFileName, file->info.LocalName,
-                                 (MOVEFILE_COPY_ALLOWED
-                                  | MOVEFILE_REPLACE_EXISTING
-                                  | MOVEFILE_WRITE_THROUGH)))
-                {
-                    ERR("Couldn't rename file %s -> %s\n",
-                        debugstr_w(file->tempFileName),
-                        debugstr_w(file->info.LocalName));
-                    hr = BG_S_PARTIAL_COMPLETE;
-                }
-            }
-            else
-                hr = BG_S_PARTIAL_COMPLETE;
-        }
-        set_job_state(job, BG_JOB_STATE_ACKNOWLEDGED);
+        TRACE("%p is completed\n", job);
+        LeaveCriticalSection(&job->cs);
+        return;
     }
 
-    LeaveCriticalSection(&job->cs);
+    LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
+    {
+        if (!file->renamed && check_temp_file(file) == S_FALSE)
+        {
+            file->fileProgress.BytesTransferred = file->safe_pos = 0;
+            file->transferred = FALSE;
+        }
+        job->jobProgress.BytesTransferred += file->fileProgress.BytesTransferred;
+        if (file->transferred) job->jobProgress.FilesTransferred++;
+    }
+    if (job->jobProgress.FilesTotal) update_total_size(job);
 
-    return hr;
+    if (job->state == BG_JOB_STATE_CONNECTING || job->state == BG_JOB_STATE_TRANSFERRING ||
+        job->state == BG_JOB_STATE_TRANSIENT_ERROR ||
+        (job->state == BG_JOB_STATE_TRANSFERRED && job->jobProgress.FilesTransferred != job->jobProgress.FilesTotal))
+        job->state = BG_JOB_STATE_QUEUED;
+    LeaveCriticalSection(&job->cs);
 }
 
 static HRESULT WINAPI BackgroundCopyJob_GetId(IBackgroundCopyJob4 *iface, GUID *id)
@@ -507,8 +619,15 @@ static HRESULT WINAPI BackgroundCopyJob_GetProgress(IBackgroundCopyJob4 *iface, 
 
 static HRESULT WINAPI BackgroundCopyJob_GetTimes(IBackgroundCopyJob4 *iface, BG_JOB_TIMES *pVal)
 {
-    FIXME("%p, %p: stub\n", iface, pVal);
-    return E_NOTIMPL;
+    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+
+    TRACE("%p, %p.\n", iface, pVal);
+
+    if (!pVal) return E_INVALIDARG;
+    EnterCriticalSection(&globalMgr.cs);
+    *pVal = job->times;
+    LeaveCriticalSection(&globalMgr.cs);
+    return S_OK;
 }
 
 static HRESULT WINAPI BackgroundCopyJob_GetState(IBackgroundCopyJob4 *iface, BG_JOB_STATE *state)
@@ -563,7 +682,6 @@ static HRESULT WINAPI BackgroundCopyJob_GetDisplayName(IBackgroundCopyJob4 *ifac
 static HRESULT WINAPI BackgroundCopyJob_SetDescription(IBackgroundCopyJob4 *iface, LPCWSTR desc)
 {
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
-    static const int max_description_len = 1024;
     HRESULT hr = S_OK;
     int len;
 
@@ -573,7 +691,7 @@ static HRESULT WINAPI BackgroundCopyJob_SetDescription(IBackgroundCopyJob4 *ifac
         return E_INVALIDARG;
 
     len = lstrlenW(desc);
-    if (len > max_description_len) return BG_E_STRING_TOO_LONG;
+    if (len > MAX_DESCRIPTION_LEN) return BG_E_STRING_TOO_LONG;
 
     EnterCriticalSection(&job->cs);
 
@@ -586,6 +704,7 @@ static HRESULT WINAPI BackgroundCopyJob_SetDescription(IBackgroundCopyJob4 *ifac
         free(job->description);
         if (!(job->description = wcsdup(desc)))
             hr = E_OUTOFMEMORY;
+        save_change(job);
     }
 
     LeaveCriticalSection(&job->cs);
@@ -617,17 +736,13 @@ static HRESULT WINAPI BackgroundCopyJob_GetPriority(IBackgroundCopyJob4 *iface, 
 static HRESULT WINAPI BackgroundCopyJob_SetNotifyFlags(IBackgroundCopyJob4 *iface, ULONG flags)
 {
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
-    static const ULONG valid_flags = BG_NOTIFY_JOB_TRANSFERRED |
-                                     BG_NOTIFY_JOB_ERROR |
-                                     BG_NOTIFY_DISABLE |
-                                     BG_NOTIFY_JOB_MODIFICATION |
-                                     BG_NOTIFY_FILE_TRANSFERRED;
 
     TRACE("%p, %#lx.\n", iface, flags);
 
     if (is_job_done(job)) return BG_E_INVALID_STATE;
-    if (flags & ~valid_flags) return E_NOTIMPL;
+    if (flags & ~VALID_NOTIFY_FLAGS) return E_NOTIMPL;
     job->notify_flags = flags;
+    save_change(job);
     return S_OK;
 }
 
@@ -696,34 +811,74 @@ static HRESULT WINAPI BackgroundCopyJob_GetNotifyInterface(IBackgroundCopyJob4 *
 
 static HRESULT WINAPI BackgroundCopyJob_SetMinimumRetryDelay(IBackgroundCopyJob4 *iface, ULONG delay)
 {
-    FIXME("%p, %lu.\n", iface, delay);
-    return S_OK;
+    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+    HRESULT hr = S_OK;
+
+    TRACE("%p, %lu.\n", iface, delay);
+
+    EnterCriticalSection(&globalMgr.cs);
+    if (is_job_done(job)) hr = BG_E_INVALID_STATE;
+    else
+    {
+        /* also for the delay that runs now */
+        job->retry_delay = max(delay, MIN_RETRY_DELAY);
+        SetEvent(globalMgr.jobEvent);
+    }
+    LeaveCriticalSection(&globalMgr.cs);
+    if (hr == S_OK) save_change(job);
+    return hr;
 }
 
 static HRESULT WINAPI BackgroundCopyJob_GetMinimumRetryDelay(IBackgroundCopyJob4 *iface, ULONG *delay)
 {
-    FIXME("%p, %p: stub\n", iface, delay);
-    *delay = 30;
+    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+
+    TRACE("%p, %p.\n", iface, delay);
+
+    if (!delay) return E_INVALIDARG;
+    *delay = job->retry_delay;
     return S_OK;
 }
 
 static HRESULT WINAPI BackgroundCopyJob_SetNoProgressTimeout(IBackgroundCopyJob4 *iface, ULONG timeout)
 {
-    FIXME("%p, %lu.: stub\n", iface, timeout);
-    return S_OK;
+    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+    HRESULT hr = S_OK;
+
+    TRACE("%p, %lu.\n", iface, timeout);
+
+    EnterCriticalSection(&globalMgr.cs);
+    if (is_job_done(job)) hr = BG_E_INVALID_STATE;
+    else
+    {
+        job->no_progress_timeout = timeout;
+        SetEvent(globalMgr.jobEvent);
+    }
+    LeaveCriticalSection(&globalMgr.cs);
+    if (hr == S_OK) save_change(job);
+    return hr;
 }
 
 static HRESULT WINAPI BackgroundCopyJob_GetNoProgressTimeout(IBackgroundCopyJob4 *iface, ULONG *timeout)
 {
-    FIXME("%p, %p: stub\n", iface, timeout);
-    *timeout = 900;
+    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+
+    TRACE("%p, %p.\n", iface, timeout);
+
+    if (!timeout) return E_INVALIDARG;
+    *timeout = job->no_progress_timeout;
     return S_OK;
 }
 
 static HRESULT WINAPI BackgroundCopyJob_GetErrorCount(IBackgroundCopyJob4 *iface, ULONG *count)
 {
-    FIXME("%p, %p: stub\n", iface, count);
-    return E_NOTIMPL;
+    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+
+    TRACE("%p, %p.\n", iface, count);
+
+    if (!count) return E_INVALIDARG;
+    *count = job->error_count;
+    return S_OK;
 }
 
 static HRESULT WINAPI BackgroundCopyJob_SetProxySettings(IBackgroundCopyJob4 *iface, BG_JOB_PROXY_USAGE proxy_usage,
@@ -822,6 +977,7 @@ static HRESULT WINAPI BackgroundCopyJob_SetCredentials(IBackgroundCopyJob4 *ifac
         new_cred->Credentials.Basic.Password = wcsdup(cred->Credentials.Basic.Password);
     }
 
+    save_change(job);
     LeaveCriticalSection(&job->cs);
     return S_OK;
 }
@@ -850,6 +1006,7 @@ static HRESULT WINAPI BackgroundCopyJob_RemoveCredentials(
     free(new_cred->Credentials.Basic.Password);
     new_cred->Credentials.Basic.Password = NULL;
 
+    save_change(job);
     LeaveCriticalSection(&job->cs);
     return S_OK;
 }
@@ -1073,6 +1230,7 @@ static HRESULT WINAPI http_options_SetCustomHeaders(
         job->http_options.headers = NULL;
     }
 
+    save_change(job);
     LeaveCriticalSection(&job->cs);
     return S_OK;
 }
@@ -1114,6 +1272,7 @@ static HRESULT WINAPI http_options_SetSecurityFlags(
     TRACE("(%p)->(0x%08lx)\n", iface, Flags);
 
     job->http_options.flags = Flags;
+    save_change(job);
     return S_OK;
 }
 
@@ -1144,69 +1303,49 @@ static const IBackgroundCopyJobHttpOptionsVtbl http_options_vtbl =
     http_options_GetSecurityFlags
 };
 
+HRESULT create_empty_job(const GUID *id, BackgroundCopyJobImpl **ret)
+{
+    BackgroundCopyJobImpl *job;
+
+    if (!(job = calloc(1, sizeof(*job)))) return E_OUTOFMEMORY;
+
+    job->IBackgroundCopyJob4_iface.lpVtbl = &BackgroundCopyJobVtbl;
+    job->IBackgroundCopyJobHttpOptions_iface.lpVtbl = &http_options_vtbl;
+    InitializeCriticalSectionEx(&job->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+    job->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": BackgroundCopyJobImpl.cs");
+
+    job->ref = 1;
+    job->jobId = *id;
+    list_init(&job->files);
+    job->state = BG_JOB_STATE_SUSPENDED;
+    job->notify_flags = BG_NOTIFY_JOB_ERROR | BG_NOTIFY_JOB_TRANSFERRED;
+    job->retry_delay = DEFAULT_RETRY_DELAY;
+    job->no_progress_timeout = DEFAULT_NO_PROGRESS_TIMEOUT;
+    job->cancel = CreateEventW(NULL, FALSE, FALSE, NULL);
+    job->done   = CreateEventW(NULL, TRUE, TRUE, NULL);
+
+    *ret = job;
+    return S_OK;
+}
+
 HRESULT BackgroundCopyJobConstructor(LPCWSTR displayName, BG_JOB_TYPE type, GUID *job_id, BackgroundCopyJobImpl **job)
 {
     HRESULT hr;
-    BackgroundCopyJobImpl *This;
 
     TRACE("(%s,%d,%p)\n", debugstr_w(displayName), type, job);
 
-    This = malloc(sizeof(*This));
-    if (!This)
-        return E_OUTOFMEMORY;
-
-    This->IBackgroundCopyJob4_iface.lpVtbl = &BackgroundCopyJobVtbl;
-    This->IBackgroundCopyJobHttpOptions_iface.lpVtbl = &http_options_vtbl;
-    InitializeCriticalSectionEx(&This->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
-    This->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": BackgroundCopyJobImpl.cs");
-
-    This->ref = 1;
-    This->type = type;
-
-    This->displayName = wcsdup(displayName);
-    if (!This->displayName)
+    if (FAILED(hr = CoCreateGuid(job_id))) return hr;
+    if (FAILED(hr = create_empty_job(job_id, job))) return hr;
+    (*job)->type = type;
+    GetSystemTimeAsFileTime(&(*job)->times.CreationTime);
+    (*job)->times.ModificationTime = (*job)->times.CreationTime;
+    if (!((*job)->displayName = wcsdup(displayName)))
     {
-        This->cs.DebugInfo->Spare[0] = 0;
-        DeleteCriticalSection(&This->cs);
-        free(This);
+        IBackgroundCopyJob4_Release(&(*job)->IBackgroundCopyJob4_iface);
         return E_OUTOFMEMORY;
     }
 
-    hr = CoCreateGuid(&This->jobId);
-    if (FAILED(hr))
-    {
-        This->cs.DebugInfo->Spare[0] = 0;
-        DeleteCriticalSection(&This->cs);
-        free(This->displayName);
-        free(This);
-        return hr;
-    }
-    *job_id = This->jobId;
-
-    list_init(&This->files);
-    This->jobProgress.BytesTotal = 0;
-    This->jobProgress.BytesTransferred = 0;
-    This->jobProgress.FilesTotal = 0;
-    This->jobProgress.FilesTransferred = 0;
-
-    This->state = BG_JOB_STATE_SUSPENDED;
-    This->description = NULL;
-    This->notify_flags = BG_NOTIFY_JOB_ERROR | BG_NOTIFY_JOB_TRANSFERRED;
-    This->callback = NULL;
-    This->callback2 = FALSE;
-
-    This->error.context = 0;
-    This->error.code = S_OK;
-    This->error.file = NULL;
-
-    memset(&This->http_options, 0, sizeof(This->http_options));
-
-    This->cancel = CreateEventW(NULL, FALSE, FALSE, NULL);
-    This->done   = CreateEventW(NULL, FALSE, FALSE, NULL);
-
-    *job = This;
-
-    TRACE("created job %s:%p\n", debugstr_guid(&This->jobId), This);
+    TRACE("created job %s:%p\n", debugstr_guid(&(*job)->jobId), *job);
 
     return S_OK;
 }
@@ -1258,36 +1397,153 @@ static void notify_error(BackgroundCopyJobImpl *job)
     IBackgroundCopyCallback2_Release(callback);
 }
 
+/* The sum, when all are known. */
+void update_total_size(BackgroundCopyJobImpl *job)
+{
+    BackgroundCopyFileImpl *file;
+    UINT64 total = 0;
+
+    LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
+    {
+        if (file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN)
+        {
+            total = BG_SIZE_UNKNOWN;
+            break;
+        }
+        total += file->fileProgress.BytesTotal;
+    }
+    job->jobProgress.BytesTotal = total;
+}
+
+/* Is it time for another attempt, or how long is it until then? With the manager's lock. */
+BOOL get_retry_time(BackgroundCopyJobImpl *job, DWORD *wait)
+{
+    ULONGLONG now = GetTickCount64(), retry = job->failed_time + (ULONGLONG)job->retry_delay * 1000;
+    ULONGLONG give_up = job->progress_time + (ULONGLONG)job->no_progress_timeout * 1000, next = min(retry, give_up);
+
+    if (now >= next) return TRUE;
+    *wait = min(*wait, next - now);
+    return FALSE;
+}
+
+static BackgroundCopyFileImpl *next_file(BackgroundCopyJobImpl *job, BOOL unknown_size)
+{
+    BackgroundCopyFileImpl *file, *ret = NULL;
+
+    EnterCriticalSection(&job->cs);
+    LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
+    {
+        if (file->transferred || (unknown_size && file->fileProgress.BytesTotal != BG_SIZE_UNKNOWN)) continue;
+        ret = file;
+        break;
+    }
+    LeaveCriticalSection(&job->cs);
+    return ret;
+}
+
+/* S_OK: the file is there or there is another attempt to make now. S_FALSE: the job was taken away. */
+static HRESULT process_file(BackgroundCopyJobImpl *job, BackgroundCopyFileImpl *file)
+{
+    HRESULT hr = S_OK;
+
+    job->progress = FALSE;
+    if (file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN && (hr = query_file(file)) != S_OK) return hr;
+    hr = transfer_file(file);
+    if (job->progress)
+    {
+        EnterCriticalSection(&globalMgr.cs);
+        job->progress_time = GetTickCount64();
+        GetSystemTimeAsFileTime(&job->times.ModificationTime);
+        LeaveCriticalSection(&globalMgr.cs);
+    }
+    if (hr == S_OK)
+    {
+        EnterCriticalSection(&job->cs);
+        file->transferred = TRUE;
+        job->jobProgress.FilesTransferred++;
+        LeaveCriticalSection(&job->cs);
+        /* not for each of a thousand small ones */
+        if (GetTickCount64() - job->saved_time > 1000) save_job(job);
+        return S_OK;
+    }
+    /* A short trouble does not cost the whole delay. As on Windows only for a transfer that did not begin, and not again after the
+     * delay. */
+    if (FAILED(hr) && is_transient_error(hr) && !job->progress && ++job->attempts < 4) return S_OK;
+    return hr;
+}
+
+/* The job is the worker's until this returns, unless the client takes it away. */
 void processJob(BackgroundCopyJobImpl *job)
 {
+    BackgroundCopyFileImpl *file, *first;
+    BG_JOB_STATE state = BG_JOB_STATE_TRANSFERRED;
+    ULONGLONG now;
+    HRESULT hr = S_OK;
+
+    /* Suspend, Cancel and Complete hold the lock while they work on the job, so it is not begun meanwhile. */
+    EnterCriticalSection(&job->cs);
+    if (!transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_CONNECTING))
+    {
+        LeaveCriticalSection(&job->cs);
+        return;
+    }
+    job->active = TRUE;
+    ResetEvent(job->done);
+    ResetEvent(job->cancel);
+    LeaveCriticalSection(&job->cs);
+
+    /* the sizes of all files first: when one can never be had, the others are not transferred for nothing */
+    first = next_file(job, FALSE);
+    while (hr == S_OK && (file = next_file(job, TRUE))) hr = query_file(file);
+    if (FAILED(hr) && file != first && is_transient_error(hr)) hr = S_OK;
+
     for (;;)
     {
-        BackgroundCopyFileImpl *file;
-        BOOL done = TRUE;
+        while (hr == S_OK && (file = next_file(job, FALSE))) hr = process_file(job, file);
 
+        /* with the lock, so that no file is added in between */
         EnterCriticalSection(&job->cs);
-        LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
-            if (!file->fileProgress.Completed)
-            {
-                done = FALSE;
-                break;
-            }
+        if (hr != S_OK || !next_file(job, FALSE)) break;
         LeaveCriticalSection(&job->cs);
-        if (done)
-        {
-            /* not when the job was cancelled or completed meanwhile */
-            if (transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_TRANSFERRED)) notify_transferred(job);
-            return;
-        }
-
-        if (!processFile(file, job))
-        {
-            /* not when the job was cancelled or completed meanwhile */
-            if (transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_ERROR) ||
-                transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR) ||
-                transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_ERROR))
-                notify_error(job);
-            return;
-        }
     }
+
+    EnterCriticalSection(&globalMgr.cs);
+    now = GetTickCount64();
+    if (FAILED(hr))
+    {
+        state = is_transient_error(hr) && now - job->progress_time < (ULONGLONG)job->no_progress_timeout * 1000 ?
+                BG_JOB_STATE_TRANSIENT_ERROR : BG_JOB_STATE_ERROR;
+        job->failed_time = now;
+        job->attempts = 4;
+    }
+    if (hr == S_FALSE || (!transitionJobState(job, BG_JOB_STATE_CONNECTING, state) &&
+                          !transitionJobState(job, BG_JOB_STATE_TRANSFERRING, state))) state = BG_JOB_STATE_SUSPENDED;
+    else if (state == BG_JOB_STATE_TRANSFERRED)
+    {
+        clear_error(job);
+        GetSystemTimeAsFileTime(&job->times.TransferCompletionTime);
+    }
+    LeaveCriticalSection(&globalMgr.cs);
+    save_job(job);
+
+    job->active = FALSE;
+    SetEvent(job->done);
+    LeaveCriticalSection(&job->cs);
+
+    if (state == BG_JOB_STATE_TRANSFERRED) notify_transferred(job);
+    if (state == BG_JOB_STATE_ERROR) notify_error(job);
+}
+
+/* A job that waits for another attempt: the attempt, or no more of them when nothing has come for too long. */
+void retryJob(BackgroundCopyJobImpl *job)
+{
+    BOOL give_up;
+
+    EnterCriticalSection(&globalMgr.cs);
+    give_up = GetTickCount64() - job->progress_time >= (ULONGLONG)job->no_progress_timeout * 1000;
+    give_up = transitionJobState(job, BG_JOB_STATE_TRANSIENT_ERROR, give_up ? BG_JOB_STATE_ERROR : BG_JOB_STATE_QUEUED) && give_up;
+    LeaveCriticalSection(&globalMgr.cs);
+    if (!give_up) return;
+    save_job(job);
+    notify_error(job);
 }

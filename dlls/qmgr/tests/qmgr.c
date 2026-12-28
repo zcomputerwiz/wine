@@ -66,6 +66,7 @@ static void test_CreateJob(void)
     hres = IBackgroundCopyManager_CreateJob(manager, L"Test", BG_JOB_TYPE_DOWNLOAD, &tmpId, &job);
     ok(hres == S_OK, "CreateJob failed: %08lx\n", hres);
 
+    IBackgroundCopyJob_Cancel(job);
     res = IBackgroundCopyJob_Release(job);
     ok(res == 0, "Bad ref count on release: %lu\n", res);
     IBackgroundCopyManager_Release(manager);
@@ -94,7 +95,38 @@ static void test_EnumJobs(void)
     IEnumBackgroundCopyJobs_Release(enumJobs);
 
     /* Tear down */
+    IBackgroundCopyJob_Cancel(job);
     IBackgroundCopyJob_Release(job);
+    IBackgroundCopyManager_Release(manager);
+}
+
+static void test_job_types(void)
+{
+    static const struct { int type; HRESULT hr; BOOL todo; } tests[] =
+    {
+        { BG_JOB_TYPE_DOWNLOAD, S_OK },
+        { BG_JOB_TYPE_UPLOAD, S_OK, TRUE },
+        { BG_JOB_TYPE_UPLOAD_REPLY, S_OK, TRUE },
+        { BG_JOB_TYPE_UPLOAD_REPLY + 1, E_NOTIMPL },
+        { 99, E_NOTIMPL },
+    };
+    IBackgroundCopyManager *manager;
+    IBackgroundCopyJob *job;
+    unsigned int i;
+    HRESULT hr;
+    GUID id;
+
+    hr = CoCreateInstance(&CLSID_BackgroundCopyManager, NULL, CLSCTX_LOCAL_SERVER, &IID_IBackgroundCopyManager, (void **)&manager);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        job = NULL;
+        hr = IBackgroundCopyManager_CreateJob(manager, L"Test", tests[i].type, &id, &job);
+        todo_wine_if(tests[i].todo) ok(hr == tests[i].hr, "type %d: got %#lx\n", tests[i].type, hr);
+        if (hr != S_OK) continue;
+        IBackgroundCopyJob_Cancel(job);
+        IBackgroundCopyJob_Release(job);
+    }
     IBackgroundCopyManager_Release(manager);
 }
 
@@ -164,7 +196,11 @@ static void test_globalness(void)
             IEnumBackgroundCopyJobs_Next(enumJobs, 1, &job, NULL);
             IBackgroundCopyJob_GetDisplayName(job, &name);
             if (lstrcmpW(name, secretName) == 0)
+            {
                 found = TRUE;
+                /* it would stay in the queue */
+                IBackgroundCopyJob_Cancel(job);
+            }
             CoTaskMemFree(name);
             IBackgroundCopyJob_Release(job);
         }
@@ -196,6 +232,7 @@ START_TEST(qmgr)
     else
     {
         test_CreateJob();
+    test_job_types();
         test_EnumJobs();
         test_globalness();
     }

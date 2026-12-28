@@ -1,5 +1,5 @@
 TESTDLL   = qmgr.dll
-IMPORTS   = uuid ole32 shlwapi user32 ws2_32
+IMPORTS   = uuid ole32 shlwapi user32 ws2_32 advapi32
 
 SOURCES = \
 	enum_files.c \
@@ -7,4 +7,5 @@ SOURCES = \
 	file.c \
 	http.c \
 	job.c \
+	local.c \
 	qmgr.c

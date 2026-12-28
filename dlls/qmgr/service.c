@@ -29,6 +29,7 @@ HANDLE stop_event = NULL;
 
 static SERVICE_STATUS_HANDLE status_handle;
 static SERVICE_STATUS status;
+static DWORD class_cookie;
 
 static VOID
 UpdateStatus(DWORD dwCurrentState, DWORD dwWin32ExitCode, DWORD dwWaitHint)
@@ -77,7 +78,6 @@ static BOOL
 StartCount(void)
 {
     HRESULT hr;
-    DWORD dwReg;
 
     TRACE("\n");
 
@@ -93,7 +93,7 @@ StartCount(void)
 
     hr = CoRegisterClassObject(&CLSID_BackgroundCopyManager,
                                (IUnknown *) &BITS_ClassFactory.IClassFactory_iface,
-                               CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &dwReg);
+                               CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &class_cookie);
     if (FAILED(hr))
         return FALSE;
 
@@ -120,16 +120,19 @@ ServiceMain(DWORD dwArgc, LPWSTR *lpszArgv)
         return;
     }
 
-    UpdateStatus(SERVICE_START_PENDING, NO_ERROR, 3000);
-    if (!StartCount()) {
-        ERR("failed starting service thread\n");
+    globalMgr.jobEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!globalMgr.jobEvent) {
+        ERR("Couldn't create event: error %ld\n", GetLastError());
         UpdateStatus(SERVICE_STOPPED, NO_ERROR, 0);
         return;
     }
 
-    globalMgr.jobEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!globalMgr.jobEvent) {
-        ERR("Couldn't create event: error %ld\n", GetLastError());
+    /* the jobs before the first client, who may ask for his */
+    UpdateStatus(SERVICE_START_PENDING, NO_ERROR, 30000);
+    open_store();
+    if (!StartCount()) {
+        ERR("failed starting service thread\n");
+        close_store();
         UpdateStatus(SERVICE_STOPPED, NO_ERROR, 0);
         return;
     }
@@ -138,13 +141,18 @@ ServiceMain(DWORD dwArgc, LPWSTR *lpszArgv)
     if (!fileTxThread)
     {
         ERR("Failed starting file transfer thread\n");
+        close_store();
         UpdateStatus(SERVICE_STOPPED, NO_ERROR, 0);
         return;
     }
 
     UpdateStatus(SERVICE_RUNNING, NO_ERROR, 0);
 
+    WaitForSingleObject(stop_event, INFINITE);
+    /* a new client starts the service again, instead of getting this one that ends */
+    CoRevokeClassObject(class_cookie);
     WaitForSingleObject(fileTxThread, INFINITE);
+    close_store();
     UpdateStatus(SERVICE_STOPPED, NO_ERROR, 0);
     CloseHandle(stop_event);
     TRACE("service stopped\n");

@@ -80,6 +80,7 @@ static HRESULT test_create_manager(void)
             hres = addFileHelper(job, L"localA", L"remoteA");
             if (hres != S_OK)
                 win_skip("AddFile() with file:// protocol failed. Tests will be skipped.\n");
+            IBackgroundCopyJob_Cancel(job);
             IBackgroundCopyJob_Release(job);
         }
         IBackgroundCopyManager_Release(manager);
@@ -124,6 +125,7 @@ static BOOL setup(void)
 static void teardown(void)
 {
     IEnumBackgroundCopyFiles_Release(test_enumFiles);
+    IBackgroundCopyJob_Cancel(test_job);
     IBackgroundCopyJob_Release(test_job);
     IBackgroundCopyManager_Release(test_manager);
 }
