@@ -2449,7 +2449,8 @@ static void apply_surface_region( struct surface_region *sr )
     if (sr->surface)
     {
         window_surface_set_content_size( sr->surface, sr->size.cx, sr->size.cy );
-        /* before the shape, which flushes: a new surface would paint over the windows that are drawn directly */
+        /* before the shape, which flushes: a new surface would paint over the windows that are drawn directly, and a
+         * changed one, with the clip of the frame before, over a window of another X connection in the client area (BINT-189) */
         if (sr->has_clip) window_surface_set_clip( sr->surface, sr->clip_is_shape ? sr->shape : sr->clip );
         window_surface_set_shape( sr->surface, sr->shape );
         window_surface_release( sr->surface );
