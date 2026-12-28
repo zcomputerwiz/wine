@@ -10,4 +10,5 @@ SOURCES = \
 	schrpc.idl \
 	task.c \
 	taskschd.c \
-	taskschd_tlb.idl
+	taskschd_tlb.idl \
+	trigger.c
