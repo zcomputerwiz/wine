@@ -475,7 +475,8 @@ static LRESULT COMBO_Create( HWND hwnd, LPHEADCOMBO lphc, HWND hwndParent, LONG 
       }
       else
       {
-        lbeExStyle |= (WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
+        /* it becomes topmost when it is dropped */
+        lbeExStyle |= WS_EX_TOOLWINDOW;
       }
 
       if (unicode)
