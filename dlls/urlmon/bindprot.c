@@ -187,6 +187,80 @@ static inline BOOL do_direct_notif(BindProtocol *This)
     return !(This->pi & PI_APARTMENTTHREADED) || (is_apartment_thread(This) && !This->continue_call);
 }
 
+/* The filter may be terminated, and so released, by what it does itself during a call, or by another thread. The caller of
+ * these holds it until the call has returned. */
+static IInternetProtocol *get_protocol_handler_ref(BindProtocol *This)
+{
+    IInternetProtocol *ret;
+
+    EnterCriticalSection(&This->section);
+    ret = This->protocol_handler;
+    IInternetProtocol_AddRef(ret);
+    LeaveCriticalSection(&This->section);
+    return ret;
+}
+
+static IInternetProtocolSink *get_sink_handler_ref(BindProtocol *This)
+{
+    IInternetProtocolSink *ret;
+
+    EnterCriticalSection(&This->section);
+    ret = This->protocol_sink_handler;
+    IInternetProtocolSink_AddRef(ret);
+    LeaveCriticalSection(&This->section);
+    return ret;
+}
+
+static HRESULT handler_continue(BindProtocol *This, PROTOCOLDATA *data)
+{
+    IInternetProtocol *handler = get_protocol_handler_ref(This);
+    HRESULT hres = IInternetProtocol_Continue(handler, data);
+    IInternetProtocol_Release(handler);
+    return hres;
+}
+
+static HRESULT handler_report_progress(BindProtocol *This, ULONG status_code, const WCHAR *status_text)
+{
+    IInternetProtocolSink *sink = get_sink_handler_ref(This);
+    HRESULT hres = IInternetProtocolSink_ReportProgress(sink, status_code, status_text);
+    IInternetProtocolSink_Release(sink);
+    return hres;
+}
+
+static HRESULT handler_report_data(BindProtocol *This, DWORD bscf, ULONG progress, ULONG progress_max)
+{
+    IInternetProtocolSink *sink = get_sink_handler_ref(This);
+    HRESULT hres = IInternetProtocolSink_ReportData(sink, bscf, progress, progress_max);
+    IInternetProtocolSink_Release(sink);
+    return hres;
+}
+
+static HRESULT handler_report_result(BindProtocol *This, HRESULT result, DWORD error, const WCHAR *str)
+{
+    IInternetProtocolSink *sink = get_sink_handler_ref(This);
+    HRESULT hres = IInternetProtocolSink_ReportResult(sink, result, error, str);
+    IInternetProtocolSink_Release(sink);
+    return hres;
+}
+
+static void release_mime_filter(BindProtocol *This)
+{
+    IInternetProtocol *protocol_handler;
+    IInternetProtocolSink *protocol_sink_handler;
+
+    EnterCriticalSection(&This->section);
+    protocol_handler = This->protocol_handler;
+    This->protocol_handler = &This->default_protocol_handler.IInternetProtocol_iface;
+    protocol_sink_handler = This->protocol_sink_handler;
+    This->protocol_sink_handler = &This->default_protocol_handler.IInternetProtocolSink_iface;
+    LeaveCriticalSection(&This->section);
+
+    if(protocol_handler && protocol_handler != &This->default_protocol_handler.IInternetProtocol_iface)
+        IInternetProtocol_Release(protocol_handler);
+    if(protocol_sink_handler && protocol_sink_handler != &This->default_protocol_handler.IInternetProtocolSink_iface)
+        IInternetProtocolSink_Release(protocol_sink_handler);
+}
+
 static HRESULT handle_mime_filter(BindProtocol *This, IInternetProtocol *mime_filter)
 {
     PROTOCOLFILTERDATA filter_data = { sizeof(PROTOCOLFILTERDATA), NULL, NULL, NULL, 0 };
@@ -200,16 +274,15 @@ static HRESULT handle_mime_filter(BindProtocol *This, IInternetProtocol *mime_fi
 
     IInternetProtocol_AddRef(mime_filter);
     This->protocol_handler = mime_filter;
+    This->filtered = TRUE;
 
     filter_data.pProtocol = &This->default_protocol_handler.IInternetProtocol_iface;
     hres = IInternetProtocol_Start(mime_filter, This->mime, &This->default_protocol_handler.IInternetProtocolSink_iface,
             &This->IInternetBindInfo_iface, PI_FILTER_MODE|PI_FORCE_ASYNC,
             (HANDLE_PTR)&filter_data);
     if(FAILED(hres)) {
-        IInternetProtocolSink_Release(This->protocol_sink_handler);
-        IInternetProtocol_Release(This->protocol_handler);
-        This->protocol_sink_handler = &This->default_protocol_handler.IInternetProtocolSink_iface;
-        This->protocol_handler = &This->default_protocol_handler.IInternetProtocol_iface;
+        release_mime_filter(This);
+        This->filtered = FALSE;
         return hres;
     }
 
@@ -303,21 +376,33 @@ static ULONG WINAPI BindProtocol_AddRef(IInternetProtocolEx *iface)
     return ref;
 }
 
+/* A MIME filter holds this object, and may let go of it only when it is released itself. So it is released as soon as
+ * it is terminated and nobody can read from it any more: neither a locked request nor a stream. */
+static void release_finished_filter(BindProtocol *This)
+{
+    if(This->terminated && !This->handler_locks)
+        release_mime_filter(This);
+}
+
+void lock_protocol_handler(BindProtocol *This)
+{
+    InterlockedIncrement(&This->handler_locks);
+}
+
+void unlock_protocol_handler(BindProtocol *This)
+{
+    InterlockedDecrement(&This->handler_locks);
+    release_finished_filter(This);
+}
+
 static void release_protocol_handler(BindProtocol *This)
 {
     if(This->protocol) {
         IInternetProtocol_Release(This->protocol);
         This->protocol = NULL;
     }
-    if(This->protocol_handler && This->protocol_handler != &This->default_protocol_handler.IInternetProtocol_iface) {
-        IInternetProtocol_Release(This->protocol_handler);
-        This->protocol_handler = &This->default_protocol_handler.IInternetProtocol_iface;
-    }
-    if(This->protocol_sink_handler &&
-       This->protocol_sink_handler != &This->default_protocol_handler.IInternetProtocolSink_iface) {
-        IInternetProtocolSink_Release(This->protocol_sink_handler);
-        This->protocol_sink_handler = &This->default_protocol_handler.IInternetProtocolSink_iface;
-    }
+    release_mime_filter(This);
+    This->filtered = FALSE;
     if(This->protocol_unk) {
         IUnknown_Release(This->protocol_unk);
         This->protocol_unk = NULL;
@@ -385,26 +470,48 @@ static HRESULT WINAPI BindProtocol_Continue(IInternetProtocolEx *iface, PROTOCOL
 
     TRACE("(%p)->(%p)\n", This, pProtocolData);
 
-    return IInternetProtocol_Continue(This->protocol_handler, pProtocolData);
+    return handler_continue(This, pProtocolData);
 }
 
 static HRESULT WINAPI BindProtocol_Abort(IInternetProtocolEx *iface, HRESULT hrReason,
         DWORD dwOptions)
 {
     BindProtocol *This = impl_from_IInternetProtocolEx(iface);
+    IInternetProtocol *handler;
+    HRESULT hres;
 
     TRACE("(%p)->(%08lx %08lx)\n", This, hrReason, dwOptions);
 
-    return IInternetProtocol_Abort(This->protocol_handler, hrReason, dwOptions);
+    handler = get_protocol_handler_ref(This);
+    hres = IInternetProtocol_Abort(handler, hrReason, dwOptions);
+    IInternetProtocol_Release(handler);
+    return hres;
 }
 
 static HRESULT WINAPI BindProtocol_Terminate(IInternetProtocolEx *iface, DWORD dwOptions)
 {
     BindProtocol *This = impl_from_IInternetProtocolEx(iface);
+    IInternetProtocol *handler;
+    HRESULT hres;
 
     TRACE("(%p)->(%08lx)\n", This, dwOptions);
 
-    return IInternetProtocol_Terminate(This->protocol_handler, dwOptions);
+    if(This->filtered && This->terminated)
+        return E_FAIL;
+
+    IInternetProtocolEx_AddRef(&This->IInternetProtocolEx_iface);
+    handler = get_protocol_handler_ref(This);
+    hres = IInternetProtocol_Terminate(handler, dwOptions);
+    IInternetProtocol_Release(handler);
+    /* what a filter returns doesn't matter */
+    if(This->filtered && This->reported_result)
+        hres = S_OK;
+    if(SUCCEEDED(hres)) {
+        This->terminated = TRUE;
+        release_finished_filter(This);
+    }
+    IInternetProtocolEx_Release(&This->IInternetProtocolEx_iface);
+    return hres;
 }
 
 static HRESULT WINAPI BindProtocol_Suspend(IInternetProtocolEx *iface)
@@ -425,12 +532,21 @@ static HRESULT WINAPI BindProtocol_Read(IInternetProtocolEx *iface, void *pv,
         ULONG cb, ULONG *pcbRead)
 {
     BindProtocol *This = impl_from_IInternetProtocolEx(iface);
+    IInternetProtocol *handler;
+    HRESULT hres;
 
     TRACE("(%p)->(%p %lu %p)\n", This, pv, cb, pcbRead);
 
     if(pcbRead)
         *pcbRead = 0;
-    return IInternetProtocol_Read(This->protocol_handler, pv, cb, pcbRead);
+    /* once the filter is gone, what the protocol itself would give is not what the filter gave */
+    handler = get_protocol_handler_ref(This);
+    if(This->filtered && handler == &This->default_protocol_handler.IInternetProtocol_iface)
+        hres = E_ABORT;
+    else
+        hres = IInternetProtocol_Read(handler, pv, cb, pcbRead);
+    IInternetProtocol_Release(handler);
+    return hres;
 }
 
 static HRESULT WINAPI BindProtocol_Seek(IInternetProtocolEx *iface, LARGE_INTEGER dlibMove,
@@ -444,19 +560,35 @@ static HRESULT WINAPI BindProtocol_Seek(IInternetProtocolEx *iface, LARGE_INTEGE
 static HRESULT WINAPI BindProtocol_LockRequest(IInternetProtocolEx *iface, DWORD dwOptions)
 {
     BindProtocol *This = impl_from_IInternetProtocolEx(iface);
+    IInternetProtocol *handler;
+    HRESULT hres;
 
     TRACE("(%p)->(%08lx)\n", This, dwOptions);
 
-    return IInternetProtocol_LockRequest(This->protocol_handler, dwOptions);
+    handler = get_protocol_handler_ref(This);
+    hres = IInternetProtocol_LockRequest(handler, dwOptions);
+    IInternetProtocol_Release(handler);
+    if(SUCCEEDED(hres))
+        lock_protocol_handler(This);
+    return hres;
 }
 
 static HRESULT WINAPI BindProtocol_UnlockRequest(IInternetProtocolEx *iface)
 {
     BindProtocol *This = impl_from_IInternetProtocolEx(iface);
+    IInternetProtocol *handler;
+    HRESULT hres;
 
     TRACE("(%p)\n", This);
 
-    return IInternetProtocol_UnlockRequest(This->protocol_handler);
+    IInternetProtocolEx_AddRef(&This->IInternetProtocolEx_iface);
+    handler = get_protocol_handler_ref(This);
+    hres = IInternetProtocol_UnlockRequest(handler);
+    IInternetProtocol_Release(handler);
+    if(This->handler_locks)
+        unlock_protocol_handler(This);
+    IInternetProtocolEx_Release(&This->IInternetProtocolEx_iface);
+    return hres;
 }
 
 static HRESULT WINAPI BindProtocol_StartEx(IInternetProtocolEx *iface, IUri *pUri,
@@ -869,7 +1001,7 @@ static HRESULT WINAPI ProtocolSinkHandler_Switch(IInternetProtocolSink *iface,
     TRACE("(%p)->(%p)\n", This, pProtocolData);
 
     if(!This->protocol_sink) {
-        IInternetProtocol_Continue(This->protocol_handler, pProtocolData);
+        handler_continue(This, pProtocolData);
         return S_OK;
     }
 
@@ -1222,7 +1354,7 @@ static void switch_proc(BindProtocol *bind, task_header_t *t)
 {
     switch_task_t *task = (switch_task_t*)t;
 
-    IInternetProtocol_Continue(bind->protocol_handler, task->data);
+    handler_continue(bind, task->data);
 
     free(task);
 }
@@ -1232,6 +1364,8 @@ static HRESULT WINAPI BPInternetProtocolSink_Switch(IInternetProtocolSink *iface
 {
     BindProtocol *This = impl_from_IInternetProtocolSink(iface);
     PROTOCOLDATA *data;
+    IInternetProtocolSink *sink;
+    HRESULT hres;
 
     TRACE("(%p)->(%p)\n", This, pProtocolData);
 
@@ -1260,7 +1394,10 @@ static HRESULT WINAPI BPInternetProtocolSink_Switch(IInternetProtocolSink *iface
         return S_OK;
     }
 
-    return IInternetProtocolSink_Switch(This->protocol_sink_handler, data);
+    sink = get_sink_handler_ref(This);
+    hres = IInternetProtocolSink_Switch(sink, data);
+    IInternetProtocolSink_Release(sink);
+    return hres;
 }
 
 typedef struct {
@@ -1274,7 +1411,7 @@ static void on_progress_proc(BindProtocol *This, task_header_t *t)
 {
     on_progress_task_t *task = (on_progress_task_t*)t;
 
-    IInternetProtocolSink_ReportProgress(This->protocol_sink_handler, task->status_code, task->status_text);
+    handler_report_progress(This, task->status_code, task->status_text);
 
     free(task->status_text);
     free(task);
@@ -1288,7 +1425,7 @@ static HRESULT WINAPI BPInternetProtocolSink_ReportProgress(IInternetProtocolSin
     TRACE("(%p)->(%lu %s)\n", This, ulStatusCode, debugstr_w(szStatusText));
 
     if(do_direct_notif(This)) {
-        IInternetProtocolSink_ReportProgress(This->protocol_sink_handler, ulStatusCode, szStatusText);
+        handler_report_progress(This, ulStatusCode, szStatusText);
     }else {
         on_progress_task_t *task;
 
@@ -1314,8 +1451,7 @@ static void report_data_proc(BindProtocol *This, task_header_t *t)
 {
     report_data_task_t *task = (report_data_task_t*)t;
 
-    IInternetProtocolSink_ReportData(This->protocol_sink_handler,
-            task->bscf, task->progress, task->progress_max);
+    handler_report_data(This, task->bscf, task->progress, task->progress_max);
 
     free(task);
 }
@@ -1345,8 +1481,7 @@ static HRESULT WINAPI BPInternetProtocolSink_ReportData(IInternetProtocolSink *i
         return S_OK;
     }
 
-    return IInternetProtocolSink_ReportData(This->protocol_sink_handler,
-            grfBSCF, ulProgress, ulProgressMax);
+    return handler_report_data(This, grfBSCF, ulProgress, ulProgressMax);
 }
 
 typedef struct {
@@ -1361,7 +1496,7 @@ static void report_result_proc(BindProtocol *This, task_header_t *t)
 {
     report_result_task_t *task = (report_result_task_t*)t;
 
-    IInternetProtocolSink_ReportResult(This->protocol_sink_handler, task->hres, task->err, task->str);
+    handler_report_result(This, task->hres, task->err, task->str);
 
     free(task->str);
     free(task);
@@ -1393,7 +1528,7 @@ static HRESULT WINAPI BPInternetProtocolSink_ReportResult(IInternetProtocolSink 
         return S_OK;
     }
 
-    return IInternetProtocolSink_ReportResult(This->protocol_sink_handler, hrResult, dwError, szResult);
+    return handler_report_result(This, hrResult, dwError, szResult);
 }
 
 static const IInternetProtocolSinkVtbl InternetProtocolSinkVtbl = {
