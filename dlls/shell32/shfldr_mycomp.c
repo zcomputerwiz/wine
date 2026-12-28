@@ -541,8 +541,7 @@ static HRESULT WINAPI ISF_MyComputer_fnGetUIObjectOf (IShellFolder2 * iface,
     }
     else if (IsEqualIID (riid, &IID_IDropTarget) && (cidl >= 1))
     {
-        hr = IShellFolder2_QueryInterface (iface, &IID_IDropTarget,
-                                          (LPVOID *) &pObj);
+        hr = cidl == 1 ? get_item_drop_target (iface, hwndOwner, apidl[0], (void **)&pObj) : E_FAIL;
     }
     else if ((IsEqualIID(riid,&IID_IShellLinkW) ||
               IsEqualIID(riid,&IID_IShellLinkA)) && (cidl == 1))

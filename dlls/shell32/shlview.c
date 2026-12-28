@@ -54,6 +54,7 @@
 #include "winuser.h"
 #include "shlobj.h"
 #include "shobjidl.h"
+#include "shldisp.h"
 #include "commoncontrols.h"
 #include "stgprop.h"
 #include "gdiplus.h"
@@ -149,6 +150,7 @@ typedef struct
         IDropTarget*    pCurDropTarget; /* The sub-item, which is currently dragged over */
         IDataObject*    pCurDataObject; /* The dragged data-object */
         LONG            iDragOverItem;  /* Dragged over item's index, iff pCurDropTarget != NULL */
+        LONG            marked_target;  /* the item that is shown as the one that gets the drop, one-based */
         UINT            cScrollDelay;   /* Send a WM_*SCROLL msg every 250 ms during drag-scroll */
         POINT           ptLastMousePos; /* Mouse position at last DragOver call */
         UINT            columns;        /* Number of shell folder columns */
@@ -2284,6 +2286,64 @@ static void invoke_view_verb(IShellViewImpl *This, UINT which, const char *verb)
 * ShellView_OnNotify()
 */
 
+/* Where the dragged items are, so that a target with icons can lay them out in the same pattern: the mouse, and for each item its place
+ * from there. The next item is one icon's spacing away, whatever the view, as XP does it. */
+static void set_drag_offsets(IShellViewImpl *This, IDataObject *data, POINT mouse)
+{
+    LONG view = SendMessageW(This->hWndList, LVM_GETVIEW, 0, 0);
+    POINT screen = mouse, *points, pos;
+    LVTILEVIEWINFO tile = { sizeof(tile) };
+    FORMATETC format;
+    STGMEDIUM medium;
+    int item = -1;
+    SIZE step;
+    UINT i;
+
+    if (view == LV_VIEW_TILE)
+    {
+        tile.dwMask = LVTVIM_TILESIZE;
+        SendMessageW(This->hWndList, LVM_GETTILEVIEWINFO, 0, (LPARAM)&tile);
+        step = tile.sizeTile;
+    }
+    else if (view == LV_VIEW_ICON || view == LV_VIEW_SMALLICON)
+    {
+        DWORD spacing = SendMessageW(This->hWndList, LVM_GETITEMSPACING, view == LV_VIEW_SMALLICON, 0);
+        step.cx = LOWORD(spacing);
+        step.cy = HIWORD(spacing);
+    }
+    else
+    {
+        RECT rect = { LVIR_BOUNDS };
+        SendMessageW(This->hWndList, LVM_GETITEMRECT, 0, (LPARAM)&rect);
+        step.cx = view == LV_VIEW_LIST ? SendMessageW(This->hWndList, LVM_GETCOLUMNWIDTH, 0, 0) : rect.right - rect.left;
+        step.cy = rect.bottom - rect.top;
+    }
+
+    InitFormatEtc(format, RegisterClipboardFormatW(CFSTR_SHELLIDLISTOFFSETW), TYMED_HGLOBAL);
+    medium.tymed = TYMED_HGLOBAL;
+    medium.pUnkForRelease = NULL;
+    if (!(medium.hGlobal = GlobalAlloc(GHND, (This->cidl + 1) * sizeof(*points)))) return;
+    points = GlobalLock(medium.hGlobal);
+    ClientToScreen(This->hWndList, &screen);
+    points[0] = screen;
+    for (i = 1; i <= This->cidl && (item = SendMessageW(This->hWndList, LVM_GETNEXTITEM, item, LVNI_SELECTED)) >= 0; i++)
+    {
+        SendMessageW(This->hWndList, LVM_GETITEMPOSITION, item, (LPARAM)&pos);
+        points[i].x = MulDiv(pos.x - mouse.x, GetSystemMetrics(SM_CXICONSPACING), max(1, step.cx));
+        points[i].y = MulDiv(pos.y - mouse.y, GetSystemMetrics(SM_CYICONSPACING), max(1, step.cy));
+    }
+    GlobalUnlock(medium.hGlobal);
+    if (FAILED(IDataObject_SetData(data, &format, &medium, TRUE))) GlobalFree(medium.hGlobal);
+}
+
+/* the item that would get what is dragged over it; the list view does not draw LVIS_DROPHILITED */
+static void set_target_colors(NMLVCUSTOMDRAW *cd)
+{
+    cd->nmcd.uItemState &= ~CDIS_SELECTED;
+    cd->clrText = GetSysColor(COLOR_HIGHLIGHTTEXT);
+    cd->clrTextBk = GetSysColor(COLOR_HIGHLIGHT);
+}
+
 static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpnmh)
 {	LPNMLISTVIEW lpnmlv = (LPNMLISTVIEW)lpnmh;
 	NMLVDISPINFOW *lpdi = (NMLVDISPINFOW *)lpnmh;
@@ -2313,17 +2373,19 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	      if (cd->nmcd.dwDrawStage == CDDS_PREPAINT)
 	      {
 	        if ((HAS_THUMBNAILS(This->FolderSettings.ViewMode) && This->thumbnails) ||
-	            (This->single_click && This->underline_font))
+	            (This->single_click && This->underline_font) || This->marked_target)
 	          return CDRF_NOTIFYITEMDRAW;
 	        return CDRF_DODEFAULT;
 	      }
 	      if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT)
 	      {
 	        LRESULT res = CDRF_DODEFAULT;
+	        BOOL marked = cd->nmcd.dwItemSpec + 1 == This->marked_target;
 
 	        /* Details: only the name is underlined and shown selected, below */
-	        if (This->single_click && This->underline_font && This->FolderSettings.ViewMode == FVM_DETAILS)
+	        if (((This->single_click && This->underline_font) || marked) && This->FolderSettings.ViewMode == FVM_DETAILS)
 	          return CDRF_NOTIFYSUBITEMDRAW;
+	        if (marked) set_target_colors(cd);
 	        if (This->single_click && This->underline_font &&
 	            (This->underline_mode == 0 || (cd->nmcd.uItemState & CDIS_HOT)))
 	        {
@@ -2344,6 +2406,12 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	          cd->nmcd.uItemState |= CDIS_SELECTED;
 	        SelectObject(cd->nmcd.hdc, !cd->iSubItem && This->underline_font && (This->underline_mode == 0 || hot) ? This->underline_font
 	                     : (HFONT)SendMessageW(This->hWndList, WM_GETFONT, 0, 0));
+	        if (cd->nmcd.dwItemSpec + 1 == This->marked_target)
+	        {
+	          cd->clrText = SendMessageW(This->hWndList, LVM_GETTEXTCOLOR, 0, 0);
+	          cd->clrTextBk = SendMessageW(This->hWndList, LVM_GETTEXTBKCOLOR, 0, 0);
+	          if (!cd->iSubItem) set_target_colors(cd);
+	        }
 	        return CDRF_NEWFONT;
 	      }
 	      if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT &&
@@ -2566,6 +2634,15 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	          if (pds)
 	          {
 	            DWORD dwEffect2;
+	            IAsyncOperation *async;
+
+	            set_drag_offsets(This, pda, lpnmlv->ptAction);
+	            /* a target can take its time: the files stay where they are */
+	            if (SUCCEEDED(IDataObject_QueryInterface(pda, &IID_IAsyncOperation, (void **)&async)))
+	            {
+	              IAsyncOperation_SetAsyncMode(async, TRUE);
+	              IAsyncOperation_Release(async);
+	            }
 		    DoDragDrop(pda, pds, dwEffect, &dwEffect2);
 		  }
 	          IDataObject_Release(pda);
@@ -3577,6 +3654,28 @@ static ULONG WINAPI ISVDropTarget_Release(IDropTarget *iface)
 
 #define SCROLLAREAWIDTH 20
 
+static void mark_drop_target(IShellViewImpl *This, LONG item)
+{
+    LONG before = This->marked_target;
+
+    if (before == item + 1) return;
+    This->marked_target = item + 1;
+    if (before) SendMessageW(This->hWndList, LVM_REDRAWITEMS, before - 1, before - 1);
+    if (item >= 0) SendMessageW(This->hWndList, LVM_REDRAWITEMS, item, item);
+}
+
+/* a file that takes no drops: does the folder get them? */
+static BOOL drop_passes_item(IShellViewImpl *This, LPCITEMIDLIST pidl)
+{
+    WCHAR path[MAX_PATH];
+    STRRET str;
+
+    if (_ILIsFolder(pidl) || !_ILIsValue(pidl)) return FALSE;
+    if (FAILED(IShellFolder_GetDisplayNameOf(This->pSFParent, pidl, SHGDN_FORPARSING, &str)) ||
+        FAILED(StrRetToBufW(&str, pidl, path, ARRAY_SIZE(path)))) return FALSE;
+    return drop_passes_file(path);
+}
+
 static HRESULT drag_notify_subitem(IShellViewImpl *This, DWORD grfKeyState, POINTL pt,
     DWORD *pdwEffect)
 {
@@ -3618,8 +3717,13 @@ static HRESULT drag_notify_subitem(IShellViewImpl *This, DWORD grfKeyState, POIN
  
     /* If we are still over the previous sub-item, notify it via DragOver and return. */
     if (This->pCurDropTarget && lResult == This->iDragOverItem)
-    return IDropTarget_DragOver(This->pCurDropTarget, grfKeyState, pt, pdwEffect);
+    {
+        hr = IDropTarget_DragOver(This->pCurDropTarget, grfKeyState, pt, pdwEffect);
+        if (FAILED(hr) || !*pdwEffect) mark_drop_target(This, -1);
+        return hr;
+    }
   
+    mark_drop_target(This, -1);
     /* We've left the previous sub-item, notify it via DragLeave and Release it. */
     if (This->pCurDropTarget) {
         IDropTarget_DragLeave(This->pCurDropTarget);
@@ -3631,8 +3735,7 @@ static HRESULT drag_notify_subitem(IShellViewImpl *This, DWORD grfKeyState, POIN
     if (lResult == -1) {
         /* We are not above one of the listview's subitems. Bind to the parent folder's
          * DropTarget interface. */
-        hr = IShellFolder_QueryInterface(This->pSFParent, &IID_IDropTarget, 
-                                         (LPVOID*)&This->pCurDropTarget);
+        hr = IShellFolder_CreateViewObject(This->pSFParent, This->hWndList, &IID_IDropTarget, (void **)&This->pCurDropTarget);
     } else {
         /* Query the relative PIDL of the shellfolder object represented by the currently
          * dragged over listview-item ... */
@@ -3644,14 +3747,26 @@ static HRESULT drag_notify_subitem(IShellViewImpl *This, DWORD grfKeyState, POIN
         /* ... and bind pCurDropTarget to the IDropTarget interface of an UIObject of this object */
         hr = IShellFolder_GetUIObjectOf(This->pSFParent, This->hWndList, 1,
             (LPCITEMIDLIST*)&lvItem.lParam, &IID_IDropTarget, NULL, (LPVOID*)&This->pCurDropTarget);
+        /* on XP a document is as good as an empty place */
+        if (FAILED(hr) && drop_passes_item(This, (LPCITEMIDLIST)lvItem.lParam))
+        {
+            lResult = -1;
+            hr = IShellFolder_CreateViewObject(This->pSFParent, This->hWndList, &IID_IDropTarget, (void **)&This->pCurDropTarget);
+        }
     }
 
     /* If anything failed, pCurDropTarget should be NULL now, which ought to be a save state. */
     if (FAILED(hr)) 
+    {
+        This->pCurDropTarget = NULL;
+        *pdwEffect = DROPEFFECT_NONE;
         return hr;
+    }
 
     /* Notify the item just entered via DragEnter. */
-    return IDropTarget_DragEnter(This->pCurDropTarget, This->pCurDataObject, grfKeyState, pt, pdwEffect);
+    hr = IDropTarget_DragEnter(This->pCurDropTarget, This->pCurDataObject, grfKeyState, pt, pdwEffect);
+    if (SUCCEEDED(hr) && *pdwEffect) mark_drop_target(This, lResult);
+    return hr;
 }
 
 static HRESULT WINAPI ISVDropTarget_DragEnter(IDropTarget *iface, IDataObject *pDataObject,
@@ -3677,6 +3792,7 @@ static HRESULT WINAPI ISVDropTarget_DragLeave(IDropTarget *iface)
 {
     IShellViewImpl *This = impl_from_IDropTarget(iface);
 
+    mark_drop_target(This, -1);
     if (This->pCurDropTarget)
     {
         IDropTarget_DragLeave(This->pCurDropTarget);
@@ -3700,15 +3816,18 @@ static HRESULT WINAPI ISVDropTarget_Drop(IDropTarget *iface, IDataObject* pDataO
 {
     IShellViewImpl *This = impl_from_IDropTarget(iface);
 
-    if (!This->pCurDropTarget) return DRAGDROP_E_INVALIDHWND;
+    IDropTarget *target = This->pCurDropTarget;
 
-    IDropTarget_Drop(This->pCurDropTarget, pDataObject, grfKeyState, pt, pdwEffect);
-
-    IDropTarget_Release(This->pCurDropTarget);
-    IDataObject_Release(This->pCurDataObject);
+    mark_drop_target(This, -1);
+    if (This->pCurDataObject) IDataObject_Release(This->pCurDataObject);
     This->pCurDataObject = NULL;
     This->pCurDropTarget = NULL;
     This->iDragOverItem = 0;
+    if (!target) return DRAGDROP_E_INVALIDHWND;
+
+    /* the right button's menu lets messages through: from here on the view is ready for another drag */
+    IDropTarget_Drop(target, pDataObject, grfKeyState, pt, pdwEffect);
+    IDropTarget_Release(target);
 
     return S_OK;
 }
@@ -3769,6 +3888,12 @@ static HRESULT WINAPI ISVDropSource_GiveFeedback(
 	IShellViewImpl *This = impl_from_IDropSource(iface);
 	TRACE("(%p)\n",This);
 
+	/* XP: a move has no sign */
+	if (dwEffect & DROPEFFECT_MOVE)
+	{
+	  SetCursor(LoadCursorW(NULL, (const WCHAR *)IDC_ARROW));
+	  return S_OK;
+	}
 	return DRAGDROP_S_USEDEFAULTCURSORS;
 }
 

@@ -705,7 +705,9 @@ typedef struct tagRecycleBin
     IShellFolder2 IShellFolder2_iface;
     IPersistFolder2 IPersistFolder2_iface;
     ISFHelper ISFHelper_iface;
+    IDropTarget IDropTarget_iface;
     LONG refCount;
+    BOOL drop_files;           /* what is dragged over it are files */
 
     LPITEMIDLIST pidl;
 } RecycleBin;
@@ -713,6 +715,7 @@ typedef struct tagRecycleBin
 static const IShellFolder2Vtbl recycleBinVtbl;
 static const IPersistFolder2Vtbl recycleBinPersistVtbl;
 static const ISFHelperVtbl sfhelperVtbl;
+static const IDropTargetVtbl recycleBinDropVtbl;
 
 static inline RecycleBin *impl_from_IShellFolder2(IShellFolder2 *iface)
 {
@@ -745,6 +748,7 @@ HRESULT WINAPI RecycleBin_Constructor(IUnknown *pUnkOuter, REFIID riid, LPVOID *
     obj->IShellFolder2_iface.lpVtbl = &recycleBinVtbl;
     obj->IPersistFolder2_iface.lpVtbl = &recycleBinPersistVtbl;
     obj->ISFHelper_iface.lpVtbl = &sfhelperVtbl;
+    obj->IDropTarget_iface.lpVtbl = &recycleBinDropVtbl;
     if (FAILED(ret = IPersistFolder2_QueryInterface(&obj->IPersistFolder2_iface, riid, ppOutput)))
     {
         RecycleBin_Destructor(obj);
@@ -776,6 +780,8 @@ static HRESULT WINAPI RecycleBin_QueryInterface(IShellFolder2 *iface, REFIID rii
         *ppvObject = &This->IPersistFolder2_iface;
     if (IsEqualGUID(riid, &IID_ISFHelper))
         *ppvObject = &This->ISFHelper_iface;
+    if (IsEqualGUID(riid, &IID_IDropTarget))
+        *ppvObject = &This->IDropTarget_iface;
 
     if (*ppvObject != NULL)
     {
@@ -904,6 +910,8 @@ static HRESULT WINAPI RecycleBin_CreateViewObject(IShellFolder2 *iface, HWND hwn
         *ppv = tmp;
         return ret;
     }
+    else if (IsEqualGUID(riid, &IID_IDropTarget))
+        return IShellFolder2_QueryInterface(iface, riid, ppv);
     else
         FIXME("invalid/unsupported interface %s\n", debugstr_guid(riid));
 
@@ -1225,6 +1233,71 @@ static HRESULT WINAPI RecycleBin_DeleteItems(ISFHelper * iface, UINT cidl,
     TRACE("(%p,%u,%p)\n",iface,cidl,apidl);
     return erase_items(GetActiveWindow(),apidl,cidl,TRUE);
 }
+
+static inline RecycleBin *impl_from_IDropTarget(IDropTarget *iface)
+{
+    return CONTAINING_RECORD(iface, RecycleBin, IDropTarget_iface);
+}
+
+static HRESULT WINAPI RecycleBin_IDropTarget_QueryInterface(IDropTarget *iface, REFIID riid, void **out)
+{
+    return IShellFolder2_QueryInterface(&impl_from_IDropTarget(iface)->IShellFolder2_iface, riid, out);
+}
+
+static ULONG WINAPI RecycleBin_IDropTarget_AddRef(IDropTarget *iface)
+{
+    return IShellFolder2_AddRef(&impl_from_IDropTarget(iface)->IShellFolder2_iface);
+}
+
+static ULONG WINAPI RecycleBin_IDropTarget_Release(IDropTarget *iface)
+{
+    return IShellFolder2_Release(&impl_from_IDropTarget(iface)->IShellFolder2_iface);
+}
+
+static HRESULT WINAPI RecycleBin_DragOver(IDropTarget *iface, DWORD keys, POINTL pt, DWORD *effect)
+{
+    *effect &= impl_from_IDropTarget(iface)->drop_files ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
+    return S_OK;
+}
+
+static HRESULT WINAPI RecycleBin_DragEnter(IDropTarget *iface, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect)
+{
+    FORMATETC format;
+
+    InitFormatEtc(format, CF_HDROP, TYMED_HGLOBAL);
+    impl_from_IDropTarget(iface)->drop_files = IDataObject_QueryGetData(data, &format) == S_OK;
+    return RecycleBin_DragOver(iface, keys, pt, effect);
+}
+
+static HRESULT WINAPI RecycleBin_DragLeave(IDropTarget *iface)
+{
+    return S_OK;
+}
+
+/* Throws the files away without a question, and for good when Shift is held, as XP does */
+static HRESULT WINAPI RecycleBin_Drop(IDropTarget *iface, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect)
+{
+    WCHAR *paths;
+
+    RecycleBin_DragOver(iface, keys, pt, effect);
+    if (!*effect) return S_OK;
+    *effect = DROPEFFECT_NONE;
+    if ((paths = file_drop_paths(data)))
+        *effect = file_drop_start(data, paths, NULL, DROPEFFECT_MOVE,
+                                  keys & MK_SHIFT ? FOF_NOCONFIRMATION : FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING);
+    return S_OK;
+}
+
+static const IDropTargetVtbl recycleBinDropVtbl =
+{
+    RecycleBin_IDropTarget_QueryInterface,
+    RecycleBin_IDropTarget_AddRef,
+    RecycleBin_IDropTarget_Release,
+    RecycleBin_DragEnter,
+    RecycleBin_DragOver,
+    RecycleBin_DragLeave,
+    RecycleBin_Drop,
+};
 
 static const ISFHelperVtbl sfhelperVtbl =
 {
