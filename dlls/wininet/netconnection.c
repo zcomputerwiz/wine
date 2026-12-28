@@ -172,7 +172,15 @@ static DWORD netconn_verify_cert(netconn_t *conn, PCCERT_CONTEXT cert, HCERTSTOR
         /* Any error in the policy status indicates that the
          * policy couldn't be verified.
          */
-        if(ret) {
+        if(ret && !policyStatus.dwError) {
+            conn->ignored_errors = chain->TrustStatus.dwErrorStatus != 0;
+            if(conn->security_flags & SECURITY_FLAG_IGNORE_CERT_CN_INVALID) {
+                sslExtraPolicyPara.fdwChecks &= ~SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+                if(!CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, &chainCopy, &policyPara, &policyStatus)
+                   || policyStatus.dwError)
+                    conn->ignored_errors = TRUE;
+            }
+        }else if(ret) {
             if(policyStatus.dwError == CERT_E_CN_NO_MATCH) {
                 WARN("CERT_E_CN_NO_MATCH\n");
                 if(conn->mask_errors)
@@ -343,6 +351,24 @@ void close_netconn(netconn_t *netconn)
     netconn->socket = -1;
 }
 
+static void free_netconn_user(netconn_t *netconn)
+{
+    if(netconn->password)
+        SecureZeroMemory(netconn->password, wcslen(netconn->password) * sizeof(WCHAR));
+    free(netconn->user);
+    free(netconn->password);
+    netconn->user = netconn->password = NULL;
+}
+
+/* a NULL user is the default one */
+void netconn_set_user(netconn_t *netconn, const WCHAR *user, const WCHAR *password)
+{
+    free_netconn_user(netconn);
+    netconn->signed_in = TRUE;
+    netconn->user = wcsdup(user ? user : L"");
+    netconn->password = wcsdup(user && password ? password : L"");
+}
+
 void free_netconn(netconn_t *netconn)
 {
     server_release(netconn->server);
@@ -362,6 +388,7 @@ void free_netconn(netconn_t *netconn)
         DeleteSecurityContext(&netconn->ssl_ctx);
 
     close_netconn(netconn);
+    free_netconn_user(netconn);
     free(netconn);
 }
 
@@ -551,7 +578,7 @@ static DWORD netcon_secure_connect_setup(netconn_t *connection, BOOL compat_mode
     else
         connection->security_flags |= SECURITY_FLAG_STRENGTH_WEAK;
 
-    if(connection->mask_errors)
+    if(connection->remember_flags)
         connection->server->security_flags = connection->security_flags;
     return ERROR_SUCCESS;
 }
