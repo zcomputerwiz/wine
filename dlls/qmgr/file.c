@@ -520,54 +520,35 @@ static HRESULT wait_for_completion(BackgroundCopyFileImpl *file, struct request 
     }
 }
 
-static UINT target_from_index(UINT index)
+/* The best of the job's credentials that the server or the proxy takes. As on Windows they are sent only to one that has asked. */
+static BOOL add_credentials(HINTERNET req, BackgroundCopyJobImpl *job, DWORD status)
 {
-    switch (index)
+    static const struct { BG_AUTH_SCHEME job; DWORD http; } schemes[] =
     {
-    case 0: return WINHTTP_AUTH_TARGET_SERVER;
-    case 1: return WINHTTP_AUTH_TARGET_PROXY;
-    default:
-        ERR("unhandled index %u\n", index);
-        break;
-    }
-    return 0;
-}
+        { BG_AUTH_SCHEME_NEGOTIATE, WINHTTP_AUTH_SCHEME_NEGOTIATE },
+        { BG_AUTH_SCHEME_NTLM, WINHTTP_AUTH_SCHEME_NTLM },
+        { BG_AUTH_SCHEME_PASSPORT, WINHTTP_AUTH_SCHEME_PASSPORT },
+        { BG_AUTH_SCHEME_DIGEST, WINHTTP_AUTH_SCHEME_DIGEST },
+        { BG_AUTH_SCHEME_BASIC, WINHTTP_AUTH_SCHEME_BASIC },
+    };
+    BG_AUTH_TARGET job_target = status == HTTP_STATUS_PROXY_AUTH_REQ ? BG_AUTH_TARGET_PROXY : BG_AUTH_TARGET_SERVER;
+    DWORD supported, first, target;
+    BOOL ret = FALSE;
+    unsigned int i;
 
-static UINT scheme_from_index(UINT index)
-{
-    switch (index)
-    {
-    case 0: return WINHTTP_AUTH_SCHEME_BASIC;
-    case 1: return WINHTTP_AUTH_SCHEME_NTLM;
-    case 2: return WINHTTP_AUTH_SCHEME_PASSPORT;
-    case 3: return WINHTTP_AUTH_SCHEME_DIGEST;
-    case 4: return WINHTTP_AUTH_SCHEME_NEGOTIATE;
-    default:
-        ERR("unhandled index %u\n", index);
-        break;
-    }
-    return 0;
-}
-
-static BOOL set_request_credentials(HINTERNET req, BackgroundCopyJobImpl *job)
-{
-    BOOL ret = TRUE;
-    UINT i, j;
+    if (!WinHttpQueryAuthSchemes(req, &supported, &first, &target)) return FALSE;
+    target = job_target == BG_AUTH_TARGET_PROXY ? WINHTTP_AUTH_TARGET_PROXY : WINHTTP_AUTH_TARGET_SERVER;
 
     /* the program can change them at any time */
     EnterCriticalSection(&job->cs);
-    for (i = 0; ret && i < BG_AUTH_TARGET_PROXY; i++)
+    for (i = 0; i < ARRAY_SIZE(schemes); i++)
     {
-        UINT target = target_from_index(i);
-        for (j = 0; ret && j < BG_AUTH_SCHEME_PASSPORT; j++)
-        {
-            UINT scheme = scheme_from_index(j);
-            const WCHAR *username = job->http_options.creds[i][j].Credentials.Basic.UserName;
-            const WCHAR *password = job->http_options.creds[i][j].Credentials.Basic.Password;
+        const BG_AUTH_CREDENTIALS *creds = &job->http_options.creds[job_target - 1][schemes[i].job - 1];
 
-            if (!username) continue;
-            ret = WinHttpSetCredentials(req, target, scheme, username, password, NULL);
-        }
+        if (!(supported & schemes[i].http) || !creds->Credentials.Basic.UserName) continue;
+        ret = WinHttpSetCredentials(req, target, schemes[i].http, creds->Credentials.Basic.UserName,
+                                    creds->Credentials.Basic.Password, NULL);
+        break;
     }
     LeaveCriticalSection(&job->cs);
     return ret;
@@ -667,11 +648,15 @@ static void set_remote_name(BackgroundCopyFileImpl *file, HINTERNET req)
     LeaveCriticalSection(&job->cs);
 }
 
+#define MAX_CREDENTIALS 10 /* for a server that asks at every address it sends us to */
+
 /* Until the answer is there. The caller closes the connection, also after an error. */
 static HRESULT send_request(BackgroundCopyFileImpl *file, const WCHAR *verb, struct connection *conn, DWORD *status)
 {
     BackgroundCopyJobImpl *job = file->owner;
     ULONG flags = job->http_options.flags;
+    BOOL tried[2] = {FALSE};
+    unsigned int i;
     struct request *request;
     WCHAR host[MAX_PATH];
     URL_COMPONENTSW uc;
@@ -705,21 +690,33 @@ static HRESULT send_request(BackgroundCopyFileImpl *file, const WCHAR *verb, str
     if (!WinHttpSetOption(conn->req, WINHTTP_OPTION_CONTEXT_VALUE, &request, sizeof(request))) goto failed;
     InterlockedIncrement(&request->ref);
     if (!set_security_options(conn->req, flags)) goto failed;
-    if (!set_request_credentials(conn->req, job)) goto failed;
     /* the bytes of the file, which are counted */
     if (!WinHttpAddRequestHeaders(conn->req, L"Accept-Encoding: identity\r\n", ~0u, WINHTTP_ADDREQ_FLAG_ADD)) goto failed;
     if (!wcscmp(verb, L"GET") && !add_conditions(file, conn->req)) goto failed;
 
-    if (!send_request_headers(conn->req, job, request)) goto failed;
-    if ((hr = wait_for_completion(file, request)) != S_OK) return hr;
-    if (!WinHttpReceiveResponse(conn->req, NULL)) goto failed;
-    hr = wait_for_completion(file, request);
-    if (hr != S_FALSE && request->redirected && (flags & BG_HTTP_REDIRECT_POLICY_ALLOW_REPORT)) set_remote_name(file, conn->req);
-    if (hr != S_OK) return hr;
+    for (i = 0;; i++)
+    {
+        BOOL proxy;
 
-    size = sizeof(*status);
-    if (WinHttpQueryHeaders(conn->req, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER, NULL, status, &size, NULL))
-        return S_OK;
+        request->redirected = FALSE;
+        if (!send_request_headers(conn->req, job, request)) goto failed;
+        if ((hr = wait_for_completion(file, request)) != S_OK) return hr;
+        if (!WinHttpReceiveResponse(conn->req, NULL)) goto failed;
+        hr = wait_for_completion(file, request);
+        if (hr != S_FALSE && request->redirected && (flags & BG_HTTP_REDIRECT_POLICY_ALLOW_REPORT)) set_remote_name(file, conn->req);
+        if (hr != S_OK) return hr;
+
+        size = sizeof(*status);
+        if (!WinHttpQueryHeaders(conn->req, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER, NULL, status, &size, NULL))
+            goto failed;
+        if (*status != HTTP_STATUS_DENIED && *status != HTTP_STATUS_PROXY_AUTH_REQ) return S_OK;
+
+        /* the same ones are no better the second time, but may be good for the server of a redirect */
+        proxy = *status == HTTP_STATUS_PROXY_AUTH_REQ;
+        if (request->redirected) tried[0] = FALSE;
+        if (tried[proxy] || i == MAX_CREDENTIALS || !add_credentials(conn->req, job, *status)) return S_OK;
+        tried[proxy] = TRUE;
+    }
 failed:
     return set_last_error(file, BG_ERROR_CONTEXT_GENERAL_TRANSPORT);
 }

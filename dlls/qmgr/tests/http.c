@@ -159,9 +159,46 @@ static void check_changing_headers( const char *request )
     if (!(strlen( value ) == 1500 && strspn( value, "a" ) == 1500) && !(strlen( value ) == 20 && strspn( value, "b" ) == 20))
         InterlockedIncrement( &changing_wrong );
     get_header( request, "\r\nAuthorization: ", auth, sizeof(auth) );
-    /* user:secret or somebody:else, for a service that sends them unasked */
-    if (auth[0] && strcmp( auth, "Basic dXNlcjpzZWNyZXQ=" ) && strcmp( auth, "Basic c29tZWJvZHk6ZWxzZQ==" ))
-        InterlockedIncrement( &changing_wrong );
+    if (auth[0]) InterlockedIncrement( &changing_wrong ); /* nobody asked for them */
+}
+
+/* the requests for /credentials/ and what came with them; the rest of the path are the steps: "auth" wants user:secret,
+ * "other" and "same" are redirects to another or the same server */
+static char credentials_requests[16][64];
+static LONG credentials_count;
+
+static void send_credentials_answer( SOCKET s, const char *request, const char *path )
+{
+    char host[64], auth[64], answer[256];
+    unsigned int len = strcspn( path, " " );
+    const char *other;
+    BOOL good;
+    LONG i;
+
+    get_header( request, "\r\nHost: ", host, sizeof(host) );
+    get_header( request, "\r\nAuthorization: ", auth, sizeof(auth) );
+    good = !strcmp( auth, "Basic dXNlcjpzZWNyZXQ=" );
+    i = InterlockedIncrement( &credentials_count ) - 1;
+    if (i < ARRAY_SIZE(credentials_requests))
+        sprintf( credentials_requests[i], "%.*s %s%.*s %s", (int)strcspn( request, " " ), request,
+                 strstr( host, "localhost" ) ? "other" : "", len, path, good ? "yes" : auth[0] ? auth : "no" );
+    if (!strncmp( path, "/auth", 5 ) && !good)
+        strcpy( answer, "HTTP/1.1 401 Who\r\nConnection: close\r\nWWW-Authenticate: Basic realm=\"winetest\"\r\n"
+                "Content-Length: 0\r\n\r\n" );
+    else
+    {
+        if (!strncmp( path, "/auth", 5 )) path += 5;
+        if (!strncmp( path, "/other", 6 ) || !strncmp( path, "/same", 5 ))
+        {
+            other = (path[1] == 'o') == !strstr( host, "localhost" ) ? "localhost" : "127.0.0.1";
+            path += path[1] == 'o' ? 6 : 5;
+            sprintf( answer, "HTTP/1.1 302 There\r\nConnection: close\r\nLocation: http://%s:%u/credentials%.*s\r\n"
+                     "Content-Length: 0\r\n\r\n", other, port, (int)strcspn( path, " " ), path );
+        }
+        else sprintf( answer, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", (int)strlen( new_content ),
+                      strncmp( request, "HEAD ", 5 ) ? new_content : "" );
+    }
+    send( s, answer, strlen( answer ), 0 );
 }
 
 static void send_answer( SOCKET s, const char *request )
@@ -176,6 +213,11 @@ static void send_answer( SOCKET s, const char *request )
     BOOL cut = !strncmp( path ? path : "", "/whole-", 7 );
 
     if (!path) return;
+    if (!strncmp( path, "/credentials/", 13 ))
+    {
+        send_credentials_answer( s, request, path + 12 );
+        return;
+    }
     if (!strncmp( path, "/continue ", 10 ))
     {
         if (body)
@@ -1512,6 +1554,83 @@ static void test_changing_options(void)
     IBackgroundCopyJob_Release( job );
 }
 
+/* The job's credentials are for whoever asks for them, at each address of its own. */
+static void test_credentials(void)
+{
+    static const struct
+    {
+        const char *path;
+        BG_AUTH_SCHEME scheme;
+        const WCHAR *password;
+        HRESULT hr;
+        const char *requests[6]; /* of the first half, the same follow with GET */
+    }
+    tests[] =
+    {
+        { "/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/ok no" }},
+        { "/auth/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/auth/ok no", "/auth/ok yes" }},
+        { "/other/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/other/ok no", "other/ok no" }},
+        { "/auth/other/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/auth/other/ok no", "/auth/other/ok yes", "other/ok no" }},
+        { "/auth/same/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/auth/same/ok no", "/auth/same/ok yes", "/ok no" }},
+        { "/other/auth/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/other/auth/ok no", "other/auth/ok no", "other/auth/ok yes" }},
+        { "/auth/other/auth/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/auth/other/auth/ok no", "/auth/other/auth/ok yes",
+          "other/auth/ok no", "other/auth/ok yes" }},
+        { "/auth/ok", BG_AUTH_SCHEME_BASIC, L"wrong", 0x80190191, { "/auth/ok no", "/auth/ok Basic dXNlcjp3cm9uZw==" }},
+        /* not for a server that doesn't take these */
+        { "/auth/ok", BG_AUTH_SCHEME_DIGEST, L"secret", 0x80190191, { "/auth/ok no" }},
+        { "/auth/ok", 0, NULL, 0x80190191, { "/auth/ok no" }},
+    };
+    IBackgroundCopyJob2 *job2;
+    IBackgroundCopyJob *job;
+    unsigned int i, j, k;
+    BG_JOB_STATE state;
+    char path[64];
+    HRESULT hr;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%u", i );
+        memset( credentials_requests, 0, sizeof(credentials_requests) );
+        credentials_count = 0;
+        sprintf( path, "/credentials%s", tests[i].path );
+        if ((job = create_job( path )))
+        {
+            if (tests[i].scheme)
+            {
+                BG_AUTH_CREDENTIALS cred = { BG_AUTH_TARGET_SERVER, tests[i].scheme };
+
+                hr = IBackgroundCopyJob_QueryInterface( job, &IID_IBackgroundCopyJob2, (void **)&job2 );
+                ok( hr == S_OK, "got %#lx\n", hr );
+                cred.Credentials.Basic.UserName = (WCHAR *)L"user";
+                cred.Credentials.Basic.Password = (WCHAR *)tests[i].password;
+                hr = IBackgroundCopyJob2_SetCredentials( job2, &cred );
+                ok( hr == S_OK, "got %#lx\n", hr );
+                IBackgroundCopyJob2_Release( job2 );
+            }
+            resume_job( job );
+            state = wait_job( job );
+            ok( state == (tests[i].hr ? BG_JOB_STATE_ERROR : BG_JOB_STATE_TRANSFERRED), "got state %d\n", state );
+            if (state == BG_JOB_STATE_ERROR) check_error( job, tests[i].hr );
+            for (j = k = 0; j < 2 && !(j && tests[i].hr); j++)
+            {
+                unsigned int l;
+
+                for (l = 0; l < ARRAY_SIZE(tests[i].requests) && tests[i].requests[l]; l++, k++)
+                {
+                    char expect[64];
+
+                    sprintf( expect, "%s %s", j ? "GET" : "HEAD", tests[i].requests[l] );
+                    ok( !strcmp( credentials_requests[k], expect ), "%u: got %s, expected %s\n", k, credentials_requests[k], expect );
+                }
+            }
+            ok( credentials_count == k || broken( tests[i].hr && credentials_count > k ) /* tries them again */, "got %ld requests, expected %u\n", credentials_count, k );
+            IBackgroundCopyJob_Cancel( job );
+            IBackgroundCopyJob_Release( job );
+        }
+        winetest_pop_context();
+    }
+}
+
 /* The service ends, properly or not, and starts again for the next call. FALSE where only an administrator may do that. */
 static BOOL restart_service( BOOL kill )
 {
@@ -1824,6 +1943,7 @@ START_TEST(http)
     test_suspend();
     test_two_files();
     test_changing_options();
+    test_credentials();
     test_continue( MODE_RANGES, TRUE, 1, 2 );
     test_continue( MODE_NO_DATE, FALSE, 1, 2 );
     test_continue( MODE_NO_RANGES, TRUE, 1, 2 );
