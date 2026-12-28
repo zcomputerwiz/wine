@@ -120,7 +120,7 @@ static UINT ITERATE_FindRelatedProducts(MSIRECORD *rec, LPVOID param)
 {
     MSIPACKAGE *package = param;
     WCHAR product[SQUASHED_GUID_SIZE];
-    DWORD index = 0, attributes = 0, sz = ARRAY_SIZE(product);
+    DWORD index = 0, attributes = 0, sz;
     LPCWSTR upgrade_code;
     HKEY hkey = 0;
     UINT rc = ERROR_SUCCESS;
@@ -141,6 +141,7 @@ static UINT ITERATE_FindRelatedProducts(MSIRECORD *rec, LPVOID param)
 
     while (rc == ERROR_SUCCESS)
     {
+        sz = ARRAY_SIZE(product);
         rc = RegEnumValueW(hkey, index, product, &sz, NULL, NULL, NULL, NULL);
         if (rc == ERROR_SUCCESS)
         {
