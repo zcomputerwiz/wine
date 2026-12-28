@@ -6162,6 +6162,138 @@ static BOOL WINAPI CRYPT_AsnDecodeEccSignature(DWORD dwCertEncodingType,
     return ret;
 }
 
+/* the value in an explicit tag; total is the length with the tag */
+static BOOL CRYPT_AsnSkipExplicitTag(const BYTE **pbEncoded, DWORD *cbEncoded, DWORD *total)
+{
+    DWORD len, lenBytes;
+
+    if (!CRYPT_GetLen(*pbEncoded, *cbEncoded, &len)) return FALSE;
+    lenBytes = GET_LEN_BYTES((*pbEncoded)[1]);
+    if (!len || len > *cbEncoded - 1 - lenBytes)
+    {
+        SetLastError(CRYPT_E_ASN1_CORRUPT);
+        return FALSE;
+    }
+    *pbEncoded += 1 + lenBytes;
+    *cbEncoded = len;
+    *total = 1 + lenBytes + len;
+    return TRUE;
+}
+
+static BOOL CRYPT_AsnCheckExplicitTag(BOOL ret, DWORD len, DWORD total, DWORD decoded, DWORD *pcbDecoded)
+{
+    if (!ret) return FALSE;
+    if (decoded != len)
+    {
+        SetLastError(CRYPT_E_ASN1_CORRUPT);
+        return FALSE;
+    }
+    if (pcbDecoded) *pcbDecoded = total;
+    return TRUE;
+}
+
+static BOOL CRYPT_AsnDecodePssHash(const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
+ void *pvStructInfo, DWORD *pcbStructInfo, DWORD *pcbDecoded)
+{
+    DWORD total, decoded = 0;
+    BOOL ret;
+
+    if (!CRYPT_AsnSkipExplicitTag(&pbEncoded, &cbEncoded, &total)) return FALSE;
+    ret = CRYPT_AsnDecodeAlgorithmId(pbEncoded, cbEncoded, dwFlags, pvStructInfo, pcbStructInfo, &decoded);
+    return CRYPT_AsnCheckExplicitTag(ret, cbEncoded, total, decoded, pcbDecoded);
+}
+
+static BOOL CRYPT_AsnDecodePssMask(const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
+ void *pvStructInfo, DWORD *pcbStructInfo, DWORD *pcbDecoded)
+{
+    struct AsnDecodeSequenceItem items[] = {
+     { ASN_OBJECTIDENTIFIER, offsetof(CRYPT_MASK_GEN_ALGORITHM, pszObjId),
+       CRYPT_AsnDecodeOidIgnoreTag, sizeof(LPSTR), FALSE, TRUE,
+       offsetof(CRYPT_MASK_GEN_ALGORITHM, pszObjId), 0 },
+     { ASN_SEQUENCEOF, offsetof(CRYPT_MASK_GEN_ALGORITHM, HashAlgorithm),
+       CRYPT_AsnDecodeAlgorithmId, sizeof(CRYPT_ALGORITHM_IDENTIFIER), FALSE, TRUE,
+       offsetof(CRYPT_MASK_GEN_ALGORITHM, HashAlgorithm.pszObjId), 0 },
+    };
+    CRYPT_MASK_GEN_ALGORITHM *mask = pvStructInfo;
+    DWORD total, decoded = 0;
+    BOOL ret;
+
+    if (!CRYPT_AsnSkipExplicitTag(&pbEncoded, &cbEncoded, &total)) return FALSE;
+    ret = CRYPT_AsnDecodeSequence(items, ARRAY_SIZE(items), pbEncoded, cbEncoded, dwFlags, NULL,
+     pvStructInfo, pcbStructInfo, &decoded, mask ? mask->pszObjId : NULL);
+    return CRYPT_AsnCheckExplicitTag(ret, cbEncoded, total, decoded, pcbDecoded);
+}
+
+static BOOL CRYPT_AsnDecodePssInt(const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
+ void *pvStructInfo, DWORD *pcbStructInfo, DWORD *pcbDecoded)
+{
+    DWORD total, decoded = 0;
+    BOOL ret;
+
+    if (!CRYPT_AsnSkipExplicitTag(&pbEncoded, &cbEncoded, &total)) return FALSE;
+    ret = CRYPT_AsnDecodeIntInternal(pbEncoded, cbEncoded, dwFlags, pvStructInfo, pcbStructInfo, &decoded);
+    return CRYPT_AsnCheckExplicitTag(ret, cbEncoded, total, decoded, pcbDecoded);
+}
+
+static BOOL WINAPI CRYPT_AsnDecodeRsaPssParameters(DWORD dwCertEncodingType,
+ LPCSTR lpszStructType, const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
+ CRYPT_DECODE_PARA *pDecodePara, void *pvStructInfo, DWORD *pcbStructInfo)
+{
+    BOOL ret;
+    struct AsnDecodeSequenceItem items[] = {
+     { ASN_CONTEXT | ASN_CONSTRUCTOR | 0, offsetof(CRYPT_RSA_SSA_PSS_PARAMETERS, HashAlgorithm),
+       CRYPT_AsnDecodePssHash, sizeof(CRYPT_ALGORITHM_IDENTIFIER), TRUE, TRUE,
+       offsetof(CRYPT_RSA_SSA_PSS_PARAMETERS, HashAlgorithm.pszObjId), 0 },
+     { ASN_CONTEXT | ASN_CONSTRUCTOR | 1, offsetof(CRYPT_RSA_SSA_PSS_PARAMETERS, MaskGenAlgorithm),
+       CRYPT_AsnDecodePssMask, sizeof(CRYPT_MASK_GEN_ALGORITHM), TRUE, TRUE,
+       offsetof(CRYPT_RSA_SSA_PSS_PARAMETERS, MaskGenAlgorithm.pszObjId), 0 },
+     { ASN_CONTEXT | ASN_CONSTRUCTOR | 2, offsetof(CRYPT_RSA_SSA_PSS_PARAMETERS, dwSaltLength),
+       CRYPT_AsnDecodePssInt, sizeof(DWORD), TRUE, FALSE, 0, 0 },
+     { ASN_CONTEXT | ASN_CONSTRUCTOR | 3, offsetof(CRYPT_RSA_SSA_PSS_PARAMETERS, dwTrailerField),
+       CRYPT_AsnDecodePssInt, sizeof(DWORD), TRUE, FALSE, 0, 0 },
+    };
+
+    __TRY
+    {
+        ret = CRYPT_AsnDecodeSequence(items, ARRAY_SIZE(items),
+         pbEncoded, cbEncoded, dwFlags, pDecodePara, pvStructInfo,
+         pcbStructInfo, NULL, NULL);
+        if (ret && pvStructInfo)
+        {
+            CRYPT_RSA_SSA_PSS_PARAMETERS *params = pvStructInfo;
+            BOOL salt = FALSE, trailer = FALSE;
+            const BYTE *ptr, *end;
+            DWORD len;
+
+            /* what is not there has a default; the encoding is known to be good by now */
+            if (dwFlags & CRYPT_DECODE_ALLOC_FLAG) params = *(CRYPT_RSA_SSA_PSS_PARAMETERS **)pvStructInfo;
+            CRYPT_GetLen(pbEncoded, cbEncoded, &len);
+            for (ptr = pbEncoded + 1 + GET_LEN_BYTES(pbEncoded[1]), end = ptr + len; ptr < end;
+                 ptr += 1 + GET_LEN_BYTES(ptr[1]) + len)
+            {
+                if (!CRYPT_GetLen(ptr, end - ptr, &len)) break;
+                if (ptr[0] == (ASN_CONTEXT | ASN_CONSTRUCTOR | 2)) salt = TRUE;
+                if (ptr[0] == (ASN_CONTEXT | ASN_CONSTRUCTOR | 3)) trailer = TRUE;
+            }
+            if (!params->HashAlgorithm.pszObjId) params->HashAlgorithm.pszObjId = (char *)szOID_OIWSEC_sha1;
+            if (!params->MaskGenAlgorithm.pszObjId)
+            {
+                params->MaskGenAlgorithm.pszObjId = (char *)szOID_RSA_MGF1;
+                params->MaskGenAlgorithm.HashAlgorithm.pszObjId = (char *)szOID_OIWSEC_sha1;
+            }
+            if (!salt) params->dwSaltLength = 20;
+            if (!trailer) params->dwTrailerField = PKCS_RSA_SSA_PSS_TRAILER_FIELD_BC;
+        }
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        SetLastError(STATUS_ACCESS_VIOLATION);
+        ret = FALSE;
+    }
+    __ENDTRY
+    return ret;
+}
+
 static BOOL CRYPT_AsnDecodeOCSPResponseStatus(const BYTE *pbEncoded,
  DWORD cbEncoded, DWORD dwFlags, void *pvStructInfo, DWORD *pcbStructInfo,
  DWORD *pcbDecoded)
@@ -6891,6 +7023,9 @@ static CryptDecodeObjectExFunc CRYPT_GetBuiltinDecoder(DWORD dwCertEncodingType,
         case LOWORD(X509_ECC_SIGNATURE):
             decodeFunc = CRYPT_AsnDecodeEccSignature;
             break;
+        case LOWORD(PKCS_RSA_SSA_PSS_PARAMETERS):
+            decodeFunc = CRYPT_AsnDecodeRsaPssParameters;
+            break;
         case LOWORD(CNG_RSA_PUBLIC_KEY_BLOB):
             decodeFunc = CRYPT_AsnDecodeRsaPubKey_Bcrypt;
             break;
@@ -6963,6 +7098,8 @@ static CryptDecodeObjectExFunc CRYPT_GetBuiltinDecoder(DWORD dwCertEncodingType,
         decodeFunc = CRYPT_AsnDecodeCTL;
     else if (!strcmp(lpszStructType, szOID_ECC_PUBLIC_KEY))
         decodeFunc = CRYPT_AsnDecodeObjectIdentifier;
+    else if (!strcmp(lpszStructType, szOID_RSA_SSA_PSS))
+        decodeFunc = CRYPT_AsnDecodeRsaPssParameters;
     return decodeFunc;
 }
 
