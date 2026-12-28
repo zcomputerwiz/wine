@@ -119,10 +119,12 @@ struct netconn
     int socket;
     struct sockaddr_storage sockaddr;
     BOOL secure; /* SSL active on connection? */
-    LONG session_id;         /* who checked the certificate, and how */
+    LONG session_id;         /* who checked the certificate, and how; or who signed in */
     DWORD secure_protocols;
     DWORD security_flags;
     BOOL check_revocation;
+    const CERT_CONTEXT *client_cert;
+    BOOL signed_in;          /* with NTLM or Negotiate, which is good for the whole connection */
     struct hostdata *host;
     ULONGLONG keep_until;
     CtxtHandle ssl_ctx;
@@ -255,6 +257,7 @@ struct request
     BOOL check_revocation;
     const CERT_CONTEXT *server_cert;
     const CERT_CONTEXT *client_cert;
+    BOOL no_client_cert; /* set by the program */
     CredHandle cred_handle;
     BOOL cred_handle_initialized;
     int resolve_timeout;

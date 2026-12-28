@@ -4978,6 +4978,172 @@ static DWORD send_and_receive(HINTERNET req)
     return status;
 }
 
+/* the user of a connection, from an NTLM login with any password */
+struct login_connection
+{
+    SOCKET s;
+    unsigned int number;
+};
+static LONG login_connections;
+
+/* The answer is the number of the connection and its user, or "-". The path "/login" wants one. */
+static DWORD CALLBACK login_connection_thread(void *arg)
+{
+    /* any names, and 0123456789abcdef as the challenge */
+    static const char challenge[] = "TlRMTVNTUAACAAAABgAGADgAAAAVgoriASNFZ4mrze8AAAAAAAAAAE4ATgA+AAAACgBhSgAAAA9XAEUAWAACAAYAVwBFAFgAAQAM"
+        "AFcARQBYAFMAUgBWAAQAEAB3AGUAeAAuAHQAZQBzAHQAAwAYAHMAcgB2AC4AdwBlAHgALgB0AGUAcwB0AAAAAAA=";
+    struct login_connection connection = *(struct login_connection *)arg;
+    char buf[4096], auth[2048], user[32] = "-", body[64], status[512];
+    BYTE token[1536];
+    DWORD size;
+
+    free(arg);
+    for (;;)
+    {
+        server_receive_request(connection.s, buf, sizeof(buf));
+        if (!strchr(buf, ' ')) break;
+        find_header(buf, "Authorization: NTLM ", auth, sizeof(auth));
+        size = sizeof(token);
+        if (!CryptStringToBinaryA(auth, 0, CRYPT_STRING_BASE64, token, &size, NULL, NULL) || size < 12) token[8] = 0;
+        strcpy(status, "200 OK\r\n");
+        if (token[8] == 1)
+        {
+            strcpy(user, "-");
+            sprintf(status, "401 Go on\r\nWWW-Authenticate: NTLM %s\r\n", challenge);
+        }
+        else if (token[8] == 3 && size > 44)
+        {
+            DWORD len = *(WORD *)(token + 36), offset = *(DWORD *)(token + 40);
+
+            if (offset <= size && len <= size - offset)
+                user[WideCharToMultiByte(CP_ACP, 0, (WCHAR *)(token + offset), len / sizeof(WCHAR), user, sizeof(user) - 1, NULL, NULL)] = 0;
+        }
+        else if (!strcmp(user, "-") && !strncmp(buf, "GET /login ", 11)) strcpy(status, "401 Who\r\nWWW-Authenticate: NTLM\r\n");
+        sprintf(body, "%u %s", connection.number, user);
+        sprintf(buf, "HTTP/1.1 %sContent-Length: %u\r\n\r\n%s", status, (int)strlen(body), body);
+        send(connection.s, buf, strlen(buf), 0);
+    }
+    closesocket(connection.s);
+    return 0;
+}
+
+static DWORD CALLBACK login_server_thread(void *arg)
+{
+    SOCKET s = *(SOCKET *)arg, c;
+
+    while ((c = accept(s, NULL, NULL)) != INVALID_SOCKET)
+    {
+        struct login_connection *connection = malloc(sizeof(*connection));
+
+        connection->s = c;
+        connection->number = InterlockedIncrement(&login_connections);
+        CloseHandle(CreateThread(NULL, 0, login_connection_thread, connection, 0, NULL));
+    }
+    return 0;
+}
+
+static DWORD get_login_answer(HINTERNET ses, int port, const WCHAR *path, const WCHAR *user, char *answer, DWORD answer_size)
+{
+    DWORD status, size, level = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH; /* not as the user who runs this */
+    HINTERNET con, req;
+    BOOL ret;
+
+    con = WinHttpConnect(ses, L"localhost", port, 0);
+    ok(con != NULL, "got error %lu\n", GetLastError());
+    req = WinHttpOpenRequest(con, NULL, path, NULL, NULL, NULL, 0);
+    ok(req != NULL, "got error %lu\n", GetLastError());
+    ret = WinHttpSetOption(req, WINHTTP_OPTION_AUTOLOGON_POLICY, &level, sizeof(level));
+    ok(ret, "got error %lu\n", GetLastError());
+    if (user)
+    {
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_USERNAME, (void *)user, wcslen(user));
+        ok(ret, "got error %lu\n", GetLastError());
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_PASSWORD, (void *)L"any", 3);
+        ok(ret, "got error %lu\n", GetLastError());
+    }
+    status = send_and_receive(req);
+    size = 0;
+    ret = WinHttpReadData(req, answer, answer_size - 1, &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    answer[size] = 0;
+    while (WinHttpReadData(req, &level, sizeof(level), &size) && size) {} /* to the end, so that the connection is kept */
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(con);
+    return status;
+}
+
+/* who has signed in is the user of the connection, which must not become that of another session */
+static void test_connection_login(void)
+{
+    static const struct
+    {
+        const char *test;
+        BOOL two_sessions;
+        const WCHAR *path, *user;
+        BOOL same_connection;
+        const char *expect;
+    }
+    tests[] =
+    {
+        { "nobody", FALSE, L"/", NULL, TRUE, "ann" },
+        { "nobody, login", FALSE, L"/login", NULL, TRUE, "ann" },
+        { "same", FALSE, L"/login", L"ann", TRUE, "ann" },
+        { "another", FALSE, L"/login", L"bob", TRUE, "ann" },
+        { "nobody", TRUE, L"/", NULL, FALSE, "-" },
+        { "nobody, login", TRUE, L"/login", NULL, FALSE, "-" },
+        { "same", TRUE, L"/login", L"ann", FALSE, "ann" },
+        { "another", TRUE, L"/login", L"bob", FALSE, "bob" },
+    };
+    struct sockaddr_in addr = { AF_INET };
+    int size = sizeof(addr), number, number2;
+    char answer[64], user[32];
+    HINTERNET ses, ses2;
+    HANDLE thread;
+    DWORD status;
+    unsigned int i;
+    SOCKET s;
+
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ok(!bind(s, (struct sockaddr *)&addr, sizeof(addr)), "got error %d\n", WSAGetLastError());
+    ok(!listen(s, 5), "got error %d\n", WSAGetLastError());
+    ok(!getsockname(s, (struct sockaddr *)&addr, &size), "got error %d\n", WSAGetLastError());
+    thread = CreateThread(NULL, 0, login_server_thread, &s, 0, NULL);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s sessions, %s", tests[i].two_sessions ? "two" : "one", tests[i].test);
+        ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+        ok(ses != NULL, "got error %lu\n", GetLastError());
+        ses2 = tests[i].two_sessions ? WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0) : ses;
+
+        status = get_login_answer(ses, ntohs(addr.sin_port), L"/login", L"ann", answer, sizeof(answer));
+        if (status == 401 && strcmp(winetest_platform, "windows"))
+        {
+            skip("no NTLM\n");
+            if (ses2 != ses) WinHttpCloseHandle(ses2);
+            WinHttpCloseHandle(ses);
+            winetest_pop_context();
+            break;
+        }
+        ok(status == 200, "got status %lu\n", status);
+        ok(sscanf(answer, "%d %31s", &number, user) == 2 && !strcmp(user, "ann"), "got %s\n", answer);
+
+        status = get_login_answer(ses2, ntohs(addr.sin_port), tests[i].path, tests[i].user, answer, sizeof(answer));
+        ok(status == (wcscmp(tests[i].path, L"/login") || strcmp(tests[i].expect, "-") ? 200 : 401), "got status %lu\n", status);
+        ok(sscanf(answer, "%d %31s", &number2, user) == 2 && !strcmp(user, tests[i].expect), "got %s\n", answer);
+        ok((number == number2) == tests[i].same_connection, "got connection %d after %d\n", number2, number);
+
+        if (ses2 != ses) WinHttpCloseHandle(ses2);
+        WinHttpCloseHandle(ses);
+        winetest_pop_context();
+    }
+
+    closesocket(s);
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+}
+
 /* credentials are for one request to one address, and headers of the program go everywhere */
 static void test_credentials_redirect(void)
 {
@@ -8817,6 +8983,7 @@ START_TEST (winhttp)
     test_resolve_timeout();
     test_credentials();
     test_credentials_redirect();
+    test_connection_login();
     test_IWinHttpRequest_Invoke();
     test_WinHttpDetectAutoProxyConfigUrl();
     test_WinHttpGetIEProxyConfigForCurrentUser();

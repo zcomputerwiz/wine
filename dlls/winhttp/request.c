@@ -2201,16 +2201,26 @@ static BOOL host_matches_target( const struct hostdata *iter, const WCHAR *targe
     return TRUE;
 }
 
+static BOOL is_same_certificate( const CERT_CONTEXT *a, const CERT_CONTEXT *b )
+{
+    return a && b && a->cbCertEncoded == b->cbCertEncoded && !memcmp( a->pbCertEncoded, b->pbCertEncoded, a->cbCertEncoded );
+}
+
 /* A request must not get a connection that it wouldn't have made itself. As on Windows, a session trusts the server of a
- * connection that it has made, also when it wants to know more now; another one has to ask for the same checks. */
+ * connection that it has made, also when it wants to know more now; another one has to ask for the same checks. The server
+ * takes all requests of a connection for those of the one who signed in or sent a certificate, so it stays in that session. */
 static BOOL is_usable_connection( const struct netconn *netconn, const struct request *request )
 {
     const struct session *session = request->connect->session;
+    BOOL same_session = netconn->session_id == session->id;
 
+    if ((netconn->signed_in || netconn->client_cert) && !same_session) return FALSE;
     if (!netconn->secure) return TRUE;
     if (netconn->secure_protocols != session->secure_protocols) return FALSE;
-    return netconn->session_id == session->id || (netconn->security_flags == request->security_flags &&
-                                                  !netconn->check_revocation == !request->check_revocation);
+    if (request->client_cert && !is_same_certificate( netconn->client_cert, request->client_cert )) return FALSE;
+    if (request->no_client_cert && netconn->client_cert) return FALSE;
+    return same_session || (netconn->security_flags == request->security_flags &&
+                            !netconn->check_revocation == !request->check_revocation);
 }
 
 static DWORD open_connection( struct request *request )
@@ -2246,6 +2256,7 @@ static DWORD open_connection( struct request *request )
             request->proxy_server = cands[0].host ? wcsdup( cands[0].host ) : NULL;
             request->proxy_port = cands[0].host ? cands[0].port : 0;
             free_proxy_candidates( cands, cand_count );
+            reset_data_stream( request );
             return ERROR_SUCCESS;
         }
         close_connection( request );
@@ -2461,6 +2472,7 @@ static DWORD open_connection( struct request *request )
                 netconn->secure_protocols = connect->session->secure_protocols;
                 netconn->security_flags = request->security_flags;
                 netconn->check_revocation = request->check_revocation;
+                netconn->client_cert = CertDuplicateCertificateContext( request->client_cert );
                 if ((ret = ensure_cred_handle( request )) ||
                     (ret = netconn_secure_connect( netconn, connect->hostname, netconn->security_flags,
                                                    &request->cred_handle, netconn->check_revocation, &failure )))
@@ -2559,7 +2571,7 @@ static void clear_response_headers( struct request *request )
     }
 }
 
-static void finished_reading( struct request *request )
+static void finished_reading( struct request *request, BOOL keep )
 {
     BOOL close = FALSE, close_request_headers = FALSE;
     WCHAR connection[20];
@@ -2589,6 +2601,7 @@ static void finished_reading( struct request *request )
         netconn_release( request->netconn );
         if (close_request_headers) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CONNECTION_CLOSED, 0, 0 );
     }
+    else if (keep && netconn_is_alive( request->netconn )) return;
     else
     {
         request->netconn->recv_deadline = 0;
@@ -2795,6 +2808,12 @@ static DWORD add_websocket_key_header( struct request *request )
     return ERROR_SUCCESS;
 }
 
+/* whether a login has begun that belongs to the connection */
+static BOOL is_connection_login( const struct authinfo *authinfo )
+{
+    return authinfo && (authinfo->scheme == SCHEME_NTLM || authinfo->scheme == SCHEME_NEGOTIATE);
+}
+
 static DWORD send_request( struct request *request, const WCHAR *headers, DWORD headers_len, void *optional,
                            DWORD optional_len, DWORD total_len, DWORD_PTR context, BOOL async )
 {
@@ -2804,11 +2823,13 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     WCHAR buf[21];
     char *wire_req;
     int bytes_sent;
-    BOOL chunked;
+    BOOL chunked, keep = FALSE;
 
     TRACE( "request state %d.\n", request->state );
 
+    /* nobody else gets the connection between the steps of a login */
     if (request->state != REQUEST_STATE_RECURSIVE_REQUEST) clear_authorization( request );
+    else keep = is_connection_login( request->authinfo ) || is_connection_login( request->proxy_authinfo );
     request->reply_len = 0;
     request->proxy_connect_reply = FALSE;
     request->proxy_refused = FALSE;
@@ -2825,7 +2846,7 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     }
 
     drain_data_stream( request );
-    finished_reading( request );
+    finished_reading( request, keep );
 
     if (session->agent)
         process_header( request, L"User-Agent", session->agent, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW, TRUE );
@@ -2901,6 +2922,11 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
         request->state = REQUEST_STATE_REQUEST_SENT;
         ret = ERROR_SUCCESS;
         goto end;
+    }
+    if (is_connection_login( request->authinfo ) || is_connection_login( request->proxy_authinfo ))
+    {
+        request->netconn->signed_in = TRUE;
+        request->netconn->session_id = session->id;
     }
     if (!(wire_req = build_wire_request( request, &len )))
     {
@@ -3979,7 +4005,7 @@ static DWORD read_data( struct request *request, char *buffer, DWORD size, DWORD
     }
 
     TRACE( "%lu bytes read\n", bytes_read );
-    if (end_of_data_stream( request )) finished_reading( request );
+    if (end_of_data_stream( request )) finished_reading( request, FALSE );
     if (async)
     {
         if (!ret) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, buffer, bytes_read );

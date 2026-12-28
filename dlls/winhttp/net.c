@@ -321,6 +321,7 @@ void netconn_release( struct netconn *conn )
     }
     if (conn->socket != -1)
         closesocket( conn->socket );
+    CertFreeCertificateContext( conn->client_cert );
     release_host( conn->host );
     if (conn->port)
         CloseHandle( conn->port );
