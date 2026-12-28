@@ -1564,6 +1564,17 @@ static WCHAR *encode_auth_data( const WCHAR *scheme, const char *data, UINT data
  *
  *   Insert or delete the authorization field in the request header.
  */
+static void remove_header( http_request_t *request, const WCHAR *str, BOOL from_request );
+
+/* another user begins a login of his own */
+static void clear_login( http_request_t *request )
+{
+    if (!request->authInfo) return;
+    destroy_authinfo(request->authInfo);
+    request->authInfo = NULL;
+    remove_header(request, L"Authorization", TRUE);
+}
+
 static BOOL HTTP_InsertAuthorization( http_request_t *request, struct HttpAuthInfo *pAuthInfo, LPCWSTR header )
 {
     WCHAR *host, *authorization = NULL;
@@ -1877,11 +1888,11 @@ static BOOL is_cert_error(DWORD error)
     }
 }
 
-/* Errors in the certificate that a program ignores from the start are its own affair, and others don't get the connection.
+/* Errors that the certificate has and a program ignores from the start are its own affair, and others don't get the connection.
  * When it has seen the error first and then ignored it for the same request, that counts for the process, as on Windows. */
 static BOOL is_private_netconn(const netconn_t *netconn, DWORD request_flags)
 {
-    return netconn->secure && ((netconn->security_flags | request_flags) & SECURITY_SET_MASK & ~netconn->server->security_flags);
+    return netconn->secure && netconn->ignored_errors && ((netconn->security_flags | request_flags) & SECURITY_SET_MASK & ~netconn->server->security_flags);
 }
 
 static void http_release_netconn(http_request_t *req, BOOL reuse)
@@ -2411,11 +2422,13 @@ static DWORD HTTPREQ_SetOption(object_header_t *hdr, DWORD option, void *buffer,
     }
 
     case INTERNET_OPTION_USERNAME:
+        clear_login(req);
         free(req->session->userName);
         if (!(req->session->userName = wcsdup(buffer))) return ERROR_OUTOFMEMORY;
         return ERROR_SUCCESS;
 
     case INTERNET_OPTION_PASSWORD:
+        clear_login(req);
         free(req->session->password);
         if (!(req->session->password = wcsdup(buffer))) return ERROR_OUTOFMEMORY;
         return ERROR_SUCCESS;
@@ -4956,8 +4969,10 @@ static void http_process_keep_alive(http_request_t *req)
 /* The program names somebody, and the connection is another one's. As on Windows, a program that names nobody gets it. */
 static BOOL is_netconn_of_another_user(const netconn_t *netconn, const http_session_t *session)
 {
-    if(!netconn->user || !session->userName || !session->userName[0])
+    if(!netconn->signed_in || !session->userName || !session->userName[0])
         return FALSE;
+    if(!netconn->user || !netconn->password) /* out of memory */
+        return TRUE;
     return wcscmp(netconn->user, session->userName) || wcscmp(netconn->password, session->password ? session->password : L"");
 }
 
@@ -4971,14 +4986,20 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
     {
         if (NETCON_is_alive(request->netconn) && drain_content(request, TRUE) == ERROR_SUCCESS)
         {
-            reset_data_stream(request);
-            *reusing = TRUE;
-            return ERROR_SUCCESS;
+            if (!is_netconn_of_another_user(request->netconn, request->session))
+            {
+                reset_data_stream(request);
+                *reusing = TRUE;
+                return ERROR_SUCCESS;
+            }
+            http_release_netconn(request, TRUE);
         }
-
-        TRACE("freeing netconn\n");
-        free_netconn(request->netconn);
-        request->netconn = NULL;
+        else
+        {
+            TRACE("freeing netconn\n");
+            free_netconn(request->netconn);
+            request->netconn = NULL;
+        }
     }
 
     reset_data_stream(request);
@@ -5253,14 +5274,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                                                  request->session->password, host))
                         {
                             if (wcsicmp(request->authInfo->scheme, L"Basic") && request->netconn)
-                            {
-                                const WCHAR *user = request->session->userName, *password = request->session->password;
-
-                                free(request->netconn->user);
-                                free(request->netconn->password);
-                                request->netconn->user = wcsdup(user ? user : L"");
-                                request->netconn->password = wcsdup(user && password ? password : L"");
-                            }
+                                netconn_set_user(request->netconn, request->session->userName, request->session->password);
                             if (drain_content(request, TRUE) != ERROR_SUCCESS)
                             {
                                 FIXME("Could not drain content\n");

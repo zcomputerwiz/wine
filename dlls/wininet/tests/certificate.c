@@ -281,7 +281,8 @@ enum how
     ASKED,      /* after the error, for the same request, as a program does that asks its user */
 };
 
-/* by address, so that nobody is logged on automatically */
+static const char *host = "127.0.0.1"; /* by address, so that nobody is logged on automatically */
+
 static DWORD get_answer( HINTERNET ses, WORD port, BOOL secure, const char *path, const char *user, enum how how, BOOL mask,
                          DWORD ignore, char *answer, DWORD answer_size )
 {
@@ -293,7 +294,7 @@ static DWORD get_answer( HINTERNET ses, WORD port, BOOL secure, const char *path
 
     if (secure) flags |= INTERNET_FLAG_SECURE;
     if (!user) flags |= INTERNET_FLAG_NO_AUTH;
-    con = InternetConnectA( ses, "127.0.0.1", port, user, user ? "any" : NULL, INTERNET_SERVICE_HTTP, 0, 0 );
+    con = InternetConnectA( ses, host, port, user, user ? "any" : NULL, INTERNET_SERVICE_HTTP, 0, 0 );
     ok( con != NULL, "got %lu\n", GetLastError() );
     req = HttpOpenRequestA( con, NULL, path, NULL, NULL, NULL, flags, 0 );
     ok( req != NULL, "got %lu\n", GetLastError() );
@@ -354,7 +355,7 @@ static void test_ignored_errors(void)
         { "masked, strict", FALSE, FROM_START, TRUE, 0, ERROR_INTERNET_INVALID_CA },
         { "strict", TRUE, FROM_START, FALSE, 0, ERROR_INTERNET_INVALID_CA },
         { "same", TRUE, FROM_START, FALSE, IGNORE_ALL },
-        /* after the question it counts for the process */
+        /* after the question it counts for the process, by name and port */
         { "asked, strict", FALSE, ASKED, FALSE, 0, 0, TRUE },
         { "asked, masked, strict", FALSE, ASKED, TRUE, 0, 0, TRUE },
         { "asked, strict", TRUE, ASKED, FALSE, 0, 0, TRUE },
@@ -395,6 +396,14 @@ static void test_ignored_errors(void)
         err = get_answer( ses2, server.port, TRUE, "/", NULL, FROM_START, FALSE, tests[i].ignore, answer, sizeof(answer) );
         ok( err == tests[i].error, "got %lu, expected %lu\n", err, tests[i].error );
         ok( server.connections == count + !tests[i].same_connection, "got %ld connections after %ld\n", server.connections, count );
+        if (tests[i].how == ASKED)
+        {
+            /* the same server by another name */
+            host = "localhost";
+            err = get_answer( ses, server.port, TRUE, "/", NULL, FROM_START, FALSE, 0, answer, sizeof(answer) );
+            ok( err == ERROR_INTERNET_INVALID_CA, "got %lu\n", err );
+            host = "127.0.0.1";
+        }
 
         if (ses2 != ses) InternetCloseHandle( ses2 );
         InternetCloseHandle( ses );
@@ -428,11 +437,12 @@ static void test_login(void)
     };
     char answer[64], user[32];
     struct server server;
-    HINTERNET ses, ses2;
+    HINTERNET ses, ses2, con, req;
     unsigned int i;
     int number, number2;
     HANDLE thread;
-    DWORD err;
+    DWORD err, size;
+    BOOL ret;
 
     for (i = 0; i < ARRAY_SIZE(tests); i++)
     {
@@ -463,6 +473,37 @@ static void test_login(void)
         stop_server( &server, thread );
         winetest_pop_context();
     }
+
+    /* another user for the same request */
+    thread = start_server( &server, NULL );
+    ses = InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0 );
+    ok( ses != NULL, "got %lu\n", GetLastError() );
+    con = InternetConnectA( ses, "127.0.0.1", server.port, "ann", "any", INTERNET_SERVICE_HTTP, 0, 0 );
+    ok( con != NULL, "got %lu\n", GetLastError() );
+    req = HttpOpenRequestA( con, NULL, "/login", NULL, NULL, NULL, INTERNET_FLAG_KEEP_CONNECTION | INTERNET_FLAG_RELOAD |
+                            INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI, 0 );
+    ok( req != NULL, "got %lu\n", GetLastError() );
+    for (i = 0; i < 2; i++)
+    {
+        if (i)
+        {
+            ret = InternetSetOptionA( req, INTERNET_OPTION_USERNAME, (void *)"bob", 3 );
+            ok( ret, "got %lu\n", GetLastError() );
+            ret = InternetSetOptionA( req, INTERNET_OPTION_PASSWORD, (void *)"any", 3 );
+            ok( ret, "got %lu\n", GetLastError() );
+        }
+        ret = HttpSendRequestA( req, NULL, 0, NULL, 0 );
+        ok( ret, "got %lu\n", GetLastError() );
+        size = 0;
+        ret = InternetReadFile( req, answer, sizeof(answer) - 1, &size );
+        ok( ret, "got %lu\n", GetLastError() );
+        answer[size] = 0;
+        ok( sscanf( answer, "%d %31s", &number, user ) == 2 && !strcmp( user, i ? "bob" : "ann" ), "got %s\n", answer );
+    }
+    InternetCloseHandle( req );
+    InternetCloseHandle( con );
+    InternetCloseHandle( ses );
+    stop_server( &server, thread );
 }
 
 START_TEST(certificate)

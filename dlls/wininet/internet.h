@@ -85,7 +85,9 @@ typedef struct
     DWORD security_flags;
     BOOL mask_errors;
     BOOL remember_flags;
-    WCHAR *user;             /* who has signed in, when the login is that of the connection; empty for the default one */
+    BOOL ignored_errors;     /* the certificate has errors that the flags allow */
+    BOOL signed_in;          /* with a login that is that of the connection */
+    WCHAR *user;             /* empty for the default one */
     WCHAR *password;
 
     BOOL keep_alive;
@@ -407,6 +409,7 @@ WCHAR *INTERNET_FindProxyForProtocol(LPCWSTR szProxy, LPCWSTR proto);
 
 DWORD create_netconn(server_t*,object_header_t*,DWORD,BOOL,DWORD,netconn_t**);
 void free_netconn(netconn_t*);
+void netconn_set_user(netconn_t*,const WCHAR*,const WCHAR*);
 void NETCON_unload(void);
 DWORD NETCON_secure_connect(netconn_t*,server_t*);
 DWORD NETCON_send(netconn_t *connection, const void *msg, size_t len, int flags,
