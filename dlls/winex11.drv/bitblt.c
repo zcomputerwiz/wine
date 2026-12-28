@@ -1811,11 +1811,11 @@ static void x11drv_surface_set_clip( struct window_surface *window_surface, cons
     {
         XSetClipRectangles( gdi_display, surface->gc, 0, 0, xrects, count, YXBanded );
         free( xrects );
-        /* A clip with a hole keeps a window that is inside: a Linux program's in its frame, an OpenGL or Vulkan one. That one
-         * may be moved through another connection next, and the server keeps no order between connections: what was drawn with
-         * the clip before has to be done by then, or it goes over the window at its new place (BINT-189) */
-        if (count > 1) XSync( gdi_display, False );
     }
+    /* The hole is a window inside: a Linux program's in its frame, an OpenGL or Vulkan one. That one may be moved through
+     * another connection next, and the server keeps no order between connections: what was drawn with the clip before has to
+     * be done by then, or it goes over the window at its new place (BINT-189) */
+    if (count && window_surface->clip_hole) XSync( gdi_display, False );
 }
 
 /***********************************************************************

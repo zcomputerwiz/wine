@@ -194,26 +194,9 @@ static void scaled_surface_set_clip( struct window_surface *window_surface, cons
         clip = extended;
     }
     hrgn = map_dpi_region( clip, surface->dpi * surface->scale.den, surface->scale.num );
-    window_surface_set_clip( surface->target_surface, hrgn );
+    window_surface_set_clip( surface->target_surface, hrgn, window_surface->clip_hole, 0, 0 );
     if (hrgn) NtGdiDeleteObjectApp( hrgn );
     if (extended) NtGdiDeleteObjectApp( extended );
-}
-
-/* The size of the window's part of its surface, for one that is scaled */
-void window_surface_set_content_size( struct window_surface *window_surface, int cx, int cy )
-{
-    struct scaled_surface *surface;
-
-    if (window_surface->funcs->destroy != scaled_surface_destroy) return;
-    surface = get_scaled_surface( window_surface );
-    window_surface_lock( window_surface );
-    if (surface->size.cx != cx || surface->size.cy != cy)
-    {
-        surface->size.cx = cx;
-        surface->size.cy = cy;
-        if (window_surface->clip_region) scaled_surface_set_clip( window_surface, NULL, 0 );
-    }
-    window_surface_unlock( window_surface );
 }
 
 /* The last pixels of an enlarged window are mixed with the ones after them, which are not the window's: they get the
@@ -1020,9 +1003,22 @@ void window_surface_set_layered( struct window_surface *surface, COLORREF color_
     window_surface_unlock( surface );
 }
 
-void window_surface_set_clip( struct window_surface *surface, HRGN clip_region )
+/* hole: the region leaves out a window inside, see struct window_surface. cx, cy: the window's part of a scaled surface */
+void window_surface_set_clip( struct window_surface *surface, HRGN clip_region, BOOL hole, int cx, int cy )
 {
+    BOOL resized = FALSE;
+
     window_surface_lock( surface );
+
+    surface->clip_hole = hole;
+    if (surface->funcs->destroy == scaled_surface_destroy)
+    {
+        struct scaled_surface *scaled = get_scaled_surface( surface );
+
+        resized = scaled->size.cx != cx || scaled->size.cy != cy;
+        scaled->size.cx = cx;
+        scaled->size.cy = cy;
+    }
 
     if (!clip_region && surface->clip_region)
     {
@@ -1033,10 +1029,12 @@ void window_surface_set_clip( struct window_surface *surface, HRGN clip_region )
         surface->clip_region = 0;
         surface->funcs->set_clip( surface, NULL, 0 );
     }
-    else if (clip_region && !NtGdiEqualRgn( clip_region, surface->clip_region ))
+    else if (clip_region && (resized || !NtGdiEqualRgn( clip_region, surface->clip_region )))
     {
         static const RECT empty;
+        RECT *rects = NULL;
         WINEREGION *data;
+        UINT count;
 
         TRACE( "hwnd %p, surface %p %s, setting clip region %p\n", surface->hwnd, surface,
                wine_dbgstr_rect( &surface->rect ), clip_region );
@@ -1046,9 +1044,19 @@ void window_surface_set_clip( struct window_surface *surface, HRGN clip_region )
 
         if ((data = GDI_GetObjPtr( clip_region, NTGDI_OBJ_REGION )))
         {
-            if (!data->numRects) surface->funcs->set_clip( surface, &empty, 1 );
-            else surface->funcs->set_clip( surface, data->rects, data->numRects );
-            GDI_ReleaseObj( clip_region );
+            /* the driver may wait for its display server: not with the lock of all GDI objects held */
+            if ((count = data->numRects) && !(rects = malloc( count * sizeof(*rects) )))
+            {
+                surface->funcs->set_clip( surface, data->rects, count );
+                GDI_ReleaseObj( clip_region );
+            }
+            else
+            {
+                if (count) memcpy( rects, data->rects, count * sizeof(*rects) );
+                GDI_ReleaseObj( clip_region );
+                surface->funcs->set_clip( surface, count ? rects : &empty, count ? count : 1 );
+                free( rects );
+            }
         }
     }
 
