@@ -7520,8 +7520,10 @@ static UINT ACTION_SetODBCFolders( MSIPACKAGE *package )
  * upgrade (the dependency check of the Visual C++ runtime, for one). */
 static UINT remove_existing_product( MSIPACKAGE *package, const WCHAR *product, const WCHAR *features )
 {
-    static const WCHAR format[] = L"msiexec /qn /i %s REMOVE=%s UPGRADINGPRODUCTCODE=%s";
-    UINT len = ARRAY_SIZE( format ) + lstrlenW( product ) + lstrlenW( features ) + lstrlenW( package->ProductCode );
+    /* the system's msiexec by its full path: a program of that name in the setup program's own folder (Downloads) would be
+     * found first by name, and run with the setup program's rights */
+    static const WCHAR format[] = L"\"%s\\msiexec.exe\" /qn /i %s REMOVE=%s UPGRADINGPRODUCTCODE=%s";
+    UINT len = ARRAY_SIZE( format ) + sysdir_len + lstrlenW( product ) + lstrlenW( features ) + lstrlenW( package->ProductCode );
     PROCESS_INFORMATION info;
     STARTUPINFOW si;
     DWORD code = 0;
@@ -7529,7 +7531,7 @@ static UINT remove_existing_product( MSIPACKAGE *package, const WCHAR *product, 
     BOOL ret;
 
     if (!(cmd = malloc( len * sizeof(WCHAR) ))) return ERROR_OUTOFMEMORY;
-    swprintf( cmd, len, format, product, features, package->ProductCode );
+    swprintf( cmd, len, format, sysdir, product, features, package->ProductCode );
 
     memset( &si, 0, sizeof(STARTUPINFOW) );
     ret = CreateProcessW( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &info );
