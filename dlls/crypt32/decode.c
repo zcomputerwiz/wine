@@ -4378,10 +4378,13 @@ static BOOL CRYPT_AsnDecodeBitsInternal(const BYTE *pbEncoded, DWORD cbEncoded,
 
     if ((ret = CRYPT_GetLen(pbEncoded, cbEncoded, &dataLen)))
     {
+        /* the first byte is the number of unused bits; without it there are no bits either */
+        DWORD dataBytes = dataLen ? dataLen - 1 : 0;
+
         if (dwFlags & CRYPT_DECODE_NOCOPY_FLAG)
             bytesNeeded = sizeof(CRYPT_BIT_BLOB);
         else
-            bytesNeeded = dataLen - 1 + sizeof(CRYPT_BIT_BLOB);
+            bytesNeeded = dataBytes + sizeof(CRYPT_BIT_BLOB);
         if (pcbDecoded)
             *pcbDecoded = 1 + lenBytes + dataLen;
         if (!pvStructInfo)
@@ -4398,8 +4401,8 @@ static BOOL CRYPT_AsnDecodeBitsInternal(const BYTE *pbEncoded, DWORD cbEncoded,
 
             *pcbStructInfo = bytesNeeded;
             blob = pvStructInfo;
-            blob->cbData = dataLen - 1;
-            blob->cUnusedBits = *(pbEncoded + 1 + lenBytes);
+            blob->cbData = dataBytes;
+            blob->cUnusedBits = dataBytes ? *(pbEncoded + 1 + lenBytes) : 0;
             if (dwFlags & CRYPT_DECODE_NOCOPY_FLAG)
             {
                 blob->pbData = (BYTE *)pbEncoded + 2 + lenBytes;

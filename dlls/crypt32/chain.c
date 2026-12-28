@@ -1761,76 +1761,44 @@ static void dump_element(PCCERT_CONTEXT cert)
         dump_extension(&cert->pCertInfo->rgExtension[i]);
 }
 
-static BOOL CRYPT_KeyUsageValid(CertificateChainEngine *engine,
- PCCERT_CONTEXT cert, BOOL isRoot, BOOL isCA, DWORD index)
+static BOOL CRYPT_KeyUsageValid(PCCERT_CONTEXT cert, DWORD index)
 {
     PCERT_EXTENSION ext;
-    BOOL ret;
-    BYTE usageBits = 0;
+    CRYPT_BIT_BLOB usage;
+    DWORD size = sizeof(usage);
 
     ext = CertFindExtension(szOID_KEY_USAGE, cert->pCertInfo->cExtension,
      cert->pCertInfo->rgExtension);
-    if (ext)
+    /* MS appears to violate RFC 5280, section 4.2.1.3 (Key Usage)
+     * here.  Quoting the RFC:
+     * "This [key usage] extension MUST appear in certificates that
+     * contain public keys that are used to validate digital signatures
+     * on other public key certificates or CRLs."
+     * MS appears to accept certs that do not contain key usage
+     * extensions as CA certs.  V1 and V2 certificates did not have
+     * extensions, and many root certificates are V1 certificates, so
+     * perhaps this is prudent.  On the other hand, MS also accepts V3
+     * certs without key usage extensions.  Because some CAs, e.g.
+     * Certum, also do not include key usage extensions in their
+     * intermediate certificates, we are forced to accept V3
+     * certificates without key usage extensions as well.
+     */
+    if (!ext) return TRUE;
+    if (!CryptDecodeObjectEx(cert->dwCertEncodingType, X509_BITS,
+     ext->Value.pbData, ext->Value.cbData, CRYPT_DECODE_NOCOPY_FLAG, NULL,
+     &usage, &size))
+        return FALSE;
+    /* The end certificate signs no others, whatever it says about that. */
+    if (!index) return TRUE;
+    /* The only bit relevant to chain validation is the keyCertSign bit, which
+     * is always in the first byte of the key usage bits.
+     */
+    if (!usage.cbData || !(usage.pbData[0] & CERT_KEY_CERT_SIGN_KEY_USAGE))
     {
-        CRYPT_BIT_BLOB usage;
-        DWORD size = sizeof(usage);
-
-        ret = CryptDecodeObjectEx(cert->dwCertEncodingType, X509_BITS,
-         ext->Value.pbData, ext->Value.cbData, CRYPT_DECODE_NOCOPY_FLAG, NULL,
-         &usage, &size);
-        if (!ret)
-            return FALSE;
-        else
-        {
-            /* The only bit relevant to chain validation is the keyCertSign
-             * bit, which is always in the least significant byte of the
-             * key usage bits.
-             */
-            usageBits = usage.pbData[usage.cbData - 1];
-        }
+        WARN_(chain)("keyCertSign not asserted on the issuer of a cert\n");
+        return FALSE;
     }
-    if (isCA)
-    {
-        if (!ext)
-        {
-            /* MS appears to violate RFC 5280, section 4.2.1.3 (Key Usage)
-             * here.  Quoting the RFC:
-             * "This [key usage] extension MUST appear in certificates that
-             * contain public keys that are used to validate digital signatures
-             * on other public key certificates or CRLs."
-             * MS appears to accept certs that do not contain key usage
-             * extensions as CA certs.  V1 and V2 certificates did not have
-             * extensions, and many root certificates are V1 certificates, so
-             * perhaps this is prudent.  On the other hand, MS also accepts V3
-             * certs without key usage extensions.  Because some CAs, e.g.
-             * Certum, also do not include key usage extensions in their
-             * intermediate certificates, we are forced to accept V3
-             * certificates without key usage extensions as well.
-             */
-            ret = TRUE;
-        }
-        else
-        {
-            if (!(usageBits & CERT_KEY_CERT_SIGN_KEY_USAGE))
-            {
-                WARN_(chain)("keyCertSign not asserted on a CA cert\n");
-                ret = FALSE;
-            }
-            else
-                ret = TRUE;
-        }
-    }
-    else
-    {
-        if (ext && (usageBits & CERT_KEY_CERT_SIGN_KEY_USAGE))
-        {
-            WARN_(chain)("keyCertSign asserted on a non-CA cert\n");
-            ret = FALSE;
-        }
-        else
-            ret = TRUE;
-    }
-    return ret;
+    return TRUE;
 }
 
 static BOOL CRYPT_CriticalExtensionsSupported(PCCERT_CONTEXT cert)
@@ -1982,8 +1950,7 @@ static void CRYPT_CheckSimpleChain(CertificateChainEngine *engine,
                 chain->rgpElement[i]->TrustStatus.dwErrorStatus |=
                  CERT_TRUST_INVALID_BASIC_CONSTRAINTS;
         }
-        if (!CRYPT_KeyUsageValid(engine, chain->rgpElement[i]->pCertContext,
-         isRoot, constraints.fCA, i))
+        if (!CRYPT_KeyUsageValid(chain->rgpElement[i]->pCertContext, i))
             chain->rgpElement[i]->TrustStatus.dwErrorStatus |=
              CERT_TRUST_IS_NOT_VALID_FOR_USAGE;
         if (CRYPT_IsSimpleChainCyclic(chain))
