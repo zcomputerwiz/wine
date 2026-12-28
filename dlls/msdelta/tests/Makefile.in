@@ -1,0 +1,4 @@
+TESTDLL   = msdelta.dll
+
+SOURCES = \
+	msdelta.c
