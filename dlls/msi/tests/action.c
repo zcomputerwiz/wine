@@ -2177,6 +2177,44 @@ static const char upg_late_install_exec_seq_dat[] =
     "InstallFinalize\t\t6000\n"
     "RemoveExistingProducts\t\t6100\n";
 
+/* and one that removes them between InstallExecute and InstallFinalize: it fails, and is taken back */
+static const char upg_mid_property_dat[] =
+    "Property\tValue\n"
+    "s72\tl0\n"
+    "Property\tProperty\n"
+    "HASUIRUN\t0\n"
+    "INSTALLLEVEL\t3\n"
+    "InstallMode\tTypical\n"
+    "Manufacturer\tWine\n"
+    "PIDTemplate\t###-#######\n"
+    "ProductCode\t{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E08}\n"
+    "ProductLanguage\t1033\n"
+    "ProductName\tMSITEST\n"
+    "ProductVersion\t2.0.0\n"
+    "UpgradeCode\t{5D0E2B1C-6C0B-4B7B-9B0E-0C5D3E7A9F11}\n"
+    "MSIFASTINSTALL\t1\n";
+
+static const char upg_mid_install_exec_seq_dat[] =
+    "Action\tCondition\tSequence\n"
+    "s72\tS255\tI2\n"
+    "InstallExecuteSequence\tAction\n"
+    "FindRelatedProducts\t\t100\n"
+    "CostInitialize\t\t800\n"
+    "FileCost\t\t900\n"
+    "CostFinalize\t\t1000\n"
+    "InstallValidate\t\t1400\n"
+    "InstallInitialize\t\t1500\n"
+    "ProcessComponents\t\t1600\n"
+    "RemoveFiles\t\t1700\n"
+    "InstallFiles\t\t2000\n"
+    "RegisterProduct\t\t5000\n"
+    "PublishFeatures\t\t5100\n"
+    "PublishProduct\t\t5200\n"
+    "UnpublishFeatures\t\t5300\n"
+    "InstallExecute\t\t5800\n"
+    "RemoveExistingProducts\t\t5900\n"
+    "InstallFinalize\t\t6000\n";
+
 static const char upg_ignore_upgrade_dat[] =
     "UpgradeCode\tVersionMin\tVersionMax\tLanguage\tAttributes\tRemove\tActionProperty\n"
     "s38\tS20\tS20\tS255\ti4\tS255\ts72\n"
@@ -2677,6 +2715,19 @@ static const msi_table upg_ignore_tables[] =
     ADD_TABLE(upg_ignore_property),
     ADD_TABLE(upg_new_install_exec_seq),
     ADD_TABLE(upg_ignore_upgrade)
+};
+
+static const msi_table upg_mid_tables[] =
+{
+    ADD_TABLE(directory),
+    ADD_TABLE(rep_component),
+    ADD_TABLE(rep_feature),
+    ADD_TABLE(rep_feature_comp),
+    ADD_TABLE(rep_file),
+    ADD_TABLE(media),
+    ADD_TABLE(upg_mid_property),
+    ADD_TABLE(upg_mid_install_exec_seq),
+    ADD_TABLE(upg_new_upgrade)
 };
 
 static const msi_table upg_late_tables[] =
@@ -6955,7 +7006,9 @@ error:
 static void test_upgrade_remove_failure(void)
 {
     static const char old[] = "{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E01}", fail[] = "{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E05}",
-                      ignore[] = "{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E06}", late[] = "{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E07}";
+                      ignore[] = "{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E06}", late[] = "{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E07}",
+                      mid[] = "{7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E08}";
+    char related[39] = "";
     static const char force[] = "REMOVE=ALL UPGRADINGPRODUCTCODE={7F1B0D52-3A55-4C0E-8E52-4B1D9A6C2E03}";
     UINT r;
 
@@ -6971,6 +7024,7 @@ static void test_upgrade_remove_failure(void)
     create_database("upgfail.msi", upg_fail_tables, ARRAY_SIZE(upg_fail_tables));
     create_database("upgignore.msi", upg_ignore_tables, ARRAY_SIZE(upg_ignore_tables));
     create_database("upglate.msi", upg_late_tables, ARRAY_SIZE(upg_late_tables));
+    create_database("upgmid.msi", upg_mid_tables, ARRAY_SIZE(upg_mid_tables));
 
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
 
@@ -6989,6 +7043,18 @@ static void test_upgrade_remove_failure(void)
     ok(product_installed(old), "the old product was removed\n");
     ok(!product_installed(fail), "the new product is installed\n");
 
+    /* the same between InstallExecute and InstallFinalize: what InstallExecute installed is taken back */
+    r = MsiInstallProductA("upgmid.msi", NULL);
+    ok(r == ERROR_INSTALL_FAILURE, "Expected ERROR_INSTALL_FAILURE, got %u\n", r);
+    ok(product_installed(old), "the old product was removed\n");
+    ok(!product_installed(mid), "the new product is installed\n");
+    /* the old product is still found by the upgrade code: only the new one has left it */
+    r = MsiEnumRelatedProductsA("{5D0E2B1C-6C0B-4B7B-9B0E-0C5D3E7A9F11}", 0, 0, related);
+    ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %u\n", r);
+    ok(!strcmp(related, old), "got %s\n", related);
+    r = MsiEnumRelatedProductsA("{5D0E2B1C-6C0B-4B7B-9B0E-0C5D3E7A9F11}", 0, 1, related);
+    ok(r == ERROR_NO_MORE_ITEMS, "Expected ERROR_NO_MORE_ITEMS, got %u\n", r);
+
     /* the same with msidbUpgradeAttributesIgnoreRemoveFailure: it goes on, and both are installed */
     r = MsiInstallProductA("upgignore.msi", NULL);
     ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %u\n", r);
@@ -7005,6 +7071,7 @@ static void test_upgrade_remove_failure(void)
     if (product_installed(fail)) MsiInstallProductA("upgfail.msi", "REMOVE=ALL");
     if (product_installed(ignore)) MsiInstallProductA("upgignore.msi", "REMOVE=ALL");
     if (product_installed(late)) MsiInstallProductA("upglate.msi", "REMOVE=ALL");
+    if (product_installed(mid)) MsiInstallProductA("upgmid.msi", "REMOVE=ALL");
     ok(!product_installed(old) && !product_installed(ignore) && !product_installed(late), "a product is still installed\n");
 
     ok(!delete_pf("msitest\\rep.txt", TRUE), "file not removed\n");
@@ -7017,6 +7084,7 @@ error:
     DeleteFileA("upgfail.msi");
     DeleteFileA("upgignore.msi");
     DeleteFileA("upglate.msi");
+    DeleteFileA("upgmid.msi");
 }
 
 static void test_custom_action_exception(void)

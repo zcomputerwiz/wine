@@ -5261,7 +5261,7 @@ static UINT ACTION_InstallFinalize(MSIPACKAGE *package)
 
     /* WineExplorer (B421): the installation is complete, nothing of it is taken back any more. Measured on Windows 10:
      * an old product whose removal fails after InstallFinalize gives 1603, and both products stay installed */
-    msi_free_action_script( package, SCRIPT_ROLLBACK );
+    if (rc == ERROR_SUCCESS) msi_free_action_script( package, SCRIPT_ROLLBACK );
     return rc;
 }
 
