@@ -1618,6 +1618,7 @@ static struct authinfo *alloc_authinfo(void)
     ret->data      = NULL;
     ret->data_len  = 0;
     ret->finished  = FALSE;
+    ret->unasked   = FALSE;
     return ret;
 }
 
@@ -1653,7 +1654,7 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
     const WCHAR *auth_target, *username, *password;
     WCHAR auth_value[2048], *auth_reply;
     DWORD len = sizeof(auth_value), len_scheme, flags;
-    BOOL ret, has_auth_value;
+    BOOL ret, has_auth_value = TRUE;
 
     if (scheme == SCHEME_INVALID) return FALSE;
 
@@ -1665,7 +1666,8 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
         auth_target = L"Authorization";
         if (request->creds[TARGET_SERVER][scheme].username)
         {
-            if (scheme != SCHEME_BASIC && !has_auth_value) return FALSE;
+            /* as on Windows the login begins without having been asked for */
+            if (!has_auth_value) wcscpy( auth_value, auth_schemes[scheme].str );
             username = request->creds[TARGET_SERVER][scheme].username;
             password = request->creds[TARGET_SERVER][scheme].password;
         }
@@ -1700,6 +1702,14 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
         return FALSE;
     }
     authinfo = *auth_ptr;
+
+    if (authinfo && !authinfo->finished && authinfo->scheme != scheme)
+    {
+        /* the server wants another one than that we began with */
+        if (!username || !password || (scheme != SCHEME_BASIC && !authinfo->unasked)) return FALSE;
+        destroy_authinfo( authinfo );
+        *auth_ptr = authinfo = NULL;
+    }
 
     switch (scheme)
     {
@@ -1781,6 +1791,7 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
                 return FALSE;
             }
             authinfo->scheme = scheme;
+            authinfo->unasked = target == WINHTTP_AUTH_TARGET_SERVER && !has_auth_value;
         }
         else if (authinfo->finished) return FALSE;
 
@@ -1971,6 +1982,17 @@ static WCHAR *build_proxy_connect_string( struct request *request )
 
     free( host );
     return ret;
+}
+
+/* a login that has been left in the middle can't go on with another connection */
+static void clear_proxy_login( struct request *request )
+{
+    int index;
+
+    if (!request->proxy_authinfo || request->proxy_authinfo->finished) return;
+    destroy_authinfo( request->proxy_authinfo );
+    request->proxy_authinfo = NULL;
+    if ((index = get_header_index( request, L"Proxy-Authorization", 0, TRUE )) >= 0) delete_header( request, index );
 }
 
 static DWORD read_reply( struct request *request );
@@ -2201,16 +2223,26 @@ static BOOL host_matches_target( const struct hostdata *iter, const WCHAR *targe
     return TRUE;
 }
 
+static BOOL is_same_certificate( const CERT_CONTEXT *a, const CERT_CONTEXT *b )
+{
+    return a && b && a->cbCertEncoded == b->cbCertEncoded && !memcmp( a->pbCertEncoded, b->pbCertEncoded, a->cbCertEncoded );
+}
+
 /* A request must not get a connection that it wouldn't have made itself. As on Windows, a session trusts the server of a
- * connection that it has made, also when it wants to know more now; another one has to ask for the same checks. */
+ * connection that it has made, also when it wants to know more now; another one has to ask for the same checks. The server
+ * takes all requests of a connection for those of the one who signed in or sent a certificate, so it stays in that session. */
 static BOOL is_usable_connection( const struct netconn *netconn, const struct request *request )
 {
     const struct session *session = request->connect->session;
+    BOOL same_session = netconn->session_id == session->id;
 
+    if ((netconn->signed_in || netconn->client_cert) && !same_session) return FALSE;
     if (!netconn->secure) return TRUE;
     if (netconn->secure_protocols != session->secure_protocols) return FALSE;
-    return netconn->session_id == session->id || (netconn->security_flags == request->security_flags &&
-                                                  !netconn->check_revocation == !request->check_revocation);
+    if (request->client_cert && !is_same_certificate( netconn->client_cert, request->client_cert )) return FALSE;
+    if (request->no_client_cert && netconn->client_cert) return FALSE;
+    return same_session || (netconn->security_flags == request->security_flags &&
+                            !netconn->check_revocation == !request->check_revocation);
 }
 
 static DWORD open_connection( struct request *request )
@@ -2246,6 +2278,8 @@ static DWORD open_connection( struct request *request )
             request->proxy_server = cands[0].host ? wcsdup( cands[0].host ) : NULL;
             request->proxy_port = cands[0].host ? cands[0].port : 0;
             free_proxy_candidates( cands, cand_count );
+            request->netconn->client_cert_decided = request->client_cert || request->no_client_cert;
+            reset_data_stream( request );
             return ERROR_SUCCESS;
         }
         close_connection( request );
@@ -2461,6 +2495,7 @@ static DWORD open_connection( struct request *request )
                 netconn->secure_protocols = connect->session->secure_protocols;
                 netconn->security_flags = request->security_flags;
                 netconn->check_revocation = request->check_revocation;
+                netconn->client_cert = CertDuplicateCertificateContext( request->client_cert );
                 if ((ret = ensure_cred_handle( request )) ||
                     (ret = netconn_secure_connect( netconn, connect->hostname, netconn->security_flags,
                                                    &request->cred_handle, netconn->check_revocation, &failure )))
@@ -2495,6 +2530,7 @@ static DWORD open_connection( struct request *request )
             ret = ERROR_WINHTTP_SECURE_FAILURE;
             break;
         }
+        netconn->client_cert_decided = request->client_cert || request->no_client_cert;
 
         reset_data_stream( request );
         free( addressW );
@@ -2559,7 +2595,7 @@ static void clear_response_headers( struct request *request )
     }
 }
 
-static void finished_reading( struct request *request )
+static void finished_reading( struct request *request, BOOL keep )
 {
     BOOL close = FALSE, close_request_headers = FALSE;
     WCHAR connection[20];
@@ -2568,6 +2604,7 @@ static void finished_reading( struct request *request )
     if (!request->netconn) return;
 
     if (request->netconn->socket == -1 || request->read.size || !end_of_data_stream( request )) close = TRUE;
+    else if (request->netconn->unanswered) close = TRUE; /* the next request would get that answer */
     else if (request->hdr.disable_flags & WINHTTP_DISABLE_KEEP_ALIVE) close = TRUE;
     else if (!query_headers( request, WINHTTP_QUERY_CONNECTION, NULL, connection, &size, NULL ) ||
              !query_headers( request, WINHTTP_QUERY_PROXY_CONNECTION, NULL, connection, &size2, NULL ))
@@ -2589,6 +2626,7 @@ static void finished_reading( struct request *request )
         netconn_release( request->netconn );
         if (close_request_headers) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_CONNECTION_CLOSED, 0, 0 );
     }
+    else if (keep && netconn_is_alive( request->netconn )) return;
     else
     {
         request->netconn->recv_deadline = 0;
@@ -2729,8 +2767,10 @@ static char *build_wire_request( struct request *request, DWORD *len )
     BOOL plain_proxy = request->proxy_server && !(request->netconn && request->netconn->secure);
     char *path, *ptr, *ret;
     DWORD i, len_path;
+    int cookie_index;
 
     if (!(path = build_wire_path( request, &len_path ))) return NULL;
+    cookie_index = request->cookies ? get_header_index( request, L"Cookie", 0, TRUE ) : -1;
 
     *len = str_to_wire( request->verb, -1, NULL, 0 ) + 1; /* ' ' */
     *len += len_path + 1; /* ' ' */
@@ -2745,6 +2785,7 @@ static char *build_wire_request( struct request *request, DWORD *len )
             *len += str_to_wire( request->headers[i].value, -1, NULL, 0 ) + 2; /* '\r\n' */
         }
     }
+    if (request->cookies) *len += strlen( "\r\nCookie: " ) + str_to_wire( request->cookies, -1, NULL, 0 ); /* or '; ' */
     *len += 4; /* '\r\n\r\n' */
 
     if ((ret = ptr = malloc( *len + 1 )))
@@ -2767,8 +2808,21 @@ static char *build_wire_request( struct request *request, DWORD *len )
                 *ptr++ = ':';
                 *ptr++ = ' ';
                 ptr += str_to_wire( request->headers[i].value, -1, ptr, 0 );
+                if (i == cookie_index)
+                {
+                    *ptr++ = ';';
+                    *ptr++ = ' ';
+                    ptr += str_to_wire( request->cookies, -1, ptr, 0 );
+                }
             }
         }
+        if (request->cookies && cookie_index == -1)
+        {
+            memcpy( ptr, "\r\nCookie: ", strlen( "\r\nCookie: " ) );
+            ptr += strlen( "\r\nCookie: " );
+            ptr += str_to_wire( request->cookies, -1, ptr, 0 );
+        }
+        *len = ptr - ret + 4;
         memcpy( ptr, "\r\n\r\n", sizeof("\r\n\r\n") );
     }
 
@@ -2795,6 +2849,12 @@ static DWORD add_websocket_key_header( struct request *request )
     return ERROR_SUCCESS;
 }
 
+/* whether a login has begun that belongs to the connection */
+static BOOL is_connection_login( const struct authinfo *authinfo )
+{
+    return authinfo && (authinfo->scheme == SCHEME_NTLM || authinfo->scheme == SCHEME_NEGOTIATE);
+}
+
 static DWORD send_request( struct request *request, const WCHAR *headers, DWORD headers_len, void *optional,
                            DWORD optional_len, DWORD total_len, DWORD_PTR context, BOOL async )
 {
@@ -2804,11 +2864,17 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     WCHAR buf[21];
     char *wire_req;
     int bytes_sent;
-    BOOL chunked;
+    BOOL recursive = request->state == REQUEST_STATE_RECURSIVE_REQUEST, chunked, keep = FALSE;
 
     TRACE( "request state %d.\n", request->state );
 
-    if (request->state != REQUEST_STATE_RECURSIVE_REQUEST) clear_authorization( request );
+    /* nobody else gets the connection between the steps of a login */
+    if (!recursive)
+    {
+        clear_authorization( request );
+        clear_proxy_login( request );
+    }
+    else keep = is_connection_login( request->authinfo ) || is_connection_login( request->proxy_authinfo );
     request->reply_len = 0;
     request->proxy_connect_reply = FALSE;
     request->proxy_refused = FALSE;
@@ -2825,7 +2891,7 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     }
 
     drain_data_stream( request );
-    finished_reading( request );
+    finished_reading( request, keep );
 
     if (session->agent)
         process_header( request, L"User-Agent", session->agent, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW, TRUE );
@@ -2833,17 +2899,23 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     if (connect->hostname)
         add_host_header( request, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW );
 
-    if (request->creds[TARGET_SERVER][SCHEME_NTLM].username)
-        do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_NTLM );
-    else if (request->creds[TARGET_SERVER][SCHEME_BASIC].username)
-        do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC );
-
-    if (request->creds[TARGET_PROXY][SCHEME_NTLM].username)
-        do_authorization( request, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_NTLM );
-    else if (request->creds[TARGET_PROXY][SCHEME_BASIC].username)
-        do_authorization( request, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC );
-
+    if (!recursive) /* handle_authorization() has done the next step */
+    {
+        if (request->creds[TARGET_PROXY][SCHEME_NTLM].username)
+            do_authorization( request, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_NTLM );
+        else if (request->creds[TARGET_PROXY][SCHEME_BASIC].username)
+            do_authorization( request, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC );
+    }
     clear_response_headers( request );
+    if (!recursive)
+    {
+        if (request->creds[TARGET_SERVER][SCHEME_NEGOTIATE].username)
+            do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_NEGOTIATE );
+        else if (request->creds[TARGET_SERVER][SCHEME_NTLM].username)
+            do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_NTLM );
+        else if (request->creds[TARGET_SERVER][SCHEME_BASIC].username)
+            do_authorization( request, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC );
+    }
 
     buflen = sizeof(buf);
     chunked = !query_headers( request, WINHTTP_QUERY_FLAG_REQUEST_HEADERS | WINHTTP_QUERY_TRANSFER_ENCODING,
@@ -2886,9 +2958,11 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
         else if (request->hdr.decompression == WINHTTP_DECOMPRESSION_FLAG_DEFLATE) wcscpy( encoding, L"deflate" );
         process_header( request, L"Accept-Encoding", encoding, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE, TRUE );
     }
-    if (!(request->hdr.disable_flags & WINHTTP_DISABLE_COOKIES) && (ret = add_cookie_headers( request )))
+    free( request->cookies ); /* those for the address before */
+    request->cookies = NULL;
+    if (!(request->hdr.disable_flags & WINHTTP_DISABLE_COOKIES) && (ret = find_cookies( request )))
     {
-        WARN( "failed to add cookie headers: %lu\n", ret );
+        WARN( "failed to get the cookies: %lu\n", ret );
         goto end;
     }
 
@@ -2901,6 +2975,11 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
         request->state = REQUEST_STATE_REQUEST_SENT;
         ret = ERROR_SUCCESS;
         goto end;
+    }
+    if (is_connection_login( request->authinfo ) || is_connection_login( request->proxy_authinfo ))
+    {
+        request->netconn->signed_in = TRUE;
+        request->netconn->session_id = session->id;
     }
     if (!(wire_req = build_wire_request( request, &len )))
     {
@@ -2922,6 +3001,7 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
         }
     }
 
+    request->netconn->unanswered = TRUE;
     ret = netconn_send( request->netconn, wire_req, len, &bytes_sent, NULL );
     free( wire_req );
     if (ret) goto end;
@@ -3420,6 +3500,8 @@ static DWORD read_reply( struct request *request )
     }
 
     TRACE("raw headers: %s\n", debugstr_w(raw_headers));
+    /* after 101 the connection belongs to the websocket, and after another 1xx the answer is still to come */
+    if (!ret && status_code[0] != '1') request->netconn->unanswered = FALSE;
     return ret;
 }
 
@@ -3979,7 +4061,7 @@ static DWORD read_data( struct request *request, char *buffer, DWORD size, DWORD
     }
 
     TRACE( "%lu bytes read\n", bytes_read );
-    if (end_of_data_stream( request )) finished_reading( request );
+    if (end_of_data_stream( request )) finished_reading( request, FALSE );
     if (async)
     {
         if (!ret) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, buffer, bytes_read );

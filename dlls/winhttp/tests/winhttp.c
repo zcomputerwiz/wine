@@ -4874,6 +4874,7 @@ struct credentials_server
     int port;
     LONG count;
     char requests[8][128]; /* "HOST PATH CREDENTIALS TEST" */
+    char cookies[8][64];
 };
 
 static const char *find_header(const char *buf, const char *name, char *value, int size)
@@ -4898,6 +4899,7 @@ static DWORD CALLBACK credentials_connection_thread(void *arg)
     struct credentials_connection *connection = arg;
     struct credentials_server *server = connection->server;
     char buf[2048], host[64], path[64], auth[64], test[64], *p;
+    const char *set_cookie = "";
     SOCKET c = connection->s;
     int len, i;
 
@@ -4916,7 +4918,15 @@ static DWORD CALLBACK credentials_connection_thread(void *arg)
         snprintf(server->requests[i], sizeof(server->requests[0]), "%s %s %s %s", strstr(host, "127.") ? "127" : "localhost",
                  path, find_header(buf, "Authorization: ", auth, sizeof(auth)), find_header(buf, "X-Test: ", test, sizeof(test)));
 
+    if (i < ARRAY_SIZE(server->cookies)) find_header(buf, "\r\nCookie: ", server->cookies[i], sizeof(server->cookies[0]));
+
     p = path;
+    if (!strncmp(p, "/cookie", 7) || !strncmp(p, "/change", 7))
+    {
+        set_cookie = p[2] == 'h' ? "Set-Cookie: a=7; path=/\r\n" :
+                     strstr(host, "127.") ? "Set-Cookie: b=2; path=/\r\n" : "Set-Cookie: a=1; path=/\r\n";
+        p += 7;
+    }
     if (!strncmp(p, "/auth", 5) && !strstr(buf, "Authorization: "))
         strcpy(buf, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\n");
     else
@@ -4928,6 +4938,7 @@ static DWORD CALLBACK credentials_connection_thread(void *arg)
                     p + (p[1] == 's' ? 5 : 6));
         else strcpy(buf, "HTTP/1.1 200 OK\r\n");
     }
+    strcat(buf, set_cookie);
     strcat(buf, "Content-Length: 0\r\nConnection: close\r\n\r\n");
     send(c, buf, strlen(buf), 0);
     shutdown(c, SD_SEND);
@@ -4976,6 +4987,415 @@ static DWORD send_and_receive(HINTERNET req)
     ret = WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &size, NULL);
     ok(ret, "got error %lu\n", GetLastError());
     return status;
+}
+
+/* the user of a connection, from an NTLM login with any password */
+struct login_connection
+{
+    SOCKET s;
+    unsigned int number;
+};
+static LONG login_connections, proxy_stopped;
+
+/* The answer is the number of the connection and its user, or "-". The path "/login" wants one. */
+static DWORD CALLBACK login_connection_thread(void *arg)
+{
+    /* any names, and 0123456789abcdef as the challenge */
+    static const char challenge[] = "TlRMTVNTUAACAAAABgAGADgAAAAVgoriASNFZ4mrze8AAAAAAAAAAE4ATgA+AAAACgBhSgAAAA9XAEUAWAACAAYAVwBFAFgAAQAM"
+        "AFcARQBYAFMAUgBWAAQAEAB3AGUAeAAuAHQAZQBzAHQAAwAYAHMAcgB2AC4AdwBlAHgALgB0AGUAcwB0AAAAAAA=";
+    struct login_connection connection = *(struct login_connection *)arg;
+    char buf[4096], auth[2048], user[32] = "-", body[64], status[512];
+    BYTE token[1536];
+    BOOL proxy;
+    DWORD size;
+
+    free(arg);
+    for (;;)
+    {
+        server_receive_request(connection.s, buf, sizeof(buf));
+        if (!strchr(buf, ' ')) break;
+        if (!strncmp(buf, "GET /websocket ", 15))
+        {
+            find_header(buf, "Sec-WebSocket-Key: ", auth, sizeof(auth));
+            create_websocket_accept(auth, status, sizeof(status));
+            sprintf(buf, "HTTP/1.1 101 Go on\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", status);
+            send(connection.s, buf, strlen(buf), 0);
+            /* any frame is answered with "hello" */
+            if (recv(connection.s, buf, sizeof(buf), 0) > 0) send(connection.s, "\x81\x05hello", 7, 0);
+            continue;
+        }
+        proxy = !strncmp(buf, "GET http://", 11);
+        find_header(buf, proxy ? "Proxy-Authorization: NTLM " : "Authorization: NTLM ", auth, sizeof(auth));
+        size = sizeof(token);
+        if (!CryptStringToBinaryA(auth, 0, CRYPT_STRING_BASE64, token, &size, NULL, NULL) || size < 12) token[8] = 0;
+        strcpy(status, "200 OK\r\n");
+        if (proxy && token[8] == 1)
+        {
+            if (!proxy_stopped++) break; /* the first login ends in the middle */
+            sprintf(status, "407 Go on\r\nProxy-Authenticate: NTLM %s\r\n", challenge);
+        }
+        else if (proxy && token[8] != 3) strcpy(status, "407 Who\r\nProxy-Authenticate: NTLM\r\n");
+        else if (token[8] == 1)
+        {
+            strcpy(user, "-");
+            sprintf(status, "401 Go on\r\nWWW-Authenticate: NTLM %s\r\n", challenge);
+        }
+        else if (token[8] == 3 && size > 44)
+        {
+            DWORD len = *(WORD *)(token + 36), offset = *(DWORD *)(token + 40);
+
+            if (offset <= size && len <= size - offset)
+                user[WideCharToMultiByte(CP_ACP, 0, (WCHAR *)(token + offset), len / sizeof(WCHAR), user, sizeof(user) - 1, NULL, NULL)] = 0;
+        }
+        else if (!strcmp(user, "-") && !strncmp(buf, "GET /login ", 11)) strcpy(status, "401 Who\r\nWWW-Authenticate: NTLM\r\n");
+        else if (!strncmp(buf, "GET /slow ", 10)) Sleep(500);
+        sprintf(body, "%u %s", connection.number, user);
+        sprintf(buf, "HTTP/1.1 %sContent-Length: %u\r\n\r\n%s", status, (int)strlen(body), body);
+        send(connection.s, buf, strlen(buf), 0);
+    }
+    closesocket(connection.s);
+    return 0;
+}
+
+static DWORD CALLBACK login_server_thread(void *arg)
+{
+    SOCKET s = *(SOCKET *)arg, c;
+
+    while ((c = accept(s, NULL, NULL)) != INVALID_SOCKET)
+    {
+        struct login_connection *connection = malloc(sizeof(*connection));
+
+        connection->s = c;
+        connection->number = InterlockedIncrement(&login_connections);
+        CloseHandle(CreateThread(NULL, 0, login_connection_thread, connection, 0, NULL));
+    }
+    return 0;
+}
+
+static DWORD get_login_answer(HINTERNET ses, int port, const WCHAR *path, const WCHAR *user, BOOL set, char *answer, DWORD answer_size)
+{
+    DWORD status, size, level = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH; /* not as the user who runs this */
+    HINTERNET con, req;
+    BOOL ret;
+
+    con = WinHttpConnect(ses, L"localhost", port, 0);
+    ok(con != NULL, "got error %lu\n", GetLastError());
+    req = WinHttpOpenRequest(con, NULL, path, NULL, NULL, NULL, 0);
+    ok(req != NULL, "got error %lu\n", GetLastError());
+    ret = WinHttpSetOption(req, WINHTTP_OPTION_AUTOLOGON_POLICY, &level, sizeof(level));
+    ok(ret, "got error %lu\n", GetLastError());
+    if (user && set)
+    {
+        ret = WinHttpSetCredentials(req, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_NTLM, user, L"any", NULL);
+        ok(ret, "got error %lu\n", GetLastError());
+    }
+    else if (user)
+    {
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_USERNAME, (void *)user, wcslen(user));
+        ok(ret, "got error %lu\n", GetLastError());
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_PASSWORD, (void *)L"any", 3);
+        ok(ret, "got error %lu\n", GetLastError());
+    }
+    status = send_and_receive(req);
+    size = 0;
+    ret = WinHttpReadData(req, answer, answer_size - 1, &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    answer[size] = 0;
+    while (WinHttpReadData(req, &level, sizeof(level), &size) && size) {} /* to the end, so that the connection is kept */
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(con);
+    return status;
+}
+
+/* who has signed in is the user of the connection, which must not become that of another session */
+static void test_connection_login(void)
+{
+    static const struct
+    {
+        const char *test;
+        BOOL two_sessions;
+        const WCHAR *path, *user;
+        BOOL same_connection;
+        const char *expect;
+        BOOL set; /* the credentials with WinHttpSetCredentials(), and not as options */
+    }
+    tests[] =
+    {
+        { "nobody", FALSE, L"/", NULL, TRUE, "ann" },
+        { "nobody, login", FALSE, L"/login", NULL, TRUE, "ann" },
+        { "same", FALSE, L"/login", L"ann", TRUE, "ann" },
+        { "another", FALSE, L"/login", L"bob", TRUE, "ann" },
+        { "nobody", TRUE, L"/", NULL, FALSE, "-" },
+        { "nobody, login", TRUE, L"/login", NULL, FALSE, "-" },
+        { "same", TRUE, L"/login", L"ann", FALSE, "ann" },
+        { "another", TRUE, L"/login", L"bob", FALSE, "bob" },
+        /* these begin the login themselves, and so change the user */
+        { "nobody, set", FALSE, L"/login", NULL, TRUE, "ann", TRUE },
+        { "same, set", FALSE, L"/login", L"ann", TRUE, "ann", TRUE },
+        { "another, set", FALSE, L"/login", L"bob", TRUE, "bob", TRUE },
+        { "another, set, no login", FALSE, L"/", L"bob", TRUE, "bob", TRUE },
+        { "nobody, set", TRUE, L"/login", NULL, FALSE, "-", TRUE },
+        { "another, set", TRUE, L"/login", L"bob", FALSE, "bob", TRUE },
+    };
+    struct sockaddr_in addr = { AF_INET };
+    int size = sizeof(addr), number, number2;
+    char answer[64], user[32];
+    HINTERNET ses, ses2, con, con2, req;
+    WCHAR proxy[32];
+    HANDLE thread;
+    DWORD status;
+    BOOL ret, ntlm = TRUE;
+    unsigned int i;
+    SOCKET s;
+
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ok(!bind(s, (struct sockaddr *)&addr, sizeof(addr)), "got error %d\n", WSAGetLastError());
+    ok(!listen(s, 5), "got error %d\n", WSAGetLastError());
+    ok(!getsockname(s, (struct sockaddr *)&addr, &size), "got error %d\n", WSAGetLastError());
+    thread = CreateThread(NULL, 0, login_server_thread, &s, 0, NULL);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s sessions, %s", tests[i].two_sessions ? "two" : "one", tests[i].test);
+        ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+        ok(ses != NULL, "got error %lu\n", GetLastError());
+        ses2 = tests[i].two_sessions ? WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0) : ses;
+
+        status = get_login_answer(ses, ntohs(addr.sin_port), L"/login", L"ann", tests[i].set, answer, sizeof(answer));
+        if (!i && status == 401 && strcmp(winetest_platform, "windows"))
+        {
+            skip("no NTLM\n");
+            ntlm = FALSE;
+            if (ses2 != ses) WinHttpCloseHandle(ses2);
+            WinHttpCloseHandle(ses);
+            winetest_pop_context();
+            break;
+        }
+        ok(status == 200, "got status %lu\n", status);
+        ok(sscanf(answer, "%d %31s", &number, user) == 2 && !strcmp(user, "ann"), "got %s\n", answer);
+
+        status = get_login_answer(ses2, ntohs(addr.sin_port), tests[i].path, tests[i].user, tests[i].set, answer,
+                                  sizeof(answer));
+        ok(status == (wcscmp(tests[i].path, L"/login") || strcmp(tests[i].expect, "-") ? 200 : 401), "got status %lu\n", status);
+        ok(sscanf(answer, "%d %31s", &number2, user) == 2 && !strcmp(user, tests[i].expect), "got %s\n", answer);
+        ok((number == number2) == tests[i].same_connection || broken(number != number2) /* rarely */,
+           "got connection %d after %d\n", number2, number);
+
+        if (ses2 != ses) WinHttpCloseHandle(ses2);
+        WinHttpCloseHandle(ses);
+        winetest_pop_context();
+    }
+
+    /* the answer that nobody has waited for is not that to another request */
+    ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    ok(ses != NULL, "got error %lu\n", GetLastError());
+    /* a name of its own, or the first request could get a connection that is left from above */
+    con2 = WinHttpConnect(ses, L"127.0.0.1", ntohs(addr.sin_port), 0);
+    ok(con2 != NULL, "got error %lu\n", GetLastError());
+    req = WinHttpOpenRequest(con2, NULL, L"/slow", NULL, NULL, NULL, 0);
+    ok(req != NULL, "got error %lu\n", GetLastError());
+    number = login_connections + 1;
+    for (i = 0; i < 2; i++)
+    {
+        size = i ? 10000 : 100;
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &size, sizeof(size));
+        ok(ret, "got error %lu\n", GetLastError());
+        ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+        ok(ret, "got error %lu\n", GetLastError());
+        ret = WinHttpReceiveResponse(req, NULL);
+        ok(ret || !i, "got error %lu\n", GetLastError());
+        if (!ret) number++; /* Windows waits longer */
+    }
+    ok(login_connections == number || broken(login_connections > number) /* rarely */, "got connection %ld, expected %d\n", login_connections, number);
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(con2);
+
+    if (!ntlm) goto websocket;
+
+    /* a login at a proxy that ends in the middle begins again when the request is sent again */
+    swprintf(proxy, ARRAY_SIZE(proxy), L"127.0.0.1:%u", ntohs(addr.sin_port));
+    ses2 = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy, NULL, 0);
+    ok(ses2 != NULL, "got error %lu\n", GetLastError());
+    con2 = WinHttpConnect(ses2, L"winetest.test", 80, 0);
+    ok(con2 != NULL, "got error %lu\n", GetLastError());
+    req = WinHttpOpenRequest(con2, NULL, L"/", NULL, NULL, NULL, 0);
+    ok(req != NULL, "got error %lu\n", GetLastError());
+    ret = WinHttpSetCredentials(req, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_NTLM, L"ann", L"any", NULL);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL);
+    ok(!ret, "unexpected success\n");
+    ok(GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE, "got error %lu\n", GetLastError());
+    status = send_and_receive(req);
+    ok(status == 200, "got status %lu\n", status);
+    ok(proxy_stopped == 2, "got %ld\n", proxy_stopped);
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(con2);
+    WinHttpCloseHandle(ses2);
+
+websocket:
+    /* the connection of a websocket is nobody else's */
+    con = WinHttpConnect(ses, L"localhost", ntohs(addr.sin_port), 0);
+    ok(con != NULL, "got error %lu\n", GetLastError());
+    for (i = 0; pWinHttpWebSocketCompleteUpgrade && i < 2; i++)
+    {
+        WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
+        HINTERNET socket;
+        DWORD len;
+
+        winetest_push_context("%s", i ? "sent again" : "read");
+        req = WinHttpOpenRequest(con, NULL, L"/websocket", NULL, NULL, NULL, 0);
+        ok(req != NULL, "got error %lu\n", GetLastError());
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
+        ok(ret, "got error %lu\n", GetLastError());
+        status = send_and_receive(req);
+        ok(status == 101, "got status %lu\n", status);
+        number = login_connections;
+        socket = pWinHttpWebSocketCompleteUpgrade(req, 0);
+        ok(socket != NULL, "got error %lu\n", GetLastError());
+        if (!i)
+        {
+            len = 0xdeadbeef;
+            ret = WinHttpReadData(req, answer, sizeof(answer), &len);
+            todo_wine ok(!ret && GetLastError() == ERROR_WINHTTP_OPERATION_CANCELLED, "got %d, error %lu\n", ret, GetLastError());
+        }
+        else
+        {
+            ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+            ok(ret, "got error %lu\n", GetLastError());
+            ok(login_connections > number, "got the connection of the websocket\n");
+        }
+        status = get_login_answer(ses, ntohs(addr.sin_port), L"/", NULL, FALSE, answer, sizeof(answer));
+        ok(status == 200, "got status %lu\n", status);
+        ok(atoi(answer) != number, "got the connection of the websocket\n");
+        status = pWinHttpWebSocketSend(socket, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (void *)"hi", 2);
+        ok(!status, "got error %lu\n", status);
+        len = 0;
+        status = pWinHttpWebSocketReceive(socket, answer, sizeof(answer), &len, &type);
+        ok(!status, "got error %lu\n", status);
+        ok(len == 5 && !memcmp(answer, "hello", 5), "got %lu bytes\n", len);
+        WinHttpCloseHandle(socket);
+        WinHttpCloseHandle(req);
+        winetest_pop_context();
+    }
+    WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+
+    closesocket(s);
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+}
+
+/* the stored cookies are those of the current address */
+static void test_cookies_redirect(void)
+{
+    static const struct
+    {
+        const WCHAR *first[2]; /* requests that get cookies, one from each server */
+        const WCHAR *path;
+        const WCHAR *header;
+        BOOL disable, again;
+        const char *cookies[4];
+    }
+    tests[] =
+    {
+        { { L"/cookie" }, L"/other/ok", NULL, FALSE, FALSE, { "a=1", "" } },
+        { { L"/cookie", L"/cookie" }, L"/other/ok", NULL, FALSE, FALSE, { "a=1", "b=2" } },
+        { { NULL, L"/cookie" }, L"/other/ok", NULL, FALSE, FALSE, { "", "b=2" } },
+        { { L"/cookie", L"/cookie" }, L"/other/other/ok", NULL, FALSE, FALSE, { "a=1", "b=2", "a=1" } },
+        { { L"/cookie" }, L"/same/ok", NULL, FALSE, FALSE, { "a=1", "a=1" } },
+        { { L"/cookie" }, L"/change/same/ok", NULL, FALSE, FALSE, { "a=1", "a=7" } },
+        { { L"/cookie" }, L"/auth", NULL, FALSE, FALSE, { "a=1", "a=1" } },
+        { { L"/cookie" }, L"/change/auth/other/ok", NULL, FALSE, FALSE, { "a=1", "a=7", "" } },
+        { { L"/cookie" }, L"/ok", NULL, FALSE, TRUE, { "a=1", "a=1" } },
+        /* the program's own one goes everywhere, and is the only one that it sees */
+        { { NULL }, L"/other/ok", L"Cookie: p=9", FALSE, FALSE, { "p=9", "p=9" } },
+        { { L"/cookie", L"/cookie" }, L"/other/ok", L"Cookie: p=9", FALSE, FALSE, { "p=9; a=1", "p=9; b=2" } },
+        { { L"/cookie" }, L"/same/ok", L"Cookie: p=9", FALSE, FALSE, { "p=9; a=1", "p=9; a=1" } },
+        { { L"/cookie" }, L"/auth", L"Cookie: p=9", FALSE, FALSE, { "p=9; a=1", "p=9; a=1" } },
+        { { L"/cookie" }, L"/ok", L"Cookie: p=9", FALSE, TRUE, { "p=9; a=1", "p=9; a=1" } },
+        { { L"/cookie", L"/cookie" }, L"/other/ok", L"Cookie: p=9", TRUE, FALSE, { "p=9", "p=9" } },
+    };
+    static const WCHAR *const hosts[] = { L"localhost", L"127.0.0.1" };
+    struct sockaddr_in addr = { AF_INET };
+    struct credentials_server server;
+    int len = sizeof(addr), count;
+    DWORD size, disable, err;
+    HINTERNET ses, con, req;
+    unsigned int i, j;
+    WCHAR buf[64];
+    HANDLE thread;
+    WSADATA data;
+    BOOL ret;
+
+    WSAStartup(MAKEWORD(2, 2), &data);
+    memset(&server, 0, sizeof(server));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    server.s = socket(AF_INET, SOCK_STREAM, 0);
+    ok(!bind(server.s, (struct sockaddr *)&addr, sizeof(addr)), "got error %d\n", WSAGetLastError());
+    ok(!listen(server.s, 8), "got error %d\n", WSAGetLastError());
+    getsockname(server.s, (struct sockaddr *)&addr, &len);
+    server.port = ntohs(addr.sin_port);
+    thread = CreateThread(NULL, 0, credentials_server_thread, &server, 0, NULL);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%u", i);
+        ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+        ok(ses != NULL, "got error %lu\n", GetLastError());
+        for (j = 0; j < ARRAY_SIZE(tests[i].first); j++)
+        {
+            if (!tests[i].first[j]) continue;
+            con = WinHttpConnect(ses, hosts[j], server.port, 0);
+            req = WinHttpOpenRequest(con, NULL, tests[i].first[j], NULL, NULL, NULL, 0);
+            ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL);
+            ok(ret, "got error %lu\n", GetLastError());
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(con);
+        }
+        server.count = 0;
+        memset(server.cookies, 0, sizeof(server.cookies));
+
+        con = WinHttpConnect(ses, L"localhost", server.port, 0);
+        ok(con != NULL, "got error %lu\n", GetLastError());
+        req = WinHttpOpenRequest(con, NULL, tests[i].path, NULL, NULL, NULL, 0);
+        ok(req != NULL, "got error %lu\n", GetLastError());
+        if (tests[i].disable)
+        {
+            disable = WINHTTP_DISABLE_COOKIES;
+            ret = WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
+            ok(ret, "got error %lu\n", GetLastError());
+        }
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_USERNAME, (void *)L"user", 4);
+        ok(ret, "got error %lu\n", GetLastError());
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_PASSWORD, (void *)L"opt", 3);
+        ok(ret, "got error %lu\n", GetLastError());
+        for (j = 0; j <= tests[i].again; j++)
+        {
+            ret = WinHttpSendRequest(req, j ? NULL : tests[i].header, j || !tests[i].header ? 0 : -1, NULL, 0, 0, 0);
+            ok(ret, "got error %lu\n", GetLastError());
+            ret = WinHttpReceiveResponse(req, NULL);
+            ok(ret, "got error %lu\n", GetLastError());
+        }
+        for (count = 0; count < ARRAY_SIZE(tests[i].cookies) && tests[i].cookies[count]; count++)
+            ok(!strcmp(server.cookies[count], tests[i].cookies[count]), "request %d: got %s\n", count, server.cookies[count]);
+        ok(server.count == count, "got %ld requests\n", server.count);
+
+        size = sizeof(buf);
+        ret = WinHttpQueryHeaders(req, WINHTTP_QUERY_COOKIE | WINHTTP_QUERY_FLAG_REQUEST_HEADERS, NULL, buf, &size, NULL);
+        err = GetLastError();
+        if (tests[i].header) ok(ret && !wcscmp(buf, tests[i].header + 8), "got %d, %s\n", ret, wine_dbgstr_w(buf));
+        else ok(!ret && err == ERROR_WINHTTP_HEADER_NOT_FOUND, "got %d, error %lu\n", ret, err);
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(con);
+        WinHttpCloseHandle(ses);
+        winetest_pop_context();
+    }
+
+    closesocket(server.s);
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    WSACleanup();
 }
 
 /* credentials are for one request to one address, and headers of the program go everywhere */
@@ -6955,6 +7375,14 @@ static void test_client_cert_authentication(void)
     ok( !ret, "unexpected success\n" );
     ok( GetLastError() == ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED, "got %lu\n", GetLastError() );
 
+    /* it asks again, and not for the first request's answer */
+    ret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+    ok( ret, "failed to send request %lu\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = WinHttpReceiveResponse( req, NULL );
+    ok( !ret, "unexpected success\n" );
+    ok( GetLastError() == ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED, "got %lu\n", GetLastError() );
+
     pfx.pbData = (BYTE *)pfxdata;
     pfx.cbData = sizeof(pfxdata);
     store = PFXImportCertStore( &pfx, NULL, CRYPT_EXPORTABLE|CRYPT_USER_KEYSET|PKCS12_NO_PERSIST_KEY );
@@ -6979,6 +7407,23 @@ static void test_client_cert_authentication(void)
 
     CertFreeCertificateContext( cert );
     CertCloseStore( store, 0 );
+    WinHttpCloseHandle( req );
+    WinHttpCloseHandle( con );
+    WinHttpCloseHandle( ses );
+
+    /* the server goes on without a certificate */
+    ses = WinHttpOpen( L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+    ok( ses != NULL, "failed to open session %lu\n", GetLastError() );
+    con = WinHttpConnect( ses, L"test.winehq.org", 443, 0 );
+    ok( con != NULL, "failed to open a connection %lu\n", GetLastError() );
+    req = WinHttpOpenRequest( con, NULL, L"/tests/clientcert/", NULL, NULL, NULL, WINHTTP_FLAG_SECURE );
+    ok( req != NULL, "failed to open a request %lu\n", GetLastError() );
+    ret = WinHttpSetOption( req, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, NULL, 0 );
+    ok( ret, "got %lu\n", GetLastError() );
+    ret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+    ok( ret, "failed to send request %lu\n", GetLastError() );
+    ret = WinHttpReceiveResponse( req, NULL );
+    ok( ret, "got %lu\n", GetLastError() );
 done:
     WinHttpCloseHandle( req );
     WinHttpCloseHandle( con );
@@ -8817,6 +9262,8 @@ START_TEST (winhttp)
     test_resolve_timeout();
     test_credentials();
     test_credentials_redirect();
+    test_cookies_redirect();
+    test_connection_login();
     test_IWinHttpRequest_Invoke();
     test_WinHttpDetectAutoProxyConfigUrl();
     test_WinHttpGetIEProxyConfigForCurrentUser();

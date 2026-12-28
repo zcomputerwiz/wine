@@ -321,64 +321,54 @@ end:
     return ret;
 }
 
-DWORD add_cookie_headers( struct request *request )
+/* Puts the cookies for the current address into request->cookies. A Cookie header of the program is sent before them. */
+DWORD find_cookies( struct request *request )
 {
-    struct list *domain_cursor;
     struct session *session = request->connect->session;
+    struct domain *domain;
+    struct cookie *cookie;
     DWORD ret = ERROR_SUCCESS;
+    WCHAR *str;
+    int len = 0;
 
     EnterCriticalSection( &session->cs );
 
-    LIST_FOR_EACH( domain_cursor, &session->cookie_cache )
+    LIST_FOR_EACH_ENTRY( domain, &session->cookie_cache, struct domain, entry )
     {
-        struct domain *domain = LIST_ENTRY( domain_cursor, struct domain, entry );
-        if (domain_match( request->connect->servername, domain, TRUE ))
+        if (!domain_match( request->connect->servername, domain, TRUE )) continue;
+        TRACE( "found domain %s\n", debugstr_w(domain->name) );
+
+        LIST_FOR_EACH_ENTRY( cookie, &domain->cookies, struct cookie, entry )
         {
-            struct list *cookie_cursor;
-            TRACE("found domain %s\n", debugstr_w(domain->name));
+            TRACE( "comparing path %s with %s\n", debugstr_w(request->path), debugstr_w(cookie->path) );
+            if (wcsstr( request->path, cookie->path ) != request->path) continue;
 
-            LIST_FOR_EACH( cookie_cursor, &domain->cookies )
+            /* "; ", name, '=', value */
+            if (!(str = realloc( request->cookies, (len + lstrlenW( cookie->name ) + (cookie->value ? lstrlenW( cookie->value ) : 0) + 4) *
+                                 sizeof(WCHAR) )))
             {
-                struct cookie *cookie = LIST_ENTRY( cookie_cursor, struct cookie, entry );
-
-                TRACE("comparing path %s with %s\n", debugstr_w(request->path), debugstr_w(cookie->path));
-
-                if (wcsstr( request->path, cookie->path ) == request->path)
-                {
-                    static const WCHAR cookieW[] = {'C','o','o','k','i','e',':',' '};
-                    int len, len_cookie = ARRAY_SIZE( cookieW ), len_name = lstrlenW( cookie->name );
-                    WCHAR *header;
-
-                    len = len_cookie + len_name;
-                    if (cookie->value) len += lstrlenW( cookie->value ) + 1;
-                    if (!(header = malloc( (len + 1) * sizeof(WCHAR) )))
-                    {
-                        LeaveCriticalSection( &session->cs );
-                        return ERROR_OUTOFMEMORY;
-                    }
-
-                    memcpy( header, cookieW, len_cookie * sizeof(WCHAR) );
-                    lstrcpyW( header + len_cookie, cookie->name );
-                    if (cookie->value)
-                    {
-                        header[len_cookie + len_name] = '=';
-                        lstrcpyW( header + len_cookie + len_name + 1, cookie->value );
-                    }
-
-                    TRACE("%s\n", debugstr_w(header));
-                    ret = add_request_headers( request, header, len,
-                                               WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON );
-                    free( header );
-                    if (ret)
-                    {
-                        LeaveCriticalSection( &session->cs );
-                        return ret;
-                    }
-                }
+                ret = ERROR_OUTOFMEMORY;
+                goto done;
+            }
+            request->cookies = str;
+            if (len)
+            {
+                str[len++] = ';';
+                str[len++] = ' ';
+            }
+            lstrcpyW( str + len, cookie->name );
+            len += lstrlenW( cookie->name );
+            if (cookie->value)
+            {
+                str[len++] = '=';
+                lstrcpyW( str + len, cookie->value );
+                len += lstrlenW( cookie->value );
             }
         }
     }
 
+done:
     LeaveCriticalSection( &session->cs );
+    TRACE( "%s\n", debugstr_w(request->cookies) );
     return ret;
 }

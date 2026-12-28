@@ -1595,6 +1595,7 @@ static void request_destroy( struct object_header *hdr )
     free( request->password );
     free( request->reply );
     free( request->raw_headers );
+    free( request->cookies );
     free( request->status_text );
     for (i = 0; i < request->num_headers; i++)
     {
@@ -2146,12 +2147,14 @@ static BOOL request_set_option( struct object_header *hdr, DWORD option, void *b
         {
             CertFreeCertificateContext( request->client_cert );
             request->client_cert = NULL;
+            request->no_client_cert = TRUE;
         }
         else if (buflen >= sizeof(*cert))
         {
             if (!(cert = CertDuplicateCertificateContext( buffer ))) return FALSE;
             CertFreeCertificateContext( request->client_cert );
             request->client_cert = cert;
+            request->no_client_cert = FALSE;
         }
         else
         {
