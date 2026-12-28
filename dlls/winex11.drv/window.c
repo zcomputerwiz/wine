@@ -2736,6 +2736,50 @@ static void destroy_whole_window( struct x11drv_win_data *data, BOOL already_des
 }
 
 
+static int move_child_error( Display *display, XErrorEvent *event, void *arg )
+{
+    if (event->error_code != BadWindow && event->error_code != BadMatch && event->error_code != BadDrawable) return 0;
+    return event->error_code;
+}
+
+/* Windows of other programs can be inside a whole window: the shell puts a Linux program's window into a frame of ours. They go
+ * into the new whole window, or they would be destroyed with the old one, and their programs with them. One request takes a
+ * window from the one to the other; its program, and the window manager, see no other parent in between. */
+static void move_foreign_children( struct x11drv_win_data *data, Window from )
+{
+    Window root, parent, *children = NULL;
+    unsigned int i, count = 0;
+    XWindowAttributes attr;
+    int err;
+
+    if (!data->whole_window) return;
+    X11DRV_expect_error( data->display, move_child_error, NULL );
+    if (!XQueryTree( data->display, from, &root, &parent, &children, &count )) count = 0;
+    if (X11DRV_check_error()) return;  /* it is gone already, with what was in it */
+    /* tells the window manager (wexhost) that this is the same frame, and no other program that takes the window */
+    if (count) XChangeProperty( data->display, data->whole_window, XInternAtom( data->display, "_WEX_REMADE_FRAME", False ),
+                                XA_WINDOW, 32, PropModeReplace, (unsigned char *)&from, 1 );
+    for (i = 0; i < count; i++)  /* from the lowest to the topmost */
+    {
+        X11DRV_expect_error( data->display, move_child_error, NULL );
+        if (XGetWindowAttributes( data->display, children[i], &attr ))
+            XReparentWindow( data->display, children[i], data->whole_window, attr.x, attr.y );
+        XSync( data->display, False );
+        if ((err = X11DRV_check_error()) == BadMatch)
+        {
+            /* it shows its parent as its background, which must have the same depth then */
+            X11DRV_expect_error( data->display, move_child_error, NULL );
+            XSetWindowBackgroundPixmap( data->display, children[i], None );
+            XReparentWindow( data->display, children[i], data->whole_window, attr.x, attr.y );
+            XSync( data->display, False );
+            err = X11DRV_check_error();
+        }
+        if (err) WARN( "window %lx in %p stays in %lx, error %d\n", children[i], data->hwnd, from, err );
+        else TRACE( "window %lx in %p moved from %lx to %lx\n", children[i], data->hwnd, from, data->whole_window );
+    }
+    if (children) XFree( children );
+}
+
 /**********************************************************************
  *		set_window_visual
  *
@@ -2744,7 +2788,7 @@ static void destroy_whole_window( struct x11drv_win_data *data, BOOL already_des
 void set_window_visual( struct x11drv_win_data *data, const XVisualInfo *vis, BOOL use_alpha )
 {
     BOOL same_visual = (data->vis.visualid == vis->visualid);
-    Window client_window = data->client_window;
+    Window client_window = data->client_window, old_window = data->whole_window;
 
     if (!data->use_alpha == !use_alpha && same_visual) return;
     data->use_alpha = use_alpha;
@@ -2753,9 +2797,16 @@ void set_window_visual( struct x11drv_win_data *data, const XVisualInfo *vis, BO
     client_window = data->client_window;
     /* detach the client before re-creating whole_window */
     detach_client_window( data, client_window );
-    destroy_whole_window( data, FALSE );
+    XSync( gdi_display, False );  /* the client window has to be out of the old one */
+    destroy_whole_window( data, TRUE );  /* the X window itself is destroyed below */
     data->vis = *vis;
     create_whole_window( data );
+    if (old_window)
+    {
+        move_foreign_children( data, old_window );
+        XDestroyWindow( data->display, old_window );
+        XFlush( data->display );
+    }
     /* attach the client back to the re-created whole_window */
     attach_client_window( data, client_window );
 }
