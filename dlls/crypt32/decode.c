@@ -128,12 +128,12 @@ static BOOL CRYPT_GetLengthIndefinite(const BYTE *pbEncoded, DWORD cbEncoded,
 
     if (cbEncoded <= 1)
     {
-        SetLastError(CRYPT_E_ASN1_CORRUPT);
+        SetLastError(CRYPT_E_ASN1_EOD);
         ret = FALSE;
     }
     else if (pbEncoded[1] <= 0x7f)
     {
-        if (pbEncoded[1] + 1 > cbEncoded)
+        if (pbEncoded[1] + 2 > cbEncoded)
         {
             SetLastError(CRYPT_E_ASN1_EOD);
             ret = FALSE;
@@ -158,14 +158,14 @@ static BOOL CRYPT_GetLengthIndefinite(const BYTE *pbEncoded, DWORD cbEncoded,
             SetLastError(CRYPT_E_ASN1_LARGE);
             ret = FALSE;
         }
-        else if (lenLen + 2 > cbEncoded)
+        else if (lenLen + 1 > cbEncoded)
         {
-            SetLastError(CRYPT_E_ASN1_CORRUPT);
+            SetLastError(CRYPT_E_ASN1_EOD);
             ret = FALSE;
         }
         else
         {
-            DWORD out = 0;
+            DWORD out = 0, left = cbEncoded - 1 - lenLen;
 
             pbEncoded += 2;
             while (--lenLen)
@@ -173,7 +173,7 @@ static BOOL CRYPT_GetLengthIndefinite(const BYTE *pbEncoded, DWORD cbEncoded,
                 out <<= 8;
                 out |= *pbEncoded++;
             }
-            if (out + lenLen + 1 > cbEncoded)
+            if (out > left)
             {
                 SetLastError(CRYPT_E_ASN1_EOD);
                 ret = FALSE;
@@ -4371,13 +4371,13 @@ static BOOL CRYPT_AsnDecodeBitsInternal(const BYTE *pbEncoded, DWORD cbEncoded,
 {
     BOOL ret;
     DWORD bytesNeeded, dataLen;
-    BYTE lenBytes = GET_LEN_BYTES(pbEncoded[1]);
 
     TRACE("(%p, %ld, 0x%08lx, %p, %ld, %p)\n", pbEncoded, cbEncoded, dwFlags,
      pvStructInfo, *pcbStructInfo, pcbDecoded);
 
     if ((ret = CRYPT_GetLen(pbEncoded, cbEncoded, &dataLen)))
     {
+        BYTE lenBytes = GET_LEN_BYTES(pbEncoded[1]);
         /* the first byte is the number of unused bits; without it there are no bits either */
         DWORD dataBytes = dataLen ? dataLen - 1 : 0;
 
@@ -4791,18 +4791,23 @@ static BOOL WINAPI CRYPT_AsnDecodeEnumerated(DWORD dwCertEncodingType,
                 SetLastError(CRYPT_E_ASN1_CORRUPT);
                 ret = FALSE;
             }
+            /* A little strange looking, but we have to accept a sign byte:
+             * 0xffffffff gets encoded as 0a 05 00 ff ff ff ff.  Also,
+             * assuming a small length is okay here, it has to be in short
+             * form.
+             */
+            else if (pbEncoded[1] > sizeof(unsigned int) + 1)
+            {
+                SetLastError(CRYPT_E_ASN1_LARGE);
+                ret = FALSE;
+            }
+            else if (pbEncoded[1] + 2 > cbEncoded)
+            {
+                SetLastError(CRYPT_E_ASN1_EOD);
+                ret = FALSE;
+            }
             else
             {
-                /* A little strange looking, but we have to accept a sign byte:
-                 * 0xffffffff gets encoded as 0a 05 00 ff ff ff ff.  Also,
-                 * assuming a small length is okay here, it has to be in short
-                 * form.
-                 */
-                if (pbEncoded[1] > sizeof(unsigned int) + 1)
-                {
-                    SetLastError(CRYPT_E_ASN1_LARGE);
-                    return FALSE;
-                }
                 for (i = 0; i < pbEncoded[1]; i++)
                 {
                     val <<= 8;
