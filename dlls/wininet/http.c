@@ -2553,7 +2553,7 @@ static void create_cache_entry(http_request_t *req)
         req->req_file = NULL;
     }
 
-    if(req->hdr.dwFlags & INTERNET_FLAG_NO_CACHE_WRITE)
+    if((req->hdr.dwFlags & INTERNET_FLAG_NO_CACHE_WRITE) || req->proxy_refused)
         b = FALSE;
 
     if(b) {
@@ -3451,9 +3451,11 @@ static DWORD HTTPREQ_WriteFile(object_header_t *hdr, const void *buffer, DWORD s
     DWORD res;
     http_request_t *request = (http_request_t*)hdr;
 
+    *written = 0;
+    if (!is_valid_netconn(request->netconn)) return ERROR_INTERNET_INCORRECT_HANDLE_STATE;
+
     INTERNET_SendCallback(&request->hdr, request->hdr.dwContext, INTERNET_STATUS_SENDING_REQUEST, NULL, 0);
 
-    *written = 0;
     res = NETCON_send(request->netconn, buffer, size, 0, (LPINT)written);
     if (res == ERROR_SUCCESS)
         request->bytesWritten += *written;
@@ -5135,15 +5137,16 @@ static void set_content_length_header( http_request_t *request, DWORD len, DWORD
 static DWORD create_request(http_request_t *request, void *optional, DWORD optlen, DWORD content_length,
                             BOOL end_request)
 {
-    BOOL redirected = FALSE, secure_proxy_connect = FALSE, loop_next;
+    BOOL redirected = FALSE, loop_next;
     WCHAR *request_header = NULL;
     INT responseLen, cnt;
     DWORD res;
 
+    request->proxy_refused = FALSE;
     do
     {
         DWORD len, data_len = optlen;
-        BOOL reusing_connection;
+        BOOL reusing_connection, secure_proxy_connect = FALSE;
         char *ascii_req;
 
         loop_next = FALSE;
@@ -5179,7 +5182,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
         if (res != ERROR_SUCCESS)
             break;
 
-        if (!reusing_connection && (request->hdr.dwFlags & INTERNET_FLAG_SECURE))
+        if ((request->hdr.dwFlags & INTERNET_FLAG_SECURE) && !request->netconn->secure)
         {
             if (request->proxy) secure_proxy_connect = TRUE;
             else
@@ -5248,7 +5251,8 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                               INTERNET_STATUS_REQUEST_SENT,
                               &len, sizeof(DWORD));
 
-        if (end_request)
+        /* what the proxy says to CONNECT comes before anything else is sent, and isn't an answer of the server */
+        if (end_request || secure_proxy_connect)
         {
             DWORD dwBufferSize;
 
@@ -5275,9 +5279,12 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                                 sizeof(DWORD));
 
             http_process_keep_alive(request);
-            HTTP_ProcessCookies(request);
-            HTTP_ProcessExpires(request);
-            HTTP_ProcessLastModified(request);
+            if (!secure_proxy_connect)
+            {
+                HTTP_ProcessCookies(request);
+                HTTP_ProcessExpires(request);
+                HTTP_ProcessLastModified(request);
+            }
 
             res = set_content_length(request);
             if(res != ERROR_SUCCESS)
@@ -5287,7 +5294,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                && request->status_code != HTTP_STATUS_DENIED && request->status_code != HTTP_STATUS_PROXY_AUTH_REQ)
                 http_release_netconn(request, TRUE);
 
-            if (!(request->hdr.dwFlags & INTERNET_FLAG_NO_AUTO_REDIRECT) && responseLen)
+            if (!(request->hdr.dwFlags & INTERNET_FLAG_NO_AUTO_REDIRECT) && responseLen && !secure_proxy_connect)
             {
                 WCHAR *new_url;
 
@@ -5320,7 +5327,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
             {
                 WCHAR szAuthValue[2048];
                 dwBufferSize=2048;
-                if (request->status_code == HTTP_STATUS_DENIED)
+                if (request->status_code == HTTP_STATUS_DENIED && !secure_proxy_connect)
                 {
                     WCHAR *host = wcsdup(request->server->canon_host_port), *user = NULL, *password = NULL;
                     BOOL use_default = TRUE;
@@ -5363,7 +5370,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                     }
                 }
                 /* the login at the proxy is only for an answer of the proxy, and not for one that comes through its tunnel */
-                if (request->status_code == HTTP_STATUS_PROXY_AUTH_REQ && request->proxy &&
+                if (request->status_code == HTTP_STATUS_PROXY_AUTH_REQ && request->proxy && responseLen &&
                     (secure_proxy_connect || !(request->hdr.dwFlags & INTERNET_FLAG_SECURE)))
                 {
                     DWORD dwIndex = 0;
@@ -5394,7 +5401,16 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                     }
                 }
             }
-            if (secure_proxy_connect && request->status_code == HTTP_STATUS_OK)
+            if (secure_proxy_connect && !loop_next && (!responseLen || request->status_code != HTTP_STATUS_OK))
+            {
+                WARN("no tunnel, status %lu\n", request->status_code);
+                http_release_netconn(request, FALSE);
+                reset_data_stream(request);
+                request->contentLength = request->netconn_stream.content_length = 0;
+                if (responseLen && request->status_code >= HTTP_STATUS_BAD_REQUEST) request->proxy_refused = TRUE;
+                else res = ERROR_HTTP_INVALID_SERVER_RESPONSE;
+            }
+            else if (secure_proxy_connect && !loop_next)
             {
                 res = NETCON_secure_connect(request->netconn, request->server);
                 if (res != ERROR_SUCCESS)
@@ -5409,8 +5425,6 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                 request->proxyAuthInfo = NULL;
                 request->contentLength = 0;
                 request->netconn_stream.content_length = 0;
-
-                secure_proxy_connect = FALSE;
                 loop_next = TRUE;
             }
         }
@@ -5549,6 +5563,11 @@ static DWORD HTTP_HttpEndRequestW(http_request_t *request, DWORD dwFlags, DWORD_
     INT responseLen;
     DWORD res = ERROR_SUCCESS;
 
+    if (request->proxy_refused)
+    {
+        send_request_complete(request, 1, ERROR_SUCCESS);
+        return ERROR_SUCCESS;
+    }
     if(!is_valid_netconn(request->netconn)) {
         WARN("Not connected\n");
         send_request_complete(request, 0, ERROR_INTERNET_OPERATION_CANCELLED);

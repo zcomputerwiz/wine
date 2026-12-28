@@ -107,6 +107,7 @@ struct server
     WORD port;
     CredHandle *cred; /* NULL for plain HTTP */
     BOOL both;        /* plain HTTP too, as the client begins */
+    LPTHREAD_START_ROUTINE proc; /* for each connection */
     LONG connections;
     LONG requests;
 };
@@ -296,7 +297,7 @@ static DWORD CALLBACK server_proc( void *arg )
         conn->server = server;
         conn->s = s;
         conn->number = ++server->connections;
-        CloseHandle( CreateThread( NULL, 0, connection_proc, conn, 0, NULL ));
+        CloseHandle( CreateThread( NULL, 0, server->proc, conn, 0, NULL ));
     }
     return 0;
 }
@@ -308,6 +309,7 @@ static HANDLE start_server_at( ULONG address, struct server *server, CredHandle 
 
     server->cred = cred;
     server->both = FALSE;
+    server->proc = connection_proc;
     server->connections = 0;
     server->requests = 0;
     server->s = socket( AF_INET, SOCK_STREAM, 0 );
@@ -539,6 +541,177 @@ static void test_redirect_errors( CredHandle *handle )
     }
 }
 
+static char proxy_log[64];
+
+/* A proxy whose answer to CONNECT is the number that the name of the host begins with, or none at all for "0". After 200 it is
+ * the server itself. The log has for each request "C" for CONNECT, "t" for one in the tunnel or "x" for one outside of it,
+ * then "a" and "p" for the credentials, and "b" for the content of a POST in the tunnel. */
+static DWORD CALLBACK proxy_connection_proc( void *arg )
+{
+    struct connection conn = *(struct connection *)arg;
+    char buf[4096], response[512];
+    SecPkgContext_StreamSizes sizes = { 0 };
+    CtxtHandle ctx, *tls = NULL;
+    SECURITY_STATUS ret;
+    unsigned int status;
+
+    free( arg );
+    while (receive_request( conn.s, tls, buf, sizeof(buf) ))
+    {
+        BOOL is_connect = !strncmp( buf, "CONNECT ", 8 ), login = strstr( buf, "\r\nProxy-Authorization: " ) != NULL;
+
+        if (strlen( proxy_log ) < sizeof(proxy_log) - 8)
+            sprintf( proxy_log + strlen( proxy_log ), "%s%s%s", is_connect ? "C" : tls ? "t" : "x",
+                     strstr( buf, "\r\nAuthorization: " ) ? "a" : "", login ? "p" : "" );
+        if (!is_connect)
+        {
+            if (tls && !strncmp( buf, "POST ", 5 ) && receive_request( conn.s, tls, buf, sizeof(buf) ) && !strcmp( buf, "body" ))
+                strcat( proxy_log, "b" );
+            send_response( conn.s, tls, &sizes, tls ? "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nserver" :
+                                                      "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain" );
+            continue;
+        }
+        if (!(status = atoi( buf + 8 ))) break;
+        if (strstr( buf, ".login." )) status = login ? 200 : 407;
+        if (status == 200)
+        {
+            send_response( conn.s, NULL, &sizes, "HTTP/1.1 200 OK\r\nSet-Cookie: p=1; path=/\r\n\r\n" );
+            if (!server_handshake( conn.server->cred, conn.s, &ctx )) break;
+            tls = &ctx;
+            ret = QueryContextAttributesW( &ctx, SECPKG_ATTR_STREAM_SIZES, &sizes );
+            ok( ret == SEC_E_OK, "got %#lx\n", ret );
+            continue;
+        }
+        sprintf( response, "HTTP/1.1 %u No\r\nSet-Cookie: p=1; path=/\r\nLocation: http://winetest.test/moved\r\n%s: Basic realm=\"winetest\"\r\n"
+                 "Content-Length: 5\r\n\r\nproxy", status, status == 407 ? "Proxy-Authenticate" : "WWW-Authenticate" );
+        send_response( conn.s, NULL, &sizes, response );
+    }
+    if (tls) DeleteSecurityContext( tls );
+    closesocket( conn.s );
+    return 0;
+}
+
+/* what a proxy says to CONNECT is not an answer of the server */
+static void test_proxy_answers( CredHandle *handle )
+{
+    static const struct
+    {
+        const char *host;
+        DWORD error, status;
+        const char *log, *log_again, *log_post;
+    }
+    tests[] =
+    {
+        { "200", 0, 200, "Ct", "Ctt", "Ctb" },
+        { "401", 0, 401, "C", "CC", "C" },
+        { "403", 0, 403, "C", "CC", "C" },
+        { "502", 0, 502, "C", "CC", "C" },
+        { "999", 0, 999, "C", "CC", "C" },
+        { "204", ERROR_HTTP_INVALID_SERVER_RESPONSE, 204, "C", "CC", "C" },
+        { "299", ERROR_HTTP_INVALID_SERVER_RESPONSE, 299, "C", "CC", "C" },
+        { "302", ERROR_HTTP_INVALID_SERVER_RESPONSE, 302, "C", "CC", "C" },
+        { "307", ERROR_HTTP_INVALID_SERVER_RESPONSE, 307, "C", "CC", "C" },
+        { "0", ERROR_HTTP_INVALID_SERVER_RESPONSE, 0, "C", "CC", "C" },
+        /* Windows remembers the login from here on and begins with it */
+        { "407.login", 0, 200, "CCpt", "CCptt", "CCptb" },
+        { "407", 0, 407, "CCp", NULL, "CCp" },
+    };
+    INTERNET_BUFFERSA buffers = { sizeof(buffers) };
+    char name[64], url[80], proxy[32], answer[64];
+    const char *expect;
+    DWORD flags, size, status, err;
+    HINTERNET ses, con, req;
+    struct server server;
+    unsigned int i, j;
+    HANDLE thread;
+    BOOL ret;
+
+    thread = start_server( &server, handle );
+    server.proc = proxy_connection_proc;
+    sprintf( proxy, "127.0.0.1:%u", server.port );
+    buffers.dwBufferTotal = 4;
+    for (i = 0; i < ARRAY_SIZE(tests); i++) for (j = 0; j < 2; j++)
+    {
+        winetest_push_context( "%s, %s", tests[i].host, j ? "POST" : "GET" );
+        proxy_log[0] = 0;
+        /* a name of its own, so that no tunnel is there */
+        sprintf( name, "%s.%s.winetest.test", tests[i].host, j ? "post" : "get" );
+        sprintf( url, "https://%s/", name );
+        ses = InternetOpenA( "winetest", INTERNET_OPEN_TYPE_PROXY, proxy, "", 0 );
+        ok( ses != NULL, "got %lu\n", GetLastError() );
+        con = InternetConnectA( ses, name, INTERNET_DEFAULT_HTTPS_PORT, "ann", "any", INTERNET_SERVICE_HTTP, 0, 0 );
+        ok( con != NULL, "got %lu\n", GetLastError() );
+        req = HttpOpenRequestA( con, j ? "POST" : "GET", "/", NULL, NULL, NULL, INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD |
+                                INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_KEEP_CONNECTION | INTERNET_FLAG_NO_UI |
+                                INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP, 0 );
+        ok( req != NULL, "got %lu\n", GetLastError() );
+        size = sizeof(flags);
+        ret = InternetQueryOptionA( req, INTERNET_OPTION_SECURITY_FLAGS, &flags, &size );
+        ok( ret, "got %lu\n", GetLastError() );
+        flags |= IGNORE_ALL;
+        ret = InternetSetOptionA( req, INTERNET_OPTION_SECURITY_FLAGS, &flags, sizeof(flags) );
+        ok( ret, "got %lu\n", GetLastError() );
+        ret = InternetSetOptionA( req, INTERNET_OPTION_PROXY_USERNAME, (void *)"pat", 3 );
+        ok( ret, "got %lu\n", GetLastError() );
+        ret = InternetSetOptionA( req, INTERNET_OPTION_PROXY_PASSWORD, (void *)"any", 3 );
+        ok( ret, "got %lu\n", GetLastError() );
+
+        SetLastError( 0xdeadbeef );
+        if (j) ret = HttpSendRequestExA( req, &buffers, NULL, 0, 0 );
+        else ret = HttpSendRequestA( req, NULL, 0, NULL, 0 );
+        err = ret ? 0 : GetLastError();
+        ok( err == tests[i].error, "got %lu\n", err );
+        if (ret && j)
+        {
+            SetLastError( 0xdeadbeef );
+            size = 0;
+            ret = InternetWriteFile( req, "body", 4, &size );
+            if (tests[i].status == 200) ok( ret && size == 4, "got %d, error %lu, %lu bytes\n", ret, GetLastError(), size );
+            else ok( !ret && GetLastError() == ERROR_INTERNET_INCORRECT_HANDLE_STATE, "got %d, error %lu\n", ret, GetLastError() );
+            ret = HttpEndRequestA( req, NULL, 0, 0 );
+            ok( ret, "got %lu\n", GetLastError() );
+        }
+        if (tests[i].status)
+        {
+            size = sizeof(status);
+            status = 0;
+            ret = HttpQueryInfoA( req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, NULL );
+            ok( ret, "got %lu\n", GetLastError() );
+            ok( status == tests[i].status, "got %lu\n", status );
+        }
+        if (!err)
+        {
+            size = 0;
+            ret = InternetReadFile( req, answer, sizeof(answer) - 1, &size );
+            ok( ret, "got %lu\n", GetLastError() );
+            answer[size] = 0;
+            ok( !strcmp( answer, status == 200 ? "server" : "" ), "got %s\n", answer );
+        }
+        expect = j ? tests[i].log_post : tests[i].log;
+        ok( !strcmp( proxy_log, expect ) || broken( strchr( expect, 'p' ) && !strcmp( proxy_log, expect + 1 )), "got %s\n", proxy_log );
+        size = sizeof(answer);
+        ret = InternetGetCookieA( url, NULL, answer, &size );
+        ok( !ret, "got a cookie\n" );
+        if (ret) InternetSetCookieA( url, "p", "x; path=/; expires=Mon, 01-Jan-2001 00:00:00 GMT" );
+
+        if (!j && tests[i].log_again)
+        {
+            /* the second time not without a tunnel either */
+            ret = HttpSendRequestA( req, NULL, 0, NULL, 0 );
+            err = ret ? 0 : GetLastError();
+            ok( err == tests[i].error, "got %lu\n", err );
+            ok( !strcmp( proxy_log, tests[i].log_again ), "got %s\n", proxy_log );
+            if (InternetGetCookieA( url, NULL, answer, &size ))
+                InternetSetCookieA( url, "p", "x; path=/; expires=Mon, 01-Jan-2001 00:00:00 GMT" );
+        }
+        InternetCloseHandle( req );
+        InternetCloseHandle( con );
+        InternetCloseHandle( ses );
+        winetest_pop_context();
+    }
+    stop_server( &server, thread );
+}
+
 static void test_ignored_errors(void)
 {
     static const struct
@@ -617,6 +790,7 @@ static void test_ignored_errors(void)
     }
     test_redirect_scheme( &handle );
     test_redirect_errors( &handle );
+    test_proxy_answers( &handle );
     FreeCredentialsHandle( &handle );
     CertFreeCertificateContext( cert );
 }
