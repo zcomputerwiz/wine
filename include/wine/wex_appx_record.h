@@ -4,11 +4,22 @@
  * The grammar of a package catalog record (appx-catalog\PackageFullName.wexappx; the format is described in
  * server/uwp_context.h): the one strict reader, shared by the Wine server (the package context of a token), the
  * writer wexappx (which checks every record before it writes it) and the app-service broker (appservicebroker.exe),
- * so that no third, more lenient reader decides what a record declares. It allocates nothing and works on a
- * record's UTF-16 text in memory. Static inline: the users are the server (Unix) and PE programs.
+ * so that no third, more lenient reader decides what a record declares; kernelbase, which answers questions about
+ * packages, reads them with it too. It allocates nothing and works on a record's UTF-16 text in memory. Static
+ * inline: the users are the server (Unix) and PE programs.
  *
- * wex_record_check (through wex_record_valid_declarations) needs about 36 KB of stack: call it on a thread with an
- * ordinary stack (the default 1 MB of a PE thread, the server's main thread), never on a small worker stack.
+ * wex_record_check needs about 38 KB of working memory (struct wex_record_work), which it takes from the stack: call it
+ * on a thread with an ordinary stack (the default 1 MB of a PE thread, the server's main thread), never on a small worker
+ * stack. Who cannot know his stack (kernelbase, on any thread of any program) allocates the structure and calls
+ * wex_record_check_with. It is one verdict in both cases.
+ *
+ * A package that is only staged (StagePackageAsync) has its record under another name, PackageFullName.wexstaged: every
+ * reader that looks for *.wexappx passes over it, the ones from before that state too. It becomes PackageFullName.wexappx
+ * when the package is registered.
+ *
+ * One version of an application takes the place of another in two steps: the record of the new one is published, then the
+ * old one goes. What is cut off in between leaves two packages of one family. The new record names those whose place it
+ * takes ("x-replaces"), so that the readers know which one counts (wex_record_pick).
  *
  * Copyright 2026 WineExplorer contributors
  *
@@ -49,6 +60,8 @@
 #define WEX_RECORD_FILE_TYPE_NAME_MAX 100   /* the manifest schema's limit of an association's name */
 #define WEX_RECORD_EXTENSION_MAX     64     /* the manifest schema's limit of a file type, with its dot */
 #define WEX_RECORD_MAX_BYTES         (512 * 1024)   /* a record file, for every reader (the server included) */
+#define WEX_RECORD_REPLACES_MAX      16     /* x-replaces lines of a record */
+#define WEX_RECORD_VERSIONS_MAX      8      /* the records of one family of which a reader looks for the one that counts */
 
 #define WEX_RECORD_MAGIC "WEXAPPX 1"
 
@@ -202,7 +215,7 @@ static inline int wex_record_forbidden_extension( const struct wex_record_field 
         ".accountpicture-ms", ".appx", ".appxbundle", ".application", ".appref-ms", ".bas", ".bat", ".cer", ".chm", ".cmd",
         ".com", ".cpl", ".crt", ".dll", ".drv", ".exe", ".fon", ".gadget", ".hlp", ".hta", ".inf", ".ins", ".jse", ".lnk",
         ".msi", ".msix", ".msixbundle", ".msp", ".ocx", ".pif", ".ps1", ".reg", ".scf", ".scr", ".shb", ".shs", ".sys",
-        ".url", ".vbe", ".vbs", ".wexappx", ".ws", ".wsc", ".wsf", ".wsh"
+        ".url", ".vbe", ".vbs", ".wexappx", ".wexstaged", ".ws", ".wsc", ".wsf", ".wsh"
     };
     size_t i;
 
@@ -321,6 +334,20 @@ static inline int wex_record_valid_full_name( const struct wex_record_field *nam
     return count == 4 && first && last + 1 < name->len;
 }
 
+/* do two package full names (good ones, wex_record_valid_full_name) belong to one family, Name_PublisherId? */
+static inline int wex_record_same_family( const struct wex_record_field *a, const struct wex_record_field *b )
+{
+    struct wex_record_field name_a = *a, name_b = *b, id_a = *a, id_b = *b;
+
+    for (name_a.len = 0; a->str[name_a.len] != '_'; name_a.len++) ;
+    for (name_b.len = 0; b->str[name_b.len] != '_'; name_b.len++) ;
+    for (id_a.len = 0; a->str[a->len - id_a.len - 1] != '_'; id_a.len++) ;
+    for (id_b.len = 0; b->str[b->len - id_b.len - 1] != '_'; id_b.len++) ;
+    id_a.str = a->str + a->len - id_a.len;
+    id_b.str = b->str + b->len - id_b.len;
+    return wex_record_equal_field( &name_a, &name_b ) && wex_record_equal_field( &id_a, &id_b );
+}
+
 /* one line after the root, on its own: 1 when its form is right (or it is a reserved line), 0 when the record is
  * corrupt */
 static inline int wex_record_valid_line( const struct wex_record_field *fields, int count )
@@ -342,6 +369,9 @@ static inline int wex_record_valid_line( const struct wex_record_field *fields, 
     if (count > 0 && wex_record_is_keyword( &fields[0], "x-filetype" ))
         return count == 4 && wex_record_valid_app_id( &fields[1] ) && wex_record_valid_file_type_name( &fields[2] ) &&
                wex_record_valid_extension( &fields[3] );
+    /* a package whose place this one takes; wex_record_valid_replaces has the rest */
+    if (count > 0 && wex_record_is_keyword( &fields[0], "x-replaces" ))
+        return count == 2 && wex_record_valid_full_name( &fields[1] );
     if (count > 0 && wex_record_is_reserved( &fields[0] )) return 1;
     if (count < 3 || !wex_record_valid_relative_path( &fields[2] )) return 0;
     /* a full-trust process of an application: information for FullTrustProcessLauncher */
@@ -361,17 +391,73 @@ struct wex_record_fulltrust
     struct wex_record_field group;   /* the group id, empty for the default */
 };
 
+/* the working memory of a check */
+struct wex_record_work
+{
+    struct wex_record_field     apps[WEX_RECORD_APPS_MAX];
+    struct wex_record_field     services[WEX_RECORD_SERVICES_MAX], service_apps[WEX_RECORD_SERVICES_MAX];
+    struct wex_record_fulltrust fulltrust[WEX_RECORD_FULLTRUST_MAX];
+    struct wex_record_field     types[WEX_RECORD_FILE_TYPES_MAX], type_apps[WEX_RECORD_FILE_TYPES_MAX];
+};
+
+/* the x-replaces lines of a record whose lines are good each: packages of the record's own family, not itself, and not in
+ * the record of a framework, whose versions stay beside each other */
+static inline int wex_record_valid_replaces( const WCHAR *text, size_t text_len, const struct wex_record_field *full_name )
+{
+    struct wex_record_field fields[4];
+    const WCHAR *pos = text, *end = text + text_len;
+    int framework = 0, count = 0;
+
+    while (wex_record_next_line( &pos, end, fields ) > 0)
+    {
+        if (wex_record_is_keyword( &fields[0], "framework" )) framework = 1;
+        if (!wex_record_is_keyword( &fields[0], "x-replaces" )) continue;
+        if (++count > WEX_RECORD_REPLACES_MAX || wex_record_equal_field( &fields[1], full_name ) ||
+            !wex_record_same_family( &fields[1], full_name ))
+            return 0;
+    }
+    return !framework || !count;
+}
+
+/* does a record (a good one, wex_record_check) say that its package takes the place of the package other? */
+static inline int wex_record_replaces( const WCHAR *text, size_t text_len, const struct wex_record_field *other )
+{
+    struct wex_record_field fields[4];
+    const WCHAR *pos = text, *end = text + text_len;
+
+    while (wex_record_next_line( &pos, end, fields ) > 0)
+        if (wex_record_is_keyword( &fields[0], "x-replaces" ) && wex_record_equal_field( &fields[1], other )) return 1;
+    return 0;
+}
+
+/* THE RULE for several registered packages of one family in one catalog: replaced[i] says whether the record of another
+ * one of them names package i in an x-replaces line. The one that counts is the only one that nobody replaces; -1 when
+ * there is none or more than one (packages that do not know of each other, or that name each other): then nothing says
+ * which one is meant, and a start fails. Who lists packages leaves out the replaced ones and lists the rest, all of them
+ * when nothing would be left. */
+static inline int wex_record_pick( const unsigned char *replaced, unsigned int count )
+{
+    unsigned int i;
+    int found = -1;
+
+    for (i = 0; i < count; i++)
+    {
+        if (replaced[i]) continue;
+        if (found != -1) return -1;
+        found = i;
+    }
+    return found;
+}
+
 /* the declarations of a record must agree with each other (its lines are already checked one by one): unique
  * application ids and service names (ignoring case, as Windows does), app service and full-trust lines only for
  * declared applications, one executable per application's full-trust lines, one default group and unique group
- * ids per application, file types only for declared applications and each once per application. The arrays are on the
- * stack (about 36 KB). */
-static inline int wex_record_valid_declarations( const WCHAR *text, size_t text_len )
+ * ids per application, file types only for declared applications and each once per application. */
+static inline int wex_record_valid_declarations( const WCHAR *text, size_t text_len, struct wex_record_work *work )
 {
-    struct wex_record_field apps[WEX_RECORD_APPS_MAX], services[WEX_RECORD_SERVICES_MAX],
-                            service_apps[WEX_RECORD_SERVICES_MAX], fields[4];
-    struct wex_record_fulltrust fulltrust[WEX_RECORD_FULLTRUST_MAX];
-    struct wex_record_field types[WEX_RECORD_FILE_TYPES_MAX], type_apps[WEX_RECORD_FILE_TYPES_MAX];
+    struct wex_record_field *apps = work->apps, *services = work->services, *service_apps = work->service_apps, fields[4];
+    struct wex_record_fulltrust *fulltrust = work->fulltrust;
+    struct wex_record_field *types = work->types, *type_apps = work->type_apps;
     size_t app_count = 0, service_count = 0, fulltrust_count = 0, type_count = 0, i, j;
     const WCHAR *pos = text, *end = text + text_len;
     int ret;
@@ -443,8 +529,9 @@ static inline int wex_record_valid_declarations( const WCHAR *text, size_t text_
 
 /* A whole record of the package full_name: the magic line, the root line (*root, and *root_rel after "C:\"),
  * every further line's form, then the declarations' agreement. 1 when the record is good, 0 when it is corrupt. */
-static inline int wex_record_check( const WCHAR *text, size_t text_len, const struct wex_record_field *full_name,
-                                    struct wex_record_field *root, struct wex_record_field *root_rel )
+static inline int wex_record_check_with( const WCHAR *text, size_t text_len, const struct wex_record_field *full_name,
+                                         struct wex_record_field *root, struct wex_record_field *root_rel,
+                                         struct wex_record_work *work )
 {
     const WCHAR *pos = text, *end = text + text_len;
     struct wex_record_field fields[4];
@@ -458,7 +545,16 @@ static inline int wex_record_check( const WCHAR *text, size_t text_len, const st
     if (!wex_record_valid_root( root, full_name, root_rel )) return 0;
     while ((ret = wex_record_next_line( &pos, end, fields )))
         if (ret < 0 || !wex_record_valid_line( fields, ret )) return 0;
-    return wex_record_valid_declarations( text, text_len );
+    return wex_record_valid_replaces( text, text_len, full_name ) && wex_record_valid_declarations( text, text_len, work );
+}
+
+/* the same with the working memory on the stack */
+static inline int wex_record_check( const WCHAR *text, size_t text_len, const struct wex_record_field *full_name,
+                                    struct wex_record_field *root, struct wex_record_field *root_rel )
+{
+    struct wex_record_work work;
+
+    return wex_record_check_with( text, text_len, full_name, root, root_rel, &work );
 }
 
 #endif /* __WINE_WEX_APPX_RECORD_H */

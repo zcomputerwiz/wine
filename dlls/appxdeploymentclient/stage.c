@@ -25,14 +25,15 @@ WINE_DEFAULT_DEBUG_CHANNEL(appx);
 
 /*
  * The staging of a package is done by wexappx (the package installer of WineExplorer): it checks the signature and the block map,
- * extracts the package and records it in the catalog of the prefix. Wine has no separate "staged but not registered" state, so a
- * staged package is installed for the user; the difference with Windows is that FindPackages sees it from then on. Only packages
+ * extracts the package and records it in the catalog of the prefix. A staged application package is not the user's before it is
+ * registered: the installed version goes on, and nothing but GetStagedPackagePathByFullName finds the staged one. A staged
+ * framework is there for the packages that need it at once, other than on Windows. Only packages
  * a file Uri names are handled (a download is not done); the dependencies the caller lists are not installed, wexappx resolves
  * them from the packages it already has. DeploymentOptions_DevelopmentMode is refused here, as Windows refuses it in every
  * install and stage call; the development argument (wexappx's --development, which installs a package whose signature is not
  * trusted) is for a caller that allows unsigned packages explicitly, and none passes it yet.
  *
- * An added package takes the place of an older version, as on Windows. A staged one stays beside it.
+ * An added or a registered package takes the place of an older version, as on Windows.
  */
 
 struct deployment_result
@@ -165,6 +166,7 @@ struct install_job
     DeploymentOptions options;
     BOOL all_users;          /* provisioning: wexappx install --all-users, on the file the family name was staged from */
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    WCHAR full_name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];   /* registration: wexappx register */
 };
 
 static inline struct install_job *impl_from_IUnknown( IUnknown *iface )
@@ -204,8 +206,8 @@ static ULONG WINAPI job_Release( IUnknown *iface )
 
 static const IUnknownVtbl job_vtbl = { job_QueryInterface, job_AddRef, job_Release };
 
-/* runs wexappx install on the file; the output is the error text */
-static HRESULT run_wexappx( const WCHAR *path, const WCHAR *options, DWORD *exit_code, WCHAR **text )
+/* runs wexappx, "install" on a file or "register" on a package full name; the output is the error text */
+static HRESULT run_wexappx( const WCHAR *command, const WCHAR *path, const WCHAR *options, DWORD *exit_code, WCHAR **text )
 {
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     STARTUPINFOW si = { sizeof(si) };
@@ -219,7 +221,7 @@ static HRESULT run_wexappx( const WCHAR *path, const WCHAR *options, DWORD *exit
 
     *text = NULL;
     if (!(cmd = malloc( cmd_len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
-    swprintf( cmd, cmd_len, L"wexappx.exe install%ls \"%ls\"", options, path );
+    swprintf( cmd, cmd_len, L"wexappx.exe %ls%ls \"%ls\"", command, options, path );
 
     if (!CreatePipe( &read, &write, &sa, 0 ))
     {
@@ -262,16 +264,23 @@ static HRESULT run_wexappx( const WCHAR *path, const WCHAR *options, DWORD *exit
  * a user's own installation (the broker freezes the file the consent describes). */
 static const WCHAR sources_key[] = L"Software\\WineExplorer\\Appx\\SourcePackages";
 
-/* "Installed NAME_VERSION_ARCH_RESOURCE_PUBLISHERID" is the first line of wexappx's output: the family is NAME_PUBLISHERID */
+/* "Installed NAME_VERSION_ARCH_RESOURCE_PUBLISHERID", or "Staged " and that, is a line of wexappx's output, the first one but for
+ * packages that are taken away: the family is NAME_PUBLISHERID */
 static void remember_source( const WCHAR *text, const WCHAR *path )
 {
-    static const WCHAR prefix[] = L"Installed ";
+    static const WCHAR *prefixes[] = { L"Installed ", L"Staged " };
     WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
-    const WCHAR *name, *first, *last, *end;
+    const WCHAR *name = NULL, *first, *last, *end;
+    unsigned int i;
     HKEY key;
 
-    if (!text || wcsncmp( text, prefix, wcslen( prefix ) )) return;
-    name = text + wcslen( prefix );
+    for (; text && *text && !name; text = end + wcsspn( end, L"\r\n" ))
+    {
+        for (i = 0; i < ARRAY_SIZE(prefixes) && !name; i++)
+            if (!wcsncmp( text, prefixes[i], wcslen( prefixes[i] ) )) name = text + wcslen( prefixes[i] );
+        end = text + wcscspn( text, L"\r\n" );
+    }
+    if (!name) return;
     end = name + wcscspn( name, L"\r\n" );
     first = wcschr( name, '_' );
     for (last = end; last > name && *last != '_'; last--) ;
@@ -305,7 +314,8 @@ static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT
 
     if (!called_async) return STATUS_PENDING;
 
-    if (job->family[0])
+    if (job->full_name[0]) wcscpy( path, job->full_name );
+    else if (job->family[0])
     {
         if (!find_source( job->family, path, ARRAY_SIZE(path) ))
         {
@@ -336,10 +346,10 @@ static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT
               job->options & DeploymentOptions_ForceUpdateFromAnyVersion ? L" --any-version" : L"",
               job->options & (DeploymentOptions_ForceApplicationShutdown | DeploymentOptions_ForceTargetApplicationShutdown)
               ? L" --end-programs" : L"" );
-    if (FAILED(hr = run_wexappx( path, options, &exit_code, &text ))) return hr;
+    if (FAILED(hr = run_wexappx( job->full_name[0] ? L"register" : L"install", path, options, &exit_code, &text ))) return hr;
     TRACE( "wexappx exit code %lu, output %s.\n", exit_code, debugstr_w( text ) );
 
-    if (!exit_code && !job->all_users) remember_source( text, path );
+    if (!exit_code && !job->all_users && !job->full_name[0]) remember_source( text, path );
     /* the errors of a deployment are its exit code (a higher version is there, the package is in use, ...) */
     if (!exit_code) hr = S_OK;
     else if (exit_code >= ERROR_INSTALL_OPEN_PACKAGE_FAILED && exit_code < ERROR_INSTALL_OPEN_PACKAGE_FAILED + 100) hr = HRESULT_FROM_WIN32( exit_code );
@@ -369,6 +379,33 @@ HRESULT start_install( IUriRuntimeClass *uri, DeploymentOptions options, BOOL st
     IUriRuntimeClass_AddRef( (job->uri = uri) );
     job->stage = stage;
     job->options = options;
+
+    hr = async_deployment_create( NULL, &job->IUnknown_iface, install_callback, out );
+    IUnknown_Release( &job->IUnknown_iface );
+    return hr;
+}
+
+/* RegisterPackageByFullNameAsync: a staged package becomes the installed one */
+HRESULT start_register( HSTRING full_name, DeploymentOptions options, async_operation **out )
+{
+    struct install_job *job;
+    const WCHAR *name;
+    UINT32 len, i;
+    HRESULT hr;
+
+    *out = NULL;
+    name = WindowsGetStringRawBuffer( full_name, &len );
+    if (!len || len > PACKAGE_FULL_NAME_MAX_LENGTH) return E_INVALIDARG;
+    /* it goes into a command line */
+    for (i = 0; i < len; i++)
+        if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'z') || (name[i] >= 'A' && name[i] <= 'Z') ||
+              name[i] == '.' || name[i] == '_' || (name[i] == '-' && i)))
+            return E_INVALIDARG;
+    if (!(job = calloc( 1, sizeof(*job) ))) return E_OUTOFMEMORY;
+    job->IUnknown_iface.lpVtbl = &job_vtbl;
+    job->ref = 1;
+    job->options = options;
+    memcpy( job->full_name, name, len * sizeof(WCHAR) );
 
     hr = async_deployment_create( NULL, &job->IUnknown_iface, install_callback, out );
     IUnknown_Release( &job->IUnknown_iface );

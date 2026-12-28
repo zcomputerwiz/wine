@@ -41,13 +41,17 @@
 typedef IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress async_operation;
 HRESULT async_deployment_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback, async_operation **out );
 
-/* stage.c: install the package a file Uri names with wexappx, on a thread pool thread; stage: other versions stay beside it */
+/* stage.c: install the package a file Uri names with wexappx, on a thread pool thread; stage: it is staged only */
 HRESULT start_install( IUriRuntimeClass *uri, DeploymentOptions options, BOOL stage, async_operation **out );
+HRESULT start_register( HSTRING full_name, DeploymentOptions options, async_operation **out );
 
 HRESULT start_provision( HSTRING family_name, async_operation **out );
 
 #ifndef PACKAGE_FAMILY_NAME_MAX_LENGTH
 #define PACKAGE_FAMILY_NAME_MAX_LENGTH 64
+#endif
+#ifndef PACKAGE_FULL_NAME_MAX_LENGTH
+#define PACKAGE_FULL_NAME_MAX_LENGTH 127
 #endif
 
 extern IActivationFactory *package_manager_factory;

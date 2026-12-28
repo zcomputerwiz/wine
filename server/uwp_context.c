@@ -218,12 +218,52 @@ static WCHAR *read_record( const char *catalog, const char *full_name, size_t *r
     return text;
 }
 
+/* a package full name (ASCII) as a record field, in buffer */
+static struct wex_record_field full_name_field( const char *full_name, size_t full_len, WCHAR buffer[FULL_NAME_MAX] )
+{
+    struct wex_record_field field = { buffer, full_len };
+    size_t i;
+
+    for (i = 0; i < full_len; i++) buffer[i] = (unsigned char)full_name[i];
+    return field;
+}
+
+/* the package that counts of several registered ones of a family (wex_record_pick: one takes the place of the others and was
+ * cut off before they were gone), or -1. A record that cannot be read or is corrupt replaces nobody. */
+static int pick_version( const char *catalog, char names[][FULL_NAME_MAX + 1], unsigned int count )
+{
+    unsigned char replaced[WEX_RECORD_VERSIONS_MAX] = { 0 };
+    struct wex_record_field name, other, root, root_rel;
+    WCHAR name_buffer[FULL_NAME_MAX], other_buffer[FULL_NAME_MAX], *text;
+    unsigned int i, j;
+    size_t len;
+
+    for (i = 0; i < count; i++)
+    {
+        if (!(text = read_record( catalog, names[i], &len ))) continue;
+        name = full_name_field( names[i], strlen( names[i] ), name_buffer );
+        if (wex_record_check( text, len, &name, &root, &root_rel ))
+        {
+            for (j = 0; j < count; j++)
+            {
+                if (j == i) continue;
+                other = full_name_field( names[j], strlen( names[j] ), other_buffer );
+                if (wex_record_replaces( text, len, &other )) replaced[j] = 1;
+            }
+        }
+        free( text );
+    }
+    return wex_record_pick( replaced, count );
+}
+
 /* find the one published package of a family; returns the length of its full name, 0 with the error set */
 static size_t find_package( const char *catalog, const struct wex_record_field *family, char full_name[FULL_NAME_MAX + 1] )
 {
     const size_t suffix_len = sizeof(RECORD_SUFFIX) - 1;
+    char names[WEX_RECORD_VERSIONS_MAX][FULL_NAME_MAX + 1];
     struct dirent *de;
-    size_t found = 0;
+    unsigned int found = 0;
+    int pick;
     DIR *dir = NULL;
     int fd;
 
@@ -248,19 +288,30 @@ static size_t find_package( const char *catalog, const struct wex_record_field *
         if (i < name_len || family->str[name_len] != '_') continue;
         if (!wex_record_equal_ascii( family->str + name_len + 1, len - publisher, de->d_name + publisher, len - publisher ))
             continue;
-        if (found)  /* two packages of the family: the main package is not known */
+        if (found == WEX_RECORD_VERSIONS_MAX)   /* each may be large, and a user can put there as many as he likes */
         {
             closedir( dir );
             set_error( STATUS_OBJECT_NAME_COLLISION );
             return 0;
         }
-        memcpy( full_name, de->d_name, len );
-        full_name[len] = 0;
-        found = len;
+        memcpy( names[found], de->d_name, len );
+        names[found++][len] = 0;
     }
     closedir( dir );
-    if (!found) set_error( STATUS_NOT_FOUND );
-    return found;
+    if (!found)
+    {
+        set_error( STATUS_NOT_FOUND );
+        return 0;
+    }
+    if ((pick = found == 1 ? 0 : pick_version( catalog, names, found )) == -1)
+    {
+        /* several packages of the family, and nothing says which one is meant */
+        set_error( STATUS_OBJECT_NAME_COLLISION );
+        return 0;
+    }
+    if (found > 1) clear_error();   /* what reading another one's record has left */
+    strcpy( full_name, names[pick] );
+    return strlen( full_name );
 }
 
 static void append_ascii( WCHAR **pos, const char *str, size_t len )
@@ -274,16 +325,6 @@ static void append_field( WCHAR **pos, const struct wex_record_field *field )
 {
     memcpy( *pos, field->str, field->len * sizeof(WCHAR) );
     *pos += field->len;
-}
-
-/* a package full name (ASCII) as a record field, in buffer */
-static struct wex_record_field full_name_field( const char *full_name, size_t full_len, WCHAR buffer[FULL_NAME_MAX] )
-{
-    struct wex_record_field field = { buffer, full_len };
-    size_t i;
-
-    for (i = 0; i < full_len; i++) buffer[i] = (unsigned char)full_name[i];
-    return field;
 }
 
 /* the package directory of a record: a path on drive C: whose last component is the package full name */

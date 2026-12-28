@@ -52,6 +52,7 @@ struct fd;
  *   dependency <tab> PackageFullName of a package this one depends on (a framework package)
  *   appservice <tab> ApplicationId <tab> app service name [<tab> entry point of a background task]
  *   fulltrust <tab> ApplicationId <tab> relative path of the executable [<tab> GroupId=Parameters]
+ *   x-replaces <tab> PackageFullName of the version whose place this package takes
  *
  * "appservice" lines are information for the app-service broker; the server checks their form and does not use
  * them. A "fulltrust" line is the executable of an application's full-trust process, bound by the context of a
@@ -61,6 +62,11 @@ struct fd;
  * additions and ignored, so that a new kind of line can be written before every reader knows it; a reader that later
  * gives such a keyword a meaning checks it as strictly as any other. Any other unknown keyword makes the record
  * corrupt.
+ *
+ * A family has one registered package. When there are more, the one counts whose place no other one takes
+ * (wex_record_pick: an update that was cut off before the old version was gone); if that is not one, a start fails with
+ * STATUS_OBJECT_NAME_COLLISION, and so with more than WEX_RECORD_VERSIONS_MAX. A package that is only staged has a record
+ * "PackageFullName.wexstaged", which the server does not look at: such a package cannot be started.
  *
  * The grammar is checked by include/wine/wex_appx_record.h, which the app-service broker uses too.
  *

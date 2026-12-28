@@ -2088,8 +2088,10 @@ LONG WINAPI PackageFullNameFromId(const PACKAGE_ID *id, UINT32 *length, WCHAR *b
  * The packages that wexappx installs (or that register-wine.py registers for development) are described by records
  * in the catalog directory of the prefix: appx-catalog\PackageFullName.wexappx, UTF-16 text, "WEXAPPX 1", then lines
  * "root<TAB>path", "publisher<TAB>name", "app<TAB>Id<TAB>exe[<TAB>entry point]", "class<TAB>id<TAB>path" and
- * "dependency<TAB>PackageFullName". The identity of a process comes from its token (server); these functions only
- * answer questions about packages by name, so they read the records as information.
+ * "dependency<TAB>PackageFullName" and others. The identity of a process comes from its token (server); these functions only
+ * answer questions about packages by name. They judge a record as the server does, by wine/wex_appx_record.h. A package
+ * that is only staged has a record PackageFullName.wexstaged, which nothing but GetStagedPackagePathByFullName finds
+ * (measured on Windows 10 22H2).
  */
 
 
@@ -2100,9 +2102,8 @@ static void *pkg_realloc( void *ptr, SIZE_T size )
     return ptr ? HeapReAlloc( GetProcessHeap(), 0, ptr, size ) : HeapAlloc( GetProcessHeap(), 0, size );
 }
 static void pkg_free( void *ptr ) { if (ptr) HeapFree( GetProcessHeap(), 0, ptr ); }
-#define CATALOG_MAX_APPS 64
+#define CATALOG_MAX_APPS WEX_RECORD_APPS_MAX
 #define CATALOG_MAX_DEPENDENCIES 16
-#define CATALOG_RECORD_MAX (1024 * 1024)
 #define PACKAGE_INFO_FLAGS 0x10         /* what Windows 11 reports in PACKAGE_INFO.flags for these packages */
 
 #ifndef PACKAGE_FILTER_HEAD
@@ -2175,8 +2176,9 @@ static BOOL package_family_is_valid( const WCHAR *family )
  * administrators). Frameworks and applications installed for every user are recorded there. */
 enum catalog { CATALOG_USER, CATALOG_MACHINE };
 
-/* the catalog directory (with a trailing backslash), or with a name the path of that record */
-static BOOL catalog_path( enum catalog catalog, const WCHAR *record_name, WCHAR *path, unsigned int size )
+/* the catalog directory (with a trailing backslash), or with a name the path of that record; staged: the record of a
+ * package that is only staged */
+static BOOL catalog_path( enum catalog catalog, const WCHAR *record_name, BOOL staged, WCHAR *path, unsigned int size )
 {
     WCHAR dir[MAX_PATH];
     DWORD len;
@@ -2190,94 +2192,104 @@ static BOOL catalog_path( enum catalog catalog, const WCHAR *record_name, WCHAR 
     }
     else ret = swprintf( path, size, L"\\\\?\\%s\\", WEX_RECORD_MACHINE_CATALOG );
     if (ret <= 0) return FALSE;
-    if (record_name && swprintf( path + ret, size - ret, L"%s.wexappx", record_name ) <= 0) return FALSE;
+    if (record_name && swprintf( path + ret, size - ret, staged ? L"%s.wexstaged" : L"%s.wexappx", record_name ) <= 0) return FALSE;
     return TRUE;
 }
 
-static BOOL record_set( WCHAR *dest, unsigned int size, const WCHAR *src, unsigned int len )
+static BOOL record_set( WCHAR *dest, unsigned int size, const struct wex_record_field *field )
 {
-    if (len >= size) return FALSE;
-    memcpy( dest, src, len * sizeof(WCHAR) );
-    dest[len] = 0;
+    if (field->len >= size) return FALSE;
+    memcpy( dest, field->str, field->len * sizeof(WCHAR) );
+    dest[field->len] = 0;
     return TRUE;
 }
 
-/* one catalog's record of a package: ERROR_SUCCESS or ERROR_NOT_FOUND */
-static LONG package_record_read( enum catalog catalog, const WCHAR *full_name, struct package_record *rec )
+/* The text of one catalog's record of a package, judged by the one reader (wex_appx_record.h), as the server judges it: a
+ * record that is corrupt for the server is no package here. *ret_text is allocated, the caller frees it. ERROR_SUCCESS or
+ * ERROR_NOT_FOUND. The working memory of the check is not taken from the stack: this runs on any thread of any program. */
+static LONG package_record_text( enum catalog catalog, const WCHAR *full_name, BOOL staged, WCHAR **ret_text, SIZE_T *ret_len )
 {
-    WCHAR path[MAX_PATH], *text, *line, *next, *end;
-    HANDLE file;
+    struct wex_record_field name = { full_name, wcslen( full_name ) }, root, root_rel;
+    struct wex_record_work *work;
+    WCHAR path[MAX_PATH], *text;
+    LARGE_INTEGER size;
     DWORD bytes = 0;
-    BOOL first = TRUE, have_root = FALSE;
+    HANDLE file;
+    BOOL good;
 
-    if (!catalog_path( catalog, full_name, path, ARRAY_SIZE(path) )) return ERROR_NOT_FOUND;
+    if (!catalog_path( catalog, full_name, staged, path, ARRAY_SIZE(path) )) return ERROR_NOT_FOUND;
     file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                         FILE_ATTRIBUTE_NORMAL, NULL );
     if (file == INVALID_HANDLE_VALUE) return ERROR_NOT_FOUND;
-    if (!(text = pkg_alloc( CATALOG_RECORD_MAX + sizeof(WCHAR) )))
+    if (!GetFileSizeEx( file, &size ) || size.QuadPart <= 0 || size.QuadPart > WEX_RECORD_MAX_BYTES || (size.QuadPart & 1))
     {
         CloseHandle( file );
+        return ERROR_NOT_FOUND;
+    }
+    text = pkg_alloc( size.QuadPart );
+    work = pkg_alloc( sizeof(*work) );
+    if (!text || !work)
+    {
+        CloseHandle( file );
+        pkg_free( text );
+        pkg_free( work );
         return ERROR_OUTOFMEMORY;
     }
-    if (!ReadFile( file, text, CATALOG_RECORD_MAX, &bytes, NULL )) bytes = 0;
+    if (!ReadFile( file, text, size.QuadPart, &bytes, NULL )) bytes = 0;
     CloseHandle( file );
-    text[bytes / sizeof(WCHAR)] = 0;
+    good = bytes == size.QuadPart &&
+           wex_record_check_with( text, bytes / sizeof(WCHAR), &name, &root, &root_rel, work );
+    pkg_free( work );
+    /* the machine's catalog holds the packages installed for every user: frameworks and applications (wexappx install
+     * --all-users); only an administrator writes there, and such a package lives in C:\Program Files\WindowsApps
+     * only: a record whose root is elsewhere is not a package (the server refuses it too) */
+    if (good && catalog == CATALOG_MACHINE) good = wex_record_machine_root( &root, &name );
+    if (!good)
+    {
+        pkg_free( text );
+        return ERROR_NOT_FOUND;
+    }
+    *ret_text = text;
+    *ret_len = bytes / sizeof(WCHAR);
+    return ERROR_SUCCESS;
+}
 
+/* one catalog's record of a package: ERROR_SUCCESS or ERROR_NOT_FOUND */
+static LONG package_record_read( enum catalog catalog, const WCHAR *full_name, BOOL staged, struct package_record *rec )
+{
+    struct wex_record_field fields[4];
+    const WCHAR *pos, *end;
+    BOOL have_root = FALSE;
+    WCHAR *text;
+    SIZE_T len;
+    LONG err;
+
+    if ((err = package_record_text( catalog, full_name, staged, &text, &len ))) return err;
     memset( rec, 0, sizeof(*rec) );
     wcscpy( rec->full_name, full_name );
-    for (line = text; *line; line = next)
+    pos = text;
+    end = text + len;
+    while (wex_record_next_line( &pos, end, fields ) > 0)
     {
-        WCHAR *fields[4] = { 0 };
-        unsigned int count = 0;
-
-        for (end = line; *end && *end != '\n'; end++) ;
-        next = *end ? end + 1 : end;
-        *end = 0;
-        if (end > line && end[-1] == '\r') end[-1] = 0;
-
-        if (first)
+        if (wex_record_is_keyword( &fields[0], "root" ))
+            have_root = record_set( rec->root, ARRAY_SIZE(rec->root), &fields[1] );
+        else if (wex_record_is_keyword( &fields[0], "publisher" ))
+            record_set( rec->publisher, ARRAY_SIZE(rec->publisher), &fields[1] );
+        else if (wex_record_is_keyword( &fields[0], "app" ))
         {
-            first = FALSE;
-            if (wcscmp( line, L"WEXAPPX 1" )) break;
-            continue;
-        }
-        for (fields[count++] = line; count < ARRAY_SIZE(fields); )
-        {
-            WCHAR *tab = wcschr( fields[count - 1], '\t' );
-            if (!tab) break;
-            *tab = 0;
-            fields[count++] = tab + 1;
-        }
-        if (!wcscmp( fields[0], L"root" ) && count >= 2)
-            have_root = record_set( rec->root, ARRAY_SIZE(rec->root), fields[1], wcslen( fields[1] ) );
-        else if (!wcscmp( fields[0], L"publisher" ) && count >= 2)
-            record_set( rec->publisher, ARRAY_SIZE(rec->publisher), fields[1], wcslen( fields[1] ) );
-        else if (!wcscmp( fields[0], L"app" ) && count >= 2 && rec->app_count < CATALOG_MAX_APPS)
-        {
-            if (record_set( rec->apps[rec->app_count], ARRAY_SIZE(rec->apps[0]), fields[1], wcslen( fields[1] ) ))
+            if (rec->app_count < CATALOG_MAX_APPS &&
+                record_set( rec->apps[rec->app_count], ARRAY_SIZE(rec->apps[0]), &fields[1] ))
                 rec->app_count++;
         }
-        else if (!wcscmp( fields[0], L"dependency" ) && count >= 2 && rec->dependency_count < CATALOG_MAX_DEPENDENCIES)
+        else if (wex_record_is_keyword( &fields[0], "dependency" ))
         {
-            if (package_full_name_is_valid( fields[1] ) &&
-                record_set( rec->dependencies[rec->dependency_count], ARRAY_SIZE(rec->dependencies[0]), fields[1],
-                            wcslen( fields[1] ) ))
+            if (rec->dependency_count < CATALOG_MAX_DEPENDENCIES &&
+                record_set( rec->dependencies[rec->dependency_count], ARRAY_SIZE(rec->dependencies[0]), &fields[1] ))
                 rec->dependency_count++;
         }
     }
     pkg_free( text );
-    if (!have_root) return ERROR_NOT_FOUND;
-    /* the machine's catalog holds the packages installed for every user: frameworks and applications (wexappx install
-     * --all-users); only an administrator writes there, and such a package lives in C:\Program Files\WindowsApps
-     * only: a record whose root is elsewhere is not a package (the server refuses it too) */
-    if (catalog == CATALOG_MACHINE)
-    {
-        struct wex_record_field root = { rec->root, wcslen( rec->root ) };
-        struct wex_record_field name = { full_name, wcslen( full_name ) };
-
-        if (!wex_record_machine_root( &root, &name )) return ERROR_NOT_FOUND;
-    }
-    return ERROR_SUCCESS;
+    return have_root ? ERROR_SUCCESS : ERROR_NOT_FOUND;   /* a directory name that is too long for the caller's structures */
 }
 
 /* ERROR_SUCCESS, ERROR_NOT_FOUND for an unknown package, ERROR_INVALID_PARAMETER for a malformed name; the user's
@@ -2285,8 +2297,45 @@ static LONG package_record_read( enum catalog catalog, const WCHAR *full_name, s
 static LONG package_record_load( const WCHAR *full_name, struct package_record *rec )
 {
     if (!package_full_name_is_valid( full_name )) return ERROR_INVALID_PARAMETER;
-    if (!package_record_read( CATALOG_USER, full_name, rec )) return ERROR_SUCCESS;
-    return package_record_read( CATALOG_MACHINE, full_name, rec );
+    if (!package_record_read( CATALOG_USER, full_name, FALSE, rec )) return ERROR_SUCCESS;
+    return package_record_read( CATALOG_MACHINE, full_name, FALSE, rec );
+}
+
+/* Leaves out of names[0..count-1], packages of one family in one catalog, those whose place another one takes: an update
+ * that was cut off before the old version was gone (wex_record_pick has the rule). What does not know of each other stays,
+ * as the versions of a framework do. Returns the number that is left. */
+static unsigned int family_drop_replaced( enum catalog catalog, WCHAR (*names)[PACKAGE_FULL_NAME_MAX_LENGTH + 1],
+                                          unsigned int count )
+{
+    unsigned int i, j, left = 0;
+    BOOL *replaced;
+    WCHAR *text;
+    SIZE_T len;
+
+    if (count < 2 || !(replaced = pkg_calloc( count, sizeof(*replaced) ))) return count;
+    for (i = 0; i < count; i++)
+    {
+        if (package_record_text( catalog, names[i], FALSE, &text, &len )) continue;
+        for (j = 0; j < count; j++)
+        {
+            struct wex_record_field other = { names[j], wcslen( names[j] ) };
+            if (j != i && wex_record_replaces( text, len, &other )) replaced[j] = TRUE;
+        }
+        pkg_free( text );
+    }
+    for (i = 0; i < count; i++) if (!replaced[i]) left++;
+    if (left && left < count)
+    {
+        for (i = j = 0; i < count; i++)
+        {
+            if (replaced[i]) continue;
+            if (j != i) wcscpy( names[j], names[i] );
+            j++;
+        }
+    }
+    else left = count;
+    pkg_free( replaced );
+    return left;
 }
 
 /* the full names in the catalogs of a family, each once; the array is allocated, the caller frees it */
@@ -2296,16 +2345,17 @@ static WCHAR (*catalog_family_members( const WCHAR *family, unsigned int *count 
     WCHAR dir[MAX_PATH], pattern[MAX_PATH], member_family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
     WIN32_FIND_DATAW data;
     HANDLE find;
-    unsigned int capacity = 0, i;
+    unsigned int capacity = 0, first, i;
     enum catalog catalog;
 
     *count = 0;
     for (catalog = CATALOG_USER; catalog <= CATALOG_MACHINE; catalog++)
     {
-        if (!catalog_path( catalog, NULL, dir, ARRAY_SIZE(dir) ) ||
+        if (!catalog_path( catalog, NULL, FALSE, dir, ARRAY_SIZE(dir) ) ||
             swprintf( pattern, ARRAY_SIZE(pattern), L"%s*.wexappx", dir ) < 0)
             continue;
         if ((find = FindFirstFileW( pattern, &data )) == INVALID_HANDLE_VALUE) continue;
+        first = *count;
         do
         {
             unsigned int len = wcslen( data.cFileName ) - wcslen( L".wexappx" );
@@ -2327,7 +2377,7 @@ static WCHAR (*catalog_family_members( const WCHAR *family, unsigned int *count 
                 /* only what package_record_load accepts from there */
                 BOOL usable;
                 if (!(rec = pkg_alloc( sizeof(*rec) ))) break;
-                usable = !package_record_read( CATALOG_MACHINE, name, rec );
+                usable = !package_record_read( CATALOG_MACHINE, name, FALSE, rec );
                 pkg_free( rec );
                 if (!usable) continue;
             }
@@ -2341,6 +2391,7 @@ static WCHAR (*catalog_family_members( const WCHAR *family, unsigned int *count 
         }
         while (FindNextFileW( find, &data ));
         FindClose( find );
+        if (*count > first) *count = first + family_drop_replaced( catalog, names + first, *count - first );
     }
     return names;
 }
@@ -2535,20 +2586,18 @@ LONG WINAPI GetPackageApplicationIds( PACKAGE_INFO_REFERENCE reference, UINT32 *
     return ERROR_SUCCESS;
 }
 
-/***********************************************************************
- *         GetPackagePathByFullName   (kernelbase.@)
- */
-LONG WINAPI GetPackagePathByFullName( const WCHAR *name, UINT32 *len, WCHAR *path )
+static LONG package_path_by_full_name( const WCHAR *name, BOOL staged, UINT32 *len, WCHAR *path )
 {
     struct package_record *rec;
     UINT32 capacity, needed;
     LONG err;
 
-    TRACE( "(%s %p %p)\n", debugstr_w( name ), len, path );
-
     if (!len || !name || (!path && *len)) return ERROR_INVALID_PARAMETER;
     if (!(rec = pkg_alloc( sizeof(*rec) ))) return ERROR_OUTOFMEMORY;
-    if ((err = package_record_load( name, rec )))
+    err = package_record_load( name, rec );
+    if (err == ERROR_NOT_FOUND && staged) err = package_record_read( CATALOG_USER, name, TRUE, rec );
+    if (err == ERROR_NOT_FOUND && staged) err = package_record_read( CATALOG_MACHINE, name, TRUE, rec );
+    if (err)
     {
         pkg_free( rec );
         return err;
@@ -2563,11 +2612,23 @@ LONG WINAPI GetPackagePathByFullName( const WCHAR *name, UINT32 *len, WCHAR *pat
 }
 
 /***********************************************************************
+ *         GetPackagePathByFullName   (kernelbase.@)
+ */
+LONG WINAPI GetPackagePathByFullName( const WCHAR *name, UINT32 *len, WCHAR *path )
+{
+    TRACE( "(%s %p %p)\n", debugstr_w( name ), len, path );
+    return package_path_by_full_name( name, FALSE, len, path );
+}
+
+/***********************************************************************
  *         GetStagedPackagePathByFullName   (kernelbase.@)
+ *
+ * Also of a package that is staged and not registered; a registered one is staged, too.
  */
 LONG WINAPI GetStagedPackagePathByFullName( const WCHAR *name, UINT32 *len, WCHAR *path )
 {
-    return GetPackagePathByFullName( name, len, path );
+    TRACE( "(%s %p %p)\n", debugstr_w( name ), len, path );
+    return package_path_by_full_name( name, TRUE, len, path );
 }
 
 /* the full names of a family: GetPackagesByPackageFamily and FindPackagesByPackageFamily */
