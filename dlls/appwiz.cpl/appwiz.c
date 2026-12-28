@@ -502,6 +502,19 @@ static DWORD start_command(HWND hwnd, WCHAR *cmd, BOOL as_admin, HANDLE *process
     return ERROR_SUCCESS;
 }
 
+/* neither elevated nor the limited half of an administrator: there are no rights to ask for */
+static BOOL is_standard_user(void)
+{
+    TOKEN_ELEVATION_TYPE type;
+    TOKEN_ELEVATION elevation;
+    DWORD size;
+
+    return GetTokenInformation(GetCurrentProcessToken(), TokenElevationType, &type, sizeof(type), &size)
+            && type == TokenElevationTypeDefault
+            && GetTokenInformation(GetCurrentProcessToken(), TokenElevation, &elevation, sizeof(elevation), &size)
+            && !elevation.TokenIsElevated;
+}
+
 static HANDLE run_uninstaller(HWND hwnd, int id, DWORD button)
 {
     APPINFO *iter;
@@ -534,8 +547,9 @@ static HANDLE run_uninstaller(HWND hwnd, int id, DWORD button)
                 /* the program is there, so its entry has to stay. CreateProcess does not find a program that the user
                  * may not read */
                 if (err == ERROR_FILE_NOT_FOUND) err = ERROR_ACCESS_DENIED;
-                /* what a standard user who needs the rights gets from ShellExecuteEx: no prompt offers them another account */
-                if (err == ERROR_NOT_SUPPORTED)
+                /* what a standard user who needs the rights gets from ShellExecuteEx: no prompt offers them another account.
+                 * An administrator gets it when the prompt cannot take the program */
+                if (err == ERROR_NOT_SUPPORTED && is_standard_user())
                     size = LoadStringW(hInst, IDS_NEEDS_ADMIN, errormsg, ARRAY_SIZE(errormsg));
                 else
                     size = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, 0,
