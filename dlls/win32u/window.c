@@ -2309,9 +2309,11 @@ static void apply_surface_region( struct surface_region *sr )
 {
     if (sr->surface)
     {
+        /* the clip first: setting the shape flushes the surface, which would draw with the clip of the frame before, over a
+         * window of another X connection that is in the client area (BINT-189) */
+        if (sr->has_clip) window_surface_set_clip( sr->surface, sr->clip_is_shape ? sr->shape : sr->clip );
         window_surface_set_shape( sr->surface, sr->shape );
         window_surface_set_content_size( sr->surface, sr->size.cx, sr->size.cy );
-        if (sr->has_clip) window_surface_set_clip( sr->surface, sr->clip_is_shape ? sr->shape : sr->clip );
         window_surface_release( sr->surface );
     }
     if (sr->shape) NtGdiDeleteObjectApp( sr->shape );
