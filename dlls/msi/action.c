@@ -5116,6 +5116,8 @@ static UINT unpublish_icons( MSIPACKAGE *package )
     return ERROR_SUCCESS;
 }
 
+/* WineExplorer (B421): the key goes with its last product only. Stock Wine asks for the longest class name instead of the
+ * number of values, which is always 0: the other products of the upgrade code were lost, and no upgrade found them */
 static void remove_product_upgrade_code( MSIPACKAGE *package )
 {
     WCHAR *code, product[SQUASHED_GUID_SIZE];
@@ -5132,21 +5134,21 @@ static void remove_product_upgrade_code( MSIPACKAGE *package )
     if (!MSIREG_OpenUpgradeCodesKey( code, package->Context, &hkey, FALSE ))
     {
         RegDeleteValueW( hkey, product );
-        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL );
+        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
         RegCloseKey( hkey );
         if (!res && !count) MSIREG_DeleteUpgradeCodesKey( code, package->Context );
     }
     if (!MSIREG_OpenUserUpgradeCodesKey( code, &hkey, FALSE ))
     {
         RegDeleteValueW( hkey, product );
-        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL );
+        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
         RegCloseKey( hkey );
         if (!res && !count) MSIREG_DeleteUserUpgradeCodesKey( code );
     }
     if (!MSIREG_OpenClassesUpgradeCodesKey( code, &hkey, FALSE ))
     {
         RegDeleteValueW( hkey, product );
-        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL );
+        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
         RegCloseKey( hkey );
         if (!res && !count) MSIREG_DeleteClassesUpgradeCodesKey( code );
     }
@@ -5257,6 +5259,9 @@ static UINT ACTION_InstallFinalize(MSIPACKAGE *package)
     if (is_full_uninstall(package))
         rc = ACTION_UnpublishProduct(package);
 
+    /* WineExplorer (B421): the installation is complete, nothing of it is taken back any more. Measured on Windows 10:
+     * an old product whose removal fails after InstallFinalize gives 1603, and both products stay installed */
+    if (rc == ERROR_SUCCESS) msi_free_action_script( package, SCRIPT_ROLLBACK );
     return rc;
 }
 
@@ -7517,8 +7522,13 @@ static UINT ACTION_SetODBCFolders( MSIPACKAGE *package )
 }
 
 /* The old product is told which one replaces it: packages have actions that end a removal by the user, but not one by an
- * upgrade (the dependency check of the Visual C++ runtime, for one). */
-static UINT remove_existing_product( MSIPACKAGE *package, const WCHAR *product, const WCHAR *features )
+ * upgrade (the dependency check of the Visual C++ runtime, for one).
+ * A removal that fails ends the installation, unless the Upgrade row has msidbUpgradeAttributesIgnoreRemoveFailure (B421,
+ * measured on Windows 10: RemoveExistingProducts before InstallInitialize; the installation ends with 1603, the old product
+ * stays and the new one is not installed; with the attribute it succeeds and both stay installed). The same between
+ * InstallExecute and InstallFinalize. After InstallFinalize it is 1603 as well, but the new product is complete and stays
+ * (InstallFinalize drops the rollback script). A restart the removal owes is owed by the installation too. */
+static UINT remove_existing_product( MSIPACKAGE *package, const WCHAR *product, const WCHAR *features, BOOL ignore_failure )
 {
     /* the system's msiexec by its full path: a program of that name in the setup program's own folder (Downloads) would be
      * found first by name, and run with the setup program's rights */
@@ -7530,21 +7540,48 @@ static UINT remove_existing_product( MSIPACKAGE *package, const WCHAR *product, 
     WCHAR *cmd;
     BOOL ret;
 
+    /* the property may hold a value that names no installed product (a package's own default, when nothing was found):
+     * there is nothing to remove, and Windows goes on (test_remove_existing_products) */
+    switch (MsiQueryProductStateW( product ))
+    {
+    case INSTALLSTATE_DEFAULT:
+    case INSTALLSTATE_ADVERTISED:
+    case INSTALLSTATE_LOCAL:
+        break;
+    default:
+        TRACE( "%s is no installed product: nothing to remove\n", debugstr_w(product) );
+        return ERROR_SUCCESS;
+    }
+
     if (!(cmd = malloc( len * sizeof(WCHAR) ))) return ERROR_OUTOFMEMORY;
     swprintf( cmd, len, format, sysdir, product, features, package->ProductCode );
 
     memset( &si, 0, sizeof(STARTUPINFOW) );
     ret = CreateProcessW( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &info );
     free( cmd );
-    if (!ret) return GetLastError();
-    CloseHandle( info.hThread );
+    if (!ret) code = GetLastError();
+    else
+    {
+        CloseHandle( info.hThread );
+        WaitForSingleObject( info.hProcess, INFINITE );
+        if (!GetExitCodeProcess( info.hProcess, &code )) code = GetLastError();
+        CloseHandle( info.hProcess );
+    }
 
-    WaitForSingleObject( info.hProcess, INFINITE );
-    /* FIXME: without msidbUpgradeAttributesIgnoreRemoveFailure the installation should fail */
-    if (GetExitCodeProcess( info.hProcess, &code ) && code)
-        WARN( "removing %s returned %lu\n", debugstr_w(product), code );
-    CloseHandle( info.hProcess );
-    return ERROR_SUCCESS;
+    /* a restart that is still owed, or a product that is gone already, is no failure */
+    if (code == ERROR_SUCCESS_REBOOT_REQUIRED || code == ERROR_SUCCESS_REBOOT_INITIATED)
+    {
+        package->need_reboot_at_end = 1;
+        return ERROR_SUCCESS;
+    }
+    if (code == ERROR_SUCCESS || code == ERROR_UNKNOWN_PRODUCT) return ERROR_SUCCESS;
+    if (ignore_failure)
+    {
+        WARN( "removing %s returned %lu, ignored as the Upgrade row asks\n", debugstr_w(product), code );
+        return ERROR_SUCCESS;
+    }
+    WARN( "removing %s returned %lu: the installation ends\n", debugstr_w(product), code );
+    return ERROR_INSTALL_FAILURE;
 }
 
 static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
@@ -7564,7 +7601,8 @@ static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
     for (p = products; p && r == ERROR_SUCCESS; p = next)
     {
         if ((next = wcschr( p, ';' ))) *next++ = 0;
-        if (*p) r = remove_existing_product( package, p, features ? features : L"ALL" );
+        if (*p) r = remove_existing_product( package, p, features ? features : L"ALL",
+                                             !!(attrs & msidbUpgradeAttributesIgnoreRemoveFailure) );
     }
     free( products );
     free( features );
