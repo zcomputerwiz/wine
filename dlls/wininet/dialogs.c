@@ -279,7 +279,7 @@ static INT_PTR WINAPI WININET_ProxyPasswordDialog(
 
             hitem = GetDlgItem( hdlg, IDC_SAVEPASSWORD );
             if( hitem &&
-                SendMessageW( hitem, BM_GETSTATE, 0, 0 ) &&
+                SendMessageW( hitem, BM_GETCHECK, 0, 0 ) == BST_CHECKED &&
                 WININET_GetAuthRealm( params->req->hdr.hInternet,
                                       szRealm, ARRAY_SIZE( szRealm ), TRUE) )
                 WININET_GetSetPassword( hdlg, params->req->session->appInfo->proxy, szRealm, TRUE );
@@ -356,7 +356,7 @@ static INT_PTR WINAPI WININET_PasswordDialog(
 
             hitem = GetDlgItem( hdlg, IDC_SAVEPASSWORD );
             if( hitem &&
-                SendMessageW( hitem, BM_GETSTATE, 0, 0 ) &&
+                SendMessageW( hitem, BM_GETCHECK, 0, 0 ) == BST_CHECKED &&
                 WININET_GetAuthRealm( params->req->hdr.hInternet,
                                       szRealm, ARRAY_SIZE( szRealm ), FALSE ))
             {
