@@ -114,7 +114,7 @@ void NetworkPage_DefaultSettings(void)
     {
         TaskManagerSettings.NetColumns[i] = i == NETCOL_NAME || i == NETCOL_UTILIZATION || i == NETCOL_SPEED ||
                                             i == NETCOL_STATE;
-        TaskManagerSettings.NetColumnWidths[i] = widths[i];
+        TaskManagerSettings.NetColumnWidths[i] = TaskManager_Scale(widths[i]);
     }
 }
 
@@ -722,7 +722,7 @@ INT_PTR CALLBACK NetworkPageWndProc(HWND hDlg, UINT message, WPARAM wParam, LPAR
         GetClientRect(hDlg, &rc);
         nPageWidth = rc.right;
         nPageHeight = rc.bottom;
-        SetWindowPos(hDlg, NULL, 15, 30, 0, 0, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_NOZORDER);
+        SetWindowPos(hDlg, NULL, TaskManager_Scale(15), TaskManager_Scale(30), 0, 0, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_NOZORDER);
 
         cls.lpfnWndProc = graph_proc;
         cls.hInstance = hInst;

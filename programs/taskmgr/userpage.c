@@ -51,7 +51,7 @@ void UsersPage_DefaultSettings(void)
     for (i = 0; i < USER_COLUMN_COUNT; i++)
     {
         TaskManagerSettings.UserColumns[i] = TRUE;
-        TaskManagerSettings.UserColumnWidths[i] = widths[i];
+        TaskManagerSettings.UserColumnWidths[i] = TaskManager_Scale(widths[i]);
     }
 }
 
@@ -271,7 +271,7 @@ INT_PTR CALLBACK UsersPageWndProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM
         GetClientRect(hDlg, &rc);
         nPageWidth = rc.right;
         nPageHeight = rc.bottom;
-        SetWindowPos(hDlg, NULL, 15, 30, 0, 0, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_NOZORDER);
+        SetWindowPos(hDlg, NULL, TaskManager_Scale(15), TaskManager_Scale(30), 0, 0, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_NOZORDER);
 
         hUserList = GetDlgItem(hDlg, IDC_USERLIST);
         hDisconnectButton = GetDlgItem(hDlg, IDC_DISCONNECT);

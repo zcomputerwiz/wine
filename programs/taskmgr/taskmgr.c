@@ -99,6 +99,12 @@ int TaskManager_HeaderWidth(HWND hList, LPCWSTR heading)
     return width;
 }
 
+/* A measure for 96 DPI at the DPI in use */
+int TaskManager_Scale(int pixels)
+{
+    return MulDiv(pixels, GetDpiForSystem(), 96);
+}
+
 /* Width of a text in the status bar's font, with room for the part's borders */
 static int status_string_width(const WCHAR *text)
 {
@@ -139,7 +145,7 @@ static int status_part_width(int part)
 }
 
 /* Processes, CPU Usage and Commit Charge: the first two are as wide as their widest text, at least XP's 100 and
- * 110 pixels; the last one reaches the right edge. When Commit Charge and the size grip would not fit (a large DPI
+ * 110 pixels (at 96 DPI); the last one reaches the right edge. When Commit Charge and the size grip would not fit (a large DPI
  * or commit charge), the first two give up their spare room, down to the text they show. */
 void TaskManager_UpdateStatusParts(void)
 {
@@ -147,8 +153,8 @@ void TaskManager_UpdateStatusParts(void)
     RECT rc;
 
     if (bInMenuLoop) return;
-    widths[0] = max(100, status_text_width(IDS_STATUS_BAR_PROCESSES, 999));
-    widths[1] = max(110, status_text_width(IDS_STATUS_BAR_CPU_USAGE, 99));
+    widths[0] = max(TaskManager_Scale(100), status_text_width(IDS_STATUS_BAR_PROCESSES, 999));
+    widths[1] = max(TaskManager_Scale(110), status_text_width(IDS_STATUS_BAR_CPU_USAGE, 99));
     GetClientRect(hStatusWnd, &rc);
     /* the size grip, and the text's offset into its part */
     over = widths[0] + widths[1] + status_part_width(2) + GetSystemMetrics(SM_CXVSCROLL)
@@ -175,6 +181,27 @@ void TaskManager_UpdateStatusParts(void)
 static void set_status_parts(void)
 {
     TaskManager_UpdateStatusParts();
+}
+
+/* A saved position whose size is from a session with a smaller DPI: made large enough for the pages, and moved
+ * so that the window does not reach out of the monitor's work area where it did not before */
+static void enlarge_saved_rect(RECT *rect)
+{
+    int dx = nMinimumWidth - (rect->right - rect->left), dy = nMinimumHeight - (rect->bottom - rect->top);
+    MONITORINFO mi = { sizeof(mi) };
+
+    if (dx <= 0 && dy <= 0) return;
+    GetMonitorInfoW(MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST), &mi);
+    if (dx > 0)
+    {
+        rect->right += dx;
+        OffsetRect(rect, -max(0, min(dx, rect->right - mi.rcWork.right)), 0);
+    }
+    if (dy > 0)
+    {
+        rect->bottom += dy;
+        OffsetRect(rect, 0, -max(0, min(dy, rect->bottom - mi.rcWork.bottom)));
+    }
 }
 
 static BOOL OnCreate(HWND hWnd)
@@ -266,6 +293,7 @@ static BOOL OnCreate(HWND hWnd)
         wp.rcNormalPosition.top = TaskManagerSettings.Top;
         wp.rcNormalPosition.right = TaskManagerSettings.Right;
         wp.rcNormalPosition.bottom = TaskManagerSettings.Bottom;
+        enlarge_saved_rect(&wp.rcNormalPosition);
         SetWindowPlacement(hWnd, &wp);
     }
 
@@ -514,6 +542,8 @@ static void LoadSettings(void)
     TaskManagerSettings.ColumnSizeArray[22] = 70;
     TaskManagerSettings.ColumnSizeArray[23] = 70;
     TaskManagerSettings.ColumnSizeArray[24] = 70;
+    for (i = 0; i < ARRAY_SIZE(TaskManagerSettings.ColumnSizeArray); i++)
+        TaskManagerSettings.ColumnSizeArray[i] = TaskManager_Scale(TaskManagerSettings.ColumnSizeArray[i]);
 
     TaskManagerSettings.SortColumn = -1; /* unsorted: the newest process first */
     TaskManagerSettings.SortAscending = TRUE;

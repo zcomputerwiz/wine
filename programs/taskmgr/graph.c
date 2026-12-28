@@ -57,6 +57,8 @@ static void Graph_DrawCpuUsageGraph(HDC hDC, HWND hWnd)
     int                nBarsFree; 
 /* Top bars that are "unused", i.e. are dark green, representing free cpu time */
     int                i;
+    /* a bar, and the distance from one to the next */
+    const int width = TaskManager_Scale(16), height = TaskManager_Scale(2), step = TaskManager_Scale(3);
 
     /*
      * Get the client area rectangle
@@ -80,7 +82,7 @@ static void Graph_DrawCpuUsageGraph(HDC hDC, HWND hWnd)
      * The bottom 20 pixels are reserved for the text
      */
     CopyRect(&rcText, &rcClient);
-    rcText.top = rcText.bottom - 19;
+    rcText.top = rcText.bottom - TaskManager_Scale(19);
 
     SetTextColor(hDC, BRIGHT_GREEN);
     DrawTextW(hDC, Text, -1, &rcText, DT_CENTER);
@@ -89,7 +91,7 @@ static void Graph_DrawCpuUsageGraph(HDC hDC, HWND hWnd)
      * Now we have to draw the graph
      * So first find out how many bars we can fit
      */
-    nBars = ((rcClient.bottom - rcClient.top) - 25) / 3;
+    nBars = ((rcClient.bottom - rcClient.top) - TaskManager_Scale(25)) / step;
     nBarsUsed = (nBars * CpuUsage) / 100;
     if ((CpuUsage) && (nBarsUsed == 0))
     {
@@ -109,12 +111,12 @@ static void Graph_DrawCpuUsageGraph(HDC hDC, HWND hWnd)
     /*
      * Now draw the bar graph
      */
-    rcBarLeft.left =  ((rcClient.right - rcClient.left) - 33) / 2;
-    rcBarLeft.right =  rcBarLeft.left + 16;
-    rcBarRight.left = rcBarLeft.left + 17;
-    rcBarRight.right = rcBarLeft.right + 17;
-    rcBarLeft.top = rcBarRight.top = 5;
-    rcBarLeft.bottom = rcBarRight.bottom = 7;
+    rcBarLeft.left =  ((rcClient.right - rcClient.left) - 2 * width - 1) / 2;
+    rcBarLeft.right =  rcBarLeft.left + width;
+    rcBarRight.left = rcBarLeft.left + width + 1;
+    rcBarRight.right = rcBarLeft.right + width + 1;
+    rcBarLeft.top = rcBarRight.top = TaskManager_Scale(5);
+    rcBarLeft.bottom = rcBarRight.bottom = rcBarLeft.top + height;
 
     if (nBarsUsed < 0)     nBarsUsed = 0;
     if (nBarsUsed > nBars) nBarsUsed = nBars;
@@ -133,11 +135,11 @@ static void Graph_DrawCpuUsageGraph(HDC hDC, HWND hWnd)
         FillSolidRect(hDC, &rcBarLeft, DARK_GREEN);
         FillSolidRect(hDC, &rcBarRight, DARK_GREEN);
         
-        rcBarLeft.top += 3;
-        rcBarLeft.bottom += 3;
+        rcBarLeft.top += step;
+        rcBarLeft.bottom += step;
         
-        rcBarRight.top += 3;
-        rcBarRight.bottom += 3;
+        rcBarRight.top += step;
+        rcBarRight.bottom += step;
     }
     
     /*
@@ -150,58 +152,37 @@ static void Graph_DrawCpuUsageGraph(HDC hDC, HWND hWnd)
         FillSolidRect(hDC, &rcBarLeft, BRIGHT_GREEN);
         FillSolidRect(hDC, &rcBarRight, BRIGHT_GREEN);
         
-        rcBarLeft.top += 3;
-        rcBarLeft.bottom += 3;
+        rcBarLeft.top += step;
+        rcBarLeft.bottom += step;
         
-        rcBarRight.top += 3;
-        rcBarRight.bottom += 3;
+        rcBarRight.top += step;
+        rcBarRight.bottom += step;
     }
     
     /*
      * Draw the "used" kernel bars
      */
-    rcBarLeft.bottom--;
-    rcBarRight.bottom--;
-    if (nBarsUsedKernel && nBarsUsedKernel % 2)
+    if (nBarsUsedKernel % 2)
     {
-        rcBarLeft.top -= 2;
-        rcBarLeft.bottom -= 2;
-        
-        rcBarRight.top -= 2;
-        rcBarRight.bottom -= 2;
-
+        /* the lower half of the last bar above */
+        rcBarLeft.top = rcBarRight.top += height / 2 - step;
+        rcBarLeft.bottom = rcBarRight.bottom -= step;
         FillSolidRect(hDC, &rcBarLeft, RED);
         FillSolidRect(hDC, &rcBarRight, RED);
-        
-        rcBarLeft.top += 2;
-        rcBarLeft.bottom += 2;
-        
-        rcBarRight.top += 2;
-        rcBarRight.bottom += 2;
-
+        rcBarLeft.top = rcBarRight.top += step - height / 2;
+        rcBarLeft.bottom = rcBarRight.bottom += step;
         nBarsUsedKernel--;
     }
-    for (i=0; i<nBarsUsedKernel; i++)
+    for (i=0; i<nBarsUsedKernel; i += 2)
     {
-        if (nBarsUsedKernel > 5000) nBarsUsedKernel = 5000;
-
         FillSolidRect(hDC, &rcBarLeft, RED);
         FillSolidRect(hDC, &rcBarRight, RED);
-        
-        rcBarLeft.top++;
-        rcBarLeft.bottom++;
-        
-        rcBarRight.top++;
-        rcBarRight.bottom++;
 
-        if (i % 2)
-        {
-            rcBarLeft.top++;
-            rcBarLeft.bottom++;
-            
-            rcBarRight.top++;
-            rcBarRight.bottom++;
-        }
+        rcBarLeft.top += step;
+        rcBarLeft.bottom += step;
+        
+        rcBarRight.top += step;
+        rcBarRight.bottom += step;
     }
 }
 
@@ -220,6 +201,8 @@ static void Graph_DrawMemUsageGraph(HDC hDC, HWND hWnd)
     int                nBarsFree; 
 /* Top bars that are "unused", i.e. are dark green, representing free memory */
     int                i;
+    /* a bar, and the distance from one to the next */
+    const int width = TaskManager_Scale(16), height = TaskManager_Scale(2), step = TaskManager_Scale(3);
 
     /*
      * Get the client area rectangle
@@ -247,7 +230,7 @@ static void Graph_DrawMemUsageGraph(HDC hDC, HWND hWnd)
      * The bottom 20 pixels are reserved for the text
      */
     CopyRect(&rcText, &rcClient);
-    rcText.top = rcText.bottom - 19;
+    rcText.top = rcText.bottom - TaskManager_Scale(19);
 
     SetTextColor(hDC, BRIGHT_GREEN);
     DrawTextW(hDC, Text, -1, &rcText, DT_CENTER);
@@ -256,7 +239,7 @@ static void Graph_DrawMemUsageGraph(HDC hDC, HWND hWnd)
      * Now we have to draw the graph
      * So first find out how many bars we can fit
      */
-    nBars = ((rcClient.bottom - rcClient.top) - 25) / 3;
+    nBars = ((rcClient.bottom - rcClient.top) - TaskManager_Scale(25)) / step;
     if (CommitChargeLimit)
         nBarsUsed = (nBars * (int)((CommitChargeTotal * 100) / CommitChargeLimit)) / 100;
     nBarsFree = nBars - nBarsUsed;
@@ -270,12 +253,12 @@ static void Graph_DrawMemUsageGraph(HDC hDC, HWND hWnd)
     /*
      * Now draw the bar graph
      */
-    rcBarLeft.left =  ((rcClient.right - rcClient.left) - 33) / 2;
-    rcBarLeft.right =  rcBarLeft.left + 16;
-    rcBarRight.left = rcBarLeft.left + 17;
-    rcBarRight.right = rcBarLeft.right + 17;
-    rcBarLeft.top = rcBarRight.top = 5;
-    rcBarLeft.bottom = rcBarRight.bottom = 7;
+    rcBarLeft.left =  ((rcClient.right - rcClient.left) - 2 * width - 1) / 2;
+    rcBarLeft.right =  rcBarLeft.left + width;
+    rcBarRight.left = rcBarLeft.left + width + 1;
+    rcBarRight.right = rcBarLeft.right + width + 1;
+    rcBarLeft.top = rcBarRight.top = TaskManager_Scale(5);
+    rcBarLeft.bottom = rcBarRight.bottom = rcBarLeft.top + height;
     
     /*
      * Draw the "free" bars
@@ -285,11 +268,11 @@ static void Graph_DrawMemUsageGraph(HDC hDC, HWND hWnd)
         FillSolidRect(hDC, &rcBarLeft, DARK_GREEN);
         FillSolidRect(hDC, &rcBarRight, DARK_GREEN);
         
-        rcBarLeft.top += 3;
-        rcBarLeft.bottom += 3;
+        rcBarLeft.top += step;
+        rcBarLeft.bottom += step;
         
-        rcBarRight.top += 3;
-        rcBarRight.bottom += 3;
+        rcBarRight.top += step;
+        rcBarRight.bottom += step;
     }
     
     /*
@@ -300,11 +283,11 @@ static void Graph_DrawMemUsageGraph(HDC hDC, HWND hWnd)
         FillSolidRect(hDC, &rcBarLeft, BRIGHT_GREEN);
         FillSolidRect(hDC, &rcBarRight, BRIGHT_GREEN);
         
-        rcBarLeft.top += 3;
-        rcBarLeft.bottom += 3;
+        rcBarLeft.top += step;
+        rcBarLeft.bottom += step;
         
-        rcBarRight.top += 3;
-        rcBarRight.bottom += 3;
+        rcBarRight.top += step;
+        rcBarRight.bottom += step;
     }
 }
 

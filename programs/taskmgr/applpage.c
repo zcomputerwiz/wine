@@ -826,7 +826,7 @@ ApplicationPageWndProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
         nApplicationPageHeight = rc.bottom;
 
         /* Update window position */
-        SetWindowPos(hDlg, NULL, 15, 30, 0, 0, SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_NOSIZE|SWP_NOZORDER);
+        SetWindowPos(hDlg, NULL, TaskManager_Scale(15), TaskManager_Scale(30), 0, 0, SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_NOSIZE|SWP_NOZORDER);
 
         /* Get handles to the controls */
         hApplicationPageListCtrl = GetDlgItem(hDlg, IDC_APPLIST);
@@ -837,19 +837,21 @@ ApplicationPageWndProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
         /* Initialize the application page's controls */
         column.mask = LVCF_TEXT|LVCF_WIDTH;
         column.pszText = wszTask;
-        column.cx = 250;
+        column.cx = TaskManager_Scale(250);
         /* Add the "Task" column */
         SendMessageW(hApplicationPageListCtrl, LVM_INSERTCOLUMNW, 0, (LPARAM) &column);
         column.mask = LVCF_TEXT|LVCF_WIDTH;
         column.pszText = wszStatus;
-        column.cx = 95;
+        column.cx = TaskManager_Scale(95);
         /* Add the "Status" column */
         SendMessageW(hApplicationPageListCtrl, LVM_INSERTCOLUMNW, 1, (LPARAM) &column);
 
         SendMessageW(hApplicationPageListCtrl, LVM_SETIMAGELIST, LVSIL_SMALL,
-                    (LPARAM) ImageList_Create(16, 16, ILC_COLOR8|ILC_MASK, 0, 1));
+                    (LPARAM) ImageList_Create(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                                ILC_COLOR8|ILC_MASK, 0, 1));
         SendMessageW(hApplicationPageListCtrl, LVM_SETIMAGELIST, LVSIL_NORMAL,
-                    (LPARAM) ImageList_Create(32, 32, ILC_COLOR8|ILC_MASK, 0, 1));
+                    (LPARAM) ImageList_Create(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
+                                                ILC_COLOR8|ILC_MASK, 0, 1));
 
         UpdateApplicationListControlViewSetting();
 
