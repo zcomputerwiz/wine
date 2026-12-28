@@ -2155,7 +2155,7 @@ BOOL WINAPI InternetCrackUrlW(const WCHAR *lpszUrl, DWORD dwUrlLength, DWORD dwF
     lpszcp++;
 
     /* double slash indicates the net_loc portion is present */
-    if ((lpszcp[0] == '/') && (lpszcp[1] == '/'))
+    if (dwUrlLength - (lpszcp - lpszUrl) >= 2 && lpszcp[0] == '/' && lpszcp[1] == '/')
     {
         lpszcp += 2;
 
@@ -2244,8 +2244,12 @@ BOOL WINAPI InternetCrackUrlW(const WCHAR *lpszUrl, DWORD dwUrlLength, DWORD dwF
                 {
                     if(!set_url_component(&lpUC->lpszHostName, &lpUC->dwHostNameLength, lpszHost, lpszPort - lpszHost))
                         return FALSE;
-                    if (lpszPort != lpszNetLoc)
-                        lpUC->nPort = wcstol(++lpszPort, NULL, 10);
+                    if (lpszPort != lpszNetLoc && ++lpszPort != lpszNetLoc)
+                    {
+                        lpUC->nPort = 0;
+                        for (; lpszPort < lpszNetLoc && *lpszPort >= '0' && *lpszPort <= '9'; lpszPort++)
+                            lpUC->nPort = lpUC->nPort * 10 + *lpszPort - '0';
+                    }
                     else switch (lpUC->nScheme)
                     {
                     case INTERNET_SCHEME_HTTP:

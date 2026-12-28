@@ -984,6 +984,65 @@ static void test_long_file_urls(void)
     ok(comp.dwUrlPathLength == 7, "got %lu\n", comp.dwUrlPathLength);
 }
 
+/* only the given length of the url counts */
+static void test_url_length(void)
+{
+    static const struct
+    {
+        const WCHAR *url;
+        DWORD len;
+        INTERNET_PORT port;
+        const WCHAR *host;
+    }
+    tests[] =
+    {
+        { L"http://server/x", 5 },
+        { L"http://server/x", 6 },
+        { L"file://srv/x", 5 },
+        { L"file://srv/x", 6 },
+        { L"http://server/x", 8, 80, L"s" },
+        { L"http://a:8080/", 8, 80, L"a" },
+        { L"http://a:8080/", 9, 80, L"a" },
+        { L"http://a:8080/", 10, 8, L"a" },
+        { L"http://a:8080/", 11, 80, L"a" },
+        { L"http://a:8080/", 12, 808, L"a" },
+        { L"http://a:8080/", 13, 8080, L"a" },
+        { L"http://a:8080", 11, 80, L"a" },
+        { L"ftp://a:99/b", 8, 21, L"a" },
+        { L"xyz://a:8080/", 10, 80, L"a" },
+        { L"http://a:/", 10, 80, L"a" },
+        { L"http://a:80?8", 13, 80, L"a" },
+    };
+    URL_COMPONENTSW comp;
+    unsigned int i;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s, %lu", wine_dbgstr_w(tests[i].url), tests[i].len);
+        memset(&comp, 0, sizeof(comp));
+        comp.dwStructSize = sizeof(comp);
+        comp.dwHostNameLength = 1;
+        SetLastError(0xdeadbeef);
+        ret = InternetCrackUrlW(tests[i].url, tests[i].len, 0, &comp);
+        if (tests[i].host)
+        {
+            ok(ret, "got error %lu\n", GetLastError());
+            ok(comp.nPort == tests[i].port, "got port %u\n", comp.nPort);
+            ok(comp.dwHostNameLength == wcslen(tests[i].host), "got length %lu\n", comp.dwHostNameLength);
+            ok(comp.lpszHostName && !wcsncmp(comp.lpszHostName, tests[i].host, wcslen(tests[i].host)),
+               "got %s\n", wine_dbgstr_w(comp.lpszHostName));
+        }
+        else
+        {
+            todo_wine ok(!ret && GetLastError() == ERROR_INTERNET_UNRECOGNIZED_SCHEME, "got %d, error %lu\n",
+                         ret, GetLastError());
+            if (ret) ok(!comp.lpszHostName, "got a host\n");
+        }
+        winetest_pop_context();
+    }
+}
+
 static void fill_url_components(URL_COMPONENTSA *lpUrlComponents)
 {
     static CHAR http[]       = "http",
@@ -1410,6 +1469,7 @@ START_TEST(url)
     InternetCrackUrl_test();
     InternetCrackUrlW_test();
     test_long_file_urls();
+    test_url_length();
     InternetCreateUrlA_test();
     InternetCanonicalizeUrl_test();
 }
