@@ -2230,6 +2230,8 @@ BOOL WINAPI InternetCrackUrlW(const WCHAR *lpszUrl, DWORD dwUrlLength, DWORD dwF
                 {
                     if (*lpszcp == ':')
                         lpszPort = lpszcp;
+                    else if (*lpszcp == ']') /* the end of an IPv6 address */
+                        lpszPort = lpszNetLoc;
 
                     lpszcp++;
                 }
@@ -2246,9 +2248,16 @@ BOOL WINAPI InternetCrackUrlW(const WCHAR *lpszUrl, DWORD dwUrlLength, DWORD dwF
                         return FALSE;
                     if (lpszPort != lpszNetLoc && ++lpszPort != lpszNetLoc)
                     {
-                        lpUC->nPort = 0;
-                        for (; lpszPort < lpszNetLoc && *lpszPort >= '0' && *lpszPort <= '9'; lpszPort++)
-                            lpUC->nPort = lpUC->nPort * 10 + *lpszPort - '0';
+                        DWORD port = 0;
+
+                        for (; lpszPort < lpszNetLoc && *lpszPort >= '0' && *lpszPort <= '9' && port <= 0xffff; lpszPort++)
+                            port = port * 10 + *lpszPort - '0';
+                        if (lpUC->nScheme != INTERNET_SCHEME_FILE && (lpszPort != lpszNetLoc || port > 0xffff))
+                        {
+                            SetLastError(ERROR_INTERNET_INVALID_URL);
+                            return FALSE;
+                        }
+                        lpUC->nPort = port;
                     }
                     else switch (lpUC->nScheme)
                     {

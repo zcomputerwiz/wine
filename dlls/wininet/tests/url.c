@@ -984,6 +984,68 @@ static void test_long_file_urls(void)
     ok(comp.dwUrlPathLength == 7, "got %lu\n", comp.dwUrlPathLength);
 }
 
+static void test_url_port(void)
+{
+    static const struct
+    {
+        const WCHAR *url;
+        int port; /* -1: refused */
+        const WCHAR *host;
+    }
+    tests[] =
+    {
+        { L"http://a:0/", 0, L"a" },
+        { L"http://a:0080/", 80, L"a" },
+        { L"http://a:00000000000080/", 80, L"a" },
+        { L"http://a:65535/", 65535, L"a" },
+        { L"http://a:65536/", -1 },
+        { L"http://a:99999999999/", -1 },
+        { L"http://a:x/", -1 },
+        { L"http://a:80x/", -1 },
+        { L"http://a:0x50/", -1 },
+        { L"http://a:+80/", -1 },
+        { L"http://a:-1/", -1 },
+        { L"http://a: 80/", -1 },
+        { L"http://a:80 /", -1 },
+        { L"http://a:80:x/", -1 },
+        { L"http://u:p@h:/", 80, L"h" },
+        { L"http://u@h:x/", -1 },
+        { L"ftp://a:b/", -1 },
+        { L"xyz://a:b/", -1 },
+        { L"xyz://a:/", 0, L"a" },
+        { L"http://[::1]/", 80, L"[::1]" },
+        { L"http://[::1]:81/", 81, L"[::1]" },
+        { L"http://[::1]:x/", -1 },
+        { L"http://u:p@[::1]/", 80, L"[::1]" },
+        { L"https://[::1]", 443, L"[::1]" },
+        { L"file://srv:x/p", 0 },
+    };
+    URL_COMPONENTSW comp;
+    WCHAR host[32];
+    unsigned int i;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s", wine_dbgstr_w(tests[i].url));
+        memset(&comp, 0, sizeof(comp));
+        comp.dwStructSize = sizeof(comp);
+        comp.lpszHostName = host;
+        comp.dwHostNameLength = ARRAY_SIZE(host);
+        SetLastError(0xdeadbeef);
+        ret = InternetCrackUrlW(tests[i].url, 0, 0, &comp);
+        if (tests[i].port == -1)
+            ok(!ret && GetLastError() == ERROR_INTERNET_INVALID_URL, "got %d, error %lu\n", ret, GetLastError());
+        else
+        {
+            ok(ret, "got error %lu\n", GetLastError());
+            ok(comp.nPort == tests[i].port, "got port %u\n", comp.nPort);
+            if (tests[i].host) ok(!wcscmp(host, tests[i].host), "got %s\n", wine_dbgstr_w(host));
+        }
+        winetest_pop_context();
+    }
+}
+
 /* only the given length of the url counts */
 static void test_url_length(void)
 {
@@ -1470,6 +1532,7 @@ START_TEST(url)
     InternetCrackUrlW_test();
     test_long_file_urls();
     test_url_length();
+    test_url_port();
     InternetCreateUrlA_test();
     InternetCanonicalizeUrl_test();
 }
