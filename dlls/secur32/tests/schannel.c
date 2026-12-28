@@ -2108,6 +2108,170 @@ static void test_ncrypt_key_credentials(void)
     CertCloseStore(store, 0);
 }
 
+/* A handshake with a server in this process; returns what the client says at the end. */
+static SECURITY_STATUS do_handshake(CredHandle *client_cred, CredHandle *server_cred, const char *name, DWORD first_req,
+                                    DWORD req, CtxtHandle *client, SecBuffer *alert)
+{
+    const DWORD isc_req = ISC_REQ_CONFIDENTIALITY | ISC_REQ_STREAM | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_EXTENDED_ERROR;
+    const DWORD asc_req = ASC_REQ_CONFIDENTIALITY | ASC_REQ_STREAM | ASC_REQ_ALLOCATE_MEMORY;
+    SecBuffer client_out[2], server_in[2], server_out, client_in[2];
+    SecBufferDesc client_out_desc = { SECBUFFER_VERSION, 2, client_out }, server_in_desc = { SECBUFFER_VERSION, 2, server_in };
+    SecBufferDesc server_out_desc = { SECBUFFER_VERSION, 1, &server_out }, client_in_desc = { SECBUFFER_VERSION, 2, client_in };
+    SECURITY_STATUS status = SEC_E_INTERNAL_ERROR, server_status;
+    BOOL have_server = FALSE;
+    CtxtHandle server;
+    ULONG attrs;
+    int i;
+
+    memset(alert, 0, sizeof(*alert));
+    memset(&server_out, 0, sizeof(server_out));
+    SecInvalidateHandle(client);
+    for (i = 0; i < 10; i++)
+    {
+        memset(client_out, 0, sizeof(client_out));
+        client_out[0].BufferType = SECBUFFER_TOKEN;
+        client_out[1].BufferType = SECBUFFER_ALERT;
+        memset(client_in, 0, sizeof(client_in));
+        client_in[0] = server_out;
+        client_in[0].BufferType = SECBUFFER_TOKEN;
+        status = InitializeSecurityContextA(client_cred, i ? client : NULL, (SEC_CHAR *)name, isc_req | (i ? req : first_req),
+                                            0, 0, i ? &client_in_desc : NULL, 0, i ? NULL : client, &client_out_desc,
+                                            &attrs, NULL);
+        if (server_out.pvBuffer) FreeContextBuffer(server_out.pvBuffer);
+        memset(&server_out, 0, sizeof(server_out));
+        if (client_out[1].cbBuffer) *alert = client_out[1];
+        if (status != SEC_I_CONTINUE_NEEDED)
+        {
+            if (FAILED(status)) ok(!client_out[0].cbBuffer, "got a token of %lu bytes\n", client_out[0].cbBuffer);
+            if (client_out[0].cbBuffer) FreeContextBuffer(client_out[0].pvBuffer);
+            break;
+        }
+
+        memset(server_in, 0, sizeof(server_in));
+        server_in[0] = client_out[0];
+        server_out.BufferType = SECBUFFER_TOKEN;
+        server_status = AcceptSecurityContext(server_cred, have_server ? &server : NULL, &server_in_desc, asc_req, 0,
+                                              have_server ? NULL : &server, &server_out_desc, &attrs, NULL);
+        FreeContextBuffer(client_out[0].pvBuffer);
+        if (FAILED(server_status))
+        {
+            ok(0, "server: got %08lx\n", server_status);
+            break;
+        }
+        have_server = TRUE;
+    }
+    if (server_out.pvBuffer) FreeContextBuffer(server_out.pvBuffer);
+    if (have_server) DeleteSecurityContext(&server);
+    return status;
+}
+
+static void test_certificate_check(void)
+{
+    static const struct
+    {
+        const char *name;
+        DWORD cred_flags;
+        DWORD first_req, req;
+        SECURITY_STATUS status;
+        BYTE alert;
+    }
+    tests[] =
+    {
+        /* without a flag the issuer has to be trusted */
+        { "localhost", 0, 0, 0, SEC_E_UNTRUSTED_ROOT, 48 },
+        { "localhost", SCH_CRED_AUTO_CRED_VALIDATION, 0, 0, SEC_E_UNTRUSTED_ROOT, 48 },
+        { "localhost", SCH_CRED_NO_SERVERNAME_CHECK, 0, 0, SEC_E_UNTRUSTED_ROOT, 48 },
+        { "localhost", SCH_CRED_IGNORE_NO_REVOCATION_CHECK | SCH_CRED_IGNORE_REVOCATION_OFFLINE, 0, 0,
+          SEC_E_UNTRUSTED_ROOT, 48 },
+        { "localhost", SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_AUTO_CRED_VALIDATION, 0, 0, SEC_E_UNTRUSTED_ROOT, 48 },
+        /* a missing name is noticed first */
+        { NULL, 0, 0, 0, SEC_E_WRONG_PRINCIPAL, 80 },
+        { NULL, SCH_CRED_NO_SERVERNAME_CHECK, 0, 0, SEC_E_UNTRUSTED_ROOT, 48 },
+        /* the program does it by itself */
+        { "localhost", SCH_CRED_MANUAL_CRED_VALIDATION, 0, 0, SEC_E_OK },
+        { "localhost", 0, ISC_REQ_MANUAL_CRED_VALIDATION, ISC_REQ_MANUAL_CRED_VALIDATION, SEC_E_OK },
+        { "localhost", 0, ISC_REQ_MANUAL_CRED_VALIDATION, 0, SEC_E_OK },
+        { "localhost", 0, 0, ISC_REQ_MANUAL_CRED_VALIDATION, SEC_E_OK },
+        { "localhost", SCH_CRED_AUTO_CRED_VALIDATION, ISC_REQ_MANUAL_CRED_VALIDATION, ISC_REQ_MANUAL_CRED_VALIDATION, SEC_E_OK },
+        { NULL, 0, ISC_REQ_MANUAL_CRED_VALIDATION, ISC_REQ_MANUAL_CRED_VALIDATION, SEC_E_OK },
+    };
+    CRYPT_KEY_PROV_INFO info = { cspNameW, (WCHAR *)MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, 0, 0, NULL, AT_KEYEXCHANGE };
+    CRYPT_ALGORITHM_IDENTIFIER algorithm = { (char *)szOID_RSA_SHA256RSA };
+    BYTE subject[64];
+    CERT_NAME_BLOB name = { sizeof(subject), subject };
+    SCHANNEL_CRED client_cred, server_cred;
+    CredHandle client_handle, server_handle;
+    const CERT_CONTEXT *cert, *remote;
+    SECURITY_STATUS status;
+    CtxtHandle context;
+    SecBuffer alert;
+    HCRYPTPROV csp;
+    HCRYPTKEY key;
+    unsigned int i;
+    BOOL ret;
+
+    ret = CryptAcquireContextW(&csp, cspNameW, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET);
+    ok(ret, "got error %#lx\n", GetLastError());
+    if (!ret) return;
+    ret = CryptGenKey(csp, AT_KEYEXCHANGE, 2048 << 16 | CRYPT_EXPORTABLE, &key);
+    ok(ret, "got error %#lx\n", GetLastError());
+    ret = CertStrToNameW(X509_ASN_ENCODING, L"CN=localhost", CERT_X500_NAME_STR, NULL, subject, &name.cbData, NULL);
+    ok(ret, "got error %#lx\n", GetLastError());
+    cert = CertCreateSelfSignCertificate(csp, &name, 0, &info, &algorithm, NULL, NULL, NULL);
+    ok(cert != NULL, "got error %#lx\n", GetLastError());
+
+    init_cred(&server_cred);
+    server_cred.grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER;
+    server_cred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS;
+    server_cred.cCreds = 1;
+    server_cred.paCred = &cert;
+    status = AcquireCredentialsHandleA(NULL, unisp_name_a, SECPKG_CRED_INBOUND, NULL, &server_cred, NULL, NULL,
+                                       &server_handle, NULL);
+    ok(status == SEC_E_OK, "got %08lx\n", status);
+
+    for (i = 0; status == SEC_E_OK && i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%u", i);
+        init_cred(&client_cred);
+        client_cred.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+        client_cred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | tests[i].cred_flags;
+        status = AcquireCredentialsHandleA(NULL, unisp_name_a, SECPKG_CRED_OUTBOUND, NULL, &client_cred, NULL, NULL,
+                                           &client_handle, NULL);
+        ok(status == SEC_E_OK, "got %08lx\n", status);
+
+        status = do_handshake(&client_handle, &server_handle, tests[i].name, tests[i].first_req, tests[i].req, &context, &alert);
+        ok(status == tests[i].status, "got %08lx, expected %08lx\n", status, tests[i].status);
+        if (tests[i].alert)
+        {
+            const BYTE expect[] = { 0x15, 3, 3, 0, 2, 2, tests[i].alert };
+
+            ok(alert.cbBuffer == sizeof(expect), "got an alert of %lu bytes\n", alert.cbBuffer);
+            if (alert.cbBuffer == sizeof(expect))
+                ok(!memcmp(alert.pvBuffer, expect, sizeof(expect)), "got alert %u\n", ((BYTE *)alert.pvBuffer)[6]);
+        }
+        else ok(!alert.cbBuffer, "got an alert of %lu bytes\n", alert.cbBuffer);
+        if (alert.cbBuffer) FreeContextBuffer(alert.pvBuffer);
+
+        /* nothing can be done with a refused connection */
+        remote = NULL;
+        status = QueryContextAttributesA(&context, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &remote);
+        ok(status == (tests[i].status ? SEC_E_INVALID_HANDLE : SEC_E_OK), "got %08lx\n", status);
+        if (!status) CertFreeCertificateContext(remote);
+
+        DeleteSecurityContext(&context);
+        FreeCredentialsHandle(&client_handle);
+        status = SEC_E_OK;
+        winetest_pop_context();
+    }
+
+    FreeCredentialsHandle(&server_handle);
+    CryptDestroyKey(key);
+    CryptReleaseContext(csp, 0);
+    ret = CryptAcquireContextW(&csp, cspNameW, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET);
+    ok(ret, "got error %#lx\n", GetLastError());
+    CertFreeCertificateContext(cert);
+}
+
 START_TEST(schannel)
 {
     WSADATA wsa_data;
@@ -2121,6 +2285,7 @@ START_TEST(schannel)
     test_communication();
     test_application_protocol_negotiation();
     test_server_protocol_negotiation();
+    test_certificate_check();
     test_dtls();
     test_connection_shutdown();
 }
