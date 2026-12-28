@@ -2007,15 +2007,6 @@ static BOOL get_cert_hash(const CERT_CONTEXT *cert, BYTE hash[20])
     return CertGetCertificateContextProperty(cert, CERT_SHA1_HASH_PROP_ID, hash, &size);
 }
 
-/* asked in the same way as cryptnet does, which takes short forms of the scheme too */
-static BOOL is_file_url(const WCHAR *url)
-{
-    URL_COMPONENTSW comp = { sizeof(comp) };
-
-    comp.dwSchemeLength = 1;
-    return InternetCrackUrlW(url, 0, 0, &comp) && comp.nScheme == INTERNET_SCHEME_FILE;
-}
-
 static BOOL is_failed_url(const WCHAR *url, const CERT_CONTEXT *cert)
 {
     BOOL ret = FALSE;
@@ -2105,12 +2096,6 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
         {
             TRACE("Trying URL %s, %s\n", debugstr_w(urls->rgwszUrl[i]), pass ? "server" : "cache");
             if (pass && (cache_only || is_failed_url(urls->rgwszUrl[i], cert))) continue;
-            if (is_file_url(urls->rgwszUrl[i]))
-            {
-                WARN("a certificate must not open files\n");
-                pass = 1;
-                continue;
-            }
 
             start = GetTickCount64();
             if (start >= retrieval->end_time)
@@ -2120,13 +2105,18 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
             }
             timeout = retrieval->end_time - start;
             res = CryptRetrieveObjectByUrlW(urls->rgwszUrl[i], CONTEXT_OID_CERTIFICATE,
-             pass ? CRYPT_WIRE_ONLY_RETRIEVAL | CRYPT_AIA_RETRIEVAL : CRYPT_CACHE_ONLY_RETRIEVAL,
+             (pass ? CRYPT_WIRE_ONLY_RETRIEVAL : CRYPT_CACHE_ONLY_RETRIEVAL) | CRYPT_AIA_RETRIEVAL,
              timeout, (void**)&new_cert, NULL, NULL, NULL, &info);
             if(!res)
             {
                 DWORD error = GetLastError();
 
                 TRACE("CryptRetrieveObjectByUrlW failed: %lu\n", error);
+                if (error == ERROR_NOT_SUPPORTED) /* a file, and nobody was asked */
+                {
+                    pass = 1;
+                    continue;
+                }
                 if (!pass)
                 {
                     /* somebody else's list of revoked certificates must not be replaced by what the server sends now */

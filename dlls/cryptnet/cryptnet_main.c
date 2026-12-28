@@ -1537,6 +1537,13 @@ BOOL WINAPI CryptRetrieveObjectByUrlW(LPCWSTR pszURL, LPCSTR pszObjectOid,
         return FALSE;
     }
     ret = CRYPT_GetRetrieveFunction(pszURL, &retrieve, &hRetrieve);
+    if (ret && retrieve == File_RetrieveEncodedObjectW && (dwRetrievalFlags & CRYPT_AIA_RETRIEVAL))
+    {
+        /* Windows doesn't open files at all any more; here only the addresses in certificates come with this flag */
+        WARN("a certificate must not open files\n");
+        SetLastError(ERROR_NOT_SUPPORTED);
+        ret = FALSE;
+    }
     if (ret)
         ret = CRYPT_GetCreateFunction(pszObjectOid, &create, &hCreate);
     if (ret && retrieve == HTTP_RetrieveEncodedObjectW &&
@@ -1834,7 +1841,8 @@ static DWORD verify_cert_revocation_with_dist_points(const CRYPT_URL_ARRAY *arra
             }
             if ((now = GetTickCount64()) >= end_time) break;
             if (!CryptRetrieveObjectByUrlW(array->rgwszUrl[i], CONTEXT_OID_CRL,
-                    pass ? CRYPT_WIRE_ONLY_RETRIEVAL | CRYPT_DONT_CACHE_RESULT : CRYPT_CACHE_ONLY_RETRIEVAL,
+                    (pass ? CRYPT_WIRE_ONLY_RETRIEVAL | CRYPT_DONT_CACHE_RESULT : CRYPT_CACHE_ONLY_RETRIEVAL) |
+                    CRYPT_AIA_RETRIEVAL,
                     end_time - now, (void **)&crl, NULL, NULL, NULL, NULL))
             {
                 if (pass)

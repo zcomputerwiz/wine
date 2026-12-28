@@ -6627,12 +6627,17 @@ static void test_shared_address(void)
 }
 
 /* a certificate must not make a program open files */
-static void test_file_issuer(void)
+static void test_file_urls(void)
 {
+    BOOL (WINAPI *pCryptGetObjectUrl)(const char *, void *, DWORD, CRYPT_URL_ARRAY *, DWORD *, CRYPT_URL_INFO *, DWORD *, void *);
+    BOOL (WINAPI *pCryptRetrieveObjectByUrlW)(const WCHAR *, const char *, DWORD, DWORD, void **, HCRYPTASYNC,
+                                              CRYPT_CREDENTIALS *, void *, CRYPT_RETRIEVE_AUX_INFO *);
+    HMODULE cryptnet = LoadLibraryA("cryptnet.dll");
     static const WCHAR *schemes[] = { L"file:///", L"FILE:", L"fi:" };
     WCHAR path[MAX_PATH], file_name[MAX_PATH], url[MAX_PATH + 8];
     const CERT_CONTEXT *cert, *issuer;
     char issuer_name[64];
+    BYTE list[1024];
     HCRYPTPROV csp;
     HCRYPTKEY key;
     unsigned int i;
@@ -6665,6 +6670,50 @@ static void test_file_issuer(void)
         ok(status == CERT_TRUST_IS_PARTIAL_CHAIN, "%u: got %#lx\n", i, status);
         CertFreeCertificateContext(cert);
     }
+
+    for (i = 0; i < ARRAY_SIZE(schemes); i++)
+    {
+        winetest_push_context("%u", i);
+        swprintf(url, ARRAY_SIZE(url), L"%s%s", schemes[i], path);
+        cert = create_cert(csp, "CN=test", issuer_name, -1, NULL, szOID_CRL_DIST_POINTS, url, 1);
+        file = CreateFileW(file_name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        ok(file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError());
+        ret = WriteFile(file, list, create_list(csp, AT_SIGNATURE, issuer_name, cert, 1, 20, list, sizeof(list)), &size, NULL);
+        ok(ret, "got error %lu\n", GetLastError());
+        CloseHandle(file);
+        check_revocation(cert, issuer, 0, CRYPT_E_REVOCATION_OFFLINE);
+        CertFreeCertificateContext(cert);
+        winetest_pop_context();
+    }
+
+    /* a program sees the addresses all the same */
+    pCryptGetObjectUrl = (void *)GetProcAddress(cryptnet, "CryptGetObjectUrl");
+    pCryptRetrieveObjectByUrlW = (void *)GetProcAddress(cryptnet, "CryptRetrieveObjectByUrlW");
+    for (i = 0; i < 2; i++)
+    {
+        BYTE buf[1024];
+        CRYPT_URL_ARRAY *urls = (CRYPT_URL_ARRAY *)buf;
+        void *object = NULL;
+
+        winetest_push_context("%u", i);
+        swprintf(url, ARRAY_SIZE(url), L"file:///%s", path);
+        cert = create_cert(csp, "CN=test", issuer_name, -1, NULL, i ? szOID_CRL_DIST_POINTS : szOID_PKIX_CA_ISSUERS, url, 1);
+        wcscat(url, L"0");
+        size = sizeof(buf);
+        ret = pCryptGetObjectUrl(i ? URL_OID_CERTIFICATE_CRL_DIST_POINT : URL_OID_CERTIFICATE_ISSUER, (void *)cert, 0, urls,
+                                 &size, NULL, NULL, NULL);
+        ok(ret, "got error %#lx\n", GetLastError());
+        if (ret) ok(urls->cUrl == 1 && !wcscmp(urls->rgwszUrl[0], url), "got %lu, %s\n", urls->cUrl, debugstr_w(urls->rgwszUrl[0]));
+
+        SetLastError(0xdeadbeef);
+        ret = pCryptRetrieveObjectByUrlW(url, NULL, CRYPT_AIA_RETRIEVAL | (i ? CRYPT_CACHE_ONLY_RETRIEVAL : CRYPT_WIRE_ONLY_RETRIEVAL),
+                                         5000, &object, NULL, NULL, NULL, NULL);
+        ok(!ret && GetLastError() == ERROR_NOT_SUPPORTED, "got %d, error %#lx\n", ret, GetLastError());
+        if (ret) CryptMemFree(object);
+        CertFreeCertificateContext(cert);
+        winetest_pop_context();
+    }
+    FreeLibrary(cryptnet);
 
     DeleteFileW(file_name);
     CertFreeCertificateContext(issuer);
@@ -6743,7 +6792,7 @@ START_TEST(chain)
     test_bad_answers();
     test_second_answer();
     test_shared_address();
-    test_file_issuer();
+    test_file_urls();
     test_retrieval_redirect();
     testCreateCertChainEngine();
     testVerifyCertChainPolicy();
