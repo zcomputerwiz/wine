@@ -32,6 +32,9 @@
 #include <string.h>
 #include "wine/list.h"
 
+#define VALID_SECURITY_FLAGS (BG_SSL_ENABLE_CRL_CHECK | BG_SSL_IGNORE_CERT_CN_INVALID | BG_SSL_IGNORE_CERT_DATE_INVALID | \
+                              BG_SSL_IGNORE_UNKNOWN_CA | BG_SSL_IGNORE_CERT_WRONG_USAGE | BG_HTTP_REDIRECT_POLICY_ALLOW_REPORT | \
+                              BG_HTTP_REDIRECT_POLICY_DISALLOW | BG_HTTP_REDIRECT_POLICY_ALLOW_HTTPS_TO_HTTP)
 #define VALID_NOTIFY_FLAGS (BG_NOTIFY_JOB_TRANSFERRED | BG_NOTIFY_JOB_ERROR | BG_NOTIFY_DISABLE | \
                             BG_NOTIFY_JOB_MODIFICATION | BG_NOTIFY_FILE_TRANSFERRED)
 #define MAX_DESCRIPTION_LEN 1024
@@ -109,6 +112,7 @@ typedef struct
     BOOL renamed;               /* Complete is done with it */
     DWORD attributes;           /* of a local source, for the target */
     FILETIME modified;          /* of the source, zero when not known */
+    BOOL no_size;               /* the server's answer to HEAD didn't tell it, the one to GET has to */
     struct list entryFromJob;
     BackgroundCopyJobImpl *owner;
 } BackgroundCopyFileImpl;
@@ -156,8 +160,9 @@ BOOL get_retry_time(BackgroundCopyJobImpl *job, DWORD *wait);
 void update_total_size(BackgroundCopyJobImpl *job);
 HRESULT query_file(BackgroundCopyFileImpl *file);
 HRESULT transfer_file(BackgroundCopyFileImpl *file);
-BOOL is_transient_error(HRESULT code);
+BOOL is_transient_error(const BackgroundCopyJobImpl *job, HRESULT code);
 BOOL is_http_url(const WCHAR *url);
+HRESULT check_remote_name(const WCHAR *name);
 HRESULT check_file_names(const BG_FILE_INFO *info);
 HRESULT set_target_name(BackgroundCopyFileImpl *file);
 HRESULT prepare_target(BackgroundCopyFileImpl *file);

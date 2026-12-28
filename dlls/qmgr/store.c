@@ -787,7 +787,8 @@ static enum load_result load_records(BackgroundCopyJobImpl *job, struct reader *
     job->notify_flags = stored.notify_flags & VALID_NOTIFY_FLAGS;
     job->retry_delay = max(stored.retry_delay, MIN_RETRY_DELAY);
     job->no_progress_timeout = stored.no_progress_timeout;
-    job->http_options.flags = stored.http_flags;
+    /* an earlier version stored whatever it was given */
+    job->http_options.flags = stored.http_flags & VALID_SECURITY_FLAGS;
     job->error_count = stored.error_count;
     job->times.CreationTime = stored.created;
     job->times.ModificationTime = stored.modified;

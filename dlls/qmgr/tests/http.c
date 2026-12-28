@@ -147,6 +147,109 @@ static void send_continue_answer( SOCKET s, BOOL body )
     if (server_waits) WaitForSingleObject( slow_release, 20000 );
 }
 
+/* what test_changing_options gives to the job, always one of the two and always whole */
+static LONG changing_requests, changing_wrong;
+
+static void check_changing_headers( const char *request )
+{
+    char value[2000], auth[64];
+
+    get_header( request, "\r\nX-Winetest: ", value, sizeof(value) );
+    InterlockedIncrement( &changing_requests );
+    if (!(strlen( value ) == 1500 && strspn( value, "a" ) == 1500) && !(strlen( value ) == 20 && strspn( value, "b" ) == 20))
+        InterlockedIncrement( &changing_wrong );
+    get_header( request, "\r\nAuthorization: ", auth, sizeof(auth) );
+    if (auth[0]) InterlockedIncrement( &changing_wrong ); /* nobody asked for them */
+}
+
+/* the requests for /credentials/ and what came with them; the rest of the path are the steps: "auth" wants user:secret,
+ * "both" the same and offers Digest too, "other" and "same" are redirects to another or the same server */
+static char credentials_requests[16][64];
+static LONG credentials_count;
+
+static void send_credentials_answer( SOCKET s, const char *request, const char *path )
+{
+    char host[64], auth[512], answer[512]; /* Digest is long */
+    unsigned int len = strcspn( path, " " );
+    const char *other;
+    BOOL good, both = !strncmp( path, "/both", 5 );
+    LONG i;
+
+    get_header( request, "\r\nHost: ", host, sizeof(host) );
+    get_header( request, "\r\nAuthorization: ", auth, sizeof(auth) );
+    good = !strcmp( auth, "Basic dXNlcjpzZWNyZXQ=" ) || (both && !strncmp( auth, "Digest username=\"user\"", 22 ));
+    i = InterlockedIncrement( &credentials_count ) - 1;
+    if (i < ARRAY_SIZE(credentials_requests))
+        sprintf( credentials_requests[i], "%.*s %s%.*s %.24s", (int)strcspn( request, " " ), request,
+                 strstr( host, "localhost" ) ? "other" : "", len, path, good ? "yes" : auth[0] ? auth : "no" );
+    if ((both || !strncmp( path, "/auth", 5 )) && !good)
+        sprintf( answer, "HTTP/1.1 401 Who\r\nConnection: close\r\n%sWWW-Authenticate: Basic realm=\"winetest\"\r\n"
+                 "Content-Length: 0\r\n\r\n",
+                 both ? "WWW-Authenticate: Digest realm=\"winetest\", qop=\"auth\", algorithm=MD5, nonce=\"0123456789abcdef\"\r\n" : "" );
+    else
+    {
+        if (both || !strncmp( path, "/auth", 5 )) path += 5;
+        if (!strncmp( path, "/other", 6 ) || !strncmp( path, "/same", 5 ))
+        {
+            other = (path[1] == 'o') == !strstr( host, "localhost" ) ? "localhost" : "127.0.0.1";
+            path += path[1] == 'o' ? 6 : 5;
+            sprintf( answer, "HTTP/1.1 302 There\r\nConnection: close\r\nLocation: http://%s:%u/credentials%.*s\r\n"
+                     "Content-Length: 0\r\n\r\n", other, port, (int)strcspn( path, " " ), path );
+        }
+        else sprintf( answer, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", (int)strlen( new_content ),
+                      strncmp( request, "HEAD ", 5 ) ? new_content : "" );
+    }
+    send( s, answer, strlen( answer ), 0 );
+}
+
+/* The answer to HEAD does not tell the size of the file, and maybe the one to GET neither. */
+static void send_sizeless_answer( SOCKET s, const char *request, const char *path )
+{
+    static const struct { const char *path, *head; } tests[] =
+    {
+        { "/length ", "200 OK\r\nContent-Length: 22\r\n" },
+        { "/dated ", "200 OK\r\nContent-Length: 22\r\nLast-Modified: Sat, 03 Feb 2001 04:05:06 GMT\r\n" },
+        { "/range ", "206 Partial\r\nContent-Length: 22\r\nContent-Range: bytes 0-21/22\r\n" },
+        { "/part ", "206 Partial\r\nContent-Length: 22\r\nContent-Range: bytes 0-21/40\r\n" },
+        { "/unknown ", "206 Partial\r\nContent-Length: 22\r\nContent-Range: bytes 0-21/*\r\n" },
+        { "/nothing ", "200 OK\r\n" },
+        { "/bad ", "416 Range\r\nContent-Length: 0\r\n" },
+        { "/missing ", "404 Missing\r\nContent-Length: 0\r\n" },
+        { "/huge ", "206 Partial\r\nContent-Length: 2147483647\r\nContent-Range: bytes 0-2147483646/3000000000\r\n" },
+        /* the size is the number that stands for an unknown one */
+        { "/most ", "206 Partial\r\nContent-Length: 2147483647\r\nContent-Range: bytes 0-2147483646/18446744073709551615\r\n" },
+        { "/most-whole ", "206 Partial\r\nContent-Length: 22\r\nContent-Range: bytes 0-18446744073709551614/18446744073709551615\r\n" },
+        { "/most-length ", "200 OK\r\nContent-Length: 18446744073709551615\r\n" },
+        { "/most-head ", "206 Partial\r\nContent-Length: 22\r\nContent-Range: bytes 0-21/22\r\n" },
+    };
+    char answer[512];
+    unsigned int i;
+
+    if (!strncmp( request, "HEAD ", 5 ))
+    {
+        InterlockedIncrement( &head_count );
+        sprintf( answer, "HTTP/1.1 200 OK\r\nConnection: close\r\n%s\r\n",
+                 !strncmp( path, "/dated ", 7 ) ? "Last-Modified: Sat, 03 Feb 2001 04:05:06 GMT\r\n" :
+                 !strncmp( path, "/most-head ", 11 ) ? "Content-Length: 18446744073709551615\r\n" : "" );
+        send( s, answer, strlen( answer ), 0 );
+        return;
+    }
+    if (InterlockedIncrement( &get_count ) == 1)
+    {
+        get_header( request, "\r\nRange: ", last_range, sizeof(last_range) );
+        get_header( request, "\r\nIf-Unmodified-Since: ", last_condition, sizeof(last_condition) );
+    }
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        if (strncmp( path, tests[i].path, strlen( tests[i].path ) )) continue;
+        sprintf( answer, "HTTP/1.1 %sConnection: close\r\n\r\n%s", tests[i].head,
+                 strstr( tests[i].head, "Length: 0" ) ? "" : new_content );
+        if (!strncmp( path, "/huge ", 6 ) && !strstr( request, "\r\nRange: " ))
+            sprintf( answer, "HTTP/1.1 200 OK\r\nContent-Length: 3000000000\r\nConnection: close\r\n\r\n%s", new_content );
+        send( s, answer, strlen( answer ), 0 );
+    }
+}
+
 static void send_answer( SOCKET s, const char *request )
 {
     BOOL body = strncmp( request, "HEAD ", 5 ), first = TRUE;
@@ -159,6 +262,16 @@ static void send_answer( SOCKET s, const char *request )
     BOOL cut = !strncmp( path ? path : "", "/whole-", 7 );
 
     if (!path) return;
+    if (!strncmp( path, "/sizeless/", 10 ))
+    {
+        send_sizeless_answer( s, request, path + 9 );
+        return;
+    }
+    if (!strncmp( path, "/credentials/", 13 ))
+    {
+        send_credentials_answer( s, request, path + 12 );
+        return;
+    }
     if (!strncmp( path, "/continue ", 10 ))
     {
         if (body)
@@ -186,6 +299,7 @@ static void send_answer( SOCKET s, const char *request )
             return;
         }
     }
+    if (!strncmp( path, "/headers/", 9 )) check_changing_headers( request );
     if (!strncmp( path, "/chunked ", 9 ))
     {
         /* the first chunk of two */
@@ -508,6 +622,42 @@ static void test_partial( const char *path, HRESULT expect, BOOL transient )
     winetest_pop_context();
 }
 
+/* without a size in the answer to HEAD the one to GET has to tell it */
+static void test_sizeless( const char *path, HRESULT expect )
+{
+    winetest_push_context( "%s", path );
+    head_count = get_count = 0;
+    last_range[0] = last_condition[0] = 0;
+    if (expect) test_partial( path, expect, FALSE );
+    else test_success( path );
+    ok( head_count == 1 || broken( head_count > 1 && expect == BG_E_MISSING_FILE_SIZE ), "got %ld HEAD requests\n", head_count );
+    ok( get_count == 1 || broken( get_count > 1 && expect ), "got %ld GET requests\n", get_count );
+    ok( !strcmp( last_range, "bytes=0-2147483646" ), "got range %s\n", last_range );
+    ok( !strcmp( last_condition, strstr( path, "dated" ) ? "Sat, 03 Feb 2001 04:05:06 GMT" : "" ), "got condition %s\n", last_condition );
+    winetest_pop_context();
+}
+
+static void test_impossible_size( const char *path, LONG requests )
+{
+    IBackgroundCopyJob *job;
+    BG_JOB_STATE state;
+    HRESULT hr;
+
+    winetest_push_context( "%s", path );
+    get_count = 0;
+    if ((job = start_job( path )))
+    {
+        state = wait_job( job );
+        ok( state == BG_JOB_STATE_ERROR, "got state %d\n", state );
+        check_error_context( job, BG_ERROR_CONTEXT_LOCAL_FILE, E_INVALIDARG );
+        ok( get_count == requests, "got %ld GET requests\n", get_count );
+        hr = IBackgroundCopyJob_Cancel( job );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        IBackgroundCopyJob_Release( job );
+    }
+    winetest_pop_context();
+}
+
 /* a chunked answer without its end; Windows wants the size of a file, and has an error before that */
 static void test_chunked(void)
 {
@@ -517,6 +667,7 @@ static void test_chunked(void)
     if (!(job = start_job( "/chunked" ))) return;
     state = wait_job( job );
     ok( state == BG_JOB_STATE_ERROR, "got state %d\n", state );
+    check_error( job, BG_E_MISSING_FILE_SIZE );
     IBackgroundCopyJob_Complete( job );
     check_target( old_content );
     IBackgroundCopyJob_Release( job );
@@ -1435,6 +1586,153 @@ static void test_two_files(void)
     IBackgroundCopyJob_Release( job );
 }
 
+/* the program can change what goes with the requests while they are sent */
+static void test_changing_options(void)
+{
+    IBackgroundCopyJobHttpOptions *options;
+    WCHAR url[128], name[MAX_PATH], headers[2][1600];
+    BG_AUTH_CREDENTIALS cred;
+    IBackgroundCopyJob2 *job2;
+    IBackgroundCopyJob *job;
+    unsigned int i, count;
+    BG_JOB_STATE state;
+    HRESULT hr;
+
+    for (i = 0; i < 2; i++)
+    {
+        unsigned int j, len = i ? 20 : 1500;
+
+        lstrcpyW( headers[i], L"X-Winetest: " );
+        for (j = 0; j < len; j++) headers[i][12 + j] = i ? 'b' : 'a';
+        headers[i][12 + len] = 0;
+    }
+    if (!(job = create_job( "/headers/0" ))) return;
+    for (i = 1; i < 40; i++)
+    {
+        swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%u/headers/%u", port, i );
+        swprintf( name, ARRAY_SIZE(name), L"%s%u", target, i );
+        hr = IBackgroundCopyJob_AddFile( job, url, name );
+        ok( hr == S_OK, "got %#lx\n", hr );
+    }
+    hr = IBackgroundCopyJob_QueryInterface( job, &IID_IBackgroundCopyJobHttpOptions, (void **)&options );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    hr = IBackgroundCopyJob_QueryInterface( job, &IID_IBackgroundCopyJob2, (void **)&job2 );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    cred.Target = BG_AUTH_TARGET_SERVER;
+    cred.Scheme = BG_AUTH_SCHEME_BASIC;
+    changing_requests = changing_wrong = 0;
+
+    /* Windows begins again after each change */
+    for (count = 0; count < 100; count++)
+    {
+        hr = IBackgroundCopyJobHttpOptions_SetCustomHeaders( options, headers[count % 2] );
+        if (hr != S_OK) break;
+        cred.Credentials.Basic.UserName = (WCHAR *)(count % 2 ? L"somebody" : L"user");
+        cred.Credentials.Basic.Password = (WCHAR *)(count % 2 ? L"else" : L"secret");
+        hr = IBackgroundCopyJob2_SetCredentials( job2, &cred );
+        if (hr != S_OK) break;
+        if (!count) resume_job( job );
+    }
+    ok( hr == S_OK, "got %#lx after %u changes\n", hr, count );
+    state = wait_job( job );
+    ok( state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
+    ok( changing_requests >= 40, "got %ld requests\n", changing_requests );
+    ok( !changing_wrong, "%ld of %ld requests were wrong\n", changing_wrong, changing_requests );
+
+    IBackgroundCopyJob2_Release( job2 );
+    IBackgroundCopyJobHttpOptions_Release( options );
+    IBackgroundCopyJob_Cancel( job );
+    IBackgroundCopyJob_Release( job );
+}
+
+/* The job's credentials are for whoever asks for them, at each address of its own. */
+static void test_credentials(void)
+{
+    static const struct
+    {
+        const char *path;
+        BG_AUTH_SCHEME scheme;
+        const WCHAR *password;
+        HRESULT hr;
+        const char *requests[6]; /* of the first half, the same follow with GET */
+        BG_AUTH_SCHEME scheme2;
+    }
+    tests[] =
+    {
+        { "/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/ok no" }},
+        { "/auth/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/auth/ok no", "/auth/ok yes" }},
+        { "/other/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/other/ok no", "other/ok no" }},
+        { "/auth/other/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/auth/other/ok no", "/auth/other/ok yes", "other/ok no" }},
+        { "/auth/same/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/auth/same/ok no", "/auth/same/ok yes", "/ok no" }},
+        { "/other/auth/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/other/auth/ok no", "other/auth/ok no", "other/auth/ok yes" }},
+        { "/auth/other/auth/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/auth/other/auth/ok no", "/auth/other/auth/ok yes",
+          "other/auth/ok no", "other/auth/ok yes" }},
+        { "/auth/ok", BG_AUTH_SCHEME_BASIC, L"wrong", 0x80190191, { "/auth/ok no", "/auth/ok Basic dXNlcjp3cm9uZw==" }},
+        /* not for a server that doesn't take these */
+        { "/auth/ok", BG_AUTH_SCHEME_DIGEST, L"secret", 0x80190191, { "/auth/ok no" }},
+        { "/auth/ok", 0, NULL, 0x80190191, { "/auth/ok no" }},
+        /* the server takes both, and we needn't know both */
+        { "/both/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/both/ok no", "/both/ok yes" }},
+        { "/both/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/both/ok no", "/both/ok yes" }, BG_AUTH_SCHEME_DIGEST },
+        { "/auth/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/auth/ok no", "/auth/ok yes" }, BG_AUTH_SCHEME_DIGEST },
+    };
+    IBackgroundCopyJob2 *job2;
+    IBackgroundCopyJob *job;
+    unsigned int i, j, k;
+    BG_JOB_STATE state;
+    char path[64];
+    HRESULT hr;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%u", i );
+        memset( credentials_requests, 0, sizeof(credentials_requests) );
+        credentials_count = 0;
+        sprintf( path, "/credentials%s", tests[i].path );
+        if ((job = create_job( path )))
+        {
+            if (tests[i].scheme)
+            {
+                BG_AUTH_CREDENTIALS cred = { BG_AUTH_TARGET_SERVER, tests[i].scheme };
+
+                hr = IBackgroundCopyJob_QueryInterface( job, &IID_IBackgroundCopyJob2, (void **)&job2 );
+                ok( hr == S_OK, "got %#lx\n", hr );
+                cred.Credentials.Basic.UserName = (WCHAR *)L"user";
+                cred.Credentials.Basic.Password = (WCHAR *)tests[i].password;
+                hr = IBackgroundCopyJob2_SetCredentials( job2, &cred );
+                ok( hr == S_OK, "got %#lx\n", hr );
+                if (tests[i].scheme2)
+                {
+                    cred.Scheme = tests[i].scheme2;
+                    hr = IBackgroundCopyJob2_SetCredentials( job2, &cred );
+                    ok( hr == S_OK, "got %#lx\n", hr );
+                }
+                IBackgroundCopyJob2_Release( job2 );
+            }
+            resume_job( job );
+            state = wait_job( job );
+            ok( state == (tests[i].hr ? BG_JOB_STATE_ERROR : BG_JOB_STATE_TRANSFERRED), "got state %d\n", state );
+            if (state == BG_JOB_STATE_ERROR) check_error( job, tests[i].hr );
+            for (j = k = 0; j < 2 && !(j && tests[i].hr); j++)
+            {
+                unsigned int l;
+
+                for (l = 0; l < ARRAY_SIZE(tests[i].requests) && tests[i].requests[l]; l++, k++)
+                {
+                    char expect[64];
+
+                    sprintf( expect, "%s %s", j ? "GET" : "HEAD", tests[i].requests[l] );
+                    ok( !strcmp( credentials_requests[k], expect ), "%u: got %s, expected %s\n", k, credentials_requests[k], expect );
+                }
+            }
+            ok( credentials_count == k || broken( tests[i].hr && credentials_count > k ) /* tries them again */, "got %ld requests, expected %u\n", credentials_count, k );
+            IBackgroundCopyJob_Cancel( job );
+            IBackgroundCopyJob_Release( job );
+        }
+        winetest_pop_context();
+    }
+}
+
 /* The service ends, properly or not, and starts again for the next call. FALSE where only an administrator may do that. */
 static BOOL restart_service( BOOL kill )
 {
@@ -1742,10 +2040,34 @@ START_TEST(http)
     test_partial( "/both-wrong", BG_E_CONNECTION_CLOSED, TRUE );
     test_short( "/short", 1000 );
     test_short( "/huge", 5 * (ULONGLONG)0x40000000 );
+    test_short( "/sizeless/huge", 3000000000 );
     test_chunked();
+    test_sizeless( "/sizeless/length", S_OK );
+    test_sizeless( "/sizeless/dated", S_OK );
+    test_sizeless( "/sizeless/range", S_OK );
+    test_sizeless( "/sizeless/part", BG_E_INVALID_SERVER_RESPONSE );
+    test_sizeless( "/sizeless/unknown", BG_E_INVALID_SERVER_RESPONSE );
+    test_sizeless( "/sizeless/nothing", BG_E_MISSING_FILE_SIZE );
+    test_sizeless( "/sizeless/bad", BG_E_MISSING_FILE_SIZE );
+    test_sizeless( "/sizeless/missing", 0x80190194 );
+    test_sizeless( "/sizeless/most-whole", BG_E_INVALID_SERVER_RESPONSE );
+    if (strcmp( winetest_platform, "wine" ))
+    {
+        /* Windows takes the number for a size, and can't make such a file */
+        test_impossible_size( "/sizeless/most", 1 );
+        test_impossible_size( "/sizeless/most-head", 0 );
+    }
+    else
+    {
+        test_sizeless( "/sizeless/most", BG_E_INVALID_SERVER_RESPONSE );
+        test_sizeless( "/sizeless/most-length", BG_E_MISSING_FILE_SIZE );
+        test_sizeless( "/sizeless/most-head", S_OK );
+    }
     test_other_errors();
     test_suspend();
     test_two_files();
+    test_changing_options();
+    test_credentials();
     test_continue( MODE_RANGES, TRUE, 1, 2 );
     test_continue( MODE_NO_DATE, FALSE, 1, 2 );
     test_continue( MODE_NO_RANGES, TRUE, 1, 2 );

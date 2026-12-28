@@ -40,6 +40,7 @@ struct request
     HRESULT error;
     DWORD   secure_failure;
     DWORD   read_size;
+    BOOL    redirected;
     char    buf[4096];
 };
 
@@ -132,10 +133,14 @@ static HRESULT WINAPI BackgroundCopyFile_GetRemoteName(
     LPWSTR *pVal)
 {
     BackgroundCopyFileImpl *file = impl_from_IBackgroundCopyFile2(iface);
+    HRESULT hr;
 
     TRACE("(%p)->(%p)\n", file, pVal);
 
-    return return_strval(file->info.RemoteName, pVal);
+    EnterCriticalSection(&file->owner->cs);
+    hr = return_strval(file->info.RemoteName, pVal);
+    LeaveCriticalSection(&file->owner->cs);
+    return hr;
 }
 
 static HRESULT WINAPI BackgroundCopyFile_GetLocalName(
@@ -258,9 +263,13 @@ static HRESULT set_last_error(BackgroundCopyFileImpl *file, BG_ERROR_CONTEXT con
 }
 
 /* Is it worth another attempt later? As on Windows. */
-BOOL is_transient_error(HRESULT code)
+BOOL is_transient_error(const BackgroundCopyJobImpl *job, HRESULT code)
 {
     unsigned int status = HRESULT_CODE(code);
+
+    /* the job doesn't want to go there, now or later */
+    if (HRESULT_FACILITY(code) == FACILITY_HTTP && status >= 300 && status < 400 && status != 304 &&
+        (job->http_options.flags & BG_HTTP_REDIRECT_POLICY_DISALLOW)) return FALSE;
 
     if (HRESULT_FACILITY(code) == FACILITY_HTTP)
         return status < 400 || status == 408 || status == 409 || (status >= 500 && status != 505);
@@ -296,6 +305,7 @@ BOOL is_transient_error(HRESULT code)
     case ERROR_WINHTTP_CONNECTION_ERROR:
     case ERROR_WINHTTP_RESEND_REQUEST:
     case ERROR_WINHTTP_INVALID_SERVER_RESPONSE:
+    case ERROR_WINHTTP_REDIRECT_FAILED:
         return TRUE;
     }
     return FALSE;
@@ -387,8 +397,46 @@ static DWORD error_from_secure_failure(DWORD failure)
     if (failure & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA) return ERROR_WINHTTP_SECURE_INVALID_CA;
     if (failure & WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID) return ERROR_WINHTTP_SECURE_CERT_CN_INVALID;
     if (failure & WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID) return ERROR_WINHTTP_SECURE_CERT_DATE_INVALID;
+    if (failure & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED) return ERROR_WINHTTP_SECURE_CERT_REVOKED;
+    if (failure & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED) return ERROR_WINHTTP_SECURE_CERT_REV_FAILED;
     if (failure & WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE) return ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE;
     return ERROR_WINHTTP_SECURE_FAILURE;
+}
+
+/* where the request is now, after the redirects */
+static WCHAR *get_request_url(HINTERNET req)
+{
+    WCHAR *url;
+    DWORD size = 0;
+
+    if (WinHttpQueryOption(req, WINHTTP_OPTION_URL, NULL, &size) || GetLastError() != ERROR_INSUFFICIENT_BUFFER) return NULL;
+    if (!(url = malloc(size))) return NULL;
+    if (WinHttpQueryOption(req, WINHTTP_OPTION_URL, url, &size)) return url;
+    free(url);
+    return NULL;
+}
+
+/* WinHTTP has one error for a redirect from https: to http: and for too many redirects. For the first one the error of the job is
+ * the status of the answer, as on Windows. */
+static HRESULT error_from_redirect(HINTERNET req)
+{
+    HRESULT hr = HRESULT_FROM_WIN32(ERROR_WINHTTP_REDIRECT_FAILED);
+    WCHAR *url, *location;
+    DWORD status, size = 0;
+
+    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, NULL, NULL, &size, NULL) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || !(location = malloc(size))) return hr;
+    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, NULL, location, &size, NULL) &&
+        !wcsnicmp(location, L"http:", 5) && (url = get_request_url(req)))
+    {
+        size = sizeof(status);
+        if (!wcsnicmp(url, L"https:", 6) &&
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &size, NULL))
+            hr = MAKE_HRESULT(SEVERITY_ERROR, FACILITY_HTTP, status);
+        free(url);
+    }
+    free(location);
+    return hr;
 }
 
 /* This is not called with the job, which may be gone or at another request by then. */
@@ -411,12 +459,17 @@ static void CALLBACK progress_callback_http(HINTERNET handle, DWORD_PTR context,
         request->secure_failure = *(DWORD *)buf;
         return; /* WINHTTP_CALLBACK_STATUS_REQUEST_ERROR follows */
 
+    case WINHTTP_CALLBACK_STATUS_REDIRECT:
+        request->redirected = TRUE;
+        return;
+
     case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
     {
         DWORD error = ((WINHTTP_ASYNC_RESULT *)buf)->dwError;
 
         if (error == ERROR_WINHTTP_SECURE_FAILURE) error = error_from_secure_failure(request->secure_failure);
-        request->error = HRESULT_FROM_WIN32(error);
+        if (error == ERROR_WINHTTP_REDIRECT_FAILED) request->error = error_from_redirect(handle);
+        else request->error = HRESULT_FROM_WIN32(error);
         break;
     }
 
@@ -467,53 +520,57 @@ static HRESULT wait_for_completion(BackgroundCopyFileImpl *file, struct request 
     }
 }
 
-static UINT target_from_index(UINT index)
+/* The best of the job's credentials that the server or the proxy takes. As on Windows they are sent only to one that has asked.
+ * WinHTTP has no Digest and no Passport yet; another scheme that the server offers too must get its turn. */
+static BOOL add_credentials(HINTERNET req, BackgroundCopyJobImpl *job, DWORD status)
 {
-    switch (index)
+    static const struct { BG_AUTH_SCHEME job; DWORD http; } schemes[] =
     {
-    case 0: return WINHTTP_AUTH_TARGET_SERVER;
-    case 1: return WINHTTP_AUTH_TARGET_PROXY;
-    default:
-        ERR("unhandled index %u\n", index);
+        { BG_AUTH_SCHEME_NEGOTIATE, WINHTTP_AUTH_SCHEME_NEGOTIATE },
+        { BG_AUTH_SCHEME_NTLM, WINHTTP_AUTH_SCHEME_NTLM },
+        { BG_AUTH_SCHEME_BASIC, WINHTTP_AUTH_SCHEME_BASIC },
+    };
+    BG_AUTH_TARGET job_target = status == HTTP_STATUS_PROXY_AUTH_REQ ? BG_AUTH_TARGET_PROXY : BG_AUTH_TARGET_SERVER;
+    DWORD supported, first, target;
+    BOOL ret = FALSE;
+    unsigned int i;
+
+    if (!WinHttpQueryAuthSchemes(req, &supported, &first, &target)) return FALSE;
+    target = job_target == BG_AUTH_TARGET_PROXY ? WINHTTP_AUTH_TARGET_PROXY : WINHTTP_AUTH_TARGET_SERVER;
+
+    /* the program can change them at any time */
+    EnterCriticalSection(&job->cs);
+    for (i = 0; i < ARRAY_SIZE(schemes); i++)
+    {
+        const BG_AUTH_CREDENTIALS *creds = &job->http_options.creds[job_target - 1][schemes[i].job - 1];
+
+        if (!(supported & schemes[i].http) || !creds->Credentials.Basic.UserName) continue;
+        ret = WinHttpSetCredentials(req, target, schemes[i].http, creds->Credentials.Basic.UserName,
+                                    creds->Credentials.Basic.Password, NULL);
         break;
     }
-    return 0;
+    LeaveCriticalSection(&job->cs);
+    return ret;
 }
 
-static UINT scheme_from_index(UINT index)
+/* The headers of the program. They go with the request, which has copied them when it returns. */
+static BOOL send_request_headers(HINTERNET req, BackgroundCopyJobImpl *job, struct request *request)
 {
-    switch (index)
+    WCHAR *headers = NULL;
+    BOOL ret;
+
+    EnterCriticalSection(&job->cs);
+    if (job->http_options.headers && !(headers = wcsdup(job->http_options.headers)))
     {
-    case 0: return WINHTTP_AUTH_SCHEME_BASIC;
-    case 1: return WINHTTP_AUTH_SCHEME_NTLM;
-    case 2: return WINHTTP_AUTH_SCHEME_PASSPORT;
-    case 3: return WINHTTP_AUTH_SCHEME_DIGEST;
-    case 4: return WINHTTP_AUTH_SCHEME_NEGOTIATE;
-    default:
-        ERR("unhandled index %u\n", index);
-        break;
+        LeaveCriticalSection(&job->cs);
+        SetLastError(ERROR_OUTOFMEMORY);
+        return FALSE;
     }
-    return 0;
-}
+    LeaveCriticalSection(&job->cs);
 
-static BOOL set_request_credentials(HINTERNET req, BackgroundCopyJobImpl *job)
-{
-    UINT i, j;
-
-    for (i = 0; i < BG_AUTH_TARGET_PROXY; i++)
-    {
-        UINT target = target_from_index(i);
-        for (j = 0; j < BG_AUTH_SCHEME_PASSPORT; j++)
-        {
-            UINT scheme = scheme_from_index(j);
-            const WCHAR *username = job->http_options.creds[i][j].Credentials.Basic.UserName;
-            const WCHAR *password = job->http_options.creds[i][j].Credentials.Basic.Password;
-
-            if (!username) continue;
-            if (!WinHttpSetCredentials(req, target, scheme, username, password, NULL)) return FALSE;
-        }
-    }
-    return TRUE;
+    ret = WinHttpSendRequest(req, headers, ~0u, NULL, 0, 0, (DWORD_PTR)request);
+    free(headers);
+    return ret;
 }
 
 struct connection
@@ -530,12 +587,20 @@ static void close_connection(struct connection *conn)
     if (conn->request) release_request(conn->request);
 }
 
+#define MAX_FIRST_RANGE 0x7fffffff
+
 /* Only when the file has not changed since the server told its size, and only what is not there yet. */
 static BOOL add_conditions(BackgroundCopyFileImpl *file, HINTERNET req)
 {
     WCHAR time[WINHTTP_TIME_FORMAT_BUFSIZE / sizeof(WCHAR)], header[128];
     SYSTEMTIME st;
 
+    /* as on Windows, for the size in the answer */
+    if (file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN)
+    {
+        swprintf(header, ARRAY_SIZE(header), L"Range: bytes=0-%u\r\n", MAX_FIRST_RANGE - 1);
+        if (!WinHttpAddRequestHeaders(req, header, ~0u, WINHTTP_ADDREQ_FLAG_ADD)) return FALSE;
+    }
     if (!file->modified.dwLowDateTime && !file->modified.dwHighDateTime) return TRUE;
     if (!FileTimeToSystemTime(&file->modified, &st) || !WinHttpTimeFromSystemTime(&st, time)) return FALSE;
     swprintf(header, ARRAY_SIZE(header), L"If-Unmodified-Since: %s\r\n", time);
@@ -546,10 +611,59 @@ static BOOL add_conditions(BackgroundCopyFileImpl *file, HINTERNET req)
     return WinHttpAddRequestHeaders(req, header, ~0u, WINHTTP_ADDREQ_FLAG_ADD);
 }
 
+static BOOL set_security_options(HINTERNET req, ULONG flags)
+{
+    static const struct { ULONG flag; DWORD ignore; } map[] =
+    {
+        { BG_SSL_IGNORE_CERT_CN_INVALID, SECURITY_FLAG_IGNORE_CERT_CN_INVALID },
+        { BG_SSL_IGNORE_CERT_DATE_INVALID, SECURITY_FLAG_IGNORE_CERT_DATE_INVALID },
+        { BG_SSL_IGNORE_UNKNOWN_CA, SECURITY_FLAG_IGNORE_UNKNOWN_CA },
+        { BG_SSL_IGNORE_CERT_WRONG_USAGE, SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE },
+    };
+    DWORD ignore = 0, feature = WINHTTP_ENABLE_SSL_REVOCATION, policy;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(map); i++) if (flags & map[i].flag) ignore |= map[i].ignore;
+    if (ignore && !WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &ignore, sizeof(ignore))) return FALSE;
+    if ((flags & BG_SSL_ENABLE_CRL_CHECK) &&
+        !WinHttpSetOption(req, WINHTTP_OPTION_ENABLE_FEATURE, &feature, sizeof(feature))) return FALSE;
+
+    if (flags & BG_HTTP_REDIRECT_POLICY_DISALLOW) policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    else if (flags & BG_HTTP_REDIRECT_POLICY_ALLOW_HTTPS_TO_HTTP) policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    else policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    return WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
+}
+
+/* The job asked to be told where the file really is. The next request goes there at once. */
+static void set_remote_name(BackgroundCopyFileImpl *file, HINTERNET req)
+{
+    BackgroundCopyJobImpl *job = file->owner;
+    WCHAR *url;
+
+    if (!(url = get_request_url(req))) return;
+    if (FAILED(check_remote_name(url)))
+    {
+        WARN("%s is no name for a file\n", debugstr_w(url));
+        free(url);
+        return;
+    }
+    TRACE("%s -> %s\n", debugstr_w(file->info.RemoteName), debugstr_w(url));
+    EnterCriticalSection(&job->cs);
+    free(file->info.RemoteName);
+    file->info.RemoteName = url;
+    save_job(job);
+    LeaveCriticalSection(&job->cs);
+}
+
+#define MAX_CREDENTIALS 10 /* for a server that asks at every address it sends us to */
+
 /* Until the answer is there. The caller closes the connection, also after an error. */
 static HRESULT send_request(BackgroundCopyFileImpl *file, const WCHAR *verb, struct connection *conn, DWORD *status)
 {
     BackgroundCopyJobImpl *job = file->owner;
+    ULONG flags = job->http_options.flags;
+    BOOL tried[2] = {FALSE};
+    unsigned int i;
     struct request *request;
     WCHAR host[MAX_PATH];
     URL_COMPONENTSW uc;
@@ -575,26 +689,41 @@ static HRESULT send_request(BackgroundCopyFileImpl *file, const WCHAR *verb, str
     if (!(conn->ses = WinHttpOpen(NULL, 0, NULL, NULL, WINHTTP_FLAG_ASYNC))) goto failed;
     WinHttpSetStatusCallback(conn->ses, progress_callback_http,
                              WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_SECURE_FAILURE |
-                             WINHTTP_CALLBACK_FLAG_HANDLES, 0);
+                             WINHTTP_CALLBACK_FLAG_REDIRECT | WINHTTP_CALLBACK_FLAG_HANDLES, 0);
     if (!(conn->con = WinHttpConnect(conn->ses, uc.lpszHostName, uc.nPort, 0))) goto failed;
     if (!(conn->req = WinHttpOpenRequest(conn->con, verb, uc.lpszUrlPath, NULL, NULL, NULL,
                                          uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0))) goto failed;
     /* a second reference, which goes when the request is closed */
     if (!WinHttpSetOption(conn->req, WINHTTP_OPTION_CONTEXT_VALUE, &request, sizeof(request))) goto failed;
     InterlockedIncrement(&request->ref);
-    if (!set_request_credentials(conn->req, job)) goto failed;
+    if (!set_security_options(conn->req, flags)) goto failed;
     /* the bytes of the file, which are counted */
     if (!WinHttpAddRequestHeaders(conn->req, L"Accept-Encoding: identity\r\n", ~0u, WINHTTP_ADDREQ_FLAG_ADD)) goto failed;
     if (!wcscmp(verb, L"GET") && !add_conditions(file, conn->req)) goto failed;
 
-    if (!WinHttpSendRequest(conn->req, job->http_options.headers, ~0u, NULL, 0, 0, (DWORD_PTR)request)) goto failed;
-    if ((hr = wait_for_completion(file, request)) != S_OK) return hr;
-    if (!WinHttpReceiveResponse(conn->req, NULL)) goto failed;
-    if ((hr = wait_for_completion(file, request)) != S_OK) return hr;
+    for (i = 0;; i++)
+    {
+        BOOL proxy;
 
-    size = sizeof(*status);
-    if (WinHttpQueryHeaders(conn->req, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER, NULL, status, &size, NULL))
-        return S_OK;
+        request->redirected = FALSE;
+        if (!send_request_headers(conn->req, job, request)) goto failed;
+        if ((hr = wait_for_completion(file, request)) != S_OK) return hr;
+        if (!WinHttpReceiveResponse(conn->req, NULL)) goto failed;
+        hr = wait_for_completion(file, request);
+        if (hr != S_FALSE && request->redirected && (flags & BG_HTTP_REDIRECT_POLICY_ALLOW_REPORT)) set_remote_name(file, conn->req);
+        if (hr != S_OK) return hr;
+
+        size = sizeof(*status);
+        if (!WinHttpQueryHeaders(conn->req, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER, NULL, status, &size, NULL))
+            goto failed;
+        if (*status != HTTP_STATUS_DENIED && *status != HTTP_STATUS_PROXY_AUTH_REQ) return S_OK;
+
+        /* the same ones are no better the second time, but may be good for the server of a redirect */
+        proxy = *status == HTTP_STATUS_PROXY_AUTH_REQ;
+        if (request->redirected) tried[0] = FALSE;
+        if (tried[proxy] || i == MAX_CREDENTIALS || !add_credentials(conn->req, job, *status)) return S_OK;
+        tried[proxy] = TRUE;
+    }
 failed:
     return set_last_error(file, BG_ERROR_CONTEXT_GENERAL_TRANSPORT);
 }
@@ -606,10 +735,12 @@ static HRESULT set_status_error(BackgroundCopyFileImpl *file, DWORD status)
                      BG_E_INVALID_SERVER_RESPONSE : MAKE_HRESULT(SEVERITY_ERROR, FACILITY_HTTP, status));
 }
 
+/* A server can't name the size that stands for an unknown one here. */
 static BOOL get_content_length(HINTERNET req, UINT64 *len)
 {
     DWORD size = sizeof(*len);
-    return WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64, NULL, len, &size, NULL);
+    return WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64, NULL, len, &size, NULL) &&
+           *len != BG_SIZE_UNKNOWN;
 }
 
 static BOOL get_last_modified(HINTERNET req, FILETIME *time)
@@ -634,12 +765,11 @@ static HRESULT query_file_http(BackgroundCopyFileImpl *file)
     if ((hr = send_request(file, L"HEAD", &conn, &status)) == S_OK)
     {
         if (status != HTTP_STATUS_OK) hr = set_status_error(file, status);
-        else if (!get_content_length(conn.req, &size))
-            hr = set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, BG_E_INSUFFICIENT_RANGE_SUPPORT);
         else
         {
+            file->no_size = !get_content_length(conn.req, &size);
             get_last_modified(conn.req, &modified);
-            set_file_size(file, size, &modified);
+            set_file_size(file, file->no_size ? BG_SIZE_UNKNOWN : size, &modified);
         }
     }
     close_connection(&conn);
@@ -655,6 +785,14 @@ enum answer
     ANSWER_ERROR,
 };
 
+/* The next attempt begins with HEAD again. */
+static enum answer set_no_size_error(BackgroundCopyFileImpl *file, HRESULT *hr)
+{
+    file->no_size = FALSE;
+    *hr = set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, BG_E_MISSING_FILE_SIZE);
+    return ANSWER_ERROR;
+}
+
 /* A part of a file is good only when it is the one that was asked for, or, when none was, the whole file. */
 static enum answer check_answer(BackgroundCopyFileImpl *file, HINTERNET req, DWORD status, HRESULT *hr)
 {
@@ -669,11 +807,13 @@ static enum answer check_answer(BackgroundCopyFileImpl *file, HINTERNET req, DWO
         set_file_position(file, 0);
         /* the size and the time of now, if they are others */
         if (!get_content_length(req, &total)) total = file->fileProgress.BytesTotal;
+        if (total == BG_SIZE_UNKNOWN) return set_no_size_error(file, hr);
         if (!get_last_modified(req, &time)) time = file->modified;
         set_file_size(file, total, &time);
         return ANSWER_FILE;
     }
     if (status == HTTP_STATUS_BAD_RANGE && pos) return ANSWER_CHANGED;
+    if (status == HTTP_STATUS_BAD_RANGE && file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN) return set_no_size_error(file, hr);
     if (status != HTTP_STATUS_PARTIAL_CONTENT)
     {
         *hr = set_status_error(file, status);
@@ -686,7 +826,15 @@ static enum answer check_answer(BackgroundCopyFileImpl *file, HINTERNET req, DWO
         *hr = set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, BG_E_INSUFFICIENT_RANGE_SUPPORT);
         return ANSWER_ERROR;
     }
-    if (swscanf(range, L"bytes %I64u-%I64u/%I64u", &first, &last, &total) == 3 && first == pos && last + 1 == total)
+    if (swscanf(range, L"bytes %I64u-%I64u/%I64u", &first, &last, &total) != 3 || total == BG_SIZE_UNKNOWN)
+        first = last = total = 0;
+    else if (file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN && !first && last + 1 == MAX_FIRST_RANGE && total > MAX_FIRST_RANGE)
+    {
+        /* the file is larger than what was asked for, but now the size is known */
+        set_file_size(file, total, &file->modified);
+        return ANSWER_RESTART;
+    }
+    if (total && first == pos && last + 1 == total)
     {
         /* a server that does not know the condition */
         if (pos && get_last_modified(req, &time) && CompareFileTime(&time, &file->modified)) return ANSWER_CHANGED;
@@ -719,6 +867,7 @@ static HRESULT read_content(BackgroundCopyFileImpl *file, struct connection *con
 static HRESULT transfer_file_http(BackgroundCopyFileImpl *file)
 {
     unsigned int changes = 0;
+    BOOL restarted = FALSE;
     struct connection conn;
     enum answer answer;
     HANDLE handle;
@@ -762,6 +911,8 @@ static HRESULT transfer_file_http(BackgroundCopyFileImpl *file)
         {
         case ANSWER_RESTART:
             set_file_position(file, 0);
+            if (restarted) return set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, BG_E_INVALID_SERVER_RESPONSE);
+            restarted = TRUE;
             break;
 
         case ANSWER_CHANGED:
@@ -772,6 +923,7 @@ static HRESULT transfer_file_http(BackgroundCopyFileImpl *file)
                 return set_error(file, BG_ERROR_CONTEXT_LOCAL_FILE, E_SOURCE_CHANGED);
             }
             if ((hr = query_file_http(file)) != S_OK) return hr;
+            restarted = FALSE; /* it's another file */
             break;
 
         default:
