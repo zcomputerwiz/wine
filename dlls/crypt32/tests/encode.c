@@ -2146,6 +2146,66 @@ static void test_decodeBits(DWORD dwEncoding)
     }
 }
 
+/* the data end where the page ends */
+static void test_decodeTruncated(DWORD dwEncoding)
+{
+    static const struct
+    {
+        const char *type;
+        BYTE encoded[8];
+        DWORD size;
+        DWORD error;
+    }
+    tests[] =
+    {
+        { X509_BITS, { 0x03 }, 1, CRYPT_E_ASN1_EOD },
+        { X509_BITS, { 0x03,0x02,0x00 }, 3, CRYPT_E_ASN1_EOD },
+        { X509_BITS, { 0x03,0x02,0x00,0x80 }, 4, 0 },
+        { X509_BITS, { 0x03,0x81 }, 2, CRYPT_E_ASN1_EOD },
+        { X509_BITS, { 0x03,0x81,0x00 }, 3, 0 },
+        { X509_BITS, { 0x03,0x81,0x02,0x00 }, 4, CRYPT_E_ASN1_EOD },
+        { X509_BITS, { 0x03,0x81,0x02,0x00,0x80 }, 5, 0 },
+        { X509_BITS, { 0x03,0x82,0x00,0x02,0x00 }, 5, CRYPT_E_ASN1_EOD },
+        { X509_BITS, { 0x03,0x84,0xff,0xff,0xff,0xff,0x00 }, 7, CRYPT_E_ASN1_EOD },
+        { X509_OCTET_STRING, { 0x04 }, 1, CRYPT_E_ASN1_EOD },
+        { X509_OCTET_STRING, { 0x04,0x02,0x01 }, 3, CRYPT_E_ASN1_EOD },
+        { X509_OCTET_STRING, { 0x04,0x81,0x02,0x01 }, 4, CRYPT_E_ASN1_EOD },
+        { X509_INTEGER, { 0x02 }, 1, CRYPT_E_ASN1_EOD },
+        { X509_INTEGER, { 0x02,0x01 }, 2, CRYPT_E_ASN1_EOD },
+        { X509_ENUMERATED, { 0x0a,0x01 }, 2, CRYPT_E_ASN1_EOD },
+        { X509_BASIC_CONSTRAINTS2, { 0x30,0x03,0x01,0x01 }, 4, CRYPT_E_ASN1_EOD },
+        { X509_ENHANCED_KEY_USAGE, { 0x30,0x03,0x06,0x01 }, 4, CRYPT_E_ASN1_EOD },
+    };
+    SYSTEM_INFO info;
+    BYTE *pages, *data;
+    DWORD i, old, size;
+    void *buf;
+    BOOL ret;
+
+    GetSystemInfo(&info);
+    pages = VirtualAlloc(NULL, 2 * info.dwPageSize, MEM_COMMIT, PAGE_READWRITE);
+    ok(!!pages, "got error %lu\n", GetLastError());
+    ret = VirtualProtect(pages + info.dwPageSize, info.dwPageSize, PAGE_NOACCESS, &old);
+    ok(ret, "got error %lu\n", GetLastError());
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%lu", i);
+        data = pages + info.dwPageSize - tests[i].size;
+        memcpy(data, tests[i].encoded, tests[i].size);
+        buf = NULL;
+        size = 0;
+        SetLastError(0xdeadbeef);
+        ret = CryptDecodeObjectEx(dwEncoding, tests[i].type, data, tests[i].size, CRYPT_DECODE_ALLOC_FLAG, NULL,
+         &buf, &size);
+        ok(ret == !tests[i].error, "got %d\n", ret);
+        if (!ret) ok(GetLastError() == tests[i].error, "got error %#lx\n", GetLastError());
+        else LocalFree(buf);
+        winetest_pop_context();
+    }
+    VirtualFree(pages, 0, MEM_RELEASE);
+}
+
 struct Constraints2
 {
     CERT_BASIC_CONSTRAINTS2_INFO info;
@@ -9118,6 +9178,7 @@ START_TEST(encode)
         test_decodeOctets(encodings[i]);
         test_encodeBits(encodings[i]);
         test_decodeBits(encodings[i]);
+        test_decodeTruncated(encodings[i]);
         test_encodeBasicConstraints(encodings[i]);
         test_decodeBasicConstraints(encodings[i]);
         test_encodeRsaPublicKey(encodings[i]);
