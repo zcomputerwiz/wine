@@ -1657,6 +1657,12 @@ int token_is_confined( const struct token *token )
                      token->integrity_rid < SECURITY_MANDATORY_MEDIUM_RID);
 }
 
+/* BXSRV-61: a token of an AppContainer, which token_is_confined does not count by itself */
+int token_is_app_container( const struct token *token )
+{
+    return token && token->app_container;
+}
+
 unsigned int token_get_integrity( const struct token *token )
 {
     return token->integrity_rid;
@@ -2629,6 +2635,8 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
     /* a local pipe client end is checked against its pipe's descriptor (B159), by Windows' client rules (B179):
      * FILE_CREATE_PIPE_INSTANCE is not checked but granted, SYNCHRONIZE | FILE_READ_ATTRIBUTES always are */
     if (!sd && (sd = pipe_client_sd( obj ))) *access = pipe_client_request( obj, *access, &pipe_instance );
+    /* BXSRV-61: an open device file by its device's descriptor (or Windows' default one for a sandboxed token) */
+    if (!sd) sd = (struct security_descriptor *)device_file_sd( obj, token );
     if (!sd)
     {
         /* no descriptor grants all but the SACL, which needs the privilege (token_access_check) */

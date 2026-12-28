@@ -849,8 +849,10 @@ DECL_HANDLER(set_security_object)
 
     if (!(obj = get_security_handle_obj( req->handle, access ))) return;
 
-    /* an owner that the token may give, as at creation (new_object_sd_allowed) */
-    if ((req->security_info & OWNER_SECURITY_INFORMATION) && elevation_enforced() &&
+    /* an owner that the token may give, as at creation (new_object_sd_allowed). BXSRV-61: not for a device object,
+     * whose handles only its driver's host gets (get_kernel_object_handle): IoCreateDeviceSecure gives it Windows'
+     * owner, Administrators, whatever the host's token */
+    if ((req->security_info & OWNER_SECURITY_INFORMATION) && elevation_enforced() && !is_device_object( obj ) &&
         !sd_check_owner( current->token ? current->token : current->process->token, sd ))
     {
         set_error( STATUS_INVALID_OWNER );

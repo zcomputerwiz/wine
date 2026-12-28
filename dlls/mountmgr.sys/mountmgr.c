@@ -571,6 +571,15 @@ static NTSTATUS WINAPI mountmgr_create( DEVICE_OBJECT *device, IRP *irp )
     return STATUS_SUCCESS;
 }
 
+/* BXSRV-61: Windows' descriptor (O:BA G:SY, all for SYSTEM and Administrators, no label = Medium), but reading for
+ * everybody, AppContainers too: GetDriveType and ntdll's volume questions ask it here, where Windows asks other
+ * places; and reading and writing for the session's user, for winecfg, shell32 and advapi32's credentials. The
+ * server gives the CREATOR OWNER entry to that user (device_set_sd): this driver runs as SYSTEM and cannot name it.
+ * A Low, container or otherwise restricted program may read only: no drive or shell folder of its own making */
+static const UNICODE_STRING mount_point_manager_sddl = RTL_CONSTANT_STRING(
+    L"O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFWFX;;;CO)(A;;FRFX;;;WD)(A;;FRFX;;;RC)(A;;FRFX;;;AC)"
+    L"(A;;FRFX;;;S-1-15-2-2)S:(ML;;NW;;;ME)" );
+
 /* main entry point for the mount point manager driver */
 NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
 {
@@ -595,7 +604,8 @@ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
     driver->MajorFunction[IRP_MJ_CREATE] = mountmgr_create;
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = mountmgr_ioctl;
 
-    if (!(status = IoCreateDevice( driver, 0, &device_mount_point_manager, 0, 0, FALSE, &device )))
+    if (!(status = IoCreateDeviceSecure( driver, 0, &device_mount_point_manager, 0, 0, FALSE,
+                                         &mount_point_manager_sddl, NULL, &device )))
         status = IoCreateSymbolicLink( &object_mount_point_manager, &device_mount_point_manager );
     if (status)
     {

@@ -2392,7 +2392,8 @@ static DWORD get_drive_connection( WCHAR letter, LPWSTR remote, LPDWORD size )
     DWORD ret = WN_NOT_CONNECTED;
     DWORD bytes_returned;
 
-    if ((mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE,
+    /* BXSRV-61: a query needs read access only, which a Low or container program has too */
+    if ((mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ,
                             FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                             0, 0 )) == INVALID_HANDLE_VALUE)
     {
