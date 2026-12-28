@@ -926,6 +926,64 @@ static void InternetCrackUrlW_test(void)
         "Expected INTERNET_SCHEME_FILE, got %d\n", comp.nScheme);
 }
 
+/* a path of a file may be longer than MAX_PATH */
+static void test_long_file_urls(void)
+{
+    static const struct
+    {
+        const WCHAR *start, *end, *path_start, *path_end;
+    }
+    tests[] =
+    {
+        { L"file:///C:/", L"/b", L"C:\\", L"\\b" },
+        { L"file://C:/", L"/b", L"C:\\", L"\\b" },
+        { L"file://srv/", L"/b", L"\\\\srv\\", L"\\b" },
+        { L"file:///C:/", L"%20b", L"C:\\", L" b" },
+        { L"file://C:/", L"%20b", L"C:\\", L"%20b" },
+        { L"file:///C:/", L"/..", L"C:\\", L"\\..\\" },
+        { L"file://C:/", L"/..", L"C:\\", L"\\..\\" },
+    };
+    static const unsigned int lengths[] = { 20, 250, 254, 257, 260, 400, 3000 };
+    WCHAR name[3001], url[3100], expect[3100], path[3100];
+    URL_COMPONENTSW comp;
+    unsigned int i, j, k;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++) for (j = 0; j < ARRAY_SIZE(lengths); j++)
+    {
+        winetest_push_context("%u, %u", i, lengths[j]);
+        for (k = 0; k < lengths[j]; k++) name[k] = 'a';
+        name[lengths[j]] = 0;
+        swprintf(url, ARRAY_SIZE(url), L"%s%s%s", tests[i].start, name, tests[i].end);
+        swprintf(expect, ARRAY_SIZE(expect), L"%s%s%s", tests[i].path_start, name, tests[i].path_end);
+
+        memset(&comp, 0, sizeof(comp));
+        comp.dwStructSize = sizeof(comp);
+        comp.lpszUrlPath = path;
+        comp.dwUrlPathLength = ARRAY_SIZE(path);
+        path[0] = 0;
+        ret = InternetCrackUrlW(url, 0, 0, &comp);
+        ok(ret, "got error %lu\n", GetLastError());
+        ok(!wcscmp(path, expect), "got %s\n", wine_dbgstr_w(path));
+        ok(comp.dwUrlPathLength == wcslen(expect), "got %lu\n", comp.dwUrlPathLength);
+
+        comp.lpszUrlPath = path;
+        comp.dwUrlPathLength = wcslen(expect);
+        SetLastError(0xdeadbeef);
+        ret = InternetCrackUrlW(url, 0, 0, &comp);
+        ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %lu\n", ret, GetLastError());
+        winetest_pop_context();
+    }
+
+    /* what follows the given length is not looked at */
+    comp.lpszUrlPath = path;
+    comp.dwUrlPathLength = ARRAY_SIZE(path);
+    ret = InternetCrackUrlW(L"file:///C:/abc/def", 15, 0, &comp);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(!wcscmp(path, L"C:\\abc\\"), "got %s\n", wine_dbgstr_w(path));
+    ok(comp.dwUrlPathLength == 7, "got %lu\n", comp.dwUrlPathLength);
+}
+
 static void fill_url_components(URL_COMPONENTSA *lpUrlComponents)
 {
     static CHAR http[]       = "http",
@@ -1351,6 +1409,7 @@ START_TEST(url)
 
     InternetCrackUrl_test();
     InternetCrackUrlW_test();
+    test_long_file_urls();
     InternetCreateUrlA_test();
     InternetCanonicalizeUrl_test();
 }

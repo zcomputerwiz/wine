@@ -2299,12 +2299,19 @@ BOOL WINAPI InternetCrackUrlW(const WCHAR *lpszUrl, DWORD dwUrlLength, DWORD dwF
         if (lpUC->dwUrlPathLength && lpUC->lpszUrlPath &&
                 lpUC->nScheme == INTERNET_SCHEME_FILE)
         {
-            WCHAR tmppath[MAX_PATH];
-            if (*lpszcp == '/')
+            WCHAR *tmppath, *url = NULL;
+            DWORD size = dwUrlLength + 2;
+            BOOL ret;
+
+            /* a path is shorter than its url, even with a backslash added below */
+            if (!(tmppath = malloc((size + 1) * sizeof(WCHAR))))
             {
-                len = MAX_PATH;
-                PathCreateFromUrlW(lpszUrl, tmppath, &len, 0);
+                SetLastError(ERROR_OUTOFMEMORY);
+                return FALSE;
             }
+            if (*lpszcp == '/' && (url = strndupW(lpszUrl, dwUrlLength)) &&
+                SUCCEEDED(PathCreateFromUrlW(url, tmppath, &size, 0)))
+                len = size;
             else
             {
                 WCHAR *iter;
@@ -2318,20 +2325,19 @@ BOOL WINAPI InternetCrackUrlW(const WCHAR *lpszUrl, DWORD dwUrlLength, DWORD dwF
                     ++iter;
                 }
             }
+            free(url);
             /* if ends in \. or \.. append a backslash */
             if (len >= 2 && tmppath[len - 1] == '.' &&
                     (tmppath[len - 2] == '\\' ||
                      (len >= 3 && tmppath[len - 2] == '.' && tmppath[len - 3] == '\\')))
             {
-                if (len < MAX_PATH - 1)
-                {
-                    tmppath[len] = '\\';
-                    tmppath[len+1] = '\0';
-                    ++len;
-                }
+                tmppath[len] = '\\';
+                tmppath[len+1] = '\0';
+                ++len;
             }
-            if(!set_url_component(&lpUC->lpszUrlPath, &lpUC->dwUrlPathLength, tmppath, len))
-                return FALSE;
+            ret = set_url_component(&lpUC->lpszUrlPath, &lpUC->dwUrlPathLength, tmppath, len);
+            free(tmppath);
+            if (!ret) return FALSE;
         }
         else if(!set_url_component(&lpUC->lpszUrlPath, &lpUC->dwUrlPathLength, lpszcp, len))
             return FALSE;
