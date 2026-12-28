@@ -3552,6 +3552,15 @@ static const object_vtbl_t HTTPREQVtbl = {
     HTTPREQ_LockRequestFile
 };
 
+static DWORD get_open_security_flags(DWORD flags)
+{
+    DWORD ret = 0;
+
+    if (flags & INTERNET_FLAG_IGNORE_CERT_CN_INVALID) ret |= SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+    if (flags & INTERNET_FLAG_IGNORE_CERT_DATE_INVALID) ret |= SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+    return ret;
+}
+
 /***********************************************************************
  *           HTTP_HttpOpenRequestW (internal)
  *
@@ -3610,10 +3619,7 @@ static DWORD HTTP_HttpOpenRequestW(http_session_t *session,
         return ERROR_OUTOFMEMORY;
     }
 
-    if (dwFlags & INTERNET_FLAG_IGNORE_CERT_CN_INVALID)
-        request->security_flags |= SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
-    if (dwFlags & INTERNET_FLAG_IGNORE_CERT_DATE_INVALID)
-        request->security_flags |= SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+    request->security_flags = get_open_security_flags(dwFlags);
 
     if (lpszObjectName && *lpszObjectName) {
         HRESULT rc;
@@ -4406,6 +4412,9 @@ static DWORD HTTP_HandleRedirect(http_request_t *request, WCHAR *url)
             server_release(request->server);
             request->server = new_server;
             request->cert_error = FALSE;
+            /* As on Windows only what was given with the request itself goes on. Errors that the program has ignored later were those
+             * of the server before. */
+            request->security_flags = get_open_security_flags(request->hdr.dwFlags);
         }
 
         if (custom_port)

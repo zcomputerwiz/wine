@@ -434,6 +434,80 @@ static void test_redirect_scheme( CredHandle *handle )
     }
 }
 
+/* which errors are ignored after a redirect */
+static void test_redirect_errors( CredHandle *handle )
+{
+    static const struct
+    {
+        const char *test;
+        BOOL tls, tls_after, same_server;
+        DWORD open_flags, ignore, error;
+    }
+    tests[] =
+    {
+        { "same server", TRUE, TRUE, TRUE, 0, IGNORE_ALL },
+        { "other server", TRUE, TRUE, FALSE, 0, IGNORE_ALL, ERROR_INTERNET_INVALID_CA },
+        { "from http, same port", FALSE, TRUE, TRUE, 0, IGNORE_ALL, ERROR_INTERNET_INVALID_CA },
+        { "from http, other server", FALSE, TRUE, FALSE, 0, IGNORE_ALL, ERROR_INTERNET_INVALID_CA },
+        { "to http", TRUE, FALSE, FALSE, 0, IGNORE_ALL },
+        /* these are for the whole request, only the issuer is asked for again */
+        { "flags of the request, same server", TRUE, TRUE, TRUE, INTERNET_FLAG_IGNORE_CERT_CN_INVALID, IGNORE_CA },
+        { "flags of the request, other server", TRUE, TRUE, FALSE, INTERNET_FLAG_IGNORE_CERT_CN_INVALID, IGNORE_CA, ERROR_INTERNET_INVALID_CA },
+        { "flags of the request, from http", FALSE, TRUE, FALSE, INTERNET_FLAG_IGNORE_CERT_CN_INVALID, IGNORE_CA, ERROR_INTERNET_INVALID_CA },
+    };
+    HANDLE thread, other_thread;
+    struct server server, other;
+    HINTERNET ses, con, req;
+    char path[64], answer[64];
+    DWORD size, flags;
+    unsigned int i;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s", tests[i].test );
+        thread = start_server( &server, handle );
+        other_thread = start_server( &other, handle );
+        server.both = other.both = TRUE;
+        ses = InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0 );
+        ok( ses != NULL, "got %lu\n", GetLastError() );
+        con = InternetConnectA( ses, "127.0.0.1", server.port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0 );
+        ok( con != NULL, "got %lu\n", GetLastError() );
+        sprintf( path, "%s/to=%u/", tests[i].tls_after ? "/tls" : "", tests[i].same_server ? server.port : other.port );
+        req = HttpOpenRequestA( con, NULL, path, NULL, NULL, NULL, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE |
+                                INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI | INTERNET_FLAG_NO_AUTH | INTERNET_FLAG_KEEP_CONNECTION |
+                                INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP | INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTPS |
+                                (tests[i].tls ? INTERNET_FLAG_SECURE : 0) | tests[i].open_flags, 0 );
+        ok( req != NULL, "got %lu\n", GetLastError() );
+        flags = tests[i].ignore;
+        ret = InternetSetOptionA( req, INTERNET_OPTION_SECURITY_FLAGS, &flags, sizeof(flags) );
+        ok( ret, "got %lu\n", GetLastError() );
+        ret = HttpSendRequestA( req, NULL, 0, NULL, 0 );
+        if (tests[i].error)
+        {
+            ok( !ret && GetLastError() == tests[i].error, "got %d, %lu\n", ret, GetLastError() );
+            ok( server.requests + other.requests == 1, "got %ld and %ld requests\n", server.requests, other.requests );
+            /* now for the new one */
+            flags = tests[i].ignore;
+            ret = InternetSetOptionA( req, INTERNET_OPTION_SECURITY_FLAGS, &flags, sizeof(flags) );
+            ok( ret, "got %lu\n", GetLastError() );
+            ret = HttpSendRequestA( req, NULL, 0, NULL, 0 );
+        }
+        ok( ret, "got %lu\n", GetLastError() );
+        size = 0;
+        ret = InternetReadFile( req, answer, sizeof(answer) - 1, &size );
+        ok( ret, "got %lu\n", GetLastError() );
+        answer[size] = 0;
+        ok( strstr( answer, tests[i].tls_after ? "tls" : "plain" ) != NULL, "got %s\n", answer );
+        InternetCloseHandle( req );
+        InternetCloseHandle( con );
+        InternetCloseHandle( ses );
+        stop_server( &server, thread );
+        stop_server( &other, other_thread );
+        winetest_pop_context();
+    }
+}
+
 static void test_ignored_errors(void)
 {
     static const struct
@@ -511,6 +585,7 @@ static void test_ignored_errors(void)
         winetest_pop_context();
     }
     test_redirect_scheme( &handle );
+    test_redirect_errors( &handle );
     FreeCredentialsHandle( &handle );
     CertFreeCertificateContext( cert );
 }
