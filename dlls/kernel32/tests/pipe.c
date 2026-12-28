@@ -4575,6 +4575,15 @@ static DWORD WINAPI unlock_later(void *file)
     return 0;
 }
 
+static DWORD WINAPI write_later(void *pipe)
+{
+    DWORD n;
+
+    Sleep(200);
+    WriteFile(pipe, "y", 1, &n, NULL);
+    return 0;
+}
+
 /* B430, measured on Windows: a thread impersonating at Identification level opens nothing, but I/O on handles it holds
  * goes on: a read and a write of a client with static tracking, a lock that waits for another handle, a completion
  * port's wait */
@@ -4628,6 +4637,46 @@ static void test_identification_io(void)
     CloseHandle(port);
     CloseHandle(other);
     CloseHandle(file);
+    CloseHandle(client);
+    CloseHandle(server);
+
+    /* a read that must wait: the byte comes 200 ms later from another thread, its completion reaches the thread while
+     * it waits (once blocking, once overlapped with an event) */
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 64, 64, 0, NULL);
+    client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                         FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, NULL);
+    ok(client != INVALID_HANDLE_VALUE, "open failed, error %lu\n", GetLastError());
+    ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+
+    thread = CreateThread(NULL, 0, write_later, server, 0, NULL);
+    ImpersonateSelf(SecurityIdentification);
+    buf[0] = 0;
+    SetLastError(0xdeadbeef);
+    ret = ReadFile(client, buf, 1, &n, &ov);
+    if (!ret && GetLastError() == ERROR_IO_PENDING) ret = GetOverlappedResult(client, &ov, &n, TRUE);
+    ok(ret, "waiting overlapped read failed, error %lu\n", GetLastError());
+    ok(n == 1 && buf[0] == 'y', "overlapped read: %lu bytes, %#x\n", n, buf[0]);
+    RevertToSelf();
+    WaitForSingleObject(thread, 5000);
+    CloseHandle(thread);
+    CloseHandle(ov.hEvent);
+    CloseHandle(client);
+    CloseHandle(server);
+
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 64, 64, 0, NULL);
+    client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                         SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, NULL);
+    ok(client != INVALID_HANDLE_VALUE, "open failed, error %lu\n", GetLastError());
+    thread = CreateThread(NULL, 0, write_later, server, 0, NULL);
+    ImpersonateSelf(SecurityIdentification);
+    buf[0] = 0;
+    SetLastError(0xdeadbeef);
+    ret = ReadFile(client, buf, 1, &n, NULL);
+    ok(ret, "waiting read failed, error %lu\n", GetLastError());
+    ok(n == 1 && buf[0] == 'y', "read: %lu bytes, %#x\n", n, buf[0]);
+    RevertToSelf();
+    WaitForSingleObject(thread, 5000);
+    CloseHandle(thread);
     CloseHandle(client);
     CloseHandle(server);
 }

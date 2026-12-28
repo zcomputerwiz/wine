@@ -2313,7 +2313,8 @@ DECL_HANDLER(select)
     else if (get_error() == STATUS_KERNEL_APC && get_reply_max_size() >= sizeof(union apc_call))
     {
         apc = thread_dequeue_apc( current, 1 );
-        if ((reply->apc_handle = alloc_handle( current->process, apc, SYNCHRONIZE, 0 )))
+        /* B430: the system APC of a waiting thread is the server's own object; at Identification level it would be lost */
+        if ((reply->apc_handle = alloc_handle_no_access_check( current->process, apc, SYNCHRONIZE, 0 )))
         {
             set_reply_data( &apc->call, sizeof(apc->call) );
         }
@@ -2467,7 +2468,7 @@ DECL_HANDLER(queue_apc)
         reply->self = (process == current->process);
         if (!reply->self)
         {
-            obj_handle_t handle = alloc_handle( current->process, apc, SYNCHRONIZE, 0 );
+            obj_handle_t handle = alloc_handle_no_access_check( current->process, apc, SYNCHRONIZE, 0 );  /* B430: the server's own wait object */
             if (handle)
             {
                 if (queue_apc( process, NULL, apc ))
@@ -2588,7 +2589,7 @@ DECL_HANDLER(get_thread_context)
     {
         set_error( thread_context->status );
         if (thread_context->status == STATUS_PENDING)
-            reply->handle = alloc_handle( current->process, thread_context, SYNCHRONIZE, 0 );
+            reply->handle = alloc_handle_no_access_check( current->process, thread_context, SYNCHRONIZE, 0 );  /* B430: the server's own wait object */
     }
 
     release_object( thread_context );

@@ -3182,8 +3182,9 @@ DECL_HANDLER(get_msg_queue_handle)
     struct event *event;
 
     reply->handle = 0;
-    if (queue) reply->handle = alloc_handle( process, queue, SYNCHRONIZE, 0 );
-    if ((event = process->idle_event)) reply->idle_event = alloc_handle( process, event, GENERIC_ALL, 0 );
+    /* B430: the thread's own queue and its process's idle event, objects of the server's own, opened by nobody */
+    if (queue) reply->handle = alloc_handle_no_access_check( process, queue, SYNCHRONIZE, 0 );
+    if ((event = process->idle_event)) reply->idle_event = alloc_handle_no_access_check( process, event, GENERIC_ALL, 0 );
 }
 
 
