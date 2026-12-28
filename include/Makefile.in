@@ -1233,6 +1233,7 @@ SOURCES = \
 	wine/winedmo.h \
 	wine/winedxgi.idl \
 	wine/wex_media_frames.h \
+	wine/wex_opaque_bars.h \
 	wine/wex_pipe.h \
 	wine/wex_place.h \
 	wine/wex_rpc_caller.h \
