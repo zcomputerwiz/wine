@@ -324,6 +324,7 @@ struct window_surface
     RECT                               bounds;       /* dirty area rectangle */
     HWND                               composer;     /* what is dirty is only this window's composition (DCX_WINE_COMPOSITION), else 0 */
     HRGN                               clip_region;  /* visible region of the surface, fully visible if 0 */
+    BOOL                               clip_hole;    /* clip_region leaves out a window inside that is not drawn on the surface */
     DWORD                              draw_start_ticks; /* start ticks of fresh draw */
     COLORREF                           color_key;    /* layered window surface color key, invalid if CLR_INVALID */
     UINT                               alpha_bits;   /* layered window global alpha bits, invalid if -1 */

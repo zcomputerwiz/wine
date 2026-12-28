@@ -2344,6 +2344,7 @@ struct surface_region
     struct window_surface *surface;  /* a reference, NULL: nothing to apply */
     HRGN shape;
     HRGN clip;
+    BOOL clip_hole;                  /* clip leaves out a window inside: a Linux program's, an OpenGL or Vulkan one */
     BOOL has_clip;                   /* clip is to be set */
     BOOL clip_is_shape;              /* the clip is the shape (a window with a GDI-presented content, or no window region) */
     SIZE size;                       /* of the window's visible part, 0: not known */
@@ -2383,7 +2384,7 @@ static HRGN get_maximized_shape( HWND hwnd, WND *win )
 static void get_surface_region( HWND hwnd, struct surface_region *sr )
 {
     WND *win = get_win_ptr( hwnd );
-    HRGN region, shape = 0, own;
+    HRGN region, full, shape = 0, own;
     RECT visible;
 
     memset( sr, 0, sizeof(*sr) );
@@ -2432,6 +2433,10 @@ static void get_surface_region( HWND hwnd, struct surface_region *sr )
         sr->clip = region;
         sr->size.cx = visible.right - visible.left;
         sr->size.cy = visible.bottom - visible.top;
+        /* the server gives a region for every window: without a hole it is the whole window, or its shape */
+        full = sr->shape ? 0 : NtGdiCreateRectRgn( 0, 0, sr->size.cx, sr->size.cy );
+        sr->clip_hole = !NtGdiEqualRgn( region, full ? full : sr->shape );
+        if (full) NtGdiDeleteObjectApp( full );
     }
 
 done:
@@ -2448,10 +2453,10 @@ static void apply_surface_region( struct surface_region *sr )
 
     if (sr->surface)
     {
-        window_surface_set_content_size( sr->surface, sr->size.cx, sr->size.cy );
         /* before the shape, which flushes: a new surface would paint over the windows that are drawn directly, and a
          * changed one, with the clip of the frame before, over a window of another X connection in the client area (BINT-189) */
-        if (sr->has_clip) window_surface_set_clip( sr->surface, sr->clip_is_shape ? sr->shape : sr->clip );
+        if (sr->has_clip) window_surface_set_clip( sr->surface, sr->clip_is_shape ? sr->shape : sr->clip, sr->clip_hole,
+                                                   sr->size.cx, sr->size.cy );
         window_surface_set_shape( sr->surface, sr->shape );
         window_surface_release( sr->surface );
         /* a renderer's thread may have changed that since it was read, and applied its region before this one */
