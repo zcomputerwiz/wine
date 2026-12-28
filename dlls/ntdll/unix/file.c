@@ -1440,20 +1440,64 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
 }
 
 
+static int fd_store_dos_attrib( int fd, UINT attr, BOOL set )
+{
+    /* encode the attributes in Samba 3 ASCII format. Samba 4 has extended
+     * this format with more features, but retains compatibility with the
+     * earlier format. */
+    char data[11];
+    int len = snprintf( data, sizeof(data), "0x%x", attr );
+
+    if (set) return xattr_fset( fd, SAMBA_XATTR_DOS_ATTRIB, data, len );
+    return xattr_fremove( fd, SAMBA_XATTR_DOS_ATTRIB );
+}
+
+
+static BOOL is_no_xattr_error( int err )
+{
+#ifdef ENODATA
+    if (err == ENODATA) return TRUE;
+#endif
+#ifdef ENOATTR
+    if (err == ENOATTR) return TRUE;
+#endif
+    return FALSE;
+}
+
+
 static int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set, BOOL is_dir )
 {
+    char data[64];
+    struct stat st;
+    int ret, err;
+
     /* we only store the HIDDEN and SYSTEM attributes, and READONLY of a directory */
     attr &= is_dir ? XATTR_DIR_ATTRIBS_MASK : XATTR_ATTRIBS_MASK;
-    if (force_set || attr != 0)
+    force_set = force_set || attr != 0;
+
+    if ((ret = fd_store_dos_attrib( fd, attr, force_set )) != -1 || errno != EACCES || is_dir) return ret;
+
+    /* a read-only file does not take an extended attribute, not even from its owner, except root */
+    if (!force_set && xattr_fget( fd, SAMBA_XATTR_DOS_ATTRIB, data, sizeof(data) ) == -1 && is_no_xattr_error( errno ))
+        return 0;
+    if (fstat( fd, &st ) == -1 || (st.st_mode & S_IWUSR) || fchmod( fd, st.st_mode | S_IWUSR ) == -1)
     {
-        /* encode the attributes in Samba 3 ASCII format. Samba 4 has extended
-         * this format with more features, but retains compatibility with the
-         * earlier format. */
-        char data[11];
-        int len = snprintf( data, sizeof(data), "0x%x", attr );
-        return xattr_fset( fd, SAMBA_XATTR_DOS_ATTRIB, data, len );
+        errno = EACCES;
+        return -1;
     }
-    else return xattr_fremove( fd, SAMBA_XATTR_DOS_ATTRIB );
+    ret = fd_store_dos_attrib( fd, attr, force_set );
+    err = errno;
+    fchmod( fd, st.st_mode );
+    errno = err;
+    return ret;
+}
+
+
+static void store_dos_attrib( int fd, UINT attr, BOOL force_set, BOOL is_dir )
+{
+    if (fd_set_dos_attrib( fd, attr, force_set, is_dir ) == -1 && errno != ENOTSUP)
+        WARN( "Failed to set extended attribute " SAMBA_XATTR_DOS_ATTRIB ". errno %d (%s)\n",
+              errno, strerror( errno ) );
 }
 
 
@@ -1461,9 +1505,22 @@ static int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set, BOOL is_dir )
 static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
 {
     struct stat st;
+    BOOL is_dir, attr_first;
+
+    /* none at all, not even NORMAL: they stay as they are */
+    if (!attr) return STATUS_SUCCESS;
 
     if (fstat( fd, &st ) == -1) return errno_to_status( errno );
-    if (S_ISDIR( st.st_mode ))
+    is_dir = S_ISDIR( st.st_mode );
+
+    /* a file of ours that becomes read-only takes the extended attribute only before that */
+    attr_first = !is_dir && (attr & FILE_ATTRIBUTE_READONLY) && (st.st_mode & S_IWUSR) && st.st_uid == geteuid();
+
+    /* if the file has multiple names, we can't be sure that it is safe to not
+       set the extended attribute, since any of the names could start with a dot */
+    force_set_xattr = force_set_xattr || st.st_nlink > 1;
+
+    if (is_dir)
     {
         /* the read-only marker goes into the xattr; the mode keeps the directory writable */
         if (!(attr & FILE_ATTRIBUTE_READONLY))
@@ -1476,16 +1533,10 @@ static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
         /* add write permission only where we already have read permission */
         st.st_mode |= (0600 | ((st.st_mode & 044) >> 1)) & (~start_umask);
     }
+
+    if (attr_first) store_dos_attrib( fd, attr, force_set_xattr, is_dir );
     if (fchmod( fd, st.st_mode ) == -1) return errno_to_status( errno );
-
-    /* if the file has multiple names, we can't be sure that it is safe to not
-       set the extended attribute, since any of the names could start with a dot */
-    force_set_xattr = force_set_xattr || st.st_nlink > 1;
-
-    if (fd_set_dos_attrib( fd, attr, force_set_xattr, S_ISDIR( st.st_mode ) ) == -1 && errno != ENOTSUP)
-        WARN( "Failed to set extended attribute " SAMBA_XATTR_DOS_ATTRIB ". errno %d (%s)\n",
-              errno, strerror( errno ) );
-
+    if (!attr_first) store_dos_attrib( fd, attr, force_set_xattr, is_dir );
     return STATUS_SUCCESS;
 }
 
@@ -4886,8 +4937,27 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
              * read-only, files can still be created in it) */
             if (!server_get_unix_fd( *handle, 0, &fd, &needs_close, NULL, NULL ))
             {
-                if (fd_set_dos_attrib( fd, attributes, TRUE, !!(options & FILE_DIRECTORY_FILE) ) == -1 &&
-                    errno != ENOTSUP)
+                BOOL is_dir = !!(options & FILE_DIRECTORY_FILE);
+                int ret = fd_set_dos_attrib( fd, attributes, TRUE, is_dir );
+
+                /* WineExplorer B429: the owner of an elevated program's file in the machine root is another uid, and
+                 * read-only it takes the attribute from its owner only. Not for others: this sets the mode, too */
+                if (ret == -1 && errno == EACCES && !is_dir && (attributes & FILE_ATTRIBUTE_READONLY) &&
+                    sysrun_client_is_system())
+                {
+                    SERVER_START_REQ( set_owned_file_info )
+                    {
+                        req->handle      = wine_server_obj_handle( *handle );
+                        req->attributes  = attributes;
+                        req->atime       = 0;
+                        req->mtime       = 0;
+                        req->force_xattr = TRUE;
+                        if (!wine_server_call( req )) ret = 0;
+                        else errno = EACCES;
+                    }
+                    SERVER_END_REQ;
+                }
+                if (ret == -1 && errno != ENOTSUP)
                     WARN( "Failed to set extended attribute " SAMBA_XATTR_DOS_ATTRIB ". errno %d (%s)",
                           errno, strerror( errno ) );
                 if (needs_close) close( fd );

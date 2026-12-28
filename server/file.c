@@ -834,7 +834,7 @@ DECL_HANDLER(set_owned_file_info)
     struct fd *fd;
     struct stat st;
     char data[16];
-    mode_t mode;
+    mode_t mode, cur;
 
     if (!(obj = get_handle_obj( current->process, req->handle, 0, NULL ))) return;
     fd = get_obj_fd( obj );
@@ -858,25 +858,35 @@ DECL_HANDLER(set_owned_file_info)
         times[1].tv_nsec = (req->mtime % 10000000) * 100;
     }
     /* as ntdll's fd_set_file_info; the system group, whose members elevated programs are, gets the write bit back too */
-    mode = st.st_mode & 07777 & ~S_ISUID;
-    if (S_ISDIR( st.st_mode )) stored |= req->attributes & FILE_ATTRIBUTE_READONLY;
-    else mode &= ~S_ISGID;
-    if (!S_ISDIR( st.st_mode ) && (req->attributes & FILE_ATTRIBUTE_READONLY)) mode &= ~0222;
-    else mode |= 0600 | ((mode & 040) >> 1);
+    mode = cur = st.st_mode & 07777;
+    if (req->attributes)
+    {
+        mode &= ~S_ISUID;
+        if (S_ISDIR( st.st_mode )) stored |= req->attributes & FILE_ATTRIBUTE_READONLY;
+        else mode &= ~S_ISGID;
+        if (!S_ISDIR( st.st_mode ) && (req->attributes & FILE_ATTRIBUTE_READONLY)) mode &= ~0222;
+        else mode |= 0600 | ((mode & 040) >> 1);
+    }
 
     raised = sysrun_raise_for_fd( unix_fd );
     if ((owner = sysrun_owner_raise( unix_fd, &st )))
     {
-        /* the attribute first: with the write bits gone nobody may set it */
+        /* the attribute first, and with the write bit, also for a file that is and stays read-only: without it nobody may set it */
         len = snprintf( data, sizeof(data), "0x%x", stored );
-        ok = !((mode ^ st.st_mode) & 0200) || (mode & 0200) == 0 || !fchmod( unix_fd, mode );
-        if (ok && ((stored || req->force_xattr || st.st_nlink > 1) ? fsetxattr( unix_fd, name, data, len, 0 )
+        ok = 1;
+        if (req->attributes && !(cur & 0200) && (ok = !fchmod( unix_fd, cur | 0200 ))) cur |= 0200;
+        if (ok && req->attributes &&
+            ((stored || req->force_xattr || st.st_nlink > 1) ? fsetxattr( unix_fd, name, data, len, 0 )
                                                                     : fremovexattr( unix_fd, name )) &&
-            errno != ENODATA && errno != ENOTSUP && errno != EACCES)
+            errno != ENODATA && errno != ENOTSUP)
             ok = 0;
-        if (ok && (mode ^ st.st_mode) & 07777) ok = !fchmod( unix_fd, mode );
+        if (ok && mode != cur) ok = !fchmod( unix_fd, mode );
         if (ok && (req->atime || req->mtime)) ok = !futimens( unix_fd, times );
-        if (!ok) file_set_error();
+        if (!ok)
+        {
+            file_set_error();
+            if (cur != (st.st_mode & 07777)) fchmod( unix_fd, st.st_mode & 07777 );
+        }
         sysrun_owner_drop( owner );
     }
     else set_error( STATUS_ACCESS_DENIED );

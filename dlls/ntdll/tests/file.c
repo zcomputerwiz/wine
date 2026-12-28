@@ -1514,6 +1514,101 @@ static void test_file_full_size_information(void)
     CloseHandle( h );
 }
 
+/* what a call without attributes, and one with several of them, does to those that are there */
+static void test_basic_information_attributes(void)
+{
+    static const DWORD tests[] =
+    {
+        FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_SYSTEM,
+        FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM,
+        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+        FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+    };
+    const DWORD mask = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+    WCHAR path[MAX_PATH], name[MAX_PATH];
+    FILE_BASIC_INFORMATION info;
+    IO_STATUS_BLOCK io;
+    unsigned int i, j;
+    NTSTATUS status;
+    HANDLE handle;
+    DWORD attr;
+
+    GetTempPathW( MAX_PATH, path );
+    GetTempFileNameW( path, L"att", 0, name );
+
+    for (i = 0; i < 2; i++)
+    {
+        if (i)
+        {
+            DeleteFileW( name );
+            CreateDirectoryW( name, NULL );
+        }
+        for (j = 0; j < ARRAY_SIZE(tests); j++)
+        {
+            winetest_push_context( "%s %#lx", i ? "folder" : "file", tests[j] );
+            handle = CreateFileW( name, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0 );
+            ok( handle != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
+
+            memset( &info, 0, sizeof(info) );
+            info.FileAttributes = tests[j];
+            status = pNtSetInformationFile( handle, &io, &info, sizeof(info), FileBasicInformation );
+            ok( !status, "got %#lx\n", status );
+            attr = GetFileAttributesW( name );
+            ok( (attr & mask) == tests[j], "got attributes %#lx\n", attr );
+
+            /* nothing to set */
+            memset( &info, 0, sizeof(info) );
+            status = pNtSetInformationFile( handle, &io, &info, sizeof(info), FileBasicInformation );
+            ok( !status, "got %#lx\n", status );
+            attr = GetFileAttributesW( name );
+            ok( (attr & mask) == tests[j], "got attributes %#lx\n", attr );
+
+            /* a time only */
+            info.LastWriteTime.QuadPart = 0x01c0000012345678;
+            status = pNtSetInformationFile( handle, &io, &info, sizeof(info), FileBasicInformation );
+            ok( !status, "got %#lx\n", status );
+            attr = GetFileAttributesW( name );
+            ok( (attr & mask) == tests[j], "got attributes %#lx\n", attr );
+
+            /* others, with those of before still there */
+            memset( &info, 0, sizeof(info) );
+            info.FileAttributes = tests[j] ^ mask ? tests[j] ^ mask : FILE_ATTRIBUTE_NORMAL;
+            status = pNtSetInformationFile( handle, &io, &info, sizeof(info), FileBasicInformation );
+            ok( !status, "got %#lx\n", status );
+            attr = GetFileAttributesW( name );
+            ok( (attr & mask) == (tests[j] ^ mask), "got attributes %#lx\n", attr );
+
+            /* and none */
+            info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            status = pNtSetInformationFile( handle, &io, &info, sizeof(info), FileBasicInformation );
+            ok( !status, "got %#lx\n", status );
+            attr = GetFileAttributesW( name );
+            ok( !(attr & mask), "got attributes %#lx\n", attr );
+            CloseHandle( handle );
+            winetest_pop_context();
+        }
+    }
+    RemoveDirectoryW( name );
+
+    /* a new file */
+    for (j = 0; j < ARRAY_SIZE(tests); j++)
+    {
+        winetest_push_context( "new file %#lx", tests[j] );
+        handle = CreateFileW( name, GENERIC_WRITE, 0, NULL, CREATE_NEW, tests[j], 0 );
+        ok( handle != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
+        CloseHandle( handle );
+        attr = GetFileAttributesW( name );
+        ok( (attr & mask) == tests[j], "got attributes %#lx\n", attr );
+        SetFileAttributesW( name, FILE_ATTRIBUTE_NORMAL );
+        ok( DeleteFileW( name ), "got error %lu\n", GetLastError() );
+        winetest_pop_context();
+    }
+}
+
 static void test_file_basic_information(void)
 {
     FILE_BASIC_INFORMATION fbi, fbi2;
@@ -8701,6 +8796,7 @@ START_TEST(file)
     test_set_io_completion_ex();
     test_file_io_completion();
     test_file_basic_information();
+    test_basic_information_attributes();
     test_file_all_information();
     test_file_both_information();
     test_file_name_information();
