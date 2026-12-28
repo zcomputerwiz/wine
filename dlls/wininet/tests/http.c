@@ -3532,6 +3532,88 @@ done:
     InternetCloseHandle(hi);
 }
 
+static void test_proxy_list(int port)
+{
+    enum { PROXY, DIRECT, REFUSED };
+    static const struct
+    {
+        const char *list; /* %u is the port of the test server, 1 a port that isn't used */
+        int result;
+    }
+    tests[] =
+    {
+        { "localhost:%u", PROXY },
+        { " \r\n\tlocalhost:%u\n", PROXY },
+        { "localhost:%u;", PROXY },
+        { ";localhost:%u", PROXY },
+        { "localhost:%u;localhost:1", PROXY },
+        { "localhost:%u localhost:1", PROXY },
+        { "localhost:%u\tlocalhost:1", PROXY },
+        { "localhost:%u\r\nlocalhost:1", PROXY },
+        { "localhost:%u,localhost:1", PROXY },
+        { "http=localhost:%u;https=localhost:1", PROXY },
+        { "https=localhost:1;http=localhost:%u", PROXY },
+        { "HTTP=localhost:%u https=localhost:1", PROXY },
+        { "localhost:%u https=localhost:1", PROXY },
+        { "https=localhost:1;localhost:%u", PROXY },
+        { "localhost:1;http=localhost:%u", PROXY },
+        { "http=;localhost:%u", PROXY },
+        { "http= localhost:%u", PROXY },
+        { "http://localhost:%u", PROXY },
+        { "http=http://localhost:%u", PROXY },
+        { "https=localhost:%u", DIRECT },
+        { "http=", DIRECT },
+        { ";", DIRECT },
+        { "localhost:%ux", REFUSED },
+        { "http=localhost:%ux", REFUSED },
+        { "http://localhost:%ux", REFUSED },
+        { "localhost:%u;localhost:1x", REFUSED },
+        { "localhost:%u;https=localhost:1x", REFUSED },
+        { "localhost:x", REFUSED },
+        { "=localhost:%u", REFUSED },
+        { "http =localhost:%u", REFUSED },
+        { ":", REFUSED },
+    };
+    HINTERNET session, con, req;
+    char list[64];
+    unsigned int i;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        sprintf(list, tests[i].list, port);
+        winetest_push_context("%s", wine_dbgstr_a(list));
+
+        SetLastError(0xdeadbeef);
+        session = InternetOpenA("winetest", INTERNET_OPEN_TYPE_PROXY, list, NULL, 0);
+        if (tests[i].result == REFUSED)
+        {
+            ok(!session && GetLastError() == ERROR_INVALID_PARAMETER, "got %p, error %lu\n", session, GetLastError());
+            winetest_pop_context();
+            continue;
+        }
+        ok(session != NULL, "got error %lu\n", GetLastError());
+
+        con = InternetConnectA(session, "winetest.invalid", 80, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+        ok(con != NULL, "got error %lu\n", GetLastError());
+        req = HttpOpenRequestA(con, NULL, "/test2", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
+        ok(req != NULL, "got error %lu\n", GetLastError());
+        SetLastError(0xdeadbeef);
+        ret = HttpSendRequestA(req, NULL, 0, NULL, 0);
+        if (tests[i].result == PROXY)
+        {
+            ok(ret, "got error %lu\n", GetLastError());
+            if (ret) test_status_code(req, 407);
+        }
+        else ok(!ret && GetLastError() == ERROR_INTERNET_NAME_NOT_RESOLVED, "got %d, error %lu\n", ret, GetLastError());
+
+        InternetCloseHandle(req);
+        InternetCloseHandle(con);
+        InternetCloseHandle(session);
+        winetest_pop_context();
+    }
+}
+
 static void test_header_handling_order(int port)
 {
     static const char authorization[] = "Authorization: Basic dXNlcjpwd2Q=";
@@ -7232,6 +7314,7 @@ static void test_http_connection(void)
     test_af_priority(si.port);
     test_basic_request(si.port, "GET", "/test1");
     test_proxy_indirect(si.port);
+    test_proxy_list(si.port);
     test_proxy_direct(si.port);
     test_header_handling_order(si.port);
     test_basic_request(si.port, "POST", "/test5");

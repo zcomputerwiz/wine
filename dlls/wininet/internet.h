@@ -327,6 +327,7 @@ typedef struct
     http_session_t *session;
     server_t *server;
     server_t *proxy;
+    BOOL bad_proxy;
     LPWSTR path;
     LPWSTR verb;
     netconn_t *netconn;
@@ -411,6 +412,7 @@ VOID INTERNET_SendCallback(object_header_t *hdr, DWORD_PTR dwContext,
                            DWORD dwInternetStatus, LPVOID lpvStatusInfo,
                            DWORD dwStatusInfoLength);
 WCHAR *INTERNET_FindProxyForProtocol(LPCWSTR szProxy, LPCWSTR proto);
+BOOL INTERNET_CrackProxy(const WCHAR *proxy, WCHAR **url, URL_COMPONENTSW *comp);
 
 DWORD create_netconn(server_t*,object_header_t*,DWORD,BOOL,DWORD,netconn_t**);
 void free_netconn(netconn_t*);
