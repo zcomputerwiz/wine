@@ -216,6 +216,11 @@ static void send_sizeless_answer( SOCKET s, const char *request, const char *pat
         { "/bad ", "416 Range\r\nContent-Length: 0\r\n" },
         { "/missing ", "404 Missing\r\nContent-Length: 0\r\n" },
         { "/huge ", "206 Partial\r\nContent-Length: 2147483647\r\nContent-Range: bytes 0-2147483646/3000000000\r\n" },
+        /* the size is the number that stands for an unknown one */
+        { "/most ", "206 Partial\r\nContent-Length: 2147483647\r\nContent-Range: bytes 0-2147483646/18446744073709551615\r\n" },
+        { "/most-whole ", "206 Partial\r\nContent-Length: 22\r\nContent-Range: bytes 0-18446744073709551614/18446744073709551615\r\n" },
+        { "/most-length ", "200 OK\r\nContent-Length: 18446744073709551615\r\n" },
+        { "/most-head ", "206 Partial\r\nContent-Length: 22\r\nContent-Range: bytes 0-21/22\r\n" },
     };
     char answer[512];
     unsigned int i;
@@ -224,7 +229,8 @@ static void send_sizeless_answer( SOCKET s, const char *request, const char *pat
     {
         InterlockedIncrement( &head_count );
         sprintf( answer, "HTTP/1.1 200 OK\r\nConnection: close\r\n%s\r\n",
-                 !strncmp( path, "/dated ", 7 ) ? "Last-Modified: Sat, 03 Feb 2001 04:05:06 GMT\r\n" : "" );
+                 !strncmp( path, "/dated ", 7 ) ? "Last-Modified: Sat, 03 Feb 2001 04:05:06 GMT\r\n" :
+                 !strncmp( path, "/most-head ", 11 ) ? "Content-Length: 18446744073709551615\r\n" : "" );
         send( s, answer, strlen( answer ), 0 );
         return;
     }
@@ -628,6 +634,27 @@ static void test_sizeless( const char *path, HRESULT expect )
     ok( get_count == 1 || broken( get_count > 1 && expect ), "got %ld GET requests\n", get_count );
     ok( !strcmp( last_range, "bytes=0-2147483646" ), "got range %s\n", last_range );
     ok( !strcmp( last_condition, strstr( path, "dated" ) ? "Sat, 03 Feb 2001 04:05:06 GMT" : "" ), "got condition %s\n", last_condition );
+    winetest_pop_context();
+}
+
+static void test_impossible_size( const char *path, LONG requests )
+{
+    IBackgroundCopyJob *job;
+    BG_JOB_STATE state;
+    HRESULT hr;
+
+    winetest_push_context( "%s", path );
+    get_count = 0;
+    if ((job = start_job( path )))
+    {
+        state = wait_job( job );
+        ok( state == BG_JOB_STATE_ERROR, "got state %d\n", state );
+        check_error_context( job, BG_ERROR_CONTEXT_LOCAL_FILE, E_INVALIDARG );
+        ok( get_count == requests, "got %ld GET requests\n", get_count );
+        hr = IBackgroundCopyJob_Cancel( job );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        IBackgroundCopyJob_Release( job );
+    }
     winetest_pop_context();
 }
 
@@ -2023,6 +2050,19 @@ START_TEST(http)
     test_sizeless( "/sizeless/nothing", BG_E_MISSING_FILE_SIZE );
     test_sizeless( "/sizeless/bad", BG_E_MISSING_FILE_SIZE );
     test_sizeless( "/sizeless/missing", 0x80190194 );
+    test_sizeless( "/sizeless/most-whole", BG_E_INVALID_SERVER_RESPONSE );
+    if (strcmp( winetest_platform, "wine" ))
+    {
+        /* Windows takes the number for a size, and can't make such a file */
+        test_impossible_size( "/sizeless/most", 1 );
+        test_impossible_size( "/sizeless/most-head", 0 );
+    }
+    else
+    {
+        test_sizeless( "/sizeless/most", BG_E_INVALID_SERVER_RESPONSE );
+        test_sizeless( "/sizeless/most-length", BG_E_MISSING_FILE_SIZE );
+        test_sizeless( "/sizeless/most-head", S_OK );
+    }
     test_other_errors();
     test_suspend();
     test_two_files();

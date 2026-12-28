@@ -735,10 +735,12 @@ static HRESULT set_status_error(BackgroundCopyFileImpl *file, DWORD status)
                      BG_E_INVALID_SERVER_RESPONSE : MAKE_HRESULT(SEVERITY_ERROR, FACILITY_HTTP, status));
 }
 
+/* A server can't name the size that stands for an unknown one here. */
 static BOOL get_content_length(HINTERNET req, UINT64 *len)
 {
     DWORD size = sizeof(*len);
-    return WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64, NULL, len, &size, NULL);
+    return WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER64, NULL, len, &size, NULL) &&
+           *len != BG_SIZE_UNKNOWN;
 }
 
 static BOOL get_last_modified(HINTERNET req, FILETIME *time)
@@ -824,7 +826,8 @@ static enum answer check_answer(BackgroundCopyFileImpl *file, HINTERNET req, DWO
         *hr = set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, BG_E_INSUFFICIENT_RANGE_SUPPORT);
         return ANSWER_ERROR;
     }
-    if (swscanf(range, L"bytes %I64u-%I64u/%I64u", &first, &last, &total) != 3) first = last = total = 0;
+    if (swscanf(range, L"bytes %I64u-%I64u/%I64u", &first, &last, &total) != 3 || total == BG_SIZE_UNKNOWN)
+        first = last = total = 0;
     else if (file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN && !first && last + 1 == MAX_FIRST_RANGE && total > MAX_FIRST_RANGE)
     {
         /* the file is larger than what was asked for, but now the size is known */
@@ -864,6 +867,7 @@ static HRESULT read_content(BackgroundCopyFileImpl *file, struct connection *con
 static HRESULT transfer_file_http(BackgroundCopyFileImpl *file)
 {
     unsigned int changes = 0;
+    BOOL restarted = FALSE;
     struct connection conn;
     enum answer answer;
     HANDLE handle;
@@ -907,6 +911,8 @@ static HRESULT transfer_file_http(BackgroundCopyFileImpl *file)
         {
         case ANSWER_RESTART:
             set_file_position(file, 0);
+            if (restarted) return set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, BG_E_INVALID_SERVER_RESPONSE);
+            restarted = TRUE;
             break;
 
         case ANSWER_CHANGED:
@@ -917,6 +923,7 @@ static HRESULT transfer_file_http(BackgroundCopyFileImpl *file)
                 return set_error(file, BG_ERROR_CONTEXT_LOCAL_FILE, E_SOURCE_CHANGED);
             }
             if ((hr = query_file_http(file)) != S_OK) return hr;
+            restarted = FALSE; /* it's another file */
             break;
 
         default:
