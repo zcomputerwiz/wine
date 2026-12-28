@@ -520,15 +520,14 @@ static HRESULT wait_for_completion(BackgroundCopyFileImpl *file, struct request 
     }
 }
 
-/* The best of the job's credentials that the server or the proxy takes. As on Windows they are sent only to one that has asked. */
+/* The best of the job's credentials that the server or the proxy takes. As on Windows they are sent only to one that has asked.
+ * WinHTTP has no Digest and no Passport yet; another scheme that the server offers too must get its turn. */
 static BOOL add_credentials(HINTERNET req, BackgroundCopyJobImpl *job, DWORD status)
 {
     static const struct { BG_AUTH_SCHEME job; DWORD http; } schemes[] =
     {
         { BG_AUTH_SCHEME_NEGOTIATE, WINHTTP_AUTH_SCHEME_NEGOTIATE },
         { BG_AUTH_SCHEME_NTLM, WINHTTP_AUTH_SCHEME_NTLM },
-        { BG_AUTH_SCHEME_PASSPORT, WINHTTP_AUTH_SCHEME_PASSPORT },
-        { BG_AUTH_SCHEME_DIGEST, WINHTTP_AUTH_SCHEME_DIGEST },
         { BG_AUTH_SCHEME_BASIC, WINHTTP_AUTH_SCHEME_BASIC },
     };
     BG_AUTH_TARGET job_target = status == HTTP_STATUS_PROXY_AUTH_REQ ? BG_AUTH_TARGET_PROXY : BG_AUTH_TARGET_SERVER;

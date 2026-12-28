@@ -163,31 +163,32 @@ static void check_changing_headers( const char *request )
 }
 
 /* the requests for /credentials/ and what came with them; the rest of the path are the steps: "auth" wants user:secret,
- * "other" and "same" are redirects to another or the same server */
+ * "both" the same and offers Digest too, "other" and "same" are redirects to another or the same server */
 static char credentials_requests[16][64];
 static LONG credentials_count;
 
 static void send_credentials_answer( SOCKET s, const char *request, const char *path )
 {
-    char host[64], auth[64], answer[256];
+    char host[64], auth[512], answer[512]; /* Digest is long */
     unsigned int len = strcspn( path, " " );
     const char *other;
-    BOOL good;
+    BOOL good, both = !strncmp( path, "/both", 5 );
     LONG i;
 
     get_header( request, "\r\nHost: ", host, sizeof(host) );
     get_header( request, "\r\nAuthorization: ", auth, sizeof(auth) );
-    good = !strcmp( auth, "Basic dXNlcjpzZWNyZXQ=" );
+    good = !strcmp( auth, "Basic dXNlcjpzZWNyZXQ=" ) || (both && !strncmp( auth, "Digest username=\"user\"", 22 ));
     i = InterlockedIncrement( &credentials_count ) - 1;
     if (i < ARRAY_SIZE(credentials_requests))
-        sprintf( credentials_requests[i], "%.*s %s%.*s %s", (int)strcspn( request, " " ), request,
+        sprintf( credentials_requests[i], "%.*s %s%.*s %.24s", (int)strcspn( request, " " ), request,
                  strstr( host, "localhost" ) ? "other" : "", len, path, good ? "yes" : auth[0] ? auth : "no" );
-    if (!strncmp( path, "/auth", 5 ) && !good)
-        strcpy( answer, "HTTP/1.1 401 Who\r\nConnection: close\r\nWWW-Authenticate: Basic realm=\"winetest\"\r\n"
-                "Content-Length: 0\r\n\r\n" );
+    if ((both || !strncmp( path, "/auth", 5 )) && !good)
+        sprintf( answer, "HTTP/1.1 401 Who\r\nConnection: close\r\n%sWWW-Authenticate: Basic realm=\"winetest\"\r\n"
+                 "Content-Length: 0\r\n\r\n",
+                 both ? "WWW-Authenticate: Digest realm=\"winetest\", qop=\"auth\", algorithm=MD5, nonce=\"0123456789abcdef\"\r\n" : "" );
     else
     {
-        if (!strncmp( path, "/auth", 5 )) path += 5;
+        if (both || !strncmp( path, "/auth", 5 )) path += 5;
         if (!strncmp( path, "/other", 6 ) || !strncmp( path, "/same", 5 ))
         {
             other = (path[1] == 'o') == !strstr( host, "localhost" ) ? "localhost" : "127.0.0.1";
@@ -1564,6 +1565,7 @@ static void test_credentials(void)
         const WCHAR *password;
         HRESULT hr;
         const char *requests[6]; /* of the first half, the same follow with GET */
+        BG_AUTH_SCHEME scheme2;
     }
     tests[] =
     {
@@ -1579,6 +1581,10 @@ static void test_credentials(void)
         /* not for a server that doesn't take these */
         { "/auth/ok", BG_AUTH_SCHEME_DIGEST, L"secret", 0x80190191, { "/auth/ok no" }},
         { "/auth/ok", 0, NULL, 0x80190191, { "/auth/ok no" }},
+        /* the server takes both, and we needn't know both */
+        { "/both/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/both/ok no", "/both/ok yes" }},
+        { "/both/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/both/ok no", "/both/ok yes" }, BG_AUTH_SCHEME_DIGEST },
+        { "/auth/ok", BG_AUTH_SCHEME_BASIC, L"secret", S_OK, { "/auth/ok no", "/auth/ok yes" }, BG_AUTH_SCHEME_DIGEST },
     };
     IBackgroundCopyJob2 *job2;
     IBackgroundCopyJob *job;
@@ -1605,6 +1611,12 @@ static void test_credentials(void)
                 cred.Credentials.Basic.Password = (WCHAR *)tests[i].password;
                 hr = IBackgroundCopyJob2_SetCredentials( job2, &cred );
                 ok( hr == S_OK, "got %#lx\n", hr );
+                if (tests[i].scheme2)
+                {
+                    cred.Scheme = tests[i].scheme2;
+                    hr = IBackgroundCopyJob2_SetCredentials( job2, &cred );
+                    ok( hr == S_OK, "got %#lx\n", hr );
+                }
                 IBackgroundCopyJob2_Release( job2 );
             }
             resume_job( job );

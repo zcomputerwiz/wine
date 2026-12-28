@@ -5007,6 +5007,20 @@ static void test_credentials_redirect(void)
         { L"/other/auth/ok", 'h', { 200, 200 }, { "localhost /other/auth/ok "OWN" 1", "127 /auth/ok "OWN" 1", "127 /auth/ok "OWN" 1" }},
         { L"/other/ok", 'b', { 200, 200 }, { "localhost /other/ok "SET" 1", "127 /ok "OWN" 1", "127 /ok "OWN" 1" }},
     };
+    /* the program's own header after a request with credentials, whose header it can't see */
+    static const struct
+    {
+        DWORD flags, error;
+        const char *request;
+    }
+    own_tests[] =
+    {
+        { WINHTTP_ADDREQ_FLAG_ADD_IF_NEW, 0, "localhost /own own -" },
+        { WINHTTP_ADDREQ_FLAG_ADD, 0, "localhost /own own -" },
+        { WINHTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA, 0, "localhost /own own -" },
+        { WINHTTP_ADDREQ_FLAG_REPLACE | WINHTTP_ADDREQ_FLAG_ADD, 0, "localhost /own own -" },
+        { WINHTTP_ADDREQ_FLAG_REPLACE, ERROR_WINHTTP_HEADER_NOT_FOUND, "localhost /own - -" },
+    };
     struct credentials_server server;
     HINTERNET ses, con, req, req2, parent;
     struct sockaddr_in addr;
@@ -5090,6 +5104,32 @@ static void test_credentials_redirect(void)
         ok(status == 200, "got %lu\n", status);
         ok(!strcmp(server.requests[0], "localhost /next "SET" -"), "got %s\n", server.requests[0]);
         WinHttpCloseHandle(req);
+        winetest_pop_context();
+    }
+
+    for (i = 0; i < ARRAY_SIZE(own_tests); i++)
+    {
+        winetest_push_context("own %u", i);
+        server.count = 0;
+        memset(server.requests, 0, sizeof(server.requests));
+        con = WinHttpConnect(ses, L"localhost", server.port, 0);
+        ok(con != NULL, "got error %lu\n", GetLastError());
+        req = WinHttpOpenRequest(con, NULL, L"/own", NULL, NULL, NULL, 0);
+        ok(req != NULL, "got error %lu\n", GetLastError());
+        ret = WinHttpSetCredentials(req, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC, L"user", L"set", NULL);
+        ok(ret, "got error %lu\n", GetLastError());
+        status = send_and_receive(req);
+        ok(status == 200, "got %lu\n", status);
+        SetLastError(0xdeadbeef);
+        ret = WinHttpAddRequestHeaders(req, L"Authorization: own", ~0u, own_tests[i].flags);
+        ok(ret == !own_tests[i].error, "got %d\n", ret);
+        if (!ret) ok(GetLastError() == own_tests[i].error, "got error %lu\n", GetLastError());
+        status = send_and_receive(req);
+        ok(status == 200, "got %lu\n", status);
+        ok(!strcmp(server.requests[0], "localhost /own "SET" -"), "got %s\n", server.requests[0]);
+        ok(!strcmp(server.requests[1], own_tests[i].request), "got %s\n", server.requests[1]);
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(con);
         winetest_pop_context();
     }
 

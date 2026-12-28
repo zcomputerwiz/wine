@@ -934,10 +934,11 @@ DWORD process_header( struct request *request, const WCHAR *field, const WCHAR *
 
     TRACE( "%s: %s %#lx\n", debugstr_w(field), debugstr_w(value), flags );
 
-    if ((index = get_header_index( request, field, 0, request_only )) >= 0)
-    {
-        if (flags & WINHTTP_ADDREQ_FLAG_ADD_IF_NEW) return ERROR_WINHTTP_HEADER_ALREADY_EXISTS;
-    }
+    /* for the program there is no header that was made from its credentials */
+    index = get_header_index( request, field, 0, request_only );
+    if (index >= 0 && request->headers[index].is_credentials) index = get_header_index( request, field, 1, request_only );
+
+    if (index >= 0 && (flags & WINHTTP_ADDREQ_FLAG_ADD_IF_NEW)) return ERROR_WINHTTP_HEADER_ALREADY_EXISTS;
 
     if (flags & WINHTTP_ADDREQ_FLAG_REPLACE)
     {
