@@ -105,20 +105,22 @@ extern DWORD WINAPI WNetGetCachedPassword(LPSTR,WORD,LPSTR,LPWORD,BYTE);
 static BOOL WININET_GetSetPassword( HWND hdlg, LPCWSTR szServer, 
                                     LPCWSTR szRealm, BOOL bSet )
 {
-    WCHAR szResource[0x80], szUserPass[0x40];
+    WCHAR *szResource, szUserPass[0x40];
     LPWSTR p;
     HWND hUserItem, hPassItem;
     DWORD r, dwMagic = 19;
-    UINT r_len, u_len;
+    UINT r_len, u_len, len;
     WORD sz;
 
     hUserItem = GetDlgItem( hdlg, IDC_USERNAME );
     hPassItem = GetDlgItem( hdlg, IDC_PASSWORD );
 
     /* now try fetch the username and password */
-    lstrcpyW( szResource, szServer);
-    lstrcatW( szResource, L"/");
-    lstrcatW( szResource, szRealm);
+    if( !szServer ) szServer = L"";
+    len = lstrlenW( szServer ) + lstrlenW( szRealm ) + 2;
+    if( !(szResource = malloc( len * sizeof(WCHAR) )) )
+        return FALSE;
+    swprintf( szResource, len, L"%s/%s", szServer, szRealm );
 
     /*
      * WNetCachePassword is only concerned with the length
@@ -138,6 +140,7 @@ static BOOL WININET_GetSetPassword( HWND hdlg, LPCWSTR szServer,
         u_len = (lstrlenW( szUserPass ) + 1)*sizeof(WCHAR);
         r = WNetCachePassword( (CHAR*)szResource, r_len,
                                (CHAR*)szUserPass, u_len, dwMagic, 0 );
+        free( szResource );
 
         return ( r == WN_SUCCESS );
     }
@@ -146,6 +149,7 @@ static BOOL WININET_GetSetPassword( HWND hdlg, LPCWSTR szServer,
     r_len = (lstrlenW( szResource ) + 1)*sizeof(WCHAR);
     r = WNetGetCachedPassword( (CHAR*)szResource, r_len,
                                (CHAR*)szUserPass, &sz, dwMagic );
+    free( szResource );
     if( r != WN_SUCCESS )
         return FALSE;
 
@@ -226,7 +230,7 @@ static INT_PTR WINAPI WININET_ProxyPasswordDialog(
 {
     HWND hitem;
     struct WININET_ErrorDlgParams *params;
-    WCHAR szRealm[0x80];
+    WCHAR szRealm[0x80] = L"";
 
     if( uMsg == WM_INITDIALOG )
     {
@@ -303,7 +307,7 @@ static INT_PTR WINAPI WININET_PasswordDialog(
 {
     HWND hitem;
     struct WININET_ErrorDlgParams *params;
-    WCHAR szRealm[0x80];
+    WCHAR szRealm[0x80] = L"";
 
     if( uMsg == WM_INITDIALOG )
     {
