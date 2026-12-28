@@ -79,6 +79,7 @@ static LPWSTR COMCTL32_wSubclass = NULL;
 HMODULE COMCTL32_hModule = 0;
 static LANGID COMCTL32_uiLang = MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL);
 HBRUSH  COMCTL32_hPattern55AABrush = NULL;
+#undef comctl32_color
 COMCTL32_SysColor  comctl32_color;
 
 static HBITMAP COMCTL32_hPattern55AABitmap = NULL;
@@ -451,6 +452,10 @@ void COMCTL32_DrawStatusText(HDC hdc, LPCRECT lprc, LPCWSTR text, UINT style, BO
     RECT r = *lprc;
     UINT border;
     COLORREF oldbkcolor;
+
+#if __WINE_COMCTL32_VERSION == 6
+    COMCTL32_RefreshSysColors();
+#endif
 
     if (draw_background)
     {
@@ -1376,6 +1381,15 @@ COMCTL32_RefreshSysColors(void)
     comctl32_color.clrInfoBk = GetSysColor (COLOR_INFOBK);
     comctl32_color.clrInfoText = GetSysColor (COLOR_INFOTEXT);
 }
+
+#if __WINE_COMCTL32_VERSION == 6
+/* The current system colors; no control has to be told of a change */
+const COMCTL32_SysColor *COMCTL32_GetSysColors(void)
+{
+    COMCTL32_RefreshSysColors();
+    return &comctl32_color;
+}
+#endif
 
 /***********************************************************************
  * COMCTL32_DrawInsertMark [NOT AN API]

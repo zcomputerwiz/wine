@@ -187,6 +187,12 @@ typedef struct
 } COMCTL32_SysColor;
 
 extern COMCTL32_SysColor  comctl32_color;
+#if __WINE_COMCTL32_VERSION == 6
+/* version 6 takes the current colors whenever it draws, version 5 those of the last
+ * WM_SYSCOLORCHANGE that reached a control */
+const COMCTL32_SysColor *COMCTL32_GetSysColors(void);
+#define comctl32_color (*COMCTL32_GetSysColors())
+#endif
 
 /* Internal function */
 void COMCTL32_CloseThemeForWindow(HWND hwnd);

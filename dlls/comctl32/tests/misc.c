@@ -1539,6 +1539,145 @@ static void test_CCM_SETVERSION(BOOL v6)
     }
 }
 
+static BOOL has_color(HDC hdc, int width, int height, COLORREF color)
+{
+    int x, y;
+
+    for (y = 0; y < height; y++)
+        for (x = 0; x < width; x++)
+            if (GetPixel(hdc, x, y) == color) return TRUE;
+    return FALSE;
+}
+
+/* Controls whose parent does not pass WM_SYSCOLORCHANGE on. The parent is a plain window: a control
+ * would take over the new colors for the whole module. */
+static void test_system_colors(BOOL v6)
+{
+    static const struct
+    {
+        const WCHAR *class;
+        DWORD style;
+        BOOL v5_follows;
+        BOOL todo_v5;
+    }
+    tests[] =
+    {
+        {STATUSCLASSNAMEW},
+        {WC_TABCONTROLW},
+        {WC_HEADERW},
+        {TOOLBARCLASSNAMEW},
+        {WC_TREEVIEWW, 0, TRUE},
+        {WC_LISTVIEWW, LVS_LIST, TRUE, TRUE},
+    };
+    static const INT index[] = {COLOR_BTNTEXT, COLOR_WINDOWTEXT};
+    const COLORREF colors[] = {RGB(250, 0, 250), RGB(250, 0, 250)};
+    static WCHAR text[] = L"MMMM";
+    void (WINAPI *pDrawStatusTextW)(HDC, const RECT *, const WCHAR *, UINT);
+    WNDCLASSW wc = {0};
+    HWND parent, hwnd;
+    COLORREF old[2];
+    HBITMAP bitmap;
+    HFONT font;
+    RECT rect;
+    HDC hdc;
+    int i;
+
+    pDrawStatusTextW = (void *)GetProcAddress(hComctl32, "DrawStatusTextW");
+    for (i = 0; i < ARRAY_SIZE(index); i++) old[i] = GetSysColor(index[i]);
+    font = CreateFontA(-24, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, NONANTIALIASED_QUALITY, 0, "Tahoma");
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpszClassName = L"system_colors_parent";
+    RegisterClassW(&wc);
+    parent = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"", WS_POPUP | WS_VISIBLE, 50, 50, 300, 60,
+                             NULL, NULL, NULL, NULL);
+    ok(!!parent, "CreateWindowExW failed, error %lu.\n", GetLastError());
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s", wine_dbgstr_w(tests[i].class));
+
+        hwnd = CreateWindowExW(0, tests[i].class, text, WS_CHILD | WS_VISIBLE | tests[i].style, 0, 0, 300, 60,
+                               parent, NULL, NULL, NULL);
+        ok(!!hwnd, "CreateWindowExW failed, error %lu.\n", GetLastError());
+        SetWindowTheme(hwnd, L"", L"");
+        SendMessageW(hwnd, WM_SETFONT, (WPARAM)font, 0);
+        if (!wcscmp(tests[i].class, STATUSCLASSNAMEW))
+        {
+            SendMessageW(hwnd, SB_SETTEXTW, 0, (LPARAM)text);
+        }
+        else if (!wcscmp(tests[i].class, WC_TABCONTROLW))
+        {
+            TCITEMW item = {TCIF_TEXT};
+            item.pszText = text;
+            SendMessageW(hwnd, TCM_INSERTITEMW, 0, (LPARAM)&item);
+        }
+        else if (!wcscmp(tests[i].class, WC_HEADERW))
+        {
+            HDITEMW item = {HDI_TEXT | HDI_WIDTH | HDI_FORMAT};
+            item.pszText = text;
+            item.cxy = 200;
+            item.fmt = HDF_STRING;
+            SendMessageW(hwnd, HDM_INSERTITEMW, 0, (LPARAM)&item);
+        }
+        else if (!wcscmp(tests[i].class, TOOLBARCLASSNAMEW))
+        {
+            TBBUTTON button = {I_IMAGENONE, 1, TBSTATE_ENABLED, BTNS_AUTOSIZE};
+            button.iString = (INT_PTR)text;
+            SendMessageW(hwnd, TB_BUTTONSTRUCTSIZE, sizeof(button), 0);
+            SendMessageW(hwnd, TB_ADDBUTTONSW, 1, (LPARAM)&button);
+            SendMessageW(hwnd, TB_AUTOSIZE, 0, 0);
+        }
+        else if (!wcscmp(tests[i].class, WC_TREEVIEWW))
+        {
+            TVINSERTSTRUCTW item = {0};
+            item.item.mask = TVIF_TEXT;
+            item.item.pszText = text;
+            SendMessageW(hwnd, TVM_INSERTITEMW, 0, (LPARAM)&item);
+        }
+        else
+        {
+            LVITEMW item = {LVIF_TEXT};
+            item.pszText = text;
+            SendMessageW(hwnd, LVM_INSERTITEMW, 0, (LPARAM)&item);
+        }
+        flush_events();
+
+        hdc = GetDC(hwnd);
+        ok(!has_color(hdc, 200, 40, colors[0]), "Got the new color before the change.\n");
+        SetSysColors(ARRAY_SIZE(index), index, colors);
+        flush_events();
+        InvalidateRect(hwnd, NULL, TRUE);
+        UpdateWindow(hwnd);
+        todo_wine_if(!v6 && tests[i].todo_v5)
+        ok(has_color(hdc, 200, 40, colors[0]) == (v6 || tests[i].v5_follows), "Got the %s color.\n",
+           v6 || tests[i].v5_follows ? "old" : "new");
+        ReleaseDC(hwnd, hdc);
+
+        if (!i)
+        {
+            hdc = CreateCompatibleDC(NULL);
+            bitmap = CreateBitmap(200, 40, 1, 32, NULL);
+            DeleteObject(SelectObject(hdc, bitmap));
+            SelectObject(hdc, font);
+            SetRect(&rect, 0, 0, 200, 40);
+            pDrawStatusTextW(hdc, &rect, text, 0);
+            ok(has_color(hdc, 200, 40, colors[0]) == v6, "DrawStatusTextW took the %s color.\n", v6 ? "old" : "new");
+            DeleteDC(hdc);
+            DeleteObject(bitmap);
+        }
+
+        SetSysColors(ARRAY_SIZE(index), index, old);
+        SendMessageW(hwnd, WM_SYSCOLORCHANGE, 0, 0);
+        DestroyWindow(hwnd);
+        flush_events();
+        winetest_pop_context();
+    }
+
+    DestroyWindow(parent);
+    UnregisterClassW(wc.lpszClassName, NULL);
+    DeleteObject(font);
+}
+
 START_TEST(misc)
 {
     ULONG_PTR ctx_cookie;
@@ -1556,6 +1695,7 @@ START_TEST(misc)
     test_version(FALSE);
     test_RegisterClassNameW(FALSE);
     test_CCM_SETVERSION(FALSE);
+    test_system_colors(FALSE);
 
     FreeLibrary(hComctl32);
 
@@ -1575,6 +1715,7 @@ START_TEST(misc)
     test_version(TRUE);
     test_RegisterClassNameW(TRUE);
     test_CCM_SETVERSION(TRUE);
+    test_system_colors(TRUE);
 
     unload_v6_module(ctx_cookie, hCtx);
 
