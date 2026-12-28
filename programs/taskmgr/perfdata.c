@@ -241,9 +241,9 @@ void PerfDataRefresh(void)
     HeapFree(GetProcessHeap(), 0, SysHandleInfoData);
     
     for (CurrentKernelTime=0, Idx=0; Idx<nprocs; Idx++) {
-        CurrentKernelTime += Li2Double(SystemProcessorTimeInfo[Idx].KernelTime);
-        CurrentKernelTime += Li2Double(SystemProcessorTimeInfo[Idx].Reserved1[0]);
-        CurrentKernelTime += Li2Double(SystemProcessorTimeInfo[Idx].Reserved1[1]);
+        /* the kernel time contains the idle time, and that of DPCs and interrupts */
+        CurrentKernelTime += Li2Double(SystemProcessorTimeInfo[Idx].KernelTime) -
+                             Li2Double(SystemProcessorTimeInfo[Idx].IdleTime);
     }
 
     /* A refresh right after another one (a click on a column or on "Show processes from all users") keeps the
@@ -264,7 +264,7 @@ void PerfDataRefresh(void)
         
         /*  CurrentCpuUsage% = 100 - (CurrentCpuIdle * 100) / NumberOfProcessors */
         dbIdleTime = 100.0 - dbIdleTime * 100.0 / (double)nprocs; /* + 0.5; */
-        dbKernelTime = 100.0 - dbKernelTime * 100.0 / (double)nprocs; /* + 0.5; */
+        dbKernelTime = dbKernelTime * 100.0 / (double)nprocs; /* + 0.5; */
     }
 
     /* Store new CPU's idle and system time */
