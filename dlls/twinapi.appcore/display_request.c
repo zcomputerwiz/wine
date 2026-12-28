@@ -34,12 +34,11 @@ struct display_request
     LONG active;
 };
 
-/* the requests of the process; a PowerRequest handle keeps the display on even if the requesting thread exits */
+/* one power request for the whole process, which keeps the display on even if the requesting thread exits; the server counts */
 HANDLE WINAPI PowerCreateRequest( REASON_CONTEXT * );
 BOOL WINAPI PowerSetRequest( HANDLE, POWER_REQUEST_TYPE );
 BOOL WINAPI PowerClearRequest( HANDLE, POWER_REQUEST_TYPE );
 
-static LONG process_requests;
 static HANDLE display_power_req;
 
 static HANDLE get_display_power_request(void)
@@ -64,32 +63,16 @@ static HANDLE get_display_power_request(void)
     return created;
 }
 
-static void requests_add( LONG delta )
-{
-    LONG count = InterlockedExchangeAdd( &process_requests, delta ) + delta;
-    HANDLE req = get_display_power_request();
-
-    if (delta > 0 && count == delta)
-    {
-        if (req) PowerSetRequest( req, PowerRequestDisplayRequired );
-        else SetThreadExecutionState( ES_CONTINUOUS | ES_DISPLAY_REQUIRED );
-    }
-    else if (delta < 0 && count <= 0)
-    {
-        if (req) PowerClearRequest( req, PowerRequestDisplayRequired );
-        else SetThreadExecutionState( ES_CONTINUOUS );
-    }
-}
-
 DEFINE_SIMPLE_IINSPECTABLE( request, IDisplayRequest )
 
 static HRESULT WINAPI request_RequestActive( IDisplayRequest *iface )
 {
     struct display_request *impl = (struct display_request *)iface;
+    HANDLE req = get_display_power_request();
 
     TRACE( "iface %p.\n", iface );
-    InterlockedIncrement( &impl->active );
-    requests_add( 1 );
+    if (!req || !PowerSetRequest( req, PowerRequestDisplayRequired )) return HRESULT_FROM_WIN32( GetLastError() );
+    InterlockedIncrement( &impl->active );   /* after the server's count, so that a release elsewhere finds it there */
     return S_OK;
 }
 
@@ -103,7 +86,7 @@ static HRESULT WINAPI request_RequestRelease( IDisplayRequest *iface )
     {
         if ((active = impl->active) <= 0) return E_ILLEGAL_METHOD_CALL;
     } while (InterlockedCompareExchange( &impl->active, active - 1, active ) != active);
-    requests_add( -1 );
+    PowerClearRequest( get_display_power_request(), PowerRequestDisplayRequired );
     return S_OK;
 }
 
@@ -125,7 +108,7 @@ static void request_destroy( struct simple_object *object )
 {
     LONG active = ((struct display_request *)object)->active;
 
-    if (active > 0) requests_add( -active );
+    while (active-- > 0) PowerClearRequest( get_display_power_request(), PowerRequestDisplayRequired );
 }
 
 static HRESULT request_activate( IInspectable **instance )

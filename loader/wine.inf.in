@@ -1432,6 +1432,7 @@ AddReg=WexPowerServiceKeys
 Description="Keeps the computer awake while a service asks for it"
 DisplayName="Power"
 ServiceBinary="%11%\wexpower.exe"
+StartName="NT AUTHORITY\LocalService"
 ServiceType=16
 StartType=2
 ErrorControl=1
