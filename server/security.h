@@ -77,6 +77,7 @@ extern int token_user_service_account( const struct token *token );
 extern int token_is_session_service( struct token *token );
 extern int token_is_elevated( struct token *token );
 extern int token_keeps_system_group( struct token *token );
+extern int token_system_group_mode( struct token *token );
 extern int token_protect_elevated( struct token *token );
 /* R7: Windows' descriptor for the token of a system process: a service's (service) or another's */
 extern int token_protect_system( struct token *token, int service );

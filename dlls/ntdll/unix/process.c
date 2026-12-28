@@ -465,7 +465,7 @@ static char **build_session_envp( const char *blob, size_t size, char *winedebug
 }
 
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
-                               int unixdir, char *winedebug, const struct pe_image_info *pe_info, BOOL drop_group,
+                               int unixdir, char *winedebug, const struct pe_image_info *pe_info, int group_mode,
                                char **session_envp )
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -512,7 +512,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
                 if (debug_log) putenv( debug_log );
                 else if (!debug_log_named) unsetenv( "WINEDEBUGLOG" );  /* none in the block: not the creator's */
             }
-            if (!sysrun_prepare_child( drop_group )) _exit(1);
+            if (!sysrun_prepare_child( group_mode )) _exit(1);
             if (unixdir != -1)
             {
                 fchdir( unixdir );
@@ -558,7 +558,7 @@ static BOOL unix_child_drops_group(void)
 void sysrun_drop_group_if_lowered(void)
 {
     gid_t gid = getgid();
-    BOOL keep = FALSE;
+    int keep = 0;
     HANDLE token;
 
     if (!sysrun_client_holds_system()) return;
@@ -573,6 +573,8 @@ void sysrun_drop_group_if_lowered(void)
         NtClose( token );
     }
     if (!keep && setresgid( gid, gid, gid )) _exit( 1 );
+    /* a token that keeps the saved group alone (token_system_group_mode): the effective one goes, the saved one stays */
+    if (keep == 2 && !sysrun_lower_to_saved()) _exit( 1 );
 }
 
 
@@ -647,7 +649,7 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
         close( fd[0] );
         signal( SIGPIPE, SIG_DFL );
         set_launch_capability( cap );
-        if (drop_group && !sysrun_prepare_child( TRUE )) errno = EPERM;
+        if (drop_group && !sysrun_prepare_child( SYSRUN_CHILD_DROP )) errno = EPERM;
         else if (!wait)
         {
             if (!(pid = fork())) execvp( argv[0], argv ); /* in grandchild */
@@ -782,7 +784,7 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
                 close( unixdir );
             }
             /* a group that cannot be dropped is reported as a failed exec is (errno), never as a started program */
-            if (!drop_group || sysrun_prepare_child( TRUE )) execv( unix_name, argv );
+            if (!drop_group || sysrun_prepare_child( SYSRUN_CHILD_DROP )) execv( unix_name, argv );
         }
 
         if (pid <= 0)  /* grandchild if exec failed or child if fork failed */
@@ -882,7 +884,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     obj_handle_t *handles, *jobs;
     BOOL is_protected = !!(process_flags & PROCESS_CREATE_FLAGS_PROTECTED_PROCESS);
     unsigned int protection = 0xfffffffe;  /* PROTECTION_LEVEL_NONE: the server decides (B238) */
-    BOOL keep_group = FALSE;
+    int keep_group = 0;
 
     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
     {
@@ -1148,7 +1150,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         goto done;
     }
     if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info,
-                                 sysrun_client_is_system() && !keep_group, session_envp ))) goto done;
+                                 sysrun_child_group( keep_group ), session_envp ))) goto done;
 
     close( socketfd[0] );
     socketfd[0] = -1;

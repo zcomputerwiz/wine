@@ -2020,7 +2020,7 @@ DECL_HANDLER(new_process)
                                                                              current->process ),
                                                   params.attr );
     /* decided on the new process's own token, after the inheritance or the conversion of an impersonation token */
-    reply->keep_group = token_keeps_system_group( process->token );
+    reply->keep_group = token_system_group_mode( process->token );
     if (wex_env && reply->handle)
     {
         /* R3: the child is its launch's, the only one (x_launch_child_env refused a second); R1: it fits (checked) */
