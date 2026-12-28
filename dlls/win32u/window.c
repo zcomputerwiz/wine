@@ -2251,13 +2251,41 @@ struct surface_region
     SIZE size;                       /* of the window's visible part, 0: not known */
 };
 
+/* A maximized window reaches over its monitor's edges by its frame. As on Windows without composition, nothing of it is
+ * seen on the monitor beside: returns the part on its own monitor, relative to the visible rectangle, or 0 when there is
+ * no other monitor it reaches onto. One that reaches further than a sizing frame is meant to be seen there (a program can
+ * ask for that with WM_GETMINMAXINFO). A composed frame (__wine_dwm_frame) is cut by the compositor. */
+static HRGN get_maximized_shape( HWND hwnd, WND *win )
+{
+    static const WCHAR wine_dwm_frameW[] = {'_','_','w','i','n','e','_','d','w','m','_','f','r','a','m','e',0};
+    const RECT *visible = &win->rects.visible;
+    UINT dpi = get_dpi_for_window( hwnd );
+    RECT own, all, screen, frame = {0};
+
+    if ((win->dwStyle & (WS_MAXIMIZE | WS_CHILD | WS_VISIBLE)) != (WS_MAXIMIZE | WS_VISIBLE)) return 0;
+    if (win->parent && win->parent != get_desktop_window()) return 0;
+    screen = get_virtual_screen_rect( dpi, MDT_DEFAULT );
+    if (!intersect_rect( &all, visible, &screen )) return 0;
+    screen = monitor_info_from_rect( win->rects.window, dpi ).rcMonitor;
+    if (!intersect_rect( &own, visible, &screen ) || EqualRect( &own, &all )) return 0;
+    if (NtUserGetProp( hwnd, wine_dwm_frameW )) return 0;
+
+    /* the frame as get_min_max_info has it, with the system's DPI */
+    adjust_window_rect( &frame, win->dwStyle | WS_THICKFRAME, FALSE, win->dwExStyle, max( dpi, get_system_dpi() ) );
+    if (own.left - all.left > frame.right || all.right - own.right > frame.right ||
+        own.top - all.top > frame.bottom || all.bottom - own.bottom > frame.bottom) return 0;
+
+    OffsetRect( &own, -visible->left, -visible->top );
+    return NtGdiCreateRectRgn( own.left, own.top, own.right, own.bottom );
+}
+
 /***********************************************************************
  *           get_surface_region
  */
 static void get_surface_region( HWND hwnd, struct surface_region *sr )
 {
     WND *win = get_win_ptr( hwnd );
-    HRGN region, shape = 0;
+    HRGN region, shape = 0, own;
     RECT visible;
 
     memset( sr, 0, sizeof(*sr) );
@@ -2271,6 +2299,16 @@ static void get_surface_region( HWND hwnd, struct surface_region *sr )
         NtGdiCombineRgn( shape, shape, region, RGN_AND );
         if (win->dwExStyle & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
         NtGdiDeleteObjectApp( region );
+    }
+    /* also with a region: uxtheme gives every window with a themed caption one, of the whole window */
+    if ((own = get_maximized_shape( hwnd, win )))
+    {
+        if (shape)
+        {
+            NtGdiCombineRgn( shape, shape, own, RGN_AND );
+            NtGdiDeleteObjectApp( own );
+        }
+        else shape = own;
     }
     window_surface_add_ref( win->surface );
     sr->surface = win->surface;
