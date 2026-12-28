@@ -1079,28 +1079,28 @@ static SECURITY_STATUS check_server_cert(struct schan_context *ctx, unsigned int
         ret = CRYPT_E_REVOKED;
         *alert = TLS1_ALERT_CERTIFICATE_REVOKED;
     }
-    else if (errors & CERT_TRUST_IS_NOT_TIME_VALID)
-    {
-        reason = "the certificate has expired or is not valid yet";
-        ret = SEC_E_CERT_EXPIRED;
-        *alert = TLS1_ALERT_CERTIFICATE_EXPIRED;
-    }
     else if (errors & CERT_TRUST_IS_NOT_VALID_FOR_USAGE)
     {
         reason = "the certificate is not one for servers";
         ret = SEC_E_CERT_WRONG_USAGE;
         *alert = TLS1_ALERT_UNSUPPORTED_CERT;
     }
-    else if ((errors & revocation_unknown) && (ret = get_revocation_error(chain, ctx->cred_flags)))
+    else if (errors & CERT_TRUST_IS_NOT_TIME_VALID)
     {
-        reason = ret == CRYPT_E_REVOCATION_OFFLINE ? "the list of revoked certificates cannot be reached" :
-                                                     "nothing tells whether the certificate is revoked";
-        *alert = TLS1_ALERT_CERTIFICATE_UNKNOWN;
+        reason = "the certificate has expired or is not valid yet";
+        ret = SEC_E_CERT_EXPIRED;
+        *alert = TLS1_ALERT_CERTIFICATE_EXPIRED;
     }
     else if (!(ctx->cred_flags & SCH_CRED_NO_SERVERNAME_CHECK) && !match_server_name(chain, ctx->server))
     {
         reason = "the certificate is for another name";
         ret = SEC_E_WRONG_PRINCIPAL;
+        *alert = TLS1_ALERT_UNSUPPORTED_CERT;
+    }
+    else if ((errors & revocation_unknown) && (ret = get_revocation_error(chain, ctx->cred_flags)))
+    {
+        reason = ret == CRYPT_E_REVOCATION_OFFLINE ? "the list of revoked certificates cannot be reached" :
+                                                     "nothing tells whether the certificate is revoked";
         *alert = TLS1_ALERT_UNSUPPORTED_CERT;
     }
 
