@@ -1267,13 +1267,28 @@ static HRESULT WINAPI http_options_SetSecurityFlags(
     IBackgroundCopyJobHttpOptions *iface,
     ULONG Flags)
 {
+    static const ULONG ssl_flags = BG_SSL_ENABLE_CRL_CHECK | BG_SSL_IGNORE_CERT_CN_INVALID | BG_SSL_IGNORE_CERT_DATE_INVALID |
+                                   BG_SSL_IGNORE_UNKNOWN_CA | BG_SSL_IGNORE_CERT_WRONG_USAGE;
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJobHttpOptions(iface);
+    HRESULT hr = S_OK;
 
     TRACE("(%p)->(0x%08lx)\n", iface, Flags);
 
-    job->http_options.flags = Flags;
-    save_change(job);
-    return S_OK;
+    /* there are three policies, of which only one can be meant */
+    if ((Flags & ~(ssl_flags | BG_HTTP_REDIRECT_POLICY_ALLOW_REPORT | BG_HTTP_REDIRECT_POLICY_DISALLOW |
+                   BG_HTTP_REDIRECT_POLICY_ALLOW_HTTPS_TO_HTTP)) ||
+        (Flags & BG_HTTP_REDIRECT_POLICY_MASK) == (BG_HTTP_REDIRECT_POLICY_ALLOW_REPORT | BG_HTTP_REDIRECT_POLICY_DISALLOW))
+        return E_NOTIMPL;
+
+    EnterCriticalSection(&job->cs);
+    if (is_job_done(job)) hr = BG_E_INVALID_STATE;
+    else
+    {
+        job->http_options.flags = Flags;
+        save_change(job);
+    }
+    LeaveCriticalSection(&job->cs);
+    return hr;
 }
 
 static HRESULT WINAPI http_options_GetSecurityFlags(
@@ -1468,7 +1483,7 @@ static HRESULT process_file(BackgroundCopyJobImpl *job, BackgroundCopyFileImpl *
     }
     /* A short trouble does not cost the whole delay. As on Windows only for a transfer that did not begin, and not again after the
      * delay. */
-    if (FAILED(hr) && is_transient_error(hr) && !job->progress && ++job->attempts < 4) return S_OK;
+    if (FAILED(hr) && is_transient_error(job, hr) && !job->progress && ++job->attempts < 4) return S_OK;
     return hr;
 }
 
@@ -1495,7 +1510,7 @@ void processJob(BackgroundCopyJobImpl *job)
     /* the sizes of all files first: when one can never be had, the others are not transferred for nothing */
     first = next_file(job, FALSE);
     while (hr == S_OK && (file = next_file(job, TRUE))) hr = query_file(file);
-    if (FAILED(hr) && file != first && is_transient_error(hr)) hr = S_OK;
+    if (FAILED(hr) && file != first && is_transient_error(job, hr)) hr = S_OK;
 
     for (;;)
     {
@@ -1511,7 +1526,7 @@ void processJob(BackgroundCopyJobImpl *job)
     now = GetTickCount64();
     if (FAILED(hr))
     {
-        state = is_transient_error(hr) && now - job->progress_time < (ULONGLONG)job->no_progress_timeout * 1000 ?
+        state = is_transient_error(job, hr) && now - job->progress_time < (ULONGLONG)job->no_progress_timeout * 1000 ?
                 BG_JOB_STATE_TRANSIENT_ERROR : BG_JOB_STATE_ERROR;
         job->failed_time = now;
         job->attempts = 4;

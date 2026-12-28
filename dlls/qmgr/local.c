@@ -92,7 +92,7 @@ static const WCHAR *get_source_path(const WCHAR *name)
 }
 
 /* The same names are refused as on Windows. */
-static HRESULT check_remote_name(const WCHAR *name)
+HRESULT check_remote_name(const WCHAR *name)
 {
     WCHAR *path, *p;
     HRESULT hr = E_INVALIDARG;
