@@ -450,6 +450,16 @@ static void test_redirect_scheme( CredHandle *handle )
     }
 }
 
+static void CALLBACK redirect_callback( HINTERNET req, DWORD_PTR context, DWORD status, void *info, DWORD len )
+{
+    DWORD flags = context;
+    BOOL ret;
+
+    if (status != INTERNET_STATUS_REDIRECT) return;
+    ret = InternetSetOptionA( req, INTERNET_OPTION_SECURITY_FLAGS, &flags, sizeof(flags) );
+    ok( ret, "got %lu\n", GetLastError() );
+}
+
 /* which errors are ignored after a redirect */
 static void test_redirect_errors( CredHandle *handle )
 {
@@ -457,7 +467,7 @@ static void test_redirect_errors( CredHandle *handle )
     {
         const char *test;
         BOOL tls, tls_after, same_server;
-        DWORD open_flags, ignore, error;
+        DWORD open_flags, ignore, error, callback;
     }
     tests[] =
     {
@@ -470,6 +480,10 @@ static void test_redirect_errors( CredHandle *handle )
         { "flags of the request, same server", TRUE, TRUE, TRUE, INTERNET_FLAG_IGNORE_CERT_CN_INVALID, IGNORE_CA },
         { "flags of the request, other server", TRUE, TRUE, FALSE, INTERNET_FLAG_IGNORE_CERT_CN_INVALID, IGNORE_CA, ERROR_INTERNET_INVALID_CA },
         { "flags of the request, from http", FALSE, TRUE, FALSE, INTERNET_FLAG_IGNORE_CERT_CN_INVALID, IGNORE_CA, ERROR_INTERNET_INVALID_CA },
+        /* what is set in the callback is lost, it still belongs to the server before */
+        { "in the callback", TRUE, TRUE, FALSE, 0, IGNORE_ALL, ERROR_INTERNET_INVALID_CA, IGNORE_ALL },
+        { "in the callback, from http", FALSE, TRUE, FALSE, 0, 0, ERROR_INTERNET_INVALID_CA, IGNORE_ALL },
+        { "in the callback, from http, same port", FALSE, TRUE, TRUE, 0, 0, ERROR_INTERNET_INVALID_CA, IGNORE_ALL },
     };
     HANDLE thread, other_thread;
     struct server server, other;
@@ -489,11 +503,12 @@ static void test_redirect_errors( CredHandle *handle )
         ok( ses != NULL, "got %lu\n", GetLastError() );
         con = InternetConnectA( ses, "127.0.0.1", server.port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0 );
         ok( con != NULL, "got %lu\n", GetLastError() );
+        if (tests[i].callback) InternetSetStatusCallbackA( con, redirect_callback );
         sprintf( path, "%s/to=%u/", tests[i].tls_after ? "/tls" : "", tests[i].same_server ? server.port : other.port );
         req = HttpOpenRequestA( con, NULL, path, NULL, NULL, NULL, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE |
                                 INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI | INTERNET_FLAG_NO_AUTH | INTERNET_FLAG_KEEP_CONNECTION |
                                 INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP | INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTPS |
-                                (tests[i].tls ? INTERNET_FLAG_SECURE : 0) | tests[i].open_flags, 0 );
+                                (tests[i].tls ? INTERNET_FLAG_SECURE : 0) | tests[i].open_flags, tests[i].callback );
         ok( req != NULL, "got %lu\n", GetLastError() );
         flags = tests[i].ignore;
         ret = InternetSetOptionA( req, INTERNET_OPTION_SECURITY_FLAGS, &flags, sizeof(flags) );
@@ -504,7 +519,7 @@ static void test_redirect_errors( CredHandle *handle )
             ok( !ret && GetLastError() == tests[i].error, "got %d, %lu\n", ret, GetLastError() );
             ok( server.requests + other.requests == 1, "got %ld and %ld requests\n", server.requests, other.requests );
             /* now for the new one */
-            flags = tests[i].ignore;
+            flags = tests[i].ignore | tests[i].callback;
             ret = InternetSetOptionA( req, INTERNET_OPTION_SECURITY_FLAGS, &flags, sizeof(flags) );
             ok( ret, "got %lu\n", GetLastError() );
             ret = HttpSendRequestA( req, NULL, 0, NULL, 0 );
@@ -726,6 +741,11 @@ static void test_redirect_login(void)
         { "NTLM, asked, asked, cached", "/login", "/login", FALSE, NULL, 200, "bob" },
         { "Basic, asked, asked, cached", "/basic", "/basic", FALSE, NULL, 200, "bob:any" },
         { "Basic, asked, not asked, cached", "/basic", "/", FALSE, NULL, 200, "-" },
+        /* bob's connection is still there */
+        { "NTLM, asked, not asked, kept", "/login", "/", FALSE, NULL, 200, "bob" },
+        { "NTLM, asked, asked, kept", "/login", "/login", FALSE, NULL, 200, "bob" },
+        { "NTLM, not asked, not asked, kept", "", "/", FALSE, NULL, 200, "-" },
+        { "NTLM, not asked, asked, kept", "", "/login", FALSE, NULL, 200, "ann" },
         { "NTLM, asked, Basic, asked", "/basic", "/login", FALSE, NULL, 401 },
         /* a name in the new address counts for nothing */
         { "named, asked", "/basic/named", "/basic", FALSE, NULL, 401 },
@@ -750,9 +770,10 @@ static void test_redirect_login(void)
         other_thread = start_server( &other, NULL );
         ses = InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0 );
         ok( ses != NULL, "got %lu\n", GetLastError() );
-        if (strstr( tests[i].test, "cached" ))
+        if (strstr( tests[i].test, "cached" ) || strstr( tests[i].test, "kept" ))
         {
-            status = get_answer( ses, other.port, FALSE, tests[i].test[0] == 'N' ? "/login/close" : "/basic/close", "bob", FROM_START, FALSE, 0, answer, sizeof(answer) );
+            sprintf( path, "%s%s", tests[i].test[0] == 'N' ? "/login" : "/basic", strstr( tests[i].test, "kept" ) ? "" : "/close" );
+            status = get_answer( ses, other.port, FALSE, path, "bob", FROM_START, FALSE, 0, answer, sizeof(answer) );
             ok( !status, "got %lu\n", status );
         }
         con = InternetConnectA( ses, "127.0.0.1", server.port, "ann", "any", INTERNET_SERVICE_HTTP, 0, 0 );
@@ -781,7 +802,9 @@ static void test_redirect_login(void)
         {
             ok( status == tests[i].status, "got %lu\n", status );
             if (tests[i].expect)
-                ok( sscanf( answer, "%d %31s", &number, user ) == 2 && !strcmp( user, tests[i].expect ), "got %s\n", answer );
+                ok( sscanf( answer, "%d %31s", &number, user ) == 2 && (!strcmp( user, tests[i].expect ) ||
+                    broken( strstr( tests[i].test, "kept" ) && !strcmp( user, "ann" ))) /* signs in without being asked */,
+                    "got %s\n", answer );
         }
         InternetCloseHandle( req );
 
