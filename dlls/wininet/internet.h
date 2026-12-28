@@ -85,6 +85,8 @@ typedef struct
     DWORD security_flags;
     BOOL mask_errors;
     BOOL remember_flags;
+    WCHAR *user;             /* who has signed in, when the login is that of the connection; empty for the default one */
+    WCHAR *password;
 
     BOOL keep_alive;
     DWORD64 keep_until;

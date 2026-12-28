@@ -362,6 +362,8 @@ void free_netconn(netconn_t *netconn)
         DeleteSecurityContext(&netconn->ssl_ctx);
 
     close_netconn(netconn);
+    free(netconn->user);
+    free(netconn->password);
     free(netconn);
 }
 

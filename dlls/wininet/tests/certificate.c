@@ -405,6 +405,66 @@ static void test_ignored_errors(void)
     CertFreeCertificateContext( cert );
 }
 
+static void test_login(void)
+{
+    static const struct
+    {
+        const char *test;
+        BOOL two_sessions;
+        const char *path, *user, *expect;
+        BOOL new_connection; /* in Wine, where Windows begins the login on the same one */
+    }
+    tests[] =
+    {
+        /* who names nobody gets the connection as it is */
+        { "nobody", FALSE, "/", NULL, "ann" },
+        { "nobody, login", FALSE, "/login", NULL, "ann" },
+        { "same", FALSE, "/login", "ann", "ann" },
+        { "another", FALSE, "/login", "bob", "bob", TRUE },
+        { "nobody", TRUE, "/", NULL, "ann" },
+        { "nobody, login", TRUE, "/login", NULL, "ann" },
+        { "same", TRUE, "/login", "ann", "ann" },
+        { "another", TRUE, "/login", "bob", "bob", TRUE },
+    };
+    char answer[64], user[32];
+    struct server server;
+    HINTERNET ses, ses2;
+    unsigned int i;
+    int number, number2;
+    HANDLE thread;
+    DWORD err;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s, %s", tests[i].two_sessions ? "two sessions" : "one session", tests[i].test );
+        thread = start_server( &server, NULL );
+        ses = InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0 );
+        ok( ses != NULL, "got %lu\n", GetLastError() );
+        ses2 = tests[i].two_sessions ? InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0 ) : ses;
+
+        err = get_answer( ses, server.port, FALSE, "/login", "ann", FROM_START, FALSE, 0, answer, sizeof(answer) );
+        ok( !err, "got %lu\n", err );
+        if (!i && !answer[0] && strcmp( winetest_platform, "windows" ))
+        {
+            skip( "no NTLM\n" );
+            InternetCloseHandle( ses );
+            stop_server( &server, thread );
+            winetest_pop_context();
+            return;
+        }
+        ok( sscanf( answer, "%d %31s", &number, user ) == 2 && !strcmp( user, "ann" ), "got %s\n", answer );
+        err = get_answer( ses2, server.port, FALSE, tests[i].path, tests[i].user, FROM_START, FALSE, 0, answer, sizeof(answer) );
+        ok( !err, "got %lu\n", err );
+        ok( sscanf( answer, "%d %31s", &number2, user ) == 2 && !strcmp( user, tests[i].expect ), "got %s\n", answer );
+        ok( number == number2 || tests[i].new_connection, "got connection %d after %d\n", number2, number );
+
+        if (ses2 != ses) InternetCloseHandle( ses2 );
+        InternetCloseHandle( ses );
+        stop_server( &server, thread );
+        winetest_pop_context();
+    }
+}
+
 START_TEST(certificate)
 {
     WSADATA data;
@@ -412,6 +472,7 @@ START_TEST(certificate)
     BOOL ret;
 
     WSAStartup( MAKEWORD(2, 2), &data );
+    test_login();
     swprintf( container, ARRAY_SIZE(container), L"winetest-wininet-%lu", GetCurrentProcessId() );
     ret = CryptAcquireContextW( &prov, container, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET );
     if (ret)

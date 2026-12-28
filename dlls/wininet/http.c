@@ -4953,10 +4953,18 @@ static void http_process_keep_alive(http_request_t *req)
     LeaveCriticalSection( &req->headers_section );
 }
 
+/* The program names somebody, and the connection is another one's. As on Windows, a program that names nobody gets it. */
+static BOOL is_netconn_of_another_user(const netconn_t *netconn, const http_session_t *session)
+{
+    if(!netconn->user || !session->userName || !session->userName[0])
+        return FALSE;
+    return wcscmp(netconn->user, session->userName) || wcscmp(netconn->password, session->password ? session->password : L"");
+}
+
 static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
 {
     server_t *server;
-    netconn_t *netconn = NULL;
+    netconn_t *netconn = NULL, *iter, *next;
     DWORD res;
 
     if (request->netconn)
@@ -4981,16 +4989,19 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
 
     EnterCriticalSection(&connection_pool_cs);
 
-    while(!list_empty(&request->server->conn_pool)) {
-        netconn = LIST_ENTRY(list_head(&request->server->conn_pool), netconn_t, pool_entry);
-        list_remove(&netconn->pool_entry);
+    LIST_FOR_EACH_ENTRY_SAFE(iter, next, &request->server->conn_pool, netconn_t, pool_entry) {
+        if(is_netconn_of_another_user(iter, request->session))
+            continue;
 
-        if(is_valid_netconn(netconn) && NETCON_is_alive(netconn))
+        list_remove(&iter->pool_entry);
+
+        if(is_valid_netconn(iter) && NETCON_is_alive(iter)) {
+            netconn = iter;
             break;
+        }
 
-        TRACE("connection %p closed during idle\n", netconn);
-        free_netconn(netconn);
-        netconn = NULL;
+        TRACE("connection %p closed during idle\n", iter);
+        free_netconn(iter);
     }
 
     LeaveCriticalSection(&connection_pool_cs);
@@ -5192,7 +5203,9 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
             res = set_content_length(request);
             if(res != ERROR_SUCCESS)
                 goto lend;
-            if(!request->contentLength && !secure_proxy_connect)
+            /* the next step of a login needs the same connection */
+            if(!request->contentLength && !secure_proxy_connect
+               && request->status_code != HTTP_STATUS_DENIED && request->status_code != HTTP_STATUS_PROXY_AUTH_REQ)
                 http_release_netconn(request, TRUE);
 
             if (!(request->hdr.dwFlags & INTERNET_FLAG_NO_AUTO_REDIRECT) && responseLen)
@@ -5239,6 +5252,15 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                                                  request->session->userName,
                                                  request->session->password, host))
                         {
+                            if (wcsicmp(request->authInfo->scheme, L"Basic") && request->netconn)
+                            {
+                                const WCHAR *user = request->session->userName, *password = request->session->password;
+
+                                free(request->netconn->user);
+                                free(request->netconn->password);
+                                request->netconn->user = wcsdup(user ? user : L"");
+                                request->netconn->password = wcsdup(user && password ? password : L"");
+                            }
                             if (drain_content(request, TRUE) != ERROR_SUCCESS)
                             {
                                 FIXME("Could not drain content\n");
