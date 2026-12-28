@@ -4868,6 +4868,270 @@ cleanup:
     WinHttpCloseHandle( ses );
 }
 
+struct credentials_server
+{
+    SOCKET s;
+    int port;
+    LONG count;
+    char requests[8][128]; /* "HOST PATH CREDENTIALS TEST" */
+};
+
+static const char *find_header(const char *buf, const char *name, char *value, int size)
+{
+    const char *p = strstr(buf, name);
+    int i = 0;
+
+    if (p) for (p += strlen(name); *p != '\r' && i < size - 1; p++) value[i++] = *p;
+    value[i] = 0;
+    return i ? value : "-";
+}
+
+struct credentials_connection
+{
+    struct credentials_server *server;
+    SOCKET s;
+};
+
+/* A path has steps: "auth" wants credentials, "other" goes to the other name of this computer, "same" to the same one. */
+static DWORD CALLBACK credentials_connection_thread(void *arg)
+{
+    struct credentials_connection *connection = arg;
+    struct credentials_server *server = connection->server;
+    char buf[2048], host[64], path[64], auth[64], test[64], *p;
+    SOCKET c = connection->s;
+    int len, i;
+
+    free(connection);
+    server_receive_request(c, buf, sizeof(buf));
+    if (!(p = strchr(buf, ' ')))
+    {
+        closesocket(c);
+        return 0;
+    }
+    len = strcspn(++p, " ");
+    lstrcpynA(path, p, min(len + 1, sizeof(path)));
+    find_header(buf, "Host: ", host, sizeof(host));
+    i = InterlockedIncrement(&server->count) - 1;
+    if (i < ARRAY_SIZE(server->requests))
+        snprintf(server->requests[i], sizeof(server->requests[0]), "%s %s %s %s", strstr(host, "127.") ? "127" : "localhost",
+                 path, find_header(buf, "Authorization: ", auth, sizeof(auth)), find_header(buf, "X-Test: ", test, sizeof(test)));
+
+    p = path;
+    if (!strncmp(p, "/auth", 5) && !strstr(buf, "Authorization: "))
+        strcpy(buf, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\n");
+    else
+    {
+        if (!strncmp(p, "/auth", 5)) p += 5;
+        if (!strncmp(p, "/other", 6) || !strncmp(p, "/same", 5))
+            sprintf(buf, "HTTP/1.1 302 Found\r\nLocation: http://%s:%u%s\r\n",
+                    !strncmp(p, "/same", 5) == !strstr(host, "127.") ? "localhost" : "127.0.0.1", server->port,
+                    p + (p[1] == 's' ? 5 : 6));
+        else strcpy(buf, "HTTP/1.1 200 OK\r\n");
+    }
+    strcat(buf, "Content-Length: 0\r\nConnection: close\r\n\r\n");
+    send(c, buf, strlen(buf), 0);
+    shutdown(c, SD_SEND);
+    recv(c, buf, sizeof(buf), 0);
+    closesocket(c);
+    return 0;
+}
+
+static DWORD CALLBACK credentials_server_thread(void *arg)
+{
+    struct credentials_server *server = arg;
+    SOCKET c;
+
+    while ((c = accept(server->s, NULL, NULL)) != INVALID_SOCKET)
+    {
+        struct credentials_connection *connection = malloc(sizeof(*connection));
+
+        connection->server = server;
+        connection->s = c;
+        CloseHandle(CreateThread(NULL, 0, credentials_connection_thread, connection, 0, NULL));
+    }
+    return 0;
+}
+
+static void check_url(int line, HINTERNET req, const WCHAR *host, unsigned int port, const WCHAR *path)
+{
+    WCHAR url[64], expect[64];
+    DWORD size = sizeof(url);
+    BOOL ret;
+
+    swprintf(expect, ARRAY_SIZE(expect), L"http://%s:%u%s", host, port, path);
+    ret = WinHttpQueryOption(req, WINHTTP_OPTION_URL, url, &size);
+    ok_(__FILE__, line)(ret, "got error %lu\n", GetLastError());
+    ok_(__FILE__, line)(!wcscmp(url, expect), "got %s\n", wine_dbgstr_w(url));
+}
+
+static DWORD send_and_receive(HINTERNET req)
+{
+    DWORD status = 0, size = sizeof(status);
+    BOOL ret;
+
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = WinHttpReceiveResponse(req, NULL);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &size, NULL);
+    ok(ret, "got error %lu\n", GetLastError());
+    return status;
+}
+
+/* credentials are for one request to one address, and headers of the program go everywhere */
+static void test_credentials_redirect(void)
+{
+#define SET "Basic dXNlcjpzZXQ="
+#define OPT "Basic dXNlcjpvcHQ="
+#define OWN "Basic b3duOm93bg=="
+    static const struct
+    {
+        const WCHAR *path;
+        char what;          /* 's'et as credentials, as 'o'ptions, or as the program's 'h'eader, 'b'oth 's' and 'h' */
+        DWORD status[2];    /* of the request, and of the same once more */
+        const char *requests[7];
+    }
+    tests[] =
+    {
+        { L"/ok", 's', { 200, 200 }, { "localhost /ok "SET" 1", "localhost /ok - 1" }},
+        { L"/auth/ok", 's', { 200, 401 }, { "localhost /auth/ok "SET" 1", "localhost /auth/ok - 1" }},
+        { L"/same/ok", 's', { 200, 200 }, { "localhost /same/ok "SET" 1", "localhost /ok - 1", "localhost /ok - 1" }},
+        { L"/other/ok", 's', { 200, 200 }, { "localhost /other/ok "SET" 1", "127 /ok - 1", "127 /ok - 1" }},
+        { L"/other/auth/ok", 's', { 401, 401 }, { "localhost /other/auth/ok "SET" 1", "127 /auth/ok - 1", "127 /auth/ok - 1" }},
+        { L"/other/other/ok", 's', { 200, 200 }, { "localhost /other/other/ok "SET" 1", "127 /other/ok - 1", "localhost /ok - 1", "localhost /ok - 1" }},
+        { L"/ok", 'o', { 200, 200 }, { "localhost /ok - 1", "localhost /ok - 1" }},
+        { L"/auth/ok", 'o', { 200, 401 }, { "localhost /auth/ok - 1", "localhost /auth/ok "OPT" 1", "localhost /auth/ok - 1" }},
+        { L"/auth/other/ok", 'o', { 200, 200 }, { "localhost /auth/other/ok - 1", "localhost /auth/other/ok "OPT" 1", "127 /ok - 1", "127 /ok - 1" }},
+        { L"/other/auth/ok", 'o', { 401, 401 }, { "localhost /other/auth/ok - 1", "127 /auth/ok - 1", "127 /auth/ok - 1" }},
+        { L"/same/auth/ok", 'o', { 401, 401 }, { "localhost /same/auth/ok - 1", "localhost /auth/ok - 1", "localhost /auth/ok - 1" }},
+        { L"/other/auth/ok", 'h', { 200, 200 }, { "localhost /other/auth/ok "OWN" 1", "127 /auth/ok "OWN" 1", "127 /auth/ok "OWN" 1" }},
+        { L"/other/ok", 'b', { 200, 200 }, { "localhost /other/ok "SET" 1", "127 /ok "OWN" 1", "127 /ok "OWN" 1" }},
+    };
+    struct credentials_server server;
+    HINTERNET ses, con, req, req2, parent;
+    struct sockaddr_in addr;
+    unsigned int i, j;
+    HANDLE thread;
+    WCHAR buf[64];
+    DWORD size, status;
+    WSADATA data;
+    int len;
+    BOOL ret;
+
+    WSAStartup(MAKEWORD(2, 2), &data);
+    memset(&server, 0, sizeof(server));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    server.s = socket(AF_INET, SOCK_STREAM, 0);
+    ok(!bind(server.s, (struct sockaddr *)&addr, sizeof(addr)), "got error %d\n", WSAGetLastError());
+    ok(!listen(server.s, 8), "got error %d\n", WSAGetLastError());
+    len = sizeof(addr);
+    getsockname(server.s, (struct sockaddr *)&addr, &len);
+    server.port = ntohs(addr.sin_port);
+    thread = CreateThread(NULL, 0, credentials_server_thread, &server, 0, NULL);
+
+    ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    ok(ses != NULL, "got error %lu\n", GetLastError());
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%u", i);
+        server.count = 0;
+        memset(server.requests, 0, sizeof(server.requests));
+        con = WinHttpConnect(ses, L"localhost", server.port, 0);
+        ok(con != NULL, "got error %lu\n", GetLastError());
+        req = WinHttpOpenRequest(con, NULL, tests[i].path, NULL, NULL, NULL, 0);
+        ok(req != NULL, "got error %lu\n", GetLastError());
+        ret = WinHttpAddRequestHeaders(req, L"X-Test: 1", ~0u, WINHTTP_ADDREQ_FLAG_ADD);
+        ok(ret, "got error %lu\n", GetLastError());
+        if (tests[i].what == 'h' || tests[i].what == 'b')
+        {
+            ret = WinHttpAddRequestHeaders(req, L"Authorization: Basic b3duOm93bg==", ~0u, WINHTTP_ADDREQ_FLAG_ADD);
+            ok(ret, "got error %lu\n", GetLastError());
+        }
+        if (tests[i].what == 's' || tests[i].what == 'b')
+        {
+            ret = WinHttpSetCredentials(req, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC, L"user", L"set", NULL);
+            ok(ret, "got error %lu\n", GetLastError());
+        }
+        if (tests[i].what == 'o')
+        {
+            ret = WinHttpSetOption(req, WINHTTP_OPTION_USERNAME, (void *)L"user", 4);
+            ok(ret, "got error %lu\n", GetLastError());
+            ret = WinHttpSetOption(req, WINHTTP_OPTION_PASSWORD, (void *)L"opt", 3);
+            ok(ret, "got error %lu\n", GetLastError());
+        }
+        for (j = 0; j < 2; j++)
+        {
+            status = send_and_receive(req);
+            ok(status == tests[i].status[j], "%u: got %lu\n", j, status);
+            size = sizeof(buf);
+            ret = WinHttpQueryOption(req, WINHTTP_OPTION_USERNAME, buf, &size);
+            ok(ret, "got error %lu\n", GetLastError());
+            ok(!buf[0], "got %s\n", wine_dbgstr_w(buf));
+        }
+        for (j = 0; j < ARRAY_SIZE(server.requests) && (server.requests[j][0] || tests[i].requests[j]); j++)
+            ok(tests[i].requests[j] && !strcmp(server.requests[j], tests[i].requests[j]), "%u: got %s\n", j, server.requests[j]);
+
+        size = sizeof(parent);
+        ret = WinHttpQueryOption(req, WINHTTP_OPTION_PARENT_HANDLE, &parent, &size);
+        ok(ret && parent == con, "got %p, error %lu\n", parent, GetLastError());
+        WinHttpCloseHandle(req);
+
+        /* another request of this connection goes where the program connected to */
+        server.count = 0;
+        memset(server.requests, 0, sizeof(server.requests));
+        req = WinHttpOpenRequest(con, NULL, L"/next", NULL, NULL, NULL, 0);
+        ok(req != NULL, "got error %lu\n", GetLastError());
+        ret = WinHttpSetCredentials(req, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC, L"user", L"set", NULL);
+        ok(ret, "got error %lu\n", GetLastError());
+        WinHttpCloseHandle(con);
+        status = send_and_receive(req);
+        ok(status == 200, "got %lu\n", status);
+        ok(!strcmp(server.requests[0], "localhost /next "SET" -"), "got %s\n", server.requests[0]);
+        WinHttpCloseHandle(req);
+        winetest_pop_context();
+    }
+
+    /* two requests of one connection at the same time, and one is redirected */
+    server.count = 0;
+    memset(server.requests, 0, sizeof(server.requests));
+    con = WinHttpConnect(ses, L"localhost", server.port, 0);
+    ok(con != NULL, "got error %lu\n", GetLastError());
+    req = WinHttpOpenRequest(con, NULL, L"/other/ok", NULL, NULL, NULL, 0);
+    ok(req != NULL, "got error %lu\n", GetLastError());
+    req2 = WinHttpOpenRequest(con, NULL, L"/next", NULL, NULL, NULL, 0);
+    ok(req2 != NULL, "got error %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req2, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = WinHttpReceiveResponse(req, NULL);
+    ok(ret, "got error %lu\n", GetLastError());
+    check_url(__LINE__, req, L"127.0.0.1", server.port, L"/ok");
+    check_url(__LINE__, req2, L"localhost", server.port, L"/next");
+    ret = WinHttpReceiveResponse(req2, NULL);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = WinHttpSetCredentials(req2, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC, L"user", L"set", NULL);
+    ok(ret, "got error %lu\n", GetLastError());
+    status = send_and_receive(req2);
+    ok(status == 200, "got %lu\n", status);
+    ok(server.count == 4, "got %ld requests\n", server.count);
+    ok(!strcmp(server.requests[3], "localhost /next "SET" -"), "got %s\n", server.requests[3]);
+    WinHttpCloseHandle(req2);
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+
+    closesocket(server.s);
+    WaitForSingleObject(thread, 10000);
+    CloseHandle(thread);
+    WSACleanup();
+#undef SET
+#undef OPT
+#undef OWN
+}
+
 static void test_credentials(void)
 {
     static WCHAR userW[] = {'u','s','e','r',0};
@@ -5079,18 +5343,14 @@ static void test_credentials(void)
     size = ARRAY_SIZE(buffer);
     ret = WinHttpQueryOption(req, WINHTTP_OPTION_USERNAME, &buffer, &size);
     ok(ret, "failed to query username %lu\n", GetLastError());
-    todo_wine {
     ok(!buffer[0], "unexpected result %s\n", wine_dbgstr_w(buffer));
     ok(!size, "expected 0, got %lu\n", size);
-    }
 
     size = ARRAY_SIZE(buffer);
     ret = WinHttpQueryOption(req, WINHTTP_OPTION_PASSWORD, &buffer, &size);
     ok(ret, "failed to query password %lu\n", GetLastError());
-    todo_wine {
     ok(!buffer[0], "unexpected result %s\n", wine_dbgstr_w(buffer));
     ok(!size, "expected 0, got %lu\n", size);
-    }
 
     WinHttpCloseHandle(req);
     WinHttpCloseHandle(con);
@@ -8516,6 +8776,7 @@ START_TEST (winhttp)
     test_timeouts();
     test_resolve_timeout();
     test_credentials();
+    test_credentials_redirect();
     test_IWinHttpRequest_Invoke();
     test_WinHttpDetectAutoProxyConfigUrl();
     test_WinHttpGetIEProxyConfigForCurrentUser();
