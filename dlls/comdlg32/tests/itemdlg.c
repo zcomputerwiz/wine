@@ -2567,9 +2567,29 @@ static void test_customize_remove_from_empty_combobox(void)
 static const WCHAR *change_folder, *changing_folder, *save_as;
 static LONG folder_changes;
 
+/* presses OK a moment after the folder events: Windows changes the folder in its own time */
+static IFileDialog *late_dialog;
+static const WCHAR *late_filename;
+static unsigned int late_ticks;
+
+static void CALLBACK late_ok(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
+{
+    HRESULT hr;
+
+    hwnd = get_hwnd_from_ifiledialog(late_dialog);
+    if(!late_ticks++)
+    {
+        hr = IFileDialog_SetFileName(late_dialog, late_filename);
+        ok(hr == S_OK, "got 0x%08lx.\n", hr);
+        PostMessageW(hwnd, WM_COMMAND, IDOK, 0);
+    }
+    else PostMessageW(hwnd, WM_COMMAND, IDCANCEL, 0);
+}
+
 static void run_dialog(const CLSID *clsid, FILEOPENDIALOGOPTIONS options, const GUID *client, const WCHAR *set_folder,
                        const WCHAR *default_folder, const WCHAR *name, WCHAR *path)
 {
+    UINT_PTR timer = 0;
     IFileSaveDialog *sd;
     IFileDialogEvents *pfde;
     IFileDialog *fd;
@@ -2622,14 +2642,26 @@ static void run_dialog(const CLSID *clsid, FILEOPENDIALOGOPTIONS options, const 
     pfde = IFileDialogEvents_Constructor();
     impl_from_IFileDialogEvents(pfde)->change_folder = change_folder;
     impl_from_IFileDialogEvents(pfde)->changing_folder = changing_folder;
-    impl_from_IFileDialogEvents(pfde)->set_filename = name;
-    /* without a result the dialog is closed, not left open */
-    impl_from_IFileDialogEvents(pfde)->events_test = IFDEVENT_TEST2;
+    if(change_folder || changing_folder)
+    {
+        late_dialog = fd;
+        late_filename = name;
+        late_ticks = 0;
+        timer = SetTimer(NULL, 0, 1500, late_ok);
+    }
+    else
+    {
+        impl_from_IFileDialogEvents(pfde)->set_filename = name;
+        /* without a result the dialog is closed, not left open */
+        impl_from_IFileDialogEvents(pfde)->events_test = IFDEVENT_TEST2;
+    }
     hr = IFileDialog_Advise(fd, pfde, &cookie);
     ok(hr == S_OK, "got 0x%08lx.\n", hr);
     hr = IFileDialog_Show(fd, NULL);
     ok(hr == S_OK, "got 0x%08lx.\n", hr);
     folder_changes = impl_from_IFileDialogEvents(pfde)->OnFolderChange;
+    if(timer)
+        KillTimer(NULL, timer);
     if(hr == S_OK && SUCCEEDED(IFileDialog_GetResult(fd, &psi)))
     {
         if(SUCCEEDED(IShellItem_GetDisplayName(psi, SIGDN_FILESYSPATH, &str)))
@@ -2661,7 +2693,7 @@ static void test_last_folder(void)
 {
     static const GUID client1 = {0x5d3c1c52, 0x10a1, 0x4b0f, {0x9a, 0x11, 0x57, 0x45, 0x58, 0x00, 0x00, 0x11}};
     static const GUID client2 = {0x5d3c1c52, 0x10a1, 0x4b0f, {0x9a, 0x11, 0x57, 0x45, 0x58, 0x00, 0x00, 0x12}};
-    WCHAR dirs[2][MAX_PATH], temp_dir[MAX_PATH], tmp[MAX_PATH], path[MAX_PATH], expect[MAX_PATH];
+    WCHAR dirs[2][MAX_PATH], temp_dir[MAX_PATH], tmp[MAX_PATH], path[MAX_PATH], expect[MAX_PATH], other[MAX_PATH];
     const struct
     {
         const char *what;
@@ -2732,7 +2764,9 @@ static void test_last_folder(void)
     change_folder = dirs[1];
     run_dialog(&CLSID_FileSaveDialog, 0, &client1, dirs[0], NULL, L"new.tst", path);
     swprintf(expect, MAX_PATH, L"%s\\new.tst", dirs[1]);
-    ok(!wcsicmp(path, expect), "got %s, expected %s.\n", wine_dbgstr_w(path), wine_dbgstr_w(expect));
+    swprintf(other, MAX_PATH, L"%s\\new.tst", dirs[0]);
+    /* Windows 10 goes there in a program with one dialog, but stays where it is in this one; the reason is not known */
+    ok(!wcsicmp(path, expect) || broken(!wcsicmp(path, other)), "got %s, expected %s.\n", wine_dbgstr_w(path), wine_dbgstr_w(expect));
     change_folder = NULL;
     changing_folder = dirs[1];
     run_dialog(&CLSID_FileSaveDialog, 0, &client1, dirs[0], NULL, L"new.tst", path);
