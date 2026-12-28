@@ -168,6 +168,7 @@ LONG WINAPI GetPackagePathByFullName(const WCHAR *full_name, UINT32 *length, WCH
 LONG WINAPI GetPackagesByPackageFamily(const WCHAR *family, UINT32 *count, WCHAR **full_names, UINT32 *buffer_length, WCHAR *buffer);
 LONG WINAPI GetStagedPackagePathByFullName(const WCHAR *full_name, UINT32 *length, WCHAR *path);
 LONG WINAPI OpenPackageInfoByFullName(const WCHAR *full_name, UINT32 reserved, PACKAGE_INFO_REFERENCE *reference);
+LONG WINAPI PackageFamilyNameFromFullName(const WCHAR *full_name, UINT32 *length, WCHAR *name);
 LONG WINAPI PackageFamilyNameFromId(const PACKAGE_ID *id, UINT32 *length, WCHAR *name);
 LONG WINAPI PackageNameAndPublisherIdFromFamilyName(const WCHAR *family, UINT32 *name_length, WCHAR *name, UINT32 *publisher_id_length, WCHAR *publisher_id);
 LONG WINAPI ParseApplicationUserModelId(const WCHAR *id, UINT32 *family_length, WCHAR *family, UINT32 *app_length, WCHAR *app);

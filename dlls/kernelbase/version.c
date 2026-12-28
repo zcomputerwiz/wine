@@ -2338,7 +2338,7 @@ static unsigned int family_drop_replaced( enum catalog catalog, WCHAR (*names)[P
     return left;
 }
 
-/* the full names in the catalogs of a family, each once; the array is allocated, the caller frees it */
+/* the full names in the catalogs of a family, or with NULL of all, each once; the array is allocated, the caller frees it */
 static WCHAR (*catalog_family_members( const WCHAR *family, unsigned int *count ))[PACKAGE_FULL_NAME_MAX_LENGTH + 1]
 {
     WCHAR (*names)[PACKAGE_FULL_NAME_MAX_LENGTH + 1] = NULL;
@@ -2368,7 +2368,7 @@ static WCHAR (*catalog_family_members( const WCHAR *family, unsigned int *count 
             name[len] = 0;
             if (!package_full_name_is_valid( name ) ||
                 !package_family_from_full_name( name, member_family, ARRAY_SIZE(member_family) ) ||
-                wcsicmp( member_family, family ))
+                (family && wcsicmp( member_family, family )))
                 continue;
             for (i = 0; i < *count && !known; i++) known = !wcsicmp( names[i], name );
             if (known) continue;
@@ -2685,6 +2685,34 @@ LONG WINAPI FindPackagesByPackageFamily( const WCHAR *family_name, UINT32 flags,
     TRACE( "(%s %#x %p %p %p %p %p)\n", debugstr_w( family_name ), flags, count, full_names, buffer_len, buffer,
            properties );
     return package_family_names( family_name, count, full_names, buffer_len, buffer, properties );
+}
+
+/***********************************************************************
+ *         __wine_package_full_names   (kernelbase.@)
+ *
+ * For Windows.Management.Deployment.PackageManager: the full names of the packages of the user and of those installed for every
+ * user, each with its end, and one more end after the last. HeapFree frees them.
+ */
+WCHAR * WINAPI __wine_package_full_names(void)
+{
+    WCHAR (*members)[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+    unsigned int count, i;
+    SIZE_T chars = 1;
+    WCHAR *names, *text;
+
+    members = catalog_family_members( NULL, &count );
+    for (i = 0; i < count; i++) chars += wcslen( members[i] ) + 1;
+    if ((names = text = pkg_alloc( chars * sizeof(WCHAR) )))
+    {
+        for (i = 0; i < count; i++)
+        {
+            wcscpy( text, members[i] );
+            text += wcslen( text ) + 1;
+        }
+        *text = 0;
+    }
+    pkg_free( members );
+    return names;
 }
 
 /***********************************************************************

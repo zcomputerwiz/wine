@@ -47,6 +47,19 @@ HRESULT start_register( HSTRING full_name, DeploymentOptions options, async_oper
 
 HRESULT start_provision( HSTRING family_name, async_operation **out );
 
+/* find.c: the packages of kernelbase as objects of windows.applicationmodel */
+struct package_search
+{
+    BOOL all_users;         /* else those of the user sid, the caller for an empty one */
+    HSTRING sid;
+    BOOL by_family, by_name;
+    HSTRING family;         /* with by_family */
+    HSTRING name, publisher;    /* with by_name */
+    PackageTypes types;
+};
+HRESULT find_packages( const struct package_search *search, IIterable_Package **packages );
+HRESULT find_package( BOOL all_users, HSTRING sid, HSTRING full_name, IPackage **package );
+
 #ifndef PACKAGE_FAMILY_NAME_MAX_LENGTH
 #define PACKAGE_FAMILY_NAME_MAX_LENGTH 64
 #endif

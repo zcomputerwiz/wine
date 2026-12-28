@@ -540,11 +540,11 @@ static void test_PackageManager(void)
     has_current = FALSE;
     hr = IIterator_Package_get_HasCurrent( iter, &has_current );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    /* Windows always lists packages; Wine's FindPackages still returns an empty list (appxdeploymentclient stub) */
-    todo_wine ok( has_current, "FindPackages listed no package.\n" );
+    /* Windows always has packages, a new Wine prefix none */
     if (!has_current)
     {
-        skip("FindPackages listed no package (Wine's empty-list stub), skipping the installed location tests\n");
+        ok( !strcmp( winetest_platform, "wine" ), "FindPackages listed no package.\n" );
+        skip("no package is installed, skipping the installed location tests\n");
         IIterator_Package_Release( iter );
         IIterable_Package_Release( packages );
         goto register_package;

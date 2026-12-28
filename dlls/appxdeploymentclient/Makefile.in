@@ -5,6 +5,7 @@ SOURCES = \
 	async.c \
 	async_private.idl \
 	classes.idl \
+	find.c \
 	main.c \
 	options.c \
 	package.c \
