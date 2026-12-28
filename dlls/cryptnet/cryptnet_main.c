@@ -601,6 +601,10 @@ static BOOL CRYPT_CrackUrl(LPCWSTR pszURL, URL_COMPONENTSW *components)
     return ret;
 }
 
+#define MAX_OBJECT_SIZE     (100 * 1024 * 1024) /* there are lists of revoked certificates with more than 20 MB */
+#define MAX_OCSP_SIZE       (1024 * 1024)
+#define REVOCATION_TIMEOUT  15000               /* for one address, unless the caller says it */
+
 /* wininet writes to these while a request is pending */
 struct InetTransfer
 {
@@ -614,10 +618,11 @@ struct InetContext
 {
     LONG      refs;
     HANDLE    event;
-    DWORD     timeout;
+    ULONGLONG end_time;
     DWORD     error;
     HINTERNET host;
     BYTE     *data;    /* what a pending request writes to */
+    BYTE     *body;    /* and what it sends */
     struct InetTransfer transfer;
 };
 
@@ -626,6 +631,7 @@ static void CRYPT_ReleaseInetContext(struct InetContext *context)
     if (InterlockedDecrement(&context->refs)) return;
     CloseHandle(context->event);
     CryptMemFree(context->data);
+    CryptMemFree(context->body);
     CryptMemFree(context);
 }
 
@@ -649,90 +655,89 @@ static struct InetContext *CRYPT_MakeInetContext(DWORD dwTimeout)
         else
         {
             context->refs = 1;
-            context->timeout = dwTimeout;
+            context->end_time = GetTickCount64() + dwTimeout;
         }
     }
     return context;
 }
 
-static BOOL CRYPT_DownloadObject(DWORD dwRetrievalFlags, HINTERNET hHttp,
- struct InetContext *context, PCRYPT_BLOB_ARRAY pObject,
- PCRYPT_RETRIEVE_AUX_INFO pAuxInfo)
+/* Waits for the end of a pending request. The time is limited for the whole download, not for each step of it. */
+static BOOL CRYPT_WaitForRequest(struct InetContext *context)
+{
+    ULONGLONG now = GetTickCount64();
+
+    if (WaitForSingleObject(context->event, now < context->end_time ? context->end_time - now : 0) == WAIT_TIMEOUT)
+    {
+        SetLastError(ERROR_TIMEOUT);
+        return FALSE;
+    }
+    if (context->error)
+    {
+        SetLastError(context->error);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Reads the content of an answer into pObject. */
+static BOOL CRYPT_DownloadObject(HINTERNET hHttp, struct InetContext *context, DWORD max_size, CRYPT_DATA_BLOB *pObject)
 {
     CRYPT_DATA_BLOB object = { 0, NULL };
     struct InetTransfer local, *transfer = context ? &context->transfer : &local;
+    INTERNET_BUFFERSA *buffer = &transfer->buffer;
     BOOL ret, pending = FALSE;
+    DWORD size = 0;
+    BYTE *data;
 
-    do {
-        if ((ret = InternetQueryDataAvailable(hHttp, &transfer->available, 0, 0)))
-        {
-            if (transfer->available)
-            {
-                if (object.pbData)
-                    object.pbData = CryptMemRealloc(object.pbData,
-                     object.cbData + transfer->available);
-                else
-                    object.pbData = CryptMemAlloc(transfer->available);
-                if (object.pbData)
-                {
-                    INTERNET_BUFFERSA *buffer = &transfer->buffer;
-
-                    memset(buffer, 0, sizeof(*buffer));
-                    buffer->dwStructSize = sizeof(*buffer);
-                    buffer->dwBufferLength = transfer->available;
-                    buffer->lpvBuffer = object.pbData + object.cbData;
-                    if (!(ret = InternetReadFileExA(hHttp, buffer, IRF_NO_WAIT,
-                     (DWORD_PTR)context)))
-                    {
-                        if (GetLastError() == ERROR_IO_PENDING)
-                        {
-                            if (WaitForSingleObject(context->event,
-                             context->timeout) == WAIT_TIMEOUT)
-                            {
-                                pending = TRUE;
-                                SetLastError(ERROR_TIMEOUT);
-                            }
-                            else if (context->error)
-                                SetLastError(context->error);
-                            else
-                                ret = TRUE;
-                        }
-                    }
-                    if (ret)
-                        object.cbData += buffer->dwBufferLength;
-                }
-                else
-                {
-                    SetLastError(ERROR_OUTOFMEMORY);
-                    ret = FALSE;
-                }
-            }
-        }
-        else if (GetLastError() == ERROR_IO_PENDING)
-        {
-            if (WaitForSingleObject(context->event, context->timeout) ==
-             WAIT_TIMEOUT)
-                SetLastError(ERROR_TIMEOUT);
-            else
-                ret = TRUE;
-        }
-    } while (ret && transfer->available);
-    if (ret)
+    for (;;)
     {
-        pObject->rgBlob = CryptMemAlloc(sizeof(CRYPT_DATA_BLOB));
-        if (!pObject->rgBlob)
+        ret = InternetQueryDataAvailable(hHttp, &transfer->available, 0, 0);
+        if (!ret && GetLastError() == ERROR_IO_PENDING) ret = CRYPT_WaitForRequest(context);
+        if (!ret || !transfer->available) break;
+
+        /* a fast server that never ends would not let the other steps wait */
+        if (context && GetTickCount64() >= context->end_time)
         {
-            CryptMemFree(object.pbData);
-            SetLastError(ERROR_OUTOFMEMORY);
+            SetLastError(ERROR_TIMEOUT);
             ret = FALSE;
+            break;
         }
-        else
+        if (transfer->available > max_size - object.cbData)
         {
-            pObject->rgBlob[0].cbData = object.cbData;
-            pObject->rgBlob[0].pbData = object.pbData;
-            pObject->cBlob = 1;
+            WARN("more than %lu bytes\n", max_size);
+            SetLastError(ERROR_INVALID_DATA);
+            ret = FALSE;
+            break;
         }
+        if (transfer->available > size - object.cbData)
+        {
+            size = max(2 * size, object.cbData + transfer->available);
+            if (object.pbData) data = CryptMemRealloc(object.pbData, size);
+            else data = CryptMemAlloc(size);
+            if (!data)
+            {
+                SetLastError(ERROR_OUTOFMEMORY);
+                ret = FALSE;
+                break;
+            }
+            object.pbData = data;
+        }
+
+        memset(buffer, 0, sizeof(*buffer));
+        buffer->dwStructSize = sizeof(*buffer);
+        buffer->dwBufferLength = transfer->available;
+        buffer->lpvBuffer = object.pbData + object.cbData;
+        ret = InternetReadFileExA(hHttp, buffer, IRF_NO_WAIT, (DWORD_PTR)context);
+        if (!ret && GetLastError() == ERROR_IO_PENDING)
+        {
+            ret = CRYPT_WaitForRequest(context);
+            pending = !ret && GetLastError() == ERROR_TIMEOUT;
+        }
+        if (!ret) break;
+        object.cbData += buffer->dwBufferLength;
     }
+
+    if (ret) *pObject = object;
     else if (pending) context->data = object.pbData;
     else CryptMemFree(object.pbData);
     TRACE("returning %d\n", ret);
@@ -816,7 +821,9 @@ static void CALLBACK CRYPT_InetStatusCallback(HINTERNET hInt,
     {
     case INTERNET_STATUS_REQUEST_COMPLETE:
         result = statusInfo;
-        context->error = result->dwError;
+        /* after a success dwError can be the number of bytes */
+        if (result->dwResult) context->error = ERROR_SUCCESS;
+        else context->error = result->dwError ? result->dwError : ERROR_INTERNET_INTERNAL_ERROR;
         SetEvent(context->event);
         break;
     case INTERNET_STATUS_HANDLE_CLOSING:
@@ -826,7 +833,7 @@ static void CALLBACK CRYPT_InetStatusCallback(HINTERNET hInt,
     }
 }
 
-static BOOL CRYPT_Connect(const URL_COMPONENTSW *components,
+static BOOL CRYPT_Connect(const URL_COMPONENTSW *components, const WCHAR *agent,
  struct InetContext *context, PCRYPT_CREDENTIALS pCredentials,
  HINTERNET *phInt, HINTERNET *phHost)
 {
@@ -836,7 +843,7 @@ static BOOL CRYPT_Connect(const URL_COMPONENTSW *components,
      components->nPort, context, pCredentials, phInt, phInt);
 
     *phHost = NULL;
-    *phInt = InternetOpenW(NULL, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL,
+    *phInt = InternetOpenW(agent, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL,
      context ? INTERNET_FLAG_ASYNC : 0);
     if (*phInt)
     {
@@ -850,6 +857,7 @@ static BOOL CRYPT_Connect(const URL_COMPONENTSW *components,
             service = INTERNET_SERVICE_FTP;
             break;
         case INTERNET_SCHEME_HTTP:
+        case INTERNET_SCHEME_HTTPS:
             service = INTERNET_SERVICE_HTTP;
             break;
         default:
@@ -905,6 +913,7 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
  PCRYPT_CREDENTIALS pCredentials, PCRYPT_RETRIEVE_AUX_INFO pAuxInfo)
 {
     BOOL ret = FALSE;
+    DWORD max_size = MAX_OBJECT_SIZE;
 
     TRACE("(%s, %s, %08lx, %ld, %p, %p, %p, %p, %p, %p)\n", debugstr_w(pszURL),
      debugstr_a(pszObjectOid), dwRetrievalFlags, dwTimeout, pObject,
@@ -914,6 +923,10 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
     pObject->rgBlob = NULL;
     *ppfnFreeObject = CRYPT_FreeBlob;
     *ppvFreeContext = NULL;
+
+    if (pAuxInfo && pAuxInfo->cbSize >= RTL_SIZEOF_THROUGH_FIELD(CRYPT_RETRIEVE_AUX_INFO, dwMaxUrlRetrievalByteCount)
+            && pAuxInfo->dwMaxUrlRetrievalByteCount)
+        max_size = min(max_size, pAuxInfo->dwMaxUrlRetrievalByteCount);
 
     if (!(dwRetrievalFlags & CRYPT_WIRE_ONLY_RETRIEVAL))
         ret = CRYPT_GetObjectFromCache(pszURL, pObject, pAuxInfo);
@@ -929,7 +942,7 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
 
             if (dwTimeout)
                 context = CRYPT_MakeInetContext(dwTimeout);
-            ret = CRYPT_Connect(&components, context, pCredentials, &hInt,
+            ret = CRYPT_Connect(&components, NULL, context, pCredentials, &hInt,
              &hHost);
             if (ret)
             {
@@ -959,26 +972,26 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
                     ret = HttpSendRequestExW(hHttp, NULL, NULL, 0,
                      (DWORD_PTR)context);
                     if (!ret && GetLastError() == ERROR_IO_PENDING)
-                    {
-                        if (WaitForSingleObject(context->event,
-                         context->timeout) == WAIT_TIMEOUT)
-                            SetLastError(ERROR_TIMEOUT);
-                        else
-                            ret = TRUE;
-                    }
+                        ret = CRYPT_WaitForRequest(context);
                     if (ret &&
                      !(ret = HttpEndRequestW(hHttp, NULL, 0, (DWORD_PTR)context)) &&
                      GetLastError() == ERROR_IO_PENDING)
+                        ret = CRYPT_WaitForRequest(context);
+                    if (ret && !(pObject->rgBlob = CryptMemAlloc(sizeof(CRYPT_DATA_BLOB))))
                     {
-                        if (WaitForSingleObject(context->event,
-                         context->timeout) == WAIT_TIMEOUT)
-                            SetLastError(ERROR_TIMEOUT);
-                        else
-                            ret = TRUE;
+                        SetLastError(ERROR_OUTOFMEMORY);
+                        ret = FALSE;
                     }
                     if (ret)
-                        ret = CRYPT_DownloadObject(dwRetrievalFlags, hHttp,
-                         context, pObject, pAuxInfo);
+                    {
+                        ret = CRYPT_DownloadObject(hHttp, context, max_size, pObject->rgBlob);
+                        if (ret) pObject->cBlob = 1;
+                        else
+                        {
+                            CryptMemFree(pObject->rgBlob);
+                            pObject->rgBlob = NULL;
+                        }
+                    }
                     if (ret && !(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT))
                     {
                         SYSTEMTIME st;
@@ -991,6 +1004,7 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
                     }
                     InternetCloseHandle(hHttp);
                 }
+                else ret = FALSE;
                 InternetCloseHandle(hHost);
                 InternetCloseHandle(hInt);
             }
@@ -1716,46 +1730,65 @@ static DWORD verify_cert_revocation_with_crl_online(const CERT_CONTEXT *cert,
     return ERROR_SUCCESS;
 }
 
+struct time_limit
+{
+    DWORD     timeout;  /* for each address */
+    ULONGLONG end_time; /* for all together, when it is not 0 */
+};
+
+static void init_time_limit(struct time_limit *limit, const CERT_REVOCATION_PARA *params, DWORD verify_flags)
+{
+    limit->timeout = REVOCATION_TIMEOUT;
+    limit->end_time = 0;
+    if (!params || params->cbSize < RTL_SIZEOF_THROUGH_FIELD(CERT_REVOCATION_PARA, dwUrlRetrievalTimeout) ||
+        !params->dwUrlRetrievalTimeout) return;
+    limit->timeout = params->dwUrlRetrievalTimeout;
+    if (verify_flags & CERT_VERIFY_REV_ACCUMULATIVE_TIMEOUT_FLAG) limit->end_time = GetTickCount64() + limit->timeout;
+}
+
+/* Returns the time for the next address, or 0 when there is none left.
+ *
+ * Yes, half of what is left is a weird algorithm, but the documentation for
+ * CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT specifies this, and tests seem
+ * to bear it out for CertVerifyRevocation() as well. */
+static DWORD get_next_timeout(const struct time_limit *limit)
+{
+    ULONGLONG now;
+
+    if (!limit->end_time) return limit->timeout;
+    now = GetTickCount64();
+    return now < limit->end_time ? (limit->end_time - now) / 2 : 0;
+}
+
 /* Try to retrieve a CRL from any one of the specified distribution points. */
 static const CRL_CONTEXT *retrieve_crl_from_dist_points(const CRYPT_URL_ARRAY *array,
-        DWORD verify_flags, DWORD timeout)
+        DWORD verify_flags, const struct time_limit *limit)
 {
     DWORD retrieve_flags = 0;
     const CRL_CONTEXT *crl;
-    DWORD i;
+    DWORD i, timeout;
 
     if (verify_flags & CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION)
         retrieve_flags |= CRYPT_CACHE_ONLY_RETRIEVAL;
 
-    /* Yes, this is a weird algorithm, but the documentation for
-     * CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT specifies this, and
-     * tests seem to bear it out for CertVerifyRevocation() as well. */
-    if (verify_flags & CERT_VERIFY_REV_ACCUMULATIVE_TIMEOUT_FLAG)
-        timeout /= 2;
-
     for (i = 0; i < array->cUrl; ++i)
     {
+        if (!(timeout = get_next_timeout(limit))) break;
         if (CryptRetrieveObjectByUrlW(array->rgwszUrl[i], CONTEXT_OID_CRL, retrieve_flags,
                 timeout, (void **)&crl, NULL, NULL, NULL, NULL))
             return crl;
-
-        /* We don't check the current time here. This may result in less
-         * accurate timeouts, but this too seems to be true of Windows. */
-        if ((verify_flags & CERT_VERIFY_REV_ACCUMULATIVE_TIMEOUT_FLAG) && GetLastError() == ERROR_TIMEOUT)
-            timeout /= 2;
     }
 
     return NULL;
 }
 
 static DWORD verify_cert_revocation_from_dist_points_ext(const CRYPT_DATA_BLOB *value, const CERT_CONTEXT *cert,
-        FILETIME *time, DWORD flags, const CERT_REVOCATION_PARA *params, CERT_REVOCATION_STATUS *status,
-        FILETIME *next_update)
+        FILETIME *time, DWORD flags, const CERT_REVOCATION_PARA *params, const struct time_limit *limit,
+        CERT_REVOCATION_STATUS *status, FILETIME *next_update)
 {
     DWORD url_array_size, error;
     CRYPT_URL_ARRAY *url_array;
     const CRL_CONTEXT *crl;
-    DWORD timeout = 0;
 
     if (!params || !params->pIssuerCert)
     {
@@ -1775,10 +1808,7 @@ static DWORD verify_cert_revocation_from_dist_points_ext(const CRYPT_DATA_BLOB *
         return GetLastError();
     }
 
-    if (params && params->cbSize >= RTL_SIZEOF_THROUGH_FIELD(CERT_REVOCATION_PARA, dwUrlRetrievalTimeout))
-        timeout = params->dwUrlRetrievalTimeout;
-
-    if (!(crl = retrieve_crl_from_dist_points(url_array, flags, timeout)))
+    if (!(crl = retrieve_crl_from_dist_points(url_array, flags, limit)))
     {
         CryptMemFree(url_array);
         return CRYPT_E_REVOCATION_OFFLINE;
@@ -2068,13 +2098,43 @@ static DWORD handle_ocsp_response(const CERT_INFO *cert, const CERT_INFO *issuer
     return error;
 }
 
-static DWORD verify_cert_revocation_with_ocsp(const CERT_CONTEXT *cert, const WCHAR *base_url,
+/* Sends an OCSP request, as a GET request when there is no body. */
+static DWORD send_ocsp_request(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer, HINTERNET con,
+                               struct InetContext *context, const WCHAR *path, DWORD flags, DWORD body_len,
+                               FILETIME *next_update)
+{
+    DWORD size, status, ret = CRYPT_E_REVOCATION_OFFLINE;
+    CRYPT_DATA_BLOB response;
+    HINTERNET req;
+
+    if (!(req = HttpOpenRequestW(con, body_len ? L"POST" : NULL, path, NULL, NULL, NULL, flags, (DWORD_PTR)context)))
+        return ret;
+    if (!HttpSendRequestW(req, body_len ? L"Content-Type: application/ocsp-request" : NULL, body_len ? -1 : 0,
+                          body_len ? context->body : NULL, body_len) &&
+        (GetLastError() != ERROR_IO_PENDING || !CRYPT_WaitForRequest(context))) goto done;
+
+    size = sizeof(status);
+    if (!HttpQueryInfoW(req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, NULL)) goto done;
+    if (status != HTTP_STATUS_OK) WARN("request status %lu.\n", status);
+    else if (CRYPT_DownloadObject(req, context, MAX_OCSP_SIZE, &response))
+    {
+        ret = handle_ocsp_response(cert->pCertInfo, issuer->pCertInfo, response.pbData, response.cbData, next_update);
+        CryptMemFree(response.pbData);
+    }
+
+done:
+    InternetCloseHandle(req);
+    return ret;
+}
+
+static DWORD verify_cert_revocation_with_ocsp(const CERT_CONTEXT *cert, const WCHAR *base_url, DWORD timeout,
                                               const CERT_REVOCATION_PARA *revpara, FILETIME *next_update)
 {
-    HINTERNET ses = NULL, con = NULL, req = NULL;
-    BYTE *request_data = NULL, *response_data = NULL;
-    DWORD size, status, request_len, response_len, count, ret = CRYPT_E_REVOCATION_OFFLINE;
+    HINTERNET ses = NULL, con = NULL;
+    BYTE *request_data = NULL;
+    DWORD request_len, ret = CRYPT_E_REVOCATION_OFFLINE;
     DWORD flags = INTERNET_FLAG_KEEP_CONNECTION;
+    struct InetContext *context = NULL;
     URL_COMPONENTSW comp;
     WCHAR *url = NULL;
 
@@ -2083,25 +2143,16 @@ static DWORD verify_cert_revocation_with_ocsp(const CERT_CONTEXT *cert, const WC
         TRACE("no issuer certificate\n");
         return CRYPT_E_REVOCATION_OFFLINE;
     }
+    if (!timeout) return CRYPT_E_REVOCATION_OFFLINE;
     if (!(request_data = build_ocsp_request(cert, revpara->pIssuerCert, &request_len)))
         return CRYPT_E_REVOCATION_OFFLINE;
-
-    url = build_request_url(base_url, request_data, request_len);
-    if (!url)
-    {
-        ret = CRYPT_E_REVOCATION_OFFLINE;
-        goto done;
-    }
+    if (!(url = build_request_url(base_url, request_data, request_len))) goto done;
 
     memset(&comp, 0, sizeof(comp));
     comp.dwStructSize     = sizeof(comp);
     comp.dwHostNameLength = ~0u;
     comp.dwUrlPathLength  = ~0u;
-    if (!InternetCrackUrlW(url, 0, 0, &comp))
-    {
-        ret = CRYPT_E_REVOCATION_OFFLINE;
-        goto done;
-    }
+    if (!InternetCrackUrlW(url, 0, 0, &comp)) goto done;
 
     switch (comp.nScheme)
     {
@@ -2116,40 +2167,22 @@ static DWORD verify_cert_revocation_with_ocsp(const CERT_CONTEXT *cert, const WC
         goto done;
     }
 
-    if (!(ses = InternetOpenW(L"CryptoAPI", 0, NULL, NULL, 0)))
-    {
-        ret = GetLastError();
-        goto done;
-    }
+    /* the same time for both requests */
+    if (!(context = CRYPT_MakeInetContext(timeout))) goto done;
+    if (!(context->body = CryptMemAlloc(request_len))) goto done;
+    memcpy(context->body, request_data, request_len);
+
     comp.lpszHostName[comp.dwHostNameLength] = 0;
-    if (!(con = InternetConnectW(ses, comp.lpszHostName, comp.nPort, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0)))
+    if (!CRYPT_Connect(&comp, L"CryptoAPI", context, NULL, &ses, &con))
     {
         ret = GetLastError();
         goto done;
     }
     comp.lpszHostName[comp.dwHostNameLength] = '/';
-    if (!(req = HttpOpenRequestW(con, NULL, comp.lpszUrlPath, NULL, NULL, NULL, flags, 0)) ||
-        !HttpSendRequestW(req, NULL, 0, NULL, 0)) goto done;
+    ret = send_ocsp_request(cert, revpara->pIssuerCert, con, context, comp.lpszUrlPath, flags, 0, next_update);
+    if (ret == ERROR_SUCCESS || ret == CRYPT_E_REVOKED || GetTickCount64() >= context->end_time) goto done;
 
-    size = sizeof(status);
-    if (!HttpQueryInfoW(req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, NULL)) goto done;
-    if (status == HTTP_STATUS_OK)
-    {
-        size = sizeof(response_len);
-        if (!HttpQueryInfoW(req, HTTP_QUERY_FLAG_NUMBER | HTTP_QUERY_CONTENT_LENGTH, &response_len, &size, 0) ||
-            !response_len || !(response_data = malloc(response_len)) ||
-            !InternetReadFile(req, response_data, response_len, &count) || count != response_len) goto done;
-
-        ret = handle_ocsp_response(cert->pCertInfo, revpara->pIssuerCert->pCertInfo, response_data, response_len,
-                                   next_update);
-    }
-    if (ret == ERROR_SUCCESS || ret == CRYPT_E_REVOKED) goto done;
-
-    WARN("GET OCSP request failed, status %lu, ret %#lx, retrying with POST.\n", status, ret);
-    InternetCloseHandle(req);
-    req = NULL;
-    free(response_data);
-    response_data = NULL;
+    WARN("GET OCSP request failed, ret %#lx, retrying with POST.\n", ret);
     memset(&comp, 0, sizeof(comp));
     comp.dwStructSize     = sizeof(comp);
     comp.dwHostNameLength = ~0u;
@@ -2160,33 +2193,20 @@ static DWORD verify_cert_revocation_with_ocsp(const CERT_CONTEXT *cert, const WC
         goto done;
     }
     flags &= ~INTERNET_FLAG_KEEP_CONNECTION;
-    if (!(req = HttpOpenRequestW(con, L"POST", comp.lpszUrlPath, NULL, NULL, NULL, flags, 0)) ||
-        !HttpSendRequestW(req, L"Content-Type: application/ocsp-request\0", -1, request_data, request_len)) goto done;
-    if (status != HTTP_STATUS_OK)
-     {
-        WARN("request status %lu.\n", status);
-        goto done;
-    }
-    if (!HttpQueryInfoW(req, HTTP_QUERY_FLAG_NUMBER | HTTP_QUERY_CONTENT_LENGTH, &response_len, &size, 0) ||
-        !response_len || !(response_data = malloc(response_len)) ||
-        !InternetReadFile(req, response_data, response_len, &count) || count != response_len) goto done;
-
-    ret = handle_ocsp_response(cert->pCertInfo, revpara->pIssuerCert->pCertInfo, response_data, response_len,
-                               next_update);
+    ret = send_ocsp_request(cert, revpara->pIssuerCert, con, context, comp.lpszUrlPath, flags, request_len, next_update);
 
 done:
     LocalFree(request_data);
     free(url);
-    free(response_data);
-    InternetCloseHandle(req);
     InternetCloseHandle(con);
     InternetCloseHandle(ses);
+    if (context) CRYPT_ReleaseInetContext(context);
     return ret;
 }
 
 static DWORD verify_cert_revocation_from_aia_ext(const CRYPT_DATA_BLOB *value, const CERT_CONTEXT *cert,
-        FILETIME *pTime, DWORD dwFlags, CERT_REVOCATION_PARA *pRevPara, CERT_REVOCATION_STATUS *pRevStatus,
-        FILETIME *next_update)
+        FILETIME *pTime, DWORD dwFlags, CERT_REVOCATION_PARA *pRevPara, const struct time_limit *limit,
+        CERT_REVOCATION_STATUS *pRevStatus, FILETIME *next_update)
 {
     BOOL ret;
     DWORD size, i, error = CRYPT_E_NO_REVOCATION_CHECK;
@@ -2211,7 +2231,8 @@ static DWORD verify_cert_revocation_from_aia_ext(const CRYPT_DATA_BLOB *value, c
                 }
                 else
                 {
-                    error = verify_cert_revocation_with_ocsp(cert, url, pRevPara, next_update);
+                    error = verify_cert_revocation_with_ocsp(cert, url, get_next_timeout(limit), pRevPara,
+                                                             next_update);
                 }
             }
             else
@@ -2254,8 +2275,8 @@ static DWORD verify_cert_revocation_with_crl_offline(PCCERT_CONTEXT cert,
     return CRYPT_E_REVOCATION_OFFLINE;
 }
 
-static DWORD verify_cert_revocation(const CERT_CONTEXT *cert, FILETIME *pTime,
-        DWORD dwFlags, CERT_REVOCATION_PARA *pRevPara, CERT_REVOCATION_STATUS *pRevStatus)
+static DWORD verify_cert_revocation(const CERT_CONTEXT *cert, FILETIME *pTime, DWORD dwFlags,
+        CERT_REVOCATION_PARA *pRevPara, const struct time_limit *limit, CERT_REVOCATION_STATUS *pRevStatus)
 {
     DWORD error = ERROR_SUCCESS;
     FILETIME next_update = {0};
@@ -2272,15 +2293,15 @@ static DWORD verify_cert_revocation(const CERT_CONTEXT *cert, FILETIME *pTime,
 
     if ((ext = CertFindExtension(szOID_AUTHORITY_INFO_ACCESS, cert->pCertInfo->cExtension, cert->pCertInfo->rgExtension)))
     {
-        error = verify_cert_revocation_from_aia_ext(&ext->Value, cert, pTime, dwFlags, pRevPara, pRevStatus,
-                                                    &next_update);
+        error = verify_cert_revocation_from_aia_ext(&ext->Value, cert, pTime, dwFlags, pRevPara, limit,
+                                                    pRevStatus, &next_update);
         TRACE("verify_cert_revocation_from_aia_ext() returned %08lx\n", error);
         if (error == ERROR_SUCCESS || error == CRYPT_E_REVOKED) goto done;
     }
     if ((ext = CertFindExtension(szOID_CRL_DIST_POINTS, cert->pCertInfo->cExtension, cert->pCertInfo->rgExtension)))
     {
-        error = verify_cert_revocation_from_dist_points_ext(&ext->Value, cert, pTime, dwFlags, pRevPara, pRevStatus,
-                                                            &next_update);
+        error = verify_cert_revocation_from_dist_points_ext(&ext->Value, cert, pTime, dwFlags, pRevPara, limit,
+                                                            pRevStatus, &next_update);
         TRACE("verify_cert_revocation_from_dist_points_ext() returned %08lx\n", error);
         if (error == ERROR_SUCCESS || error == CRYPT_E_REVOKED) goto done;
     }
@@ -2339,7 +2360,7 @@ static DWORD verify_cert_revocation(const CERT_CONTEXT *cert, FILETIME *pTime,
             else
             {
                 TRACE("no CRL found\n");
-                error = CRYPT_E_NO_REVOCATION_CHECK;
+                if (error != CRYPT_E_REVOCATION_OFFLINE) error = CRYPT_E_NO_REVOCATION_CHECK;
             }
         }
         else
@@ -2350,7 +2371,8 @@ static DWORD verify_cert_revocation(const CERT_CONTEXT *cert, FILETIME *pTime,
                 WARN("no dist points/aia extension and no CRL store\n");
             else if (!pRevPara->pIssuerCert)
                 WARN("no dist points/aia extension and no issuer\n");
-            error = CRYPT_E_NO_REVOCATION_CHECK;
+            /* an OCSP server that didn't answer is not the same as none */
+            if (error != CRYPT_E_REVOCATION_OFFLINE) error = CRYPT_E_NO_REVOCATION_CHECK;
         }
     }
 done:
@@ -2391,6 +2413,7 @@ BOOL WINAPI CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevType,
  PCERT_REVOCATION_PARA pRevPara, PCERT_REVOCATION_STATUS pRevStatus)
 {
     DWORD error = 0, i;
+    struct time_limit limit;
     FILETIME now;
     LPFILETIME pTime = NULL;
 
@@ -2421,9 +2444,10 @@ BOOL WINAPI CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevType,
         error = CRYPT_E_NO_REVOCATION_CHECK;
     else
     {
+        init_time_limit(&limit, pRevPara, dwFlags);
         for (i = 0; i < cContext; i++)
         {
-            if ((error = verify_cert_revocation(rgpvContext[i], pTime, dwFlags, pRevPara, pRevStatus)))
+            if ((error = verify_cert_revocation(rgpvContext[i], pTime, dwFlags, pRevPara, &limit, pRevStatus)))
             {
                 pRevStatus->dwIndex = i;
                 break;
