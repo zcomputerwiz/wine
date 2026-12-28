@@ -162,6 +162,8 @@ static DWORD netconn_verify_cert( PCCERT_CONTEXT cert, WCHAR *server, DWORD secu
 
     /* a reason that is ignored doesn't hide the others */
     errors = chain->TrustStatus.dwErrorStatus;
+    /* without its issuer nobody could look whether the certificate is revoked */
+    if (check_revocation && (errors & CERT_TRUST_IS_PARTIAL_CHAIN)) errors |= unknown_revocation;
     if ((errors & CERT_TRUST_IS_NOT_TIME_VALID) && !(security_flags & SECURITY_FLAG_IGNORE_CERT_DATE_INVALID))
         ret |= WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID;
     if ((errors & unknown_ca) && !(security_flags & SECURITY_FLAG_IGNORE_UNKNOWN_CA))

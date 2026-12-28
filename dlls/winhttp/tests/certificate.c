@@ -38,6 +38,7 @@
 #define FLAG_DATE         WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID
 #define FLAG_USAGE        WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE
 #define FLAG_INVALID      WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT
+#define FLAG_REVOCATION   WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED
 #define FLAG_CHANNEL      WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR
 
 #define IGNORE_CA         SECURITY_FLAG_IGNORE_UNKNOWN_CA
@@ -63,6 +64,7 @@ struct server
 };
 
 static WCHAR container[64];
+static BOOL check_revocation;
 
 static const CERT_CONTEXT *create_certificate( const WCHAR *name, const char *usage, BOOL expired, BOOL ca, BYTE key_usage,
                                                BOOL unknown )
@@ -316,6 +318,13 @@ static void send_request( WORD port, DWORD ignore, BOOL async, DWORD expect_fail
     ok( req != NULL, "got %lu\n", GetLastError() );
     ret = WinHttpSetOption( req, WINHTTP_OPTION_SECURITY_FLAGS, &ignore, sizeof(ignore) );
     ok( ret, "got %lu\n", GetLastError() );
+    if (check_revocation)
+    {
+        DWORD feature = WINHTTP_ENABLE_SSL_REVOCATION;
+
+        ret = WinHttpSetOption( req, WINHTTP_OPTION_ENABLE_FEATURE, &feature, sizeof(feature) );
+        ok( ret, "got %lu\n", GetLastError() );
+    }
     ret = WinHttpSetOption( req, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context) );
     ok( ret, "got %lu\n", GetLastError() );
     WinHttpSetStatusCallback( req, callback, WINHTTP_CALLBACK_FLAG_SECURE_FAILURE | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR |
@@ -464,6 +473,69 @@ static void test_refused_certificates(void)
     }
 }
 
+/* the same certificate, from an issuer that the server doesn't send */
+static const CERT_CONTEXT *create_issued_certificate( const CERT_CONTEXT *cert )
+{
+    CRYPT_KEY_PROV_INFO key = { container, (WCHAR *)MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, 0, 0, NULL, AT_KEYEXCHANGE };
+    CERT_INFO info = *cert->pCertInfo;
+    BYTE issuer[128], encoded[2048];
+    const CERT_CONTEXT *issued;
+    HCRYPTPROV prov;
+    DWORD size;
+    BOOL ret;
+
+    info.Issuer.pbData = issuer;
+    info.Issuer.cbData = sizeof(issuer);
+    ret = CertStrToNameW( X509_ASN_ENCODING, L"CN=winetest issuer", CERT_X500_NAME_STR, NULL, issuer, &info.Issuer.cbData, NULL );
+    ok( ret, "got %#lx\n", GetLastError() );
+    ret = CryptAcquireContextW( &prov, container, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, 0 );
+    ok( ret, "got %#lx\n", GetLastError() );
+    size = sizeof(encoded);
+    ret = CryptSignAndEncodeCertificate( prov, AT_KEYEXCHANGE, X509_ASN_ENCODING, X509_CERT_TO_BE_SIGNED, &info,
+                                         &info.SignatureAlgorithm, NULL, encoded, &size );
+    ok( ret, "got %#lx\n", GetLastError() );
+    issued = CertCreateCertificateContext( X509_ASN_ENCODING, encoded, size );
+    ok( issued != NULL, "got %#lx\n", GetLastError() );
+    ret = CertSetCertificateContextProperty( issued, CERT_KEY_PROV_INFO_PROP_ID, 0, &key );
+    ok( ret, "got %#lx\n", GetLastError() );
+    CryptReleaseContext( prov, 0 );
+    return issued;
+}
+
+/* When the program wants to know whether the certificate is revoked, an answer is needed, also from an issuer that it ignores. */
+static void test_revocation(void)
+{
+    const CERT_CONTEXT *cert, *issued;
+    struct server server;
+    HANDLE thread;
+
+    if (!(cert = create_certificate( L"localhost", szOID_PKIX_KP_SERVER_AUTH, FALSE, FALSE, 0, FALSE ))) return;
+    issued = create_issued_certificate( cert );
+
+    if ((thread = start_server( &server, MODE_TLS, issued )))
+    {
+        send_request( server.port, 0, FALSE, FLAG_CA, ERROR_WINHTTP_SECURE_FAILURE );
+        send_request( server.port, IGNORE_CA, FALSE, 0, 0 );
+        check_revocation = TRUE;
+        send_request( server.port, 0, FALSE, FLAG_CA | FLAG_REVOCATION, ERROR_WINHTTP_SECURE_FAILURE );
+        send_request( server.port, IGNORE_CA, FALSE, FLAG_REVOCATION, ERROR_WINHTTP_SECURE_FAILURE );
+        send_request( server.port, IGNORE_ALL, TRUE, FLAG_REVOCATION, ERROR_WINHTTP_SECURE_FAILURE );
+        check_revocation = FALSE;
+        stop_server( &server, thread );
+    }
+    /* there is nobody who could revoke this one */
+    if ((thread = start_server( &server, MODE_TLS, cert )))
+    {
+        check_revocation = TRUE;
+        send_request( server.port, 0, FALSE, FLAG_CA, ERROR_WINHTTP_SECURE_FAILURE );
+        send_request( server.port, IGNORE_CA, FALSE, 0, 0 );
+        check_revocation = FALSE;
+        stop_server( &server, thread );
+    }
+    CertFreeCertificateContext( issued );
+    CertFreeCertificateContext( cert );
+}
+
 static void test_failed_handshake(void)
 {
     struct server server;
@@ -508,6 +580,7 @@ START_TEST(certificate)
     swprintf( container, ARRAY_SIZE(container), L"winetest-winhttp-%lu", GetCurrentProcessId() );
 
     test_refused_certificates();
+    test_revocation();
     test_failed_handshake();
 
     CryptAcquireContextW( &prov, container, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET );
