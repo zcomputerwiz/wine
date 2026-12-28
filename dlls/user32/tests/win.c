@@ -12538,6 +12538,16 @@ static void test_topmost_children(void)
     ok(is_topmost(child[0]), "child 0 lost the mark\n");
     hwnd = GetWindow(child[0], GW_HWNDNEXT);
     ok(!hwnd, "child 0 is not at the bottom\n");
+
+    /* on the desktop the mark has its effect, wherever it comes from */
+    SetParent(child[0], 0);
+    ok(is_topmost(child[0]), "child 0 lost the mark on the desktop\n");
+    SetParent(child[1], 0);
+    ok(!is_topmost(child[1]), "child 1 got the mark on the desktop\n");
+    SetWindowPos(child[1], HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    SetParent(child[1], parent);
+    ok(is_topmost(child[1]), "child 1 lost the mark in the parent\n");
+    DestroyWindow(child[0]);
     DestroyWindow(parent);
 }
 
