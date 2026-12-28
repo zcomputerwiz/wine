@@ -1679,24 +1679,52 @@ static struct _OBJECT_TYPE device_type = { L"Device" };
 
 POBJECT_TYPE IoDeviceObjectType = &device_type;
 
-/* BXSRV-61: give a device the descriptor its driver names in SDDL. An SDDL string often names no owner, group or
- * label; the server's check needs an owner and a group, so Windows' (Administrators, SYSTEM) are added, and Medium
- * with no write up, the label Windows gives an object without one */
-static NTSTATUS set_device_sddl( DEVICE_OBJECT *device, const UNICODE_STRING *sddl )
+/* BXSRV-61: does a descriptor carry a mandatory label (not only audit entries in its SACL)? */
+static BOOL sd_has_label( PSECURITY_DESCRIPTOR sd )
 {
-    static const WCHAR medium_label[] = L"S:(ML;;NW;;;ME)";
-    SECURITY_INFORMATION info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
-                                DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
-    PSECURITY_DESCRIPTOR sd = NULL;
+    BOOL present, defaulted;
+    ACE_HEADER *ace;
+    ACL *sacl;
+    DWORD i;
+
+    if (!GetSecurityDescriptorSacl( sd, &present, &sacl, &defaulted ) || !present || !sacl) return FALSE;
+    for (i = 0; i < sacl->AceCount; i++)
+        if (GetAce( sacl, i, (void **)&ace ) && ace->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE) return TRUE;
+    return FALSE;
+}
+
+/* BXSRV-61: set part of a device's descriptor through a kernel handle to it */
+static NTSTATUS set_device_security( DEVICE_OBJECT *device, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR sd )
+{
     NTSTATUS status;
     HANDLE handle;
+
+    if (!(status = ObOpenObjectByPointer( device, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC | WRITE_OWNER, NULL,
+                                          KernelMode, &handle )))
+    {
+        status = NtSetSecurityObject( handle, info, sd );
+        NtClose( handle );
+    }
+    return status;
+}
+
+/* BXSRV-61: give a device the descriptor its driver names in SDDL. An SDDL string often names no owner, group or
+ * label; the server's check needs an owner and a group, so Windows' (Administrators, SYSTEM) are added, and Medium
+ * with no write up, the label Windows gives an object without one, when the descriptor has none (an SACL with audit
+ * entries only has none either) */
+static NTSTATUS set_device_sddl( DEVICE_OBJECT *device, const UNICODE_STRING *sddl )
+{
+    SECURITY_INFORMATION info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    PSECURITY_DESCRIPTOR sd = NULL, label_sd = NULL;
+    NTSTATUS status;
     WCHAR *given, *str;
     size_t len = sddl->Length / sizeof(WCHAR);
+    BOOL labelled;
 
     if (!(given = malloc( (len + 1) * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
     memcpy( given, sddl->Buffer, len * sizeof(WCHAR) );
     given[len] = 0;
-    if (!(str = malloc( (len + 10 + ARRAY_SIZE(medium_label)) * sizeof(WCHAR) )))
+    if (!(str = malloc( (len + 9) * sizeof(WCHAR) )))
     {
         free( given );
         return STATUS_NO_MEMORY;
@@ -1705,7 +1733,6 @@ static NTSTATUS set_device_sddl( DEVICE_OBJECT *device, const UNICODE_STRING *sd
     if (!wcsstr( given, L"O:" )) wcscat( str, L"O:BA" );
     if (!wcsstr( given, L"G:" )) wcscat( str, L"G:SY" );
     wcscat( str, given );
-    if (!wcsstr( given, L"S:" )) wcscat( str, medium_label );
     free( given );
 
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW( str, SDDL_REVISION_1, &sd, NULL ))
@@ -1716,11 +1743,16 @@ static NTSTATUS set_device_sddl( DEVICE_OBJECT *device, const UNICODE_STRING *sd
     }
     free( str );
 
-    if (!(status = ObOpenObjectByPointer( device, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC | WRITE_OWNER, NULL,
-                                          KernelMode, &handle )))
+    if ((labelled = sd_has_label( sd ))) info |= LABEL_SECURITY_INFORMATION;
+    status = set_device_security( device, info, sd );
+    if (!status && !labelled)
     {
-        status = NtSetSecurityObject( handle, info, sd );
-        NtClose( handle );
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW( L"S:(ML;;NW;;;ME)", SDDL_REVISION_1, &label_sd, NULL ))
+        {
+            status = set_device_security( device, LABEL_SECURITY_INFORMATION, label_sd );
+            LocalFree( label_sd );
+        }
+        else status = STATUS_NO_MEMORY;
     }
     if (status) ERR( "failed to set the descriptor of device %p: %#lx\n", device, status );
     LocalFree( sd );

@@ -108,7 +108,8 @@ static struct device *add_device( HKEY key, DWORD type )
 
     RtlInitUnicodeString( &string, path );
     InitializeObjectAttributes( &attr, &string, OBJ_CASE_INSENSITIVE, NULL, NULL );
-    if ((status = NtOpenFile( &file, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &attr, &io,
+    /* BXSRV-61: only questions follow (FILE_ANY_ACCESS codes), so read access is enough, which a Low program has */
+    if ((status = NtOpenFile( &file, GENERIC_READ | SYNCHRONIZE, &attr, &io,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT )))
     {
         WARN( "Failed to open device file %s, status %#x.\n", debugstr_w(path), status );

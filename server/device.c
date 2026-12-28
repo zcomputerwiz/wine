@@ -23,6 +23,7 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 #include <stdarg.h>
 
@@ -128,6 +129,7 @@ struct device_init_data
 static void device_dump( struct object *obj, int verbose );
 static bool device_init( struct object *obj, const void *init_data );
 static void device_destroy( struct object *obj );
+static int device_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info );
 static struct object *device_open_file( struct object *obj, unsigned int access,
                                         unsigned int sharing, unsigned int options );
 static struct list *device_get_kernel_obj_list( struct object *obj );
@@ -138,6 +140,7 @@ static const struct object_ops device_ops =
     .type                = &device_type,
     .dump                = device_dump,
     .init                = device_init,
+    .set_sd              = device_set_sd,
     .open_file           = device_open_file,
     .get_kernel_obj_list = device_get_kernel_obj_list,
     .destroy             = device_destroy,
@@ -407,6 +410,15 @@ static struct object *device_open_file( struct object *obj, unsigned int access,
     list_add_tail( &device->files, &file->entry );
     if (device->unix_path)
     {
+        /* BXSRV-61: judge the open before the Unix device is opened (a refused open of a serial line would still
+         * move its signals); file->device is set, so the device's descriptor decides (device_file_sd) */
+        unsigned int check = map_request_access( &file->obj, access );
+
+        if (check && !check_object_access( NULL, &file->obj, &check ))
+        {
+            release_object( file );
+            return NULL;
+        }
         if ((fullname = default_get_full_name( &device->obj, ~0u, &nt_name.len )))
         {
             mode_t mode = 0666;
@@ -439,6 +451,7 @@ static const struct security_descriptor *device_default_sd(void)
     static const struct sid restricted_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_RESTRICTED_CODE_RID } };
     static const struct sid medium_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY,
                                            { SECURITY_MANDATORY_MEDIUM_RID } };
+    static union { struct security_descriptor sd; char data[256]; } buffer;
     static struct security_descriptor *sd;
     size_t owner_len = sid_len( &builtin_admins_sid ), group_len = sid_len( &local_system_sid );
     size_t sacl_len = sizeof(struct acl) + sizeof(struct ace) + sid_len( &medium_sid );
@@ -449,7 +462,8 @@ static const struct security_descriptor *device_default_sd(void)
     char *p;
 
     if (sd) return sd;
-    if (!(sd = mem_alloc( sizeof(*sd) + owner_len + group_len + sacl_len + dacl_len ))) return NULL;
+    assert( sizeof(*sd) + owner_len + group_len + sacl_len + dacl_len <= sizeof(buffer) );
+    sd = &buffer.sd;  /* static: no allocation that could fail, as NULL would mean open to all */
     sd->control   = SE_DACL_PRESENT | SE_SACL_PRESENT;
     sd->owner_len = owner_len;
     sd->group_len = group_len;
@@ -476,6 +490,55 @@ static const struct security_descriptor *device_default_sd(void)
                    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE );
     set_ace( ace_next( ace ), &restricted_sid, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE );
     return sd;
+}
+
+/* BXSRV-61: a device's descriptor, as its driver's host sets it (IoCreateDeviceSecure). A CREATOR OWNER entry, which
+ * means nothing in an entry that is not inherited, is given to the session's user (the server's user SID; SYSTEM in
+ * session 0), as Windows gives an inherited CREATOR OWNER entry to an object's creator: a driver that runs as SYSTEM
+ * cannot name that user in its SDDL itself (mountmgr: write for the user, not for Interactive, which a token with its
+ * user for deny only still has) */
+static int device_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info )
+{
+    static const struct sid creator_owner_sid = { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY,
+                                                  { SECURITY_CREATOR_OWNER_RID } };
+    const struct sid *user = security_server_user_sid();
+    const struct acl *dacl;
+    struct security_descriptor *new_sd;
+    const struct ace *ace;
+    struct acl *new_dacl;
+    struct ace *dst;
+    unsigned int i, count = 0;
+    size_t dacl_len;
+    char *p;
+    int present, ret;
+
+    if (!(set_info & DACL_SECURITY_INFORMATION) || !user || !(dacl = sd_get_dacl( sd, &present )) || !present)
+        return default_set_sd( obj, sd, set_info );
+    for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+        if (equal_sid( (const struct sid *)(ace + 1), &creator_owner_sid )) count++;
+    if (!count) return default_set_sd( obj, sd, set_info );
+
+    dacl_len = dacl->size + count * (sid_len( user ) - sid_len( &creator_owner_sid ));
+    if (!(new_sd = mem_alloc( sizeof(*new_sd) + sd->owner_len + sd->group_len + sd->sacl_len + dacl_len ))) return 0;
+    *new_sd = *sd;
+    new_sd->dacl_len = dacl_len;
+    p = (char *)(new_sd + 1);
+    memcpy( p, sd + 1, sd->owner_len + sd->group_len + sd->sacl_len );
+    new_dacl = (struct acl *)(p + sd->owner_len + sd->group_len + sd->sacl_len);
+    *new_dacl = *dacl;
+    new_dacl->size = dacl_len;
+    dst = ace_first( new_dacl );
+    for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+    {
+        if (equal_sid( (const struct sid *)(ace + 1), &creator_owner_sid ))
+            set_ace( dst, user, ace->type, ace->flags, ace->mask );
+        else
+            memcpy( dst, ace, ace->size );
+        dst = ace_next( dst );
+    }
+    ret = default_set_sd( obj, new_sd, set_info );
+    free( new_sd );
+    return ret;
 }
 
 /* BXSRV-61: a device object itself (not a file opened on it) */
