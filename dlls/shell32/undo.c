@@ -48,9 +48,18 @@ struct undo_op
 
 static struct undo_op stack[MAX_UNDO];
 static UINT depth;
-static struct undo_op recording;
-static int recording_level;   /* SHFileOperation calls itself for directories */
-static BOOL undoing;          /* the undo's own operations are not recorded */
+
+/* What a thread is doing: a drop copies on a thread of its own, and other operations go on beside it */
+struct undo_thread
+{
+    struct undo_thread *next;
+    DWORD id;
+    struct undo_op recording;
+    int level;       /* SHFileOperation calls itself for directories */
+    BOOL undoing;    /* the undo's own operations are not recorded */
+};
+
+static struct undo_thread *threads;
 
 static CRITICAL_SECTION undo_cs;
 static CRITICAL_SECTION_DEBUG undo_cs_debug =
@@ -75,44 +84,68 @@ static void free_op(struct undo_op *op)
     memset(op, 0, sizeof(*op));
 }
 
+/* The entry of the current thread, with undo_cs held */
+static struct undo_thread *get_thread(BOOL create)
+{
+    struct undo_thread *thread;
+    DWORD id = GetCurrentThreadId();
+
+    for (thread = threads; thread; thread = thread->next) if (thread->id == id) return thread;
+    if (!create || !(thread = calloc(1, sizeof(*thread)))) return NULL;
+    thread->id = id;
+    thread->next = threads;
+    threads = thread;
+    return thread;
+}
+
+static void remove_thread(struct undo_thread *thread)
+{
+    struct undo_thread **ptr = &threads;
+
+    while (*ptr != thread) ptr = &(*ptr)->next;
+    *ptr = thread->next;
+    free_op(&thread->recording);
+    free(thread);
+}
+
 void undo_begin(enum undo_kind kind)
 {
+    struct undo_thread *thread;
+
     EnterCriticalSection(&undo_cs);
-    if (!undoing && !recording_level++)
-    {
-        free_op(&recording);
-        recording.kind = kind;
-    }
+    if ((thread = get_thread(TRUE)) && !thread->undoing && !thread->level++) thread->recording.kind = kind;
     LeaveCriticalSection(&undo_cs);
 }
 
 void undo_add(const WCHAR *from, const WCHAR *to)
 {
+    struct undo_thread *thread;
+    struct undo_op *op;
     WCHAR **list;
 
     EnterCriticalSection(&undo_cs);
-    if (!undoing && recording_level == 1 && recording.kind != UNDO_NONE)
+    if ((thread = get_thread(FALSE)) && !thread->undoing && thread->level == 1 && (op = &thread->recording)->kind != UNDO_NONE)
     {
         /* an item that finds no memory is not undone, and stays where it is */
-        if (recording.count == recording.size)
+        if (op->count == op->size)
         {
-            UINT size = max(16, recording.size * 2);
+            UINT size = max(16, op->size * 2);
 
-            if (!(list = realloc(recording.from, size * sizeof(*list)))) goto done;
-            recording.from = list;
-            if (!(list = realloc(recording.to, size * sizeof(*list)))) goto done;
-            recording.to = list;
-            recording.size = size;
+            if (!(list = realloc(op->from, size * sizeof(*list)))) goto done;
+            op->from = list;
+            if (!(list = realloc(op->to, size * sizeof(*list)))) goto done;
+            op->to = list;
+            op->size = size;
         }
-        if (!(recording.from[recording.count] = wcsdup(from))) goto done;
-        recording.to[recording.count] = NULL;
-        if (to && !(recording.to[recording.count] = wcsdup(to))) free(recording.from[recording.count]);
+        if (!(op->from[op->count] = wcsdup(from))) goto done;
+        op->to[op->count] = NULL;
+        if (to && !(op->to[op->count] = wcsdup(to))) free(op->from[op->count]);
         else
         {
             /* a program can give the folder with a backslash at the end; what is in it is found by the name without */
-            PathRemoveBackslashW(recording.from[recording.count]);
-            if (to) PathRemoveBackslashW(recording.to[recording.count]);
-            recording.count++;
+            PathRemoveBackslashW(op->from[op->count]);
+            if (to) PathRemoveBackslashW(op->to[op->count]);
+            op->count++;
         }
     }
 done:
@@ -121,18 +154,24 @@ done:
 
 void undo_end(void)
 {
+    struct undo_thread *thread;
+
     EnterCriticalSection(&undo_cs);
-    if (!undoing && recording_level && !--recording_level && recording.count)
+    if ((thread = get_thread(FALSE)) && !thread->undoing && thread->level && !--thread->level)
     {
-        if (depth == MAX_UNDO)
+        if (thread->recording.count)
         {
-            free_op(&stack[0]);
-            memmove(stack, stack + 1, (MAX_UNDO - 1) * sizeof(*stack));
-            memset(&stack[MAX_UNDO - 1], 0, sizeof(*stack));
-            depth--;
+            if (depth == MAX_UNDO)
+            {
+                free_op(&stack[0]);
+                memmove(stack, stack + 1, (MAX_UNDO - 1) * sizeof(*stack));
+                memset(&stack[MAX_UNDO - 1], 0, sizeof(*stack));
+                depth--;
+            }
+            stack[depth++] = thread->recording;
+            memset(&thread->recording, 0, sizeof(thread->recording));
         }
-        stack[depth++] = recording;
-        memset(&recording, 0, sizeof(recording));
+        remove_thread(thread);
     }
     LeaveCriticalSection(&undo_cs);
 }
@@ -156,14 +195,15 @@ void undo_menu_text(WCHAR *text, UINT size)
     LoadStringW(shell32_hInstance, ids[undo_top()], text, size);
 }
 
-static void move_back(const WCHAR *from, const WCHAR *to, HWND hwnd)
+/* Returns FALSE when the user has stopped it */
+static BOOL move_back(const WCHAR *from, const WCHAR *to, HWND hwnd)
 {
     WCHAR src[MAX_PATH + 1] = {0}, dst[MAX_PATH + 1] = {0};
     SHFILEOPSTRUCTW op = { hwnd, FO_MOVE, src, dst, FOF_NOCONFIRMMKDIR | FOF_SILENT };
 
     lstrcpynW(src, to, MAX_PATH);
     lstrcpynW(dst, from, MAX_PATH);
-    file_operation_on_items(&op);
+    return file_operation_on_items(&op) != ERROR_CANCELLED;
 }
 
 struct undo_item
@@ -291,6 +331,7 @@ static void free_work(struct undo_work *work)
 /* Revert the newest operation.  Windows asks before it deletes the copies of an undone copy. */
 BOOL undo_run(HWND hwnd)
 {
+    struct undo_thread *thread;
     struct undo_work work;
     struct undo_op op;
     WCHAR *list, *p;
@@ -298,14 +339,14 @@ BOOL undo_run(HWND hwnd)
     BOOL ret = TRUE;
 
     EnterCriticalSection(&undo_cs);
-    if (!depth || undoing)
+    if (!depth || !(thread = get_thread(TRUE)) || thread->undoing || thread->level)
     {
         LeaveCriticalSection(&undo_cs);
         return FALSE;
     }
     op = stack[--depth];
     memset(&stack[depth], 0, sizeof(stack[depth]));
-    undoing = TRUE;
+    thread->undoing = TRUE;
     LeaveCriticalSection(&undo_cs);
 
     TRACE("undoing kind %u, %u items\n", op.kind, op.count);
@@ -317,7 +358,7 @@ BOOL undo_run(HWND hwnd)
     case UNDO_MOVE:
         if ((ret = get_work(&op, &work)))
         {
-            for (i = work.whole_count; i-- > 0;) move_back(work.whole[i].from, work.whole[i].to, hwnd);
+            for (i = work.whole_count; ret && i-- > 0;) ret = move_back(work.whole[i].from, work.whole[i].to, hwnd);
             /* the inner folders come first; one that is not empty stays */
             for (i = 0; i < work.left_count; i++)
                 if (RemoveDirectoryW(work.left[i].to)) SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, work.left[i].to, NULL);
@@ -348,7 +389,7 @@ BOOL undo_run(HWND hwnd)
     }
 
     EnterCriticalSection(&undo_cs);
-    undoing = FALSE;
+    remove_thread(thread);
     LeaveCriticalSection(&undo_cs);
     free_op(&op);
     return ret;

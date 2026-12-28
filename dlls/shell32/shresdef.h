@@ -254,6 +254,14 @@
 #define IDS_PRINTER_ADMIN_NEEDED            290
 #define IDS_PRINTER_OP_FAILED               291
 #define IDS_PRINTER_STATUS_DEFAULT          292
+#define IDS_DROP_COPY                       293
+#define IDS_DROP_MOVE                       294
+#define IDS_DROP_LINK                       295
+#define IDS_DROP_CANCEL                     296
+#define IDS_DROP_COPY_FAILED                297
+#define IDS_DROP_MOVE_FAILED                298
+#define IDS_DROP_DELETE_FAILED              299
+#define IDS_DROP_ERROR_TITLE                300
 #define IDS_FOLDER_OPTIONS_INFOTIP          22924
 #define IDS_FOLDER_OPTIONS                  22985
 

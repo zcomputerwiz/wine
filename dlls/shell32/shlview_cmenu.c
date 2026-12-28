@@ -537,6 +537,7 @@ HRESULT create_shortcut(const WCHAR *target, const WCHAR *dir)
     IPersistFile *file;
     IShellLinkW *link;
     DWORD_PTR args[2];
+    const WCHAR *p;
     HRESULT hr;
     UINT n;
 
@@ -550,6 +551,9 @@ HRESULT create_shortcut(const WCHAR *target, const WCHAR *dir)
             lstrcpynW(base, PathFindFileNameW(target), MAX_PATH);
             PathRemoveBackslashW(base);
         }
+        /* "Local Disk (C:)" is no name of a file */
+        for (n = 0, p = base; *p; p++) if (!wcschr(L"\\/:*?\"<>|", *p)) base[n++] = *p;
+        base[n] = 0;
     }
     for (n = 1;; n++)
     {
