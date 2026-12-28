@@ -37,6 +37,7 @@
 #define FLAG_NAME         WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID
 #define FLAG_DATE         WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID
 #define FLAG_USAGE        WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE
+#define FLAG_INVALID      WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT
 #define FLAG_CHANNEL      WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR
 
 #define IGNORE_CA         SECURITY_FLAG_IGNORE_UNKNOWN_CA
@@ -63,7 +64,8 @@ struct server
 
 static WCHAR container[64];
 
-static const CERT_CONTEXT *create_certificate( const WCHAR *name, const char *usage, BOOL expired )
+static const CERT_CONTEXT *create_certificate( const WCHAR *name, const char *usage, BOOL expired, BOOL ca, BYTE key_usage,
+                                               BOOL unknown )
 {
     WCHAR provider[] = MS_ENH_RSA_AES_PROV_W, subject[64];
     CRYPT_KEY_PROV_INFO key = { container, provider, PROV_RSA_AES, 0, 0, NULL, AT_KEYEXCHANGE };
@@ -71,10 +73,13 @@ static const CERT_CONTEXT *create_certificate( const WCHAR *name, const char *us
     CERT_ALT_NAME_ENTRY alt_name = { CERT_ALT_NAME_DNS_NAME };
     CERT_ALT_NAME_INFO alt_names = { 1, &alt_name };
     CERT_ENHKEY_USAGE usages = { 1, (char **)&usage };
-    BYTE subject_buf[128], alt_buf[128], usage_buf[64];
+    CERT_BASIC_CONSTRAINTS2_INFO constraints = { TRUE };
+    CRYPT_BIT_BLOB key_usages = { 1, &key_usage };
+    BYTE subject_buf[128], alt_buf[128], usage_buf[64], constraints_buf[16], key_usage_buf[16];
     CERT_NAME_BLOB subject_blob = { sizeof(subject_buf), subject_buf };
-    CERT_EXTENSION ext[2] = {{ (char *)szOID_SUBJECT_ALT_NAME2 }, { (char *)szOID_ENHANCED_KEY_USAGE }};
-    CERT_EXTENSIONS exts = { ARRAY_SIZE(ext), ext };
+    static BYTE null[] = { 5, 0 };
+    CERT_EXTENSION ext[5] = {{ (char *)szOID_SUBJECT_ALT_NAME2 }, { (char *)szOID_ENHANCED_KEY_USAGE }};
+    CERT_EXTENSIONS exts = { 2, ext };
     const CERT_CONTEXT *cert;
     SYSTEMTIME from, to;
     DWORD size;
@@ -92,6 +97,33 @@ static const CERT_CONTEXT *create_certificate( const WCHAR *name, const char *us
     ok( ret, "got %#lx\n", GetLastError() );
     ext[1].Value.pbData = usage_buf;
     ext[1].Value.cbData = size;
+
+    if (ca)
+    {
+        size = sizeof(constraints_buf);
+        ret = CryptEncodeObjectEx( X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, &constraints, 0, NULL, constraints_buf, &size );
+        ok( ret, "got %#lx\n", GetLastError() );
+        ext[exts.cExtension].pszObjId = (char *)szOID_BASIC_CONSTRAINTS2;
+        ext[exts.cExtension].Value.pbData = constraints_buf;
+        ext[exts.cExtension++].Value.cbData = size;
+    }
+    if (key_usage)
+    {
+        size = sizeof(key_usage_buf);
+        ret = CryptEncodeObjectEx( X509_ASN_ENCODING, X509_KEY_USAGE, &key_usages, 0, NULL, key_usage_buf, &size );
+        ok( ret, "got %#lx\n", GetLastError() );
+        ext[exts.cExtension].pszObjId = (char *)szOID_KEY_USAGE;
+        ext[exts.cExtension].Value.pbData = key_usage_buf;
+        ext[exts.cExtension++].Value.cbData = size;
+    }
+
+    if (unknown)
+    {
+        ext[exts.cExtension].pszObjId = (char *)"1.2.3.4.5";
+        ext[exts.cExtension].fCritical = TRUE;
+        ext[exts.cExtension].Value.pbData = null;
+        ext[exts.cExtension++].Value.cbData = sizeof(null);
+    }
 
     swprintf( subject, ARRAY_SIZE(subject), L"CN=%s", name );
     ret = CertStrToNameW( X509_ASN_ENCODING, subject, CERT_X500_NAME_STR, NULL, subject_buf, &subject_blob.cbData, NULL );
@@ -354,6 +386,9 @@ static void test_refused_certificates(void)
         const char *usage;
         BOOL expired;
         struct { DWORD ignore, failure, object_error; } requests[5];
+        BOOL ca;
+        BYTE key_usage;
+        BOOL unknown;
     }
     tests[] =
     {
@@ -377,6 +412,17 @@ static void test_refused_certificates(void)
            { IGNORE_CA | IGNORE_USAGE, FLAG_NAME | FLAG_DATE, ERROR_WINHTTP_SECURE_CERT_CN_INVALID },
            { IGNORE_CA | IGNORE_USAGE | IGNORE_NAME, FLAG_DATE, ERROR_WINHTTP_SECURE_CERT_DATE_INVALID },
            { IGNORE_DATE | IGNORE_USAGE | IGNORE_NAME, FLAG_CA, ERROR_WINHTTP_SECURE_INVALID_CA }}},
+        /* a server signs no certificates, so what its own one says about that doesn't matter */
+        { "a CA that may not sign", L"localhost", szOID_PKIX_KP_SERVER_AUTH, FALSE,
+          {{ 0, FLAG_CA, ERROR_WINHTTP_SECURE_INVALID_CA }},
+          TRUE, CERT_DIGITAL_SIGNATURE_KEY_USAGE | CERT_KEY_ENCIPHERMENT_KEY_USAGE },
+        { "no CA that may sign", L"localhost", szOID_PKIX_KP_SERVER_AUTH, FALSE,
+          {{ 0, FLAG_CA, ERROR_WINHTTP_SECURE_INVALID_CA }},
+          FALSE, CERT_DIGITAL_SIGNATURE_KEY_USAGE | CERT_KEY_ENCIPHERMENT_KEY_USAGE | CERT_KEY_CERT_SIGN_KEY_USAGE },
+        { "unknown critical extension", L"localhost", szOID_PKIX_KP_CLIENT_AUTH, FALSE,
+          {{ 0, FLAG_CA | FLAG_USAGE | FLAG_INVALID, ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE },
+           { IGNORE_USAGE, FLAG_CA | FLAG_INVALID, ERROR_WINHTTP_SECURE_INVALID_CERT },
+           { IGNORE_ALL, FLAG_INVALID, ERROR_WINHTTP_SECURE_INVALID_CERT }}, FALSE, 0, TRUE },
     };
     const CERT_CONTEXT *cert;
     struct server server;
@@ -386,7 +432,8 @@ static void test_refused_certificates(void)
     for (i = 0; i < ARRAY_SIZE(tests); i++)
     {
         winetest_push_context( "%s", tests[i].test );
-        if ((cert = create_certificate( tests[i].name, tests[i].usage, tests[i].expired )))
+        if ((cert = create_certificate( tests[i].name, tests[i].usage, tests[i].expired, tests[i].ca,
+                                        tests[i].key_usage, tests[i].unknown )))
         {
             if ((thread = start_server( &server, MODE_TLS, cert )))
             {
@@ -398,8 +445,17 @@ static void test_refused_certificates(void)
                     send_request( server.port, ignore, TRUE, failure, ERROR_WINHTTP_SECURE_FAILURE );
                     send_IWinHttpRequest( server.port, ignore, tests[i].requests[j].object_error );
                 }
-                send_request( server.port, IGNORE_ALL, FALSE, 0, 0 );
-                send_request( server.port, IGNORE_ALL, TRUE, 0, 0 );
+                if (!(tests[i].requests[0].failure & FLAG_USAGE))
+                {
+                    send_request( server.port, IGNORE_CA | IGNORE_NAME | IGNORE_DATE, FALSE, 0, 0 );
+                    /* the server closes the connection after the handshake */
+                    send_IWinHttpRequest( server.port, IGNORE_CA | IGNORE_NAME | IGNORE_DATE, ERROR_WINHTTP_INVALID_SERVER_RESPONSE );
+                }
+                if (!tests[i].unknown)
+                {
+                    send_request( server.port, IGNORE_ALL, FALSE, 0, 0 );
+                    send_request( server.port, IGNORE_ALL, TRUE, 0, 0 );
+                }
                 stop_server( &server, thread );
             }
             CertFreeCertificateContext( cert );

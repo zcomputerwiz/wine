@@ -3729,7 +3729,7 @@ static CONST_DATA_BLOB chain16[] = {
  { sizeof(chain16_1), chain16_1 },
 };
 static const CERT_TRUST_STATUS elementStatus16[] = {
- { CERT_TRUST_NO_ERROR | CERT_TRUST_IS_NOT_VALID_FOR_USAGE,
+ { CERT_TRUST_NO_ERROR,
    CERT_TRUST_HAS_NAME_MATCH_ISSUER },
  { CERT_TRUST_IS_UNTRUSTED_ROOT,
    CERT_TRUST_IS_SELF_SIGNED | CERT_TRUST_HAS_NAME_MATCH_ISSUER },
@@ -4116,10 +4116,11 @@ static ChainCheck chainCheck[] = {
      { CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_NOT_VALID_FOR_USAGE, 0 },
      1, simpleStatus15 },
    0, &oct2007 },
+ /* Some versions complain about the end cert's right to sign, Windows 11 doesn't. */
  { { ARRAY_SIZE(chain16), chain16 },
    { { CERT_TRUST_IS_NOT_TIME_NESTED | CERT_TRUST_IS_NOT_VALID_FOR_USAGE,
        CERT_TRUST_HAS_PREFERRED_ISSUER },
-     { CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_NOT_VALID_FOR_USAGE, 0 },
+     { CERT_TRUST_IS_UNTRUSTED_ROOT, 0 },
      1, simpleStatus16 },
    0, &oct2007 },
  { { ARRAY_SIZE(chain17), chain17 },
@@ -5567,6 +5568,224 @@ static void test_chain_engine_cache_update(void)
     CertFreeCertificateContext(cert);
 }
 
+/* NULL as the issuer: signed by itself. All of them have the same key. */
+static PCCERT_CONTEXT create_cert(HCRYPTPROV prov, const char *name, const char *issuer, int ca, const BYTE *usage)
+{
+    static LONG serial;
+    BYTE subject_buf[128], issuer_buf[128], constraints_buf[16], key_buf[1024], encoded[2048];
+    CERT_PUBLIC_KEY_INFO *key = (CERT_PUBLIC_KEY_INFO *)key_buf;
+    CERT_BASIC_CONSTRAINTS2_INFO constraints = { ca > 0 };
+    LONG number = InterlockedIncrement(&serial);
+    CERT_INFO info = { CERT_V3 };
+    CERT_EXTENSION ext[2];
+    SYSTEMTIME st;
+    DWORD size;
+    BOOL ret;
+
+    info.SerialNumber.cbData = sizeof(number);
+    info.SerialNumber.pbData = (BYTE *)&number;
+    info.SignatureAlgorithm.pszObjId = (char *)szOID_RSA_SHA1RSA; /* Windows doesn't use a key without a container for SHA-256 */
+    info.Subject.cbData = sizeof(subject_buf);
+    info.Subject.pbData = subject_buf;
+    ret = CertStrToNameA(X509_ASN_ENCODING, name, CERT_X500_NAME_STR, NULL, subject_buf, &info.Subject.cbData, NULL);
+    ok(ret, "got error %#lx\n", GetLastError());
+    info.Issuer.cbData = sizeof(issuer_buf);
+    info.Issuer.pbData = issuer_buf;
+    ret = CertStrToNameA(X509_ASN_ENCODING, issuer ? issuer : name, CERT_X500_NAME_STR, NULL, issuer_buf,
+     &info.Issuer.cbData, NULL);
+    ok(ret, "got error %#lx\n", GetLastError());
+    GetSystemTime(&st);
+    st.wDay = 1;
+    st.wYear--;
+    SystemTimeToFileTime(&st, &info.NotBefore);
+    st.wYear += 2;
+    SystemTimeToFileTime(&st, &info.NotAfter);
+    size = sizeof(key_buf);
+    ret = CryptExportPublicKeyInfo(prov, AT_SIGNATURE, X509_ASN_ENCODING, key, &size);
+    ok(ret, "got error %#lx\n", GetLastError());
+    info.SubjectPublicKeyInfo = *key;
+    info.rgExtension = ext;
+    if (ca >= 0)
+    {
+        size = sizeof(constraints_buf);
+        ret = CryptEncodeObjectEx(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, &constraints, 0, NULL, constraints_buf, &size);
+        ok(ret, "got error %#lx\n", GetLastError());
+        ext[info.cExtension].pszObjId = (char *)szOID_BASIC_CONSTRAINTS2;
+        ext[info.cExtension].fCritical = TRUE;
+        ext[info.cExtension].Value.pbData = constraints_buf;
+        ext[info.cExtension++].Value.cbData = size;
+    }
+    if (usage)
+    {
+        ext[info.cExtension].pszObjId = (char *)szOID_KEY_USAGE;
+        ext[info.cExtension].fCritical = TRUE;
+        ext[info.cExtension].Value.pbData = (BYTE *)usage;
+        ext[info.cExtension++].Value.cbData = usage[1] + 2;
+    }
+    size = sizeof(encoded);
+    ret = CryptSignAndEncodeCertificate(prov, AT_SIGNATURE, X509_ASN_ENCODING, X509_CERT_TO_BE_SIGNED, &info,
+     &info.SignatureAlgorithm, NULL, encoded, &size);
+    ok(ret, "got error %#lx\n", GetLastError());
+    return CertCreateCertificateContext(X509_ASN_ENCODING, encoded, size);
+}
+
+static void check_chain_elements(PCCERT_CONTEXT cert, PCCERT_CONTEXT issuer, DWORD flags, DWORD error,
+ DWORD issuer_error)
+{
+    CERT_CHAIN_PARA para = { sizeof(para) };
+    PCCERT_CHAIN_CONTEXT chain;
+    CERT_SIMPLE_CHAIN *simple;
+    HCERTSTORE store;
+    DWORD status;
+    BOOL ret;
+
+    store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+    if (issuer) CertAddCertificateContextToStore(store, issuer, CERT_STORE_ADD_ALWAYS, NULL);
+    ret = CertGetCertificateChain(NULL, cert, NULL, store, &para, flags, NULL, &chain);
+    ok(ret, "got error %#lx\n", GetLastError());
+    simple = chain->rgpChain[0];
+    ok(simple->cElement == (issuer ? 2 : 1), "got %lu elements\n", simple->cElement);
+    status = simple->rgpElement[0]->TrustStatus.dwErrorStatus;
+    ok(status == error, "got %#lx, expected %#lx\n", status, error);
+    if (issuer && simple->cElement == 2)
+    {
+        status = simple->rgpElement[1]->TrustStatus.dwErrorStatus;
+        ok(status == issuer_error, "issuer: got %#lx, expected %#lx\n", status, issuer_error);
+    }
+    CertFreeCertificateChain(chain);
+    CertCloseStore(store, 0);
+}
+
+/* revokes that certificate */
+static PCCRL_CONTEXT create_crl(HCRYPTPROV prov, PCCERT_CONTEXT cert)
+{
+    CRL_INFO info = { CRL_V1 };
+    CRL_ENTRY entry = { cert->pCertInfo->SerialNumber };
+    BYTE encoded[1024];
+    SYSTEMTIME st;
+    DWORD size;
+    BOOL ret;
+
+    info.SignatureAlgorithm.pszObjId = (char *)szOID_RSA_SHA1RSA;
+    info.Issuer = cert->pCertInfo->Issuer;
+    GetSystemTime(&st);
+    st.wDay = 1;
+    st.wYear--;
+    SystemTimeToFileTime(&st, &info.ThisUpdate);
+    entry.RevocationDate = info.ThisUpdate;
+    st.wYear += 2;
+    SystemTimeToFileTime(&st, &info.NextUpdate);
+    info.cCRLEntry = 1;
+    info.rgCRLEntry = &entry;
+    size = sizeof(encoded);
+    ret = CryptSignAndEncodeCertificate(prov, AT_SIGNATURE, X509_ASN_ENCODING, X509_CERT_CRL_TO_BE_SIGNED, &info,
+     &info.SignatureAlgorithm, NULL, encoded, &size);
+    ok(ret, "got error %#lx\n", GetLastError());
+    return CertCreateCRLContext(X509_ASN_ENCODING, encoded, size);
+}
+
+/* The right to sign certificates matters for an issuer only, and there it is not the same as being a CA. */
+static void test_key_usage(void)
+{
+    static const BYTE server_usage[] = { 0x03,0x02,0x05,0xa0 }; /* digitalSignature, keyEncipherment */
+    static const BYTE sign_usage[] = { 0x03,0x02,0x02,0x84 }; /* digitalSignature, keyCertSign */
+    static const BYTE two_bytes[] = { 0x03,0x03,0x07,0x08,0x80 }; /* keyAgreement, decipherOnly */
+    static const BYTE two_bytes_sign[] = { 0x03,0x03,0x07,0x0c,0x80 }; /* and keyCertSign */
+    static const BYTE two_bytes_crl[] = { 0x03,0x03,0x07,0x0e,0x80 }; /* and cRLSign */
+    static const BYTE no_bits[] = { 0x03,0x01,0x00 };
+    static const BYTE nothing[] = { 0x03,0x00 };
+    static const struct
+    {
+        const char *name;
+        int ca; /* -1: doesn't say */
+        const BYTE *usage;
+        DWORD issuer_error;
+    }
+    tests[] =
+    {
+        { "CA, no usage", 1, NULL, 0 },
+        { "no usage", -1, NULL, 0 },
+        { "no CA, no usage", 0, NULL, CERT_TRUST_INVALID_BASIC_CONSTRAINTS },
+        { "CA, server", 1, server_usage, CERT_TRUST_IS_NOT_VALID_FOR_USAGE },
+        { "server", -1, server_usage, CERT_TRUST_IS_NOT_VALID_FOR_USAGE },
+        { "no CA, server", 0, server_usage, CERT_TRUST_INVALID_BASIC_CONSTRAINTS | CERT_TRUST_IS_NOT_VALID_FOR_USAGE },
+        { "CA, sign", 1, sign_usage, 0 },
+        { "sign", -1, sign_usage, 0 },
+        { "no CA, sign", 0, sign_usage, CERT_TRUST_INVALID_BASIC_CONSTRAINTS },
+        { "CA, two bytes", 1, two_bytes, CERT_TRUST_IS_NOT_VALID_FOR_USAGE },
+        { "CA, two bytes with sign", 1, two_bytes_sign, 0 },
+        { "CA, no bits", 1, no_bits, CERT_TRUST_IS_NOT_VALID_FOR_USAGE },
+        { "CA, nothing", 1, nothing, CERT_TRUST_IS_NOT_VALID_FOR_USAGE },
+    };
+    static const DWORD check_revocation = CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT;
+    static const DWORD revocation_unknown = CERT_TRUST_REVOCATION_STATUS_UNKNOWN | CERT_TRUST_IS_OFFLINE_REVOCATION;
+    char name[64], ca_name[64];
+    PCCERT_CONTEXT ca, cert, leaf;
+    CERT_REVOCATION_STATUS revocation_status = { sizeof(revocation_status) };
+    CERT_REVOCATION_PARA revocation = { sizeof(revocation) };
+    PCCRL_CONTEXT crl;
+    HCRYPTPROV prov;
+    HCRYPTKEY key;
+    unsigned int i;
+    BOOL ret;
+
+    ret = CryptAcquireContextA(&prov, NULL, MS_ENH_RSA_AES_PROV_A, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
+    ok(ret, "got error %#lx\n", GetLastError());
+    ret = CryptGenKey(prov, AT_SIGNATURE, 2048 << 16, &key);
+    ok(ret, "got error %#lx\n", GetLastError());
+
+    sprintf(ca_name, "CN=winetest %lx-%lx CA", GetCurrentProcessId(), GetTickCount());
+    ca = create_cert(prov, ca_name, NULL, 1, sign_usage);
+    ok(!!ca, "got error %#lx\n", GetLastError());
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%s", tests[i].name);
+        sprintf(name, "CN=winetest %lx-%lx %u", GetCurrentProcessId(), GetTickCount(), i);
+
+        cert = create_cert(prov, name, NULL, tests[i].ca, tests[i].usage);
+        ok(!!cert, "got error %#lx\n", GetLastError());
+        check_chain_elements(cert, NULL, 0, CERT_TRUST_IS_UNTRUSTED_ROOT, 0);
+
+        leaf = create_cert(prov, "CN=localhost", name, -1, NULL);
+        ok(!!leaf, "got error %#lx\n", GetLastError());
+        check_chain_elements(leaf, cert, 0, 0, CERT_TRUST_IS_UNTRUSTED_ROOT | tests[i].issuer_error);
+        check_chain_elements(leaf, cert, check_revocation, revocation_unknown,
+         CERT_TRUST_IS_UNTRUSTED_ROOT | tests[i].issuer_error);
+        CertFreeCertificateContext(leaf);
+        CertFreeCertificateContext(cert);
+
+        leaf = create_cert(prov, name, ca_name, tests[i].ca, tests[i].usage);
+        ok(!!leaf, "got error %#lx\n", GetLastError());
+        check_chain_elements(leaf, ca, 0, 0, CERT_TRUST_IS_UNTRUSTED_ROOT);
+        CertFreeCertificateContext(leaf);
+        winetest_pop_context();
+    }
+    CertFreeCertificateContext(ca);
+
+    /* the right to sign revocation lists is in the first byte as well */
+    sprintf(name, "CN=winetest %lx-%lx CRL", GetCurrentProcessId(), GetTickCount());
+    ca = create_cert(prov, name, NULL, 1, two_bytes_crl);
+    ok(!!ca, "got error %#lx\n", GetLastError());
+    leaf = create_cert(prov, "CN=localhost", name, -1, NULL);
+    ok(!!leaf, "got error %#lx\n", GetLastError());
+    crl = create_crl(prov, leaf);
+    ok(!!crl, "got error %#lx\n", GetLastError());
+    revocation.pIssuerCert = ca;
+    revocation.hCrlStore = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+    CertAddCRLContextToStore(revocation.hCrlStore, crl, CERT_STORE_ADD_ALWAYS, NULL);
+    ret = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, (void **)&leaf, 0, &revocation,
+     &revocation_status);
+    ok(!ret, "CertVerifyRevocation succeeded\n");
+    ok(revocation_status.dwError == CRYPT_E_REVOKED, "got error %#lx\n", revocation_status.dwError);
+    CertCloseStore(revocation.hCrlStore, 0);
+    CertFreeCRLContext(crl);
+    CertFreeCertificateContext(leaf);
+    CertFreeCertificateContext(ca);
+
+    CryptDestroyKey(key);
+    CryptReleaseContext(prov, 0);
+}
+
 START_TEST(chain)
 {
     testCreateCertChainEngine();
@@ -5574,6 +5793,7 @@ START_TEST(chain)
     testGetCertChain();
     test_CERT_CHAIN_PARA_cbSize();
     test_VerifyCertChainPolicy_flags();
+    test_key_usage();
     if (winetest_interactive)
     {
         /* This test will pop up user confirmation dialogs on Windows. */

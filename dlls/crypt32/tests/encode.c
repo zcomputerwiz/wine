@@ -2122,6 +2122,28 @@ static void test_decodeBits(DWORD dwEncoding)
             ok(*blob->pbData == berDecoded, "Unexpected value\n");
         LocalFree(buf);
     }
+    /* no bits, and not even the number of unused ones */
+    for (i = 0; i < 2; i++)
+    {
+        static const BYTE empty[2][3] = { { 0x03,0x01,0x00 }, { 0x03,0x00 } };
+        CRYPT_BIT_BLOB blob;
+
+        ret = CryptDecodeObjectEx(dwEncoding, X509_BITS, empty[i], empty[i][1] + 2,
+         CRYPT_DECODE_ALLOC_FLAG, NULL, &buf, &bufSize);
+        ok(ret, "%ld: CryptDecodeObjectEx failed: %08lx\n", i, GetLastError());
+        if (ret)
+        {
+            ok(bufSize >= sizeof(CRYPT_BIT_BLOB), "%ld: Got unexpected size %ld\n", i, bufSize);
+            ok(!((CRYPT_BIT_BLOB *)buf)->cbData, "%ld: Got unexpected length %ld\n", i, ((CRYPT_BIT_BLOB *)buf)->cbData);
+            ok(!((CRYPT_BIT_BLOB *)buf)->cUnusedBits, "%ld: Got %ld unused bits\n", i, ((CRYPT_BIT_BLOB *)buf)->cUnusedBits);
+            LocalFree(buf);
+        }
+        bufSize = sizeof(blob);
+        ret = CryptDecodeObjectEx(dwEncoding, X509_BITS, empty[i], empty[i][1] + 2,
+         CRYPT_DECODE_NOCOPY_FLAG, NULL, &blob, &bufSize);
+        ok(ret, "%ld: CryptDecodeObjectEx failed: %08lx\n", i, GetLastError());
+        if (ret) ok(!blob.cbData, "%ld: Got unexpected length %ld\n", i, blob.cbData);
+    }
 }
 
 struct Constraints2

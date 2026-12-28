@@ -2272,9 +2272,8 @@ static DWORD verify_cert_revocation(const CERT_CONTEXT *cert, FILETIME *pTime,
                 }
                 else
                 {
-                    BYTE usageBits = usage.pbData[usage.cbData - 1];
-
-                    canSignCRLs = usageBits & CERT_CRL_SIGN_KEY_USAGE;
+                    /* The bit is in the first byte, if there is one. */
+                    canSignCRLs = usage.cbData && (usage.pbData[0] & CERT_CRL_SIGN_KEY_USAGE);
                 }
             }
             else
