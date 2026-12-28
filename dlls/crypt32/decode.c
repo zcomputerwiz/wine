@@ -6182,7 +6182,12 @@ static BOOL CRYPT_AsnSkipExplicitTag(const BYTE **pbEncoded, DWORD *cbEncoded, D
 
 static BOOL CRYPT_AsnCheckExplicitTag(BOOL ret, DWORD len, DWORD total, DWORD decoded, DWORD *pcbDecoded)
 {
-    if (!ret) return FALSE;
+    if (!ret)
+    {
+        /* CRYPT_E_ASN1_BADTAG would mean that the optional value is not there */
+        if (GetLastError() == CRYPT_E_ASN1_BADTAG) SetLastError(CRYPT_E_ASN1_CORRUPT);
+        return FALSE;
+    }
     if (decoded != len)
     {
         SetLastError(CRYPT_E_ASN1_CORRUPT);
@@ -6227,19 +6232,95 @@ static BOOL CRYPT_AsnDecodePssMask(const BYTE *pbEncoded, DWORD cbEncoded, DWORD
 static BOOL CRYPT_AsnDecodePssInt(const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
  void *pvStructInfo, DWORD *pcbStructInfo, DWORD *pcbDecoded)
 {
-    DWORD total, decoded = 0;
-    BOOL ret;
+    DWORD total, i, value = 0;
 
     if (!CRYPT_AsnSkipExplicitTag(&pbEncoded, &cbEncoded, &total)) return FALSE;
-    ret = CRYPT_AsnDecodeIntInternal(pbEncoded, cbEncoded, dwFlags, pvStructInfo, pcbStructInfo, &decoded);
-    return CRYPT_AsnCheckExplicitTag(ret, cbEncoded, total, decoded, pcbDecoded);
+    if (cbEncoded < 3 || pbEncoded[0] != ASN_INTEGER || pbEncoded[1] != cbEncoded - 2)
+    {
+        SetLastError(CRYPT_E_ASN1_CORRUPT);
+        return FALSE;
+    }
+    for (i = 2; i < cbEncoded; i++)
+    {
+        if (value >> 24)
+        {
+            SetLastError(CRYPT_E_ASN1_LARGE);
+            return FALSE;
+        }
+        value = (value << 8) | pbEncoded[i];
+    }
+    if (pvStructInfo) *(DWORD *)pvStructInfo = value;
+    *pcbStructInfo = sizeof(DWORD);
+    *pcbDecoded = total;
+    return TRUE;
+}
+
+/* checks the lengths and the order of the values before they are decoded, and tells which numbers are there */
+static BOOL CRYPT_AsnCheckPssParameters(const BYTE *pbEncoded, DWORD cbEncoded, BOOL *salt, BOOL *trailer)
+{
+    DWORD len, pos, header;
+    BOOL indefinite;
+    BYTE last = 0;
+
+    *salt = *trailer = FALSE;
+    if (cbEncoded < 2)
+    {
+        SetLastError(CRYPT_E_ASN1_EOD);
+        return FALSE;
+    }
+    if (pbEncoded[0] != ASN_SEQUENCE)
+    {
+        SetLastError(CRYPT_E_ASN1_BADTAG);
+        return FALSE;
+    }
+    pos = 1 + GET_LEN_BYTES(pbEncoded[1]);
+    if (!(indefinite = pbEncoded[1] == 0x80))
+    {
+        if (!CRYPT_GetLen(pbEncoded, cbEncoded, &len)) return FALSE;
+        if (len > cbEncoded - pos)
+        {
+            SetLastError(CRYPT_E_ASN1_EOD);
+            return FALSE;
+        }
+        cbEncoded = pos + len;
+    }
+
+    while (pos < cbEncoded)
+    {
+        BYTE tag = pbEncoded[pos];
+
+        if (indefinite && cbEncoded - pos >= 2 && !tag && !pbEncoded[pos + 1]) return TRUE;
+        if (tag < (ASN_CONTEXT | ASN_CONSTRUCTOR | 0) || tag > (ASN_CONTEXT | ASN_CONSTRUCTOR | 3) || tag <= last)
+        {
+            SetLastError(CRYPT_E_ASN1_CORRUPT);
+            return FALSE;
+        }
+        if (!CRYPT_GetLen(pbEncoded + pos, cbEncoded - pos, &len)) return FALSE;
+        header = 1 + GET_LEN_BYTES(pbEncoded[pos + 1]);
+        if (len > cbEncoded - pos - header)
+        {
+            SetLastError(CRYPT_E_ASN1_EOD);
+            return FALSE;
+        }
+        if (tag == (ASN_CONTEXT | ASN_CONSTRUCTOR | 2)) *salt = TRUE;
+        if (tag == (ASN_CONTEXT | ASN_CONSTRUCTOR | 3)) *trailer = TRUE;
+        pos += header + len;
+        last = tag;
+    }
+
+    if (indefinite)
+    {
+        SetLastError(CRYPT_E_ASN1_EOD);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static BOOL WINAPI CRYPT_AsnDecodeRsaPssParameters(DWORD dwCertEncodingType,
  LPCSTR lpszStructType, const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
  CRYPT_DECODE_PARA *pDecodePara, void *pvStructInfo, DWORD *pcbStructInfo)
 {
-    BOOL ret;
+    BOOL ret, salt, trailer;
     struct AsnDecodeSequenceItem items[] = {
      { ASN_CONTEXT | ASN_CONSTRUCTOR | 0, offsetof(CRYPT_RSA_SSA_PSS_PARAMETERS, HashAlgorithm),
        CRYPT_AsnDecodePssHash, sizeof(CRYPT_ALGORITHM_IDENTIFIER), TRUE, TRUE,
@@ -6255,26 +6336,16 @@ static BOOL WINAPI CRYPT_AsnDecodeRsaPssParameters(DWORD dwCertEncodingType,
 
     __TRY
     {
-        ret = CRYPT_AsnDecodeSequence(items, ARRAY_SIZE(items),
-         pbEncoded, cbEncoded, dwFlags, pDecodePara, pvStructInfo,
-         pcbStructInfo, NULL, NULL);
+        ret = CRYPT_AsnCheckPssParameters(pbEncoded, cbEncoded, &salt, &trailer) &&
+              CRYPT_AsnDecodeSequence(items, ARRAY_SIZE(items),
+               pbEncoded, cbEncoded, dwFlags, pDecodePara, pvStructInfo,
+               pcbStructInfo, NULL, NULL);
         if (ret && pvStructInfo)
         {
             CRYPT_RSA_SSA_PSS_PARAMETERS *params = pvStructInfo;
-            BOOL salt = FALSE, trailer = FALSE;
-            const BYTE *ptr, *end;
-            DWORD len;
 
-            /* what is not there has a default; the encoding is known to be good by now */
+            /* what is not there has a default */
             if (dwFlags & CRYPT_DECODE_ALLOC_FLAG) params = *(CRYPT_RSA_SSA_PSS_PARAMETERS **)pvStructInfo;
-            CRYPT_GetLen(pbEncoded, cbEncoded, &len);
-            for (ptr = pbEncoded + 1 + GET_LEN_BYTES(pbEncoded[1]), end = ptr + len; ptr < end;
-                 ptr += 1 + GET_LEN_BYTES(ptr[1]) + len)
-            {
-                if (!CRYPT_GetLen(ptr, end - ptr, &len)) break;
-                if (ptr[0] == (ASN_CONTEXT | ASN_CONSTRUCTOR | 2)) salt = TRUE;
-                if (ptr[0] == (ASN_CONTEXT | ASN_CONSTRUCTOR | 3)) trailer = TRUE;
-            }
             if (!params->HashAlgorithm.pszObjId) params->HashAlgorithm.pszObjId = (char *)szOID_OIWSEC_sha1;
             if (!params->MaskGenAlgorithm.pszObjId)
             {
