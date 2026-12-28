@@ -1,5 +1,6 @@
 MODULE    = qmgr.dll
 IMPORTS   = uuid winhttp ole32 advapi32 crypt32 ntdll
+DELAYIMPORTS = shell32
 
 EXTRADLLFLAGS = -Wb,--prefer-native
 
