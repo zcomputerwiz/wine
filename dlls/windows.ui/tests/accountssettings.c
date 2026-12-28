@@ -435,6 +435,90 @@ static void check_weak_reference( IActivationFactory *factory, void *instance, R
     IWeakReference_Release( weak );
 }
 
+/* a handler whose last reference goes when it is removed, and which then waits for another thread that adds one to the same
+ * pane: the pane must not hold a lock of its own meanwhile */
+struct waiting_handler
+{
+    ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs ITypedEventHandler_iface;
+    LONG ref;
+    IAccountsSettingsPane *pane;
+    DWORD wait;
+};
+
+static struct waiting_handler *impl_from_waiting( ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs *iface )
+{
+    return CONTAINING_RECORD( iface, struct waiting_handler, ITypedEventHandler_iface );
+}
+
+static DWORD WINAPI add_and_remove_thread( void *arg )
+{
+    struct handler other = { { &handler_vtbl }, 1 };
+    EventRegistrationToken token;
+    HRESULT hr;
+
+    hr = IAccountsSettingsPane_add_AccountCommandsRequested( (IAccountsSettingsPane *)arg, &other.ITypedEventHandler_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IAccountsSettingsPane_remove_AccountCommandsRequested( (IAccountsSettingsPane *)arg, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    return 0;
+}
+
+static HRESULT WINAPI waiting_QueryInterface( ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs *iface,
+                                              REFIID iid, void **out )
+{
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI waiting_AddRef( ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs *iface )
+{
+    return InterlockedIncrement( &impl_from_waiting( iface )->ref );
+}
+
+static ULONG WINAPI waiting_Release( ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs *iface )
+{
+    struct waiting_handler *impl = impl_from_waiting( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        HANDLE thread = CreateThread( NULL, 0, add_and_remove_thread, impl->pane, 0, NULL );
+
+        impl->wait = WaitForSingleObject( thread, 2000 );
+        CloseHandle( thread );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI waiting_Invoke( ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs *iface,
+                                      IAccountsSettingsPane *sender, IAccountsSettingsPaneCommandsRequestedEventArgs *args )
+{
+    return S_OK;
+}
+
+static void test_removed_handler( IAccountsSettingsPane *pane )
+{
+    static const ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgsVtbl vtbl =
+    {
+        waiting_QueryInterface, waiting_AddRef, waiting_Release, waiting_Invoke,
+    };
+    /* static: with the fault the thread is still there when this returns */
+    static struct waiting_handler handler = { { &vtbl }, 1, NULL, 0xdeadbeef };
+    EventRegistrationToken token;
+    HRESULT hr;
+
+    handler.pane = pane;
+    hr = IAccountsSettingsPane_add_AccountCommandsRequested( pane, &handler.ITypedEventHandler_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs_Release( &handler.ITypedEventHandler_iface );
+    ok( handler.ref == 1, "got ref %ld.\n", handler.ref );
+    hr = IAccountsSettingsPane_remove_AccountCommandsRequested( pane, token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !handler.ref, "got ref %ld.\n", handler.ref );
+    ok( handler.wait == WAIT_OBJECT_0, "the other thread was kept waiting: %#lx.\n", handler.wait );
+    Sleep( handler.wait == WAIT_OBJECT_0 ? 0 : 500 );
+}
+
 static void test_AccountsSettingsPane(void)
 {
     static const WCHAR *class_name = L"Windows.UI.ApplicationSettings.AccountsSettingsPane";
@@ -544,6 +628,7 @@ static void test_AccountsSettingsPane(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     IAccountsSettingsPane_Release( pane2 );
 
+    test_removed_handler( window_pane );
     hr = IAccountsSettingsPane_add_AccountCommandsRequested( window_pane, &handler.ITypedEventHandler_iface, &token );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = IAccountsSettingsPaneInterop_ShowAddAccountForWindowAsync( interop, window, &IID_IAsyncAction, (void **)&action );

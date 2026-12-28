@@ -28,6 +28,7 @@
 #include "asyncinfo.h"
 #include "weakref.h"
 #include "wine/debug.h"
+#include "wine/winrt_events.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ui);
 
@@ -650,14 +651,7 @@ struct pane
     struct weak_reference_source weak_reference_source;
     ULONG_PTR key;
     BOOL window;
-    LONG next_token;
-    struct handler
-    {
-        struct list entry;
-        LONGLONG token;
-        ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs *handler;
-    } *handlers;
-    UINT32 count;
+    struct list handlers;   /* AccountCommandsRequested (wine/winrt_events.h) */
 };
 
 static CRITICAL_SECTION panes_cs;
@@ -684,7 +678,11 @@ static ULONG WINAPI pane_Release( IAccountsSettingsPane *iface )
     struct pane *impl = pane_from( iface );
     ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
-    if (!ref) free( impl );
+    if (!ref)
+    {
+        winrt_event_clear( &impl->handlers );
+        free( impl );
+    }
     return ref;
 }
 
@@ -710,45 +708,17 @@ static HRESULT WINAPI pane_QueryInterface( IAccountsSettingsPane *iface, REFIID 
 static HRESULT WINAPI pane_add_AccountCommandsRequested( IAccountsSettingsPane *iface,
         ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs *handler, EventRegistrationToken *cookie )
 {
-    struct pane *impl = pane_from( iface );
-    struct handler *list;
-
     TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
 
     if (!handler) return E_POINTER;
-    EnterCriticalSection( &panes_cs );
-    if (!(list = realloc( impl->handlers, (impl->count + 1) * sizeof(*list) )))
-    {
-        LeaveCriticalSection( &panes_cs );
-        return E_OUTOFMEMORY;
-    }
-    impl->handlers = list;
-    list[impl->count].token = InterlockedIncrement( &impl->next_token );
-    list[impl->count].handler = add_ref_object( handler );
-    cookie->value = list[impl->count].token;
-    impl->count++;
-    LeaveCriticalSection( &panes_cs );
-    return S_OK;
+    return winrt_event_add_cs( &pane_from( iface )->handlers, &panes_cs, 0, (IUnknown *)handler, cookie );
 }
 
 static HRESULT WINAPI pane_remove_AccountCommandsRequested( IAccountsSettingsPane *iface, EventRegistrationToken cookie )
 {
-    struct pane *impl = pane_from( iface );
-    UINT32 i;
-
     TRACE( "iface %p, cookie %I64d.\n", iface, cookie.value );
 
-    EnterCriticalSection( &panes_cs );
-    for (i = 0; i < impl->count; i++)
-    {
-        if (impl->handlers[i].token != cookie.value) continue;
-        release_object( impl->handlers[i].handler );
-        memmove( impl->handlers + i, impl->handlers + i + 1, (impl->count - i - 1) * sizeof(*impl->handlers) );
-        impl->count--;
-        break;
-    }
-    LeaveCriticalSection( &panes_cs );
-    return S_OK;
+    return winrt_event_remove_cs( &pane_from( iface )->handlers, &panes_cs, 0, cookie );
 }
 
 static const struct IAccountsSettingsPaneVtbl pane_vtbl =
@@ -799,24 +769,19 @@ static HRESULT pane_get( BOOL window, ULONG_PTR key, struct pane **out )
 /* what showing the pane does without a pane: ask the handlers for the commands */
 static HRESULT pane_raise( struct pane *impl )
 {
-    ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs **handlers;
     struct args *args;
-    UINT32 i, count;
+    unsigned int i, count;
+    IUnknown **handlers;
     HRESULT hr;
 
-    EnterCriticalSection( &panes_cs );
-    count = impl->count;
-    handlers = count ? malloc( count * sizeof(*handlers) ) : NULL;
-    for (i = 0; handlers && i < count; i++) handlers[i] = add_ref_object( impl->handlers[i].handler );
-    LeaveCriticalSection( &panes_cs );
-    if (count && !handlers) return E_OUTOFMEMORY;
-
+    handlers = winrt_event_snapshot_cs( &impl->handlers, &panes_cs, 0, TRUE, &count );
     if (SUCCEEDED(hr = args_create( &args )))
     {
         for (i = 0; i < count; i++)
         {
             ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs_Invoke(
-                handlers[i], &impl->IAccountsSettingsPane_iface,
+                (ITypedEventHandler_AccountsSettingsPane_AccountsSettingsPaneCommandsRequestedEventArgs *)handlers[i],
+                &impl->IAccountsSettingsPane_iface,
                 &args->IAccountsSettingsPaneCommandsRequestedEventArgs_iface );
         }
         /* a handler that took a deferral completes it from where it likes; the commands are final when all are complete.
@@ -824,8 +789,7 @@ static HRESULT pane_raise( struct pane *impl )
          * (UI) thread without pumping messages for up to 10 s (B196). The deferral keeps the arguments alive. */
         IAccountsSettingsPaneCommandsRequestedEventArgs_Release( &args->IAccountsSettingsPaneCommandsRequestedEventArgs_iface );
     }
-    for (i = 0; i < count; i++) release_object( handlers[i] );
-    free( handlers );
+    winrt_event_snapshot_free( handlers, count );
     return hr;
 }
 
