@@ -24,6 +24,7 @@
 #include <windef.h>
 #include <winbase.h>
 #include <winerror.h>
+#include <winsock2.h>
 #include <wincrypt.h>
 #include <wininet.h>
 
@@ -5569,7 +5570,8 @@ static void test_chain_engine_cache_update(void)
 }
 
 /* NULL as the issuer: signed by itself. All of them have the same key. */
-static PCCERT_CONTEXT create_cert(HCRYPTPROV prov, const char *name, const char *issuer, int ca, const BYTE *usage)
+static PCCERT_CONTEXT create_cert(HCRYPTPROV prov, const char *name, const char *issuer, int ca, const BYTE *usage,
+ const WCHAR *crl_url)
 {
     static LONG serial;
     BYTE subject_buf[128], issuer_buf[128], constraints_buf[16], key_buf[1024], encoded[2048];
@@ -5577,7 +5579,11 @@ static PCCERT_CONTEXT create_cert(HCRYPTPROV prov, const char *name, const char 
     CERT_BASIC_CONSTRAINTS2_INFO constraints = { ca > 0 };
     LONG number = InterlockedIncrement(&serial);
     CERT_INFO info = { CERT_V3 };
-    CERT_EXTENSION ext[2];
+    CERT_ALT_NAME_ENTRY url = { CERT_ALT_NAME_URL };
+    CRL_DIST_POINT point = {{ CRL_DIST_POINT_FULL_NAME }};
+    CRL_DIST_POINTS_INFO points = { 1, &point };
+    BYTE points_buf[128];
+    CERT_EXTENSION ext[3];
     SYSTEMTIME st;
     DWORD size;
     BOOL ret;
@@ -5621,6 +5627,19 @@ static PCCERT_CONTEXT create_cert(HCRYPTPROV prov, const char *name, const char 
         ext[info.cExtension].fCritical = TRUE;
         ext[info.cExtension].Value.pbData = (BYTE *)usage;
         ext[info.cExtension++].Value.cbData = usage[1] + 2;
+    }
+    if (crl_url)
+    {
+        url.pwszURL = (WCHAR *)crl_url;
+        point.DistPointName.FullName.cAltEntry = 1;
+        point.DistPointName.FullName.rgAltEntry = &url;
+        size = sizeof(points_buf);
+        ret = CryptEncodeObjectEx(X509_ASN_ENCODING, X509_CRL_DIST_POINTS, &points, 0, NULL, points_buf, &size);
+        ok(ret, "got error %#lx\n", GetLastError());
+        ext[info.cExtension].pszObjId = (char *)szOID_CRL_DIST_POINTS;
+        ext[info.cExtension].fCritical = FALSE;
+        ext[info.cExtension].Value.pbData = points_buf;
+        ext[info.cExtension++].Value.cbData = size;
     }
     size = sizeof(encoded);
     ret = CryptSignAndEncodeCertificate(prov, AT_SIGNATURE, X509_ASN_ENCODING, X509_CERT_TO_BE_SIGNED, &info,
@@ -5735,18 +5754,18 @@ static void test_key_usage(void)
     ok(ret, "got error %#lx\n", GetLastError());
 
     sprintf(ca_name, "CN=winetest %lx-%lx CA", GetCurrentProcessId(), GetTickCount());
-    ca = create_cert(prov, ca_name, NULL, 1, sign_usage);
+    ca = create_cert(prov, ca_name, NULL, 1, sign_usage, NULL);
     ok(!!ca, "got error %#lx\n", GetLastError());
     for (i = 0; i < ARRAY_SIZE(tests); i++)
     {
         winetest_push_context("%s", tests[i].name);
         sprintf(name, "CN=winetest %lx-%lx %u", GetCurrentProcessId(), GetTickCount(), i);
 
-        cert = create_cert(prov, name, NULL, tests[i].ca, tests[i].usage);
+        cert = create_cert(prov, name, NULL, tests[i].ca, tests[i].usage, NULL);
         ok(!!cert, "got error %#lx\n", GetLastError());
         check_chain_elements(cert, NULL, 0, CERT_TRUST_IS_UNTRUSTED_ROOT, 0);
 
-        leaf = create_cert(prov, "CN=localhost", name, -1, NULL);
+        leaf = create_cert(prov, "CN=localhost", name, -1, NULL, NULL);
         ok(!!leaf, "got error %#lx\n", GetLastError());
         check_chain_elements(leaf, cert, 0, 0, CERT_TRUST_IS_UNTRUSTED_ROOT | tests[i].issuer_error);
         check_chain_elements(leaf, cert, check_revocation, revocation_unknown,
@@ -5754,7 +5773,7 @@ static void test_key_usage(void)
         CertFreeCertificateContext(leaf);
         CertFreeCertificateContext(cert);
 
-        leaf = create_cert(prov, name, ca_name, tests[i].ca, tests[i].usage);
+        leaf = create_cert(prov, name, ca_name, tests[i].ca, tests[i].usage, NULL);
         ok(!!leaf, "got error %#lx\n", GetLastError());
         check_chain_elements(leaf, ca, 0, 0, CERT_TRUST_IS_UNTRUSTED_ROOT);
         CertFreeCertificateContext(leaf);
@@ -5764,9 +5783,9 @@ static void test_key_usage(void)
 
     /* the right to sign revocation lists is in the first byte as well */
     sprintf(name, "CN=winetest %lx-%lx CRL", GetCurrentProcessId(), GetTickCount());
-    ca = create_cert(prov, name, NULL, 1, two_bytes_crl);
+    ca = create_cert(prov, name, NULL, 1, two_bytes_crl, NULL);
     ok(!!ca, "got error %#lx\n", GetLastError());
-    leaf = create_cert(prov, "CN=localhost", name, -1, NULL);
+    leaf = create_cert(prov, "CN=localhost", name, -1, NULL, NULL);
     ok(!!leaf, "got error %#lx\n", GetLastError());
     crl = create_crl(prov, leaf);
     ok(!!crl, "got error %#lx\n", GetLastError());
@@ -5786,8 +5805,90 @@ static void test_key_usage(void)
     CryptReleaseContext(prov, 0);
 }
 
+static DWORD WINAPI slow_server(void *arg)
+{
+    SOCKET *s = arg;
+    s[1] = accept(s[0], NULL, NULL);
+    Sleep(300);
+    send(s[1], "HTTP/1.1 200 OK\r\n", 17, 0);
+    return 0;
+}
+
+/* A server for the list of revoked certificates that never ends its answer. The connection is closed after the check gave up. */
+static void test_revocation_timeout(void)
+{
+    struct
+    {
+        CERT_CHAIN_PARA para;
+        CERT_USAGE_MATCH RequestedIssuancePolicy;
+        DWORD dwUrlRetrievalTimeout;
+        BOOL fCheckRevocationFreshnessTime;
+        DWORD dwRevocationFreshnessTime;
+        FILETIME *pftCacheResync;
+    } para = {{ sizeof(para) }};
+    struct sockaddr_in addr = { .sin_family = AF_INET };
+    const CERT_CONTEXT *cert, *issuer;
+    const CERT_CHAIN_CONTEXT *chain;
+    SOCKET sockets[2];
+    DWORD start, elapsed;
+    WCHAR url[64];
+    HCERTSTORE store;
+    HANDLE thread;
+    HCRYPTPROV csp;
+    HCRYPTKEY key;
+    WSADATA data;
+    int len;
+    BOOL ret;
+
+    WSAStartup(MAKEWORD(2, 2), &data);
+    sockets[0] = socket(AF_INET, SOCK_STREAM, 0);
+    sockets[1] = INVALID_SOCKET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ok(!bind(sockets[0], (struct sockaddr *)&addr, sizeof(addr)), "got error %d\n", WSAGetLastError());
+    ok(!listen(sockets[0], 5), "got error %d\n", WSAGetLastError());
+    len = sizeof(addr);
+    ok(!getsockname(sockets[0], (struct sockaddr *)&addr, &len), "got error %d\n", WSAGetLastError());
+    swprintf(url, ARRAY_SIZE(url), L"http://127.0.0.1:%u/test.crl", ntohs(addr.sin_port));
+    thread = CreateThread(NULL, 0, slow_server, sockets, 0, NULL);
+
+    ret = CryptAcquireContextW(&csp, NULL, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
+    ok(ret, "got error %#lx\n", GetLastError());
+    ret = CryptGenKey(csp, AT_SIGNATURE, 2048 << 16, &key);
+    ok(ret, "got error %#lx\n", GetLastError());
+    issuer = create_cert(csp, "CN=test issuer", NULL, 1, NULL, NULL);
+    cert = create_cert(csp, "CN=test", "CN=test issuer", -1, NULL, url);
+    store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+    ret = CertAddCertificateContextToStore(store, issuer, CERT_STORE_ADD_ALWAYS, NULL);
+    ok(ret, "got error %#lx\n", GetLastError());
+
+    para.dwUrlRetrievalTimeout = 500;
+    start = GetTickCount();
+    ret = CertGetCertificateChain(NULL, cert, NULL, store, &para.para, CERT_CHAIN_REVOCATION_CHECK_END_CERT, NULL, &chain);
+    elapsed = GetTickCount() - start;
+    ok(ret, "got error %#lx\n", GetLastError());
+    ok(chain->TrustStatus.dwErrorStatus & CERT_TRUST_REVOCATION_STATUS_UNKNOWN, "got %#lx\n",
+       chain->TrustStatus.dwErrorStatus);
+    ok(elapsed < 10000, "got %lu ms\n", elapsed);
+    CertFreeCertificateChain(chain);
+
+    /* the request ends now, and nobody waits for it any more */
+    closesocket(sockets[0]);
+    ok(!WaitForSingleObject(thread, 5000), "the server didn't end\n");
+    CloseHandle(thread);
+    closesocket(sockets[1]);
+    Sleep(500);
+
+    CertCloseStore(store, 0);
+    CertFreeCertificateContext(issuer);
+    CertFreeCertificateContext(cert);
+    CryptDestroyKey(key);
+    CryptReleaseContext(csp, 0);
+    WSACleanup();
+}
+
 START_TEST(chain)
 {
+    test_revocation_timeout(); /* first: later ones keep cryptnet.dll loaded */
     testCreateCertChainEngine();
     testVerifyCertChainPolicy();
     testGetCertChain();
