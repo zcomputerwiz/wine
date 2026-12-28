@@ -563,13 +563,10 @@ static void test_basics(void)
     ok(hr == S_OK, "got 0x%08lx.\n", hr);
 
     /* ClearClientData */
-    todo_wine
-    {
     hr = IFileOpenDialog_ClearClientData(pfod);
     ok(hr == E_FAIL, "got 0x%08lx.\n", hr);
     hr = IFileSaveDialog_ClearClientData(pfsd);
     ok(hr == E_FAIL, "got 0x%08lx.\n", hr);
-    }
 
     /* GetOptions */
     hr = IFileOpenDialog_GetOptions(pfod, NULL);
@@ -2547,6 +2544,145 @@ static void test_customize_remove_from_empty_combobox(void)
     IFileDialog_Release(pfod);
 }
 
+/* A dialog in which OK is pressed at once; the path of the result is written to path. In a save dialog a name without a
+ * path tells in which folder it was; an empty name in a folder dialog takes the folder itself. */
+static void run_dialog(const CLSID *clsid, FILEOPENDIALOGOPTIONS options, const GUID *client, const WCHAR *set_folder,
+                       const WCHAR *default_folder, const WCHAR *name, WCHAR *path)
+{
+    IFileDialogEvents *pfde;
+    IFileDialog *fd;
+    IShellItem *psi;
+    DWORD cookie;
+    WCHAR *str;
+    HRESULT hr;
+
+    path[0] = 0;
+    hr = CoCreateInstance(clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IFileDialog, (void**)&fd);
+    ok(hr == S_OK, "got 0x%08lx.\n", hr);
+    hr = IFileDialog_SetOptions(fd, options | FOS_NOCHANGEDIR);
+    ok(hr == S_OK, "got 0x%08lx.\n", hr);
+    hr = IFileDialog_SetClientGuid(fd, client);
+    ok(hr == S_OK, "got 0x%08lx.\n", hr);
+    if(default_folder)
+    {
+        hr = pSHCreateItemFromParsingName(default_folder, NULL, &IID_IShellItem, (void**)&psi);
+        ok(hr == S_OK, "got 0x%08lx.\n", hr);
+        hr = IFileDialog_SetDefaultFolder(fd, psi);
+        ok(hr == S_OK, "got 0x%08lx.\n", hr);
+        IShellItem_Release(psi);
+    }
+    if(set_folder)
+    {
+        hr = pSHCreateItemFromParsingName(set_folder, NULL, &IID_IShellItem, (void**)&psi);
+        ok(hr == S_OK, "got 0x%08lx.\n", hr);
+        hr = IFileDialog_SetFolder(fd, psi);
+        ok(hr == S_OK, "got 0x%08lx.\n", hr);
+        IShellItem_Release(psi);
+    }
+    pfde = IFileDialogEvents_Constructor();
+    impl_from_IFileDialogEvents(pfde)->set_filename = name;
+    /* without a result the dialog is closed, not left open */
+    impl_from_IFileDialogEvents(pfde)->events_test = IFDEVENT_TEST2;
+    hr = IFileDialog_Advise(fd, pfde, &cookie);
+    ok(hr == S_OK, "got 0x%08lx.\n", hr);
+    hr = IFileDialog_Show(fd, NULL);
+    ok(hr == S_OK, "got 0x%08lx.\n", hr);
+    if(hr == S_OK && SUCCEEDED(IFileDialog_GetResult(fd, &psi)))
+    {
+        if(SUCCEEDED(IShellItem_GetDisplayName(psi, SIGDN_FILESYSPATH, &str)))
+        {
+            lstrcpynW(path, str, MAX_PATH);
+            CoTaskMemFree(str);
+        }
+        IShellItem_Release(psi);
+    }
+    IFileDialog_Unadvise(fd, cookie);
+    IFileDialogEvents_Release(pfde);
+    IFileDialog_Release(fd);
+}
+
+/* where a dialog starts (Windows 10 19045) */
+static void test_last_folder(void)
+{
+    static const GUID client1 = {0x5d3c1c52, 0x10a1, 0x4b0f, {0x9a, 0x11, 0x57, 0x45, 0x58, 0x00, 0x00, 0x11}};
+    static const GUID client2 = {0x5d3c1c52, 0x10a1, 0x4b0f, {0x9a, 0x11, 0x57, 0x45, 0x58, 0x00, 0x00, 0x12}};
+    WCHAR dirs[2][MAX_PATH], temp_dir[MAX_PATH], tmp[MAX_PATH], path[MAX_PATH], expect[MAX_PATH];
+    const struct
+    {
+        const char *what;
+        const GUID *client;
+        const WCHAR *set, *def;
+        const WCHAR *start;
+        BOOL folder, clear;
+    } tests[] =
+    {
+        { "SetFolder", &client1, dirs[0], dirs[1], dirs[0] },
+        { "the last one", &client1, NULL, NULL, dirs[0] },
+        { "before the default", &client1, NULL, dirs[1], dirs[0] },
+        { "another client", &client2, NULL, dirs[1], dirs[1] },
+        { "SetFolder before the last one", &client1, dirs[1], NULL, dirs[1] },
+        { "after that", &client1, NULL, NULL, dirs[1] },
+        { "the shown folder of a folder dialog", &client1, dirs[0], NULL, dirs[0], TRUE },
+        { "after that", &client1, NULL, dirs[1], dirs[0] },
+        { "a temporary folder", &client1, temp_dir, NULL, temp_dir },
+        { "is not remembered", &client1, NULL, dirs[1], dirs[0] },
+        { "forgotten", &client1, NULL, dirs[1], dirs[1], FALSE, TRUE },
+        { "after that", &client1, NULL, dirs[0], dirs[1] },
+    };
+    IFileDialog *fd;
+    unsigned int i;
+    HRESULT hr;
+
+    GetTempPathW(MAX_PATH, tmp);
+    GetLongPathNameW(tmp, tmp, MAX_PATH);
+    swprintf(temp_dir, MAX_PATH, L"%slastdir", tmp);
+    CreateDirectoryW(temp_dir, NULL);
+    GetEnvironmentVariableW(L"USERPROFILE", tmp, MAX_PATH);
+    for(i = 0; i < ARRAY_SIZE(dirs); i++)
+    {
+        swprintf(dirs[i], MAX_PATH, L"%s\\lastdir%u", tmp, i);
+        CreateDirectoryW(dirs[i], NULL);
+    }
+    hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileDialog, (void**)&fd);
+    ok(hr == S_OK, "got 0x%08lx.\n", hr);
+
+    for(i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%u %s", i, tests[i].what);
+        if(tests[i].clear)
+        {
+            IFileDialog_SetClientGuid(fd, tests[i].client);
+            IFileDialog_ClearClientData(fd);
+        }
+        if(tests[i].folder)
+        {
+            run_dialog(&CLSID_FileOpenDialog, FOS_PICKFOLDERS, tests[i].client, tests[i].set, tests[i].def, L"", path);
+            lstrcpyW(expect, tests[i].start);
+        }
+        else
+        {
+            run_dialog(&CLSID_FileSaveDialog, 0, tests[i].client, tests[i].set, tests[i].def, L"new.tst", path);
+            swprintf(expect, MAX_PATH, L"%s\\new.tst", tests[i].start);
+        }
+        ok(!wcsicmp(path, expect), "got %s, expected %s.\n", wine_dbgstr_w(path), wine_dbgstr_w(expect));
+        winetest_pop_context();
+    }
+
+    /* a folder that is gone does not count */
+    RemoveDirectoryW(dirs[1]);
+    run_dialog(&CLSID_FileSaveDialog, 0, &client1, NULL, dirs[0], L"new.tst", path);
+    swprintf(expect, MAX_PATH, L"%s\\new.tst", dirs[0]);
+    ok(!wcsicmp(path, expect), "got %s, expected %s.\n", wine_dbgstr_w(path), wine_dbgstr_w(expect));
+
+    IFileDialog_SetClientGuid(fd, &client1);
+    IFileDialog_ClearClientData(fd);
+    IFileDialog_SetClientGuid(fd, &client2);
+    IFileDialog_ClearClientData(fd);
+    IFileDialog_Release(fd);
+    RemoveDirectoryW(dirs[0]);
+    RemoveDirectoryW(temp_dir);
+}
+
 static void test_double_show(void)
 {
     IFileDialogEventsImpl *pfdeimpl;
@@ -2941,6 +3077,7 @@ START_TEST(itemdlg)
         test_persistent_state();
         test_overwrite();
         test_customize_remove_from_empty_combobox();
+        test_last_folder();
         test_double_show();
         test_control_events_selection();
     }
