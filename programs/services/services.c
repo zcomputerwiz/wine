@@ -2485,8 +2485,9 @@ static DWORD WINAPI process_monitor_thread_proc( void *arg )
  *
  * A service's own key can say otherwise: WexSessionService (REG_DWORD) 1 makes it a service of every session, 0 one
  * of session 0 only; without the value the defaults below decide. A program's service that has to share process ids
- * or handles with that program's processes, which session 0 cannot (each server numbers its own), is set to 1 (B76:
- * Office's ClickToRunSvc). The value lives with the service in the machine registry (only administrators can write a
+ * or handles with that program's processes, which session 0 cannot (each server numbers its own), may be set to 1.
+ * Office's ClickToRunSvc is not such a service: it works in session 0, and a copy in a session conflicts with session
+ * 0's over its global objects (B76). The value lives with the service in the machine registry (only administrators can write a
  * service's key), goes with it when it is deleted, and is read when the service manager loads the service. Drivers
  * and their hosts are always the session's: each server loads its own. */
 static BOOL default_session_service(const WCHAR *name)
