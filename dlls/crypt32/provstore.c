@@ -71,11 +71,12 @@ static DWORD ProvStore_release(WINECRYPT_CERTSTORE *cert_store, DWORD flags)
     return ERROR_SUCCESS;
 }
 
-static void ProvStore_releaseContext(WINECRYPT_CERTSTORE *store, context_t *context)
+static BOOL ProvStore_releaseContext(WINECRYPT_CERTSTORE *store, context_t *context)
 {
     /* As long as we don't have contexts properly stored (and hack around hCertStore
        in add* and enum* functions), this function should never be called. */
     assert(0);
+    return FALSE;
 }
 
 static BOOL ProvStore_addCert(WINECRYPT_CERTSTORE *store, context_t *cert,

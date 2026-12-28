@@ -532,11 +532,12 @@ static BOOL CertContext_GetProperty(cert_t *cert, DWORD dwPropId,
     TRACE("(%p, %ld, %p, %p)\n", cert, dwPropId, pvData, pcbData);
 
     if (cert->base.properties)
-        ret = ContextPropertyList_FindProperty(cert->base.properties, dwPropId, &blob);
+        ret = ContextPropertyList_CopyProperty(cert->base.properties, dwPropId, &blob);
     else
         ret = FALSE;
     if (ret)
     {
+        BYTE *copy = blob.pbData;
         CERT_KEY_CONTEXT ctx;
         if (dwPropId == CERT_KEY_CONTEXT_PROP_ID)
         {
@@ -545,6 +546,7 @@ static BOOL CertContext_GetProperty(cert_t *cert, DWORD dwPropId,
             blob.cbData = ctx.cbSize;
         }
         ret = CertContext_CopyParam(pvData, pcbData, blob.pbData, blob.cbData);
+        CryptMemFree(copy);
     }
     else
     {

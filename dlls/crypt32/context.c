@@ -107,24 +107,30 @@ void Context_Free(context_t *context)
 
 void Context_Release(context_t *context)
 {
-    LONG ref = InterlockedDecrement(&context->ref);
+    WINECRYPT_CERTSTORE *store = context->store;
+    LONG prev, ref = context->ref;
 
-    TRACE("(%p) ref=%ld\n", context, ref);
+    while (ref > 1)
+    {
+        if ((prev = InterlockedCompareExchange(&context->ref, ref - 1, ref)) == ref)
+        {
+            TRACE("(%p) ref=%ld\n", context, ref - 1);
+            return;
+        }
+        ref = prev;
+    }
 
-    if (ref < 0)
+    if (ref < 1)
     {
         ERR( "ref %ld.\n", ref );
         return;
     }
 
-    if (!ref) {
-        WINECRYPT_CERTSTORE *store = context->store;
-
-        /* This is the last reference, but the context still may be in a store.
-         * We release our store reference, but leave it up to store to free or keep the context. */
-        store->vtbl->releaseContext(store, context);
+    /* This is the last reference, but the context still may be in a store, where another thread can find it
+     * or delete it. So the store drops the reference, and frees or keeps the context.
+     * After that we release our store reference. */
+    if (store->vtbl->releaseContext(store, context))
         store->vtbl->release(store, 0);
-    }
 }
 
 void Context_CopyProperties(const void *to, const void *from)

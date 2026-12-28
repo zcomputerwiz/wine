@@ -92,6 +92,31 @@ BOOL ContextPropertyList_FindProperty(CONTEXT_PROPERTY_LIST *list, DWORD id,
     return ret;
 }
 
+BOOL ContextPropertyList_CopyProperty(CONTEXT_PROPERTY_LIST *list, DWORD id,
+ PCRYPT_DATA_BLOB blob)
+{
+    CRYPT_DATA_BLOB found;
+    BOOL ret;
+
+    blob->cbData = 0;
+    blob->pbData = NULL;
+
+    EnterCriticalSection(&list->cs);
+    ret = ContextPropertyList_FindProperty(list, id, &found);
+    if (ret && found.cbData)
+    {
+        if ((blob->pbData = CryptMemAlloc(found.cbData)))
+        {
+            memcpy(blob->pbData, found.pbData, found.cbData);
+            blob->cbData = found.cbData;
+        }
+        else
+            ret = FALSE;
+    }
+    LeaveCriticalSection(&list->cs);
+    return ret;
+}
+
 BOOL ContextPropertyList_SetProperty(CONTEXT_PROPERTY_LIST *list, DWORD id,
  const BYTE *pbData, size_t cbData)
 {
