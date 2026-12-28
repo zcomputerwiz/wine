@@ -4699,7 +4699,7 @@ static BOOL HTTP_ParseRfc850Date(LPCWSTR value, FILETIME *ft)
     else if (ptr - value < ARRAY_SIZE(day))
     {
         memcpy(day, value, (ptr - value) * sizeof(WCHAR));
-        day[ptr - value + 1] = 0;
+        day[ptr - value] = 0;
         st.wDayOfWeek = HTTP_ParseWeekday(day);
         if (st.wDayOfWeek > 6)
         {
