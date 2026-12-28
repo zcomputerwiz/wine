@@ -593,19 +593,21 @@ void show_add_printer_wizard(HWND parent)
 
     memset(pages, 0, sizeof(pages));
     pages[0].dwSize = sizeof(pages[0]);
-    pages[0].dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
+    pages[0].dwFlags = PSP_DEFAULT | PSP_USETITLE | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
     pages[0].hInstance = printui_instance;
     pages[0].pszTemplate = MAKEINTRESOURCEW(IDD_WIZ_DISCOVER);
     pages[0].pfnDlgProc = discover_page_proc;
+    pages[0].pszTitle = title;    /* a page of a wizard has no title of the wizard otherwise */
     pages[0].pszHeaderTitle = disc_title;
     pages[0].pszHeaderSubTitle = disc_sub;
     pages[0].lParam = (LPARAM)&ws;
 
     pages[1].dwSize = sizeof(pages[1]);
-    pages[1].dwFlags = PSP_DEFAULT | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
+    pages[1].dwFlags = PSP_DEFAULT | PSP_USETITLE | PSP_USEHEADERTITLE | PSP_USEHEADERSUBTITLE;
     pages[1].hInstance = printui_instance;
     pages[1].pszTemplate = MAKEINTRESOURCEW(IDD_WIZ_DETAILS);
     pages[1].pfnDlgProc = details_page_proc;
+    pages[1].pszTitle = title;
     pages[1].pszHeaderTitle = det_title;
     pages[1].pszHeaderSubTitle = det_sub;
     pages[1].lParam = (LPARAM)&ws;

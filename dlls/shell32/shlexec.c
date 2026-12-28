@@ -1918,7 +1918,21 @@ static UINT_PTR execute_packaged_application( const WCHAR *id, const WCHAR *verb
     return SE_ERR_ACCESSDENIED;
 }
 
-static void do_error_dialog( UINT_PTR retval, HWND hwnd )
+/* What is not found is named, in the message and as its title, as on Windows: it is mostly a typing error. */
+void SHELL_ShowNotFound( HWND hwnd, const WCHAR *name )
+{
+    WCHAR format[512], *msg;
+    size_t size;
+
+    if (!LoadStringW( shell32_hInstance, IDS_RUNDLG_NOT_FOUND, format, ARRAY_SIZE(format) )) return;
+    size = wcslen( format ) + wcslen( name ) + 1;
+    if (!(msg = malloc( size * sizeof(*msg) ))) return;
+    swprintf( msg, size, format, name );
+    MessageBoxW( hwnd, msg, name, MB_ICONERROR );
+    free( msg );
+}
+
+static void do_error_dialog( UINT_PTR retval, HWND hwnd, const WCHAR *file )
 {
     WCHAR msg[2048];
     int error_code=GetLastError();
@@ -1930,6 +1944,13 @@ static void do_error_dialog( UINT_PTR retval, HWND hwnd )
         LoadStringW(shell32_hInstance, IDS_SHLEXEC_NO_IMAGE_LEASE, msg, ARRAY_SIZE(msg));
         MessageBoxW(hwnd, msg, NULL, MB_ICONERROR);
         SetLastError(ERROR_NOT_SUPPORTED);
+        return;
+    }
+
+    if ((retval == SE_ERR_FNF || retval == SE_ERR_PNF) && file && *file)
+    {
+        SHELL_ShowNotFound( hwnd, file );
+        SetLastError( error_code );
         return;
     }
 
@@ -2121,7 +2142,7 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
         retval = SHELL_execute_class( wszApplicationName, &sei_tmp, sei,
                                       execfunc );
         if (retval <= 32 && !(sei_tmp.fMask & SEE_MASK_FLAG_NO_UI))
-            do_error_dialog(retval, sei_tmp.hwnd);
+            do_error_dialog(retval, sei_tmp.hwnd, sei->lpFile);
         if (retval <= 32 && GetLastError() == WEXELEVATE_E_NO_IMAGE_LEASE)
             SetLastError(ERROR_NOT_SUPPORTED);   /* no dialog (SEE_MASK_FLAG_NO_UI): the program sees only the code */
         free(wszApplicationName);
@@ -2303,7 +2324,7 @@ end:
     sei->hInstApp = (HINSTANCE)(retval > 32 ? 33 : retval);
 
     if (retval <= 32 && !(sei_tmp.fMask & SEE_MASK_FLAG_NO_UI))
-        do_error_dialog(retval, sei_tmp.hwnd);
+        do_error_dialog(retval, sei_tmp.hwnd, sei->lpFile);
     if (retval <= 32 && GetLastError() == WEXELEVATE_E_NO_IMAGE_LEASE)
         SetLastError(ERROR_NOT_SUPPORTED);   /* no dialog (SEE_MASK_FLAG_NO_UI): the program sees only the code */
     return retval > 32;
