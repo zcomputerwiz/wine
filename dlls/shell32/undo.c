@@ -140,7 +140,13 @@ void undo_add(const WCHAR *from, const WCHAR *to)
         if (!(op->from[op->count] = wcsdup(from))) goto done;
         op->to[op->count] = NULL;
         if (to && !(op->to[op->count] = wcsdup(to))) free(op->from[op->count]);
-        else op->count++;
+        else
+        {
+            /* a program can give the folder with a backslash at the end; what is in it is found by the name without */
+            PathRemoveBackslashW(op->from[op->count]);
+            if (to) PathRemoveBackslashW(op->to[op->count]);
+            op->count++;
+        }
     }
 done:
     LeaveCriticalSection(&undo_cs);
@@ -202,6 +208,8 @@ static void move_back(const WCHAR *from, const WCHAR *to, HWND hwnd)
 struct undo_item
 {
     const WCHAR *from, *to;
+    UINT index;                          /* in the order of the operation */
+    enum { ITEM_NEW, ITEM_WHOLE, ITEM_LEFT } state;
 };
 
 /* What undo has to do: whole is what is taken back as one, left are folders of ours that something else is in or is to stay */
@@ -221,7 +229,16 @@ static int __cdecl compare_items(const void *a, const void *b)
     return wcscmp(((const struct undo_item *)a)->to, ((const struct undo_item *)b)->to);
 }
 
-static const struct undo_item *find_made(const struct undo_work *work, const WCHAR *path)
+/* the last of the same name first */
+static int __cdecl sort_items(const void *a, const void *b)
+{
+    const struct undo_item *item1 = a, *item2 = b;
+    int ret = compare_items(a, b);
+
+    return ret ? ret : item1->index < item2->index ? 1 : -1;
+}
+
+static struct undo_item *find_made(const struct undo_work *work, const WCHAR *path)
 {
     struct undo_item key = { NULL, path };
 
@@ -230,7 +247,7 @@ static const struct undo_item *find_made(const struct undo_work *work, const WCH
 
 /* Something that the operation made. A folder goes as a whole when all in it was made by the operation and is taken back as well;
  * else its parts go one by one, and what somebody has put there since stays where it is. Returns whether it goes as a whole. */
-static BOOL add_item(struct undo_work *work, const struct undo_item *item)
+static BOOL add_item(struct undo_work *work, struct undo_item *item)
 {
     DWORD attributes = GetFileAttributesW(item->to);
     UINT count = work->whole_count;
@@ -239,6 +256,9 @@ static BOOL add_item(struct undo_work *work, const struct undo_item *item)
     BOOL whole = TRUE;
     HANDLE find;
 
+    /* once each, also when a folder that is being changed lists a name twice: the arrays have no room for more */
+    if (item->state != ITEM_NEW) return item->state == ITEM_WHOLE;
+    item->state = ITEM_LEFT;
     if (attributes == INVALID_FILE_ATTRIBUTES) return FALSE;
     if (attributes & FILE_ATTRIBUTE_DIRECTORY)
     {
@@ -248,7 +268,7 @@ static BOOL add_item(struct undo_work *work, const struct undo_item *item)
         if ((find = FindFirstFileW(path, &data)) == INVALID_HANDLE_VALUE) return FALSE;
         do
         {
-            const struct undo_item *child = NULL;
+            struct undo_item *child = NULL;
 
             if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L"..")) continue;
             if (PathCombineW(path, item->to, data.cFileName)) child = find_made(work, path);
@@ -266,6 +286,7 @@ static BOOL add_item(struct undo_work *work, const struct undo_item *item)
         work->whole_count = count;
     }
     work->whole[work->whole_count++] = *item;
+    item->state = ITEM_WHOLE;
     return TRUE;
 }
 
@@ -284,9 +305,10 @@ static BOOL get_work(const struct undo_op *op, struct undo_work *work)
     {
         work->made[i].from = op->from[i];
         work->made[i].to = op->to[i];
+        work->made[i].index = i;
     }
-    qsort(work->made, op->count, sizeof(*work->made), compare_items);
-    /* the same file can be there twice, when a later one of the operation replaced it: it came from the last then, but one is enough */
+    qsort(work->made, op->count, sizeof(*work->made), sort_items);
+    /* the same file can be there twice, when a later one of the operation replaced it: it came from the last then */
     for (i = 0; i < op->count; i++)
         if (!i || wcscmp(work->made[i].to, work->made[work->made_count - 1].to)) work->made[work->made_count++] = work->made[i];
     for (i = 0; i < work->made_count; i++)
