@@ -59,6 +59,12 @@ extern HRESULT property_set_create( const WCHAR *class_name, const struct proper
 extern HRESULT property_set_create_view( IPropertySet *set, IPropertySet **out );
 extern HRESULT property_set_load( IPropertySet *set, HSTRING key, IInspectable *value );
 extern void property_set_enum( IPropertySet *set, property_set_enum_callback enumerate, void *context );
+/* the ApplicationDataCompositeValue that a value is, with a reference, or NULL */
+extern IPropertySet *property_set_get_composite( IInspectable *value );
+
+/* a composite value with its names has up to 64 KB, counted as Windows counts (applicationdata.c) */
+#define MAX_COMPOSITE_SIZE 0x10000
+extern HRESULT composite_entry_copy( const WCHAR *key, IInspectable *value, IInspectable **copy, UINT32 *size );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \

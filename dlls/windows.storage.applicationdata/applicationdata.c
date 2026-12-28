@@ -97,8 +97,8 @@ static _locale_t c_locale(void)
  * has 12 bytes and its name with the end, and takes a multiple of 8), a name 254 characters. The program gets an error for
  * more, and the old value stays. */
 #define MAX_VALUE_SIZE     0x2000
-#define MAX_COMPOSITE_SIZE 0x10000
 #define MAX_NAME_LENGTH    254
+#define MAX_COMPOSITE_NAME_LENGTH 255   /* one more in a composite value (Windows 11) */
 
 struct writer
 {
@@ -137,20 +137,25 @@ static void write_format( struct writer *w, const WCHAR *format, ... )
     write_string( w, buffer );
 }
 
-static void encode_value( struct writer *w, IInspectable *value );
+static BOOL encode_property( struct writer *w, IInspectable *value );
+
+static UINT32 composite_entry_size( const WCHAR *key, UINT64 size )
+{
+    return (12 + (wcslen( key ) + 1) * sizeof(WCHAR) + size + 7) & ~7;
+}
 
 static void encode_entry( void *context, const WCHAR *key, IInspectable *value )
 {
     struct writer *w = context;
     struct writer inner = {0};
 
-    encode_value( &inner, value );
+    if (!encode_property( &inner, value )) inner.failed = HRESULT_FROM_WIN32( ERROR_UNSUPPORTED_TYPE );
     write_format( w, L"%u:", (unsigned int)wcslen( key ) );
     write_string( w, key );
     write_format( w, L"%u:", (unsigned int)(inner.text ? wcslen( inner.text ) : 0) );
     if (inner.text) write_string( w, inner.text );
     if (inner.failed) w->failed = inner.failed;
-    w->size += (12 + (wcslen( key ) + 1) * sizeof(WCHAR) + inner.size + 7) & ~7;
+    w->size += composite_entry_size( key, inner.size );
     free( inner.text );
 }
 
@@ -241,17 +246,15 @@ static BOOL encode_array( struct writer *w, IPropertyValue *pv, PropertyType typ
     }
 }
 
-/* "s:text", "i4:-7", ... and "o:<count>:" then length-prefixed key and value for a composite value */
-static void encode_value( struct writer *w, IInspectable *value )
+/* "s:text", "i4:-7", ...; FALSE when it is no property value */
+static BOOL encode_property( struct writer *w, IInspectable *value )
 {
     IPropertyValue *pv;
-    IPropertySet *set;
     PropertyType type;
     HSTRING text;
     WCHAR buffer[64];
 
-    if (!value) { w->failed = E_INVALIDARG; return; }
-    if (SUCCEEDED(IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&pv )))
+    if (FAILED(IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&pv ))) return FALSE;
     {
         if (FAILED(IPropertyValue_get_Type( pv, &type ))) w->failed = E_FAIL;
         else switch (type)
@@ -290,9 +293,18 @@ static void encode_value( struct writer *w, IInspectable *value )
         }
         IPropertyValue_Release( pv );
         if (!w->failed && w->size > MAX_VALUE_SIZE) w->failed = HRESULT_FROM_WIN32( ERROR_STATE_SETTING_VALUE_SIZE_LIMIT_EXCEEDED );
-        return;
     }
-    if (SUCCEEDED(IInspectable_QueryInterface( value, &IID_IPropertySet, (void **)&set )))
+    return TRUE;
+}
+
+/* a property value, or "o:<count>:" then length-prefixed key and value for a composite value */
+static void encode_value( struct writer *w, IInspectable *value )
+{
+    IPropertySet *set;
+
+    if (!value) { w->failed = E_INVALIDARG; return; }
+    if (encode_property( w, value )) return;
+    if ((set = property_set_get_composite( value )))
     {
         struct writer entries = {0};
         UINT32 count = 0;
@@ -315,6 +327,33 @@ static void encode_value( struct writer *w, IInspectable *value )
     w->failed = HRESULT_FROM_WIN32( ERROR_UNSUPPORTED_TYPE );
 }
 
+static HRESULT decode_value( const WCHAR *text, size_t len, IInspectable **value );
+
+/* What a composite value keeps of a value: a property value of ours with the same contents, and its size. As on Windows 11
+ * another object is refused here already, an own IPropertySet of the program and a ValueSet too, and so is a composite value:
+ * there are none in each other, and none in itself. copy may be NULL. */
+HRESULT composite_entry_copy( const WCHAR *key, IInspectable *value, IInspectable **copy, UINT32 *size )
+{
+    struct writer text = {0};
+    IPropertySet *set;
+    HRESULT hr;
+
+    if (!key[0]) return HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME );
+    if (wcslen( key ) > MAX_COMPOSITE_NAME_LENGTH) return HRESULT_FROM_WIN32( ERROR_STATE_SETTING_NAME_SIZE_LIMIT_EXCEEDED );
+    if (!encode_property( &text, value ))
+    {
+        if (!(set = property_set_get_composite( value ))) return E_INVALIDARG;
+        IPropertySet_Release( set );
+        return HRESULT_FROM_WIN32( ERROR_UNSUPPORTED_TYPE );
+    }
+    hr = text.failed;
+    if (SUCCEEDED(hr) && !text.text) hr = E_FAIL;
+    if (SUCCEEDED(hr) && copy) hr = decode_value( text.text, wcslen( text.text ), copy );
+    *size = composite_entry_size( key, text.size );
+    free( text.text );
+    return hr;
+}
+
 /* a number up to ':', advancing the cursor; (UINT32)-1 when there is none */
 static UINT32 read_count( const WCHAR **cursor )
 {
@@ -325,8 +364,6 @@ static UINT32 read_count( const WCHAR **cursor )
     *cursor = end + 1;
     return value;
 }
-
-static HRESULT decode_value( const WCHAR *text, size_t len, IInspectable **value );
 
 static HRESULT decode_entries( const WCHAR *text, size_t len, UINT32 count, IPropertySet *set )
 {
@@ -347,6 +384,7 @@ static HRESULT decode_entries( const WCHAR *text, size_t len, UINT32 count, IPro
         key[key_len] = 0;
         text += key_len;
         if ((value_len = read_count( &text )) == ~0u || text + value_len > end) { free( key ); return E_FAIL; }
+        if (value_len > 1 && text[0] == 'o' && text[1] == ':') { free( key ); return E_FAIL; }  /* none in each other */
         hr = decode_value( text, value_len, &value );
         text += value_len;
         if (SUCCEEDED(hr)) hr = WindowsCreateString( key, key_len, &hkey );
