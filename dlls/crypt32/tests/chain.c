@@ -5833,7 +5833,8 @@ struct server
     HANDLE thread, stop;
     LONG requests;
     WCHAR url[40];
-    const CERT_CONTEXT *cert; /* what SERVER_SLOW sends */
+    const BYTE *data;   /* what SERVER_SLOW sends */
+    DWORD size;
 };
 
 static DWORD WINAPI server_thread(void *arg)
@@ -5864,13 +5865,13 @@ static DWORD WINAPI server_thread(void *arg)
             while (WaitForSingleObject(server->stop, 200) == WAIT_TIMEOUT && send(s, "0", 1, 0) == 1) ;
             break;
         case SERVER_SLOW:
-            len = sprintf(buf, "HTTP/1.1 200 OK\r\nContent-Length: %lu\r\n\r\n", server->cert->cbCertEncoded);
+            len = sprintf(buf, "HTTP/1.1 200 OK\r\nContent-Length: %lu\r\n\r\n", server->size);
             send(s, buf, len, 0);
-            for (i = 0; i < server->cert->cbCertEncoded; i += len)
+            for (i = 0; i < server->size; i += len)
             {
                 Sleep(50);
-                len = min(200, server->cert->cbCertEncoded - i);
-                send(s, (char *)server->cert->pbCertEncoded + i, len, 0);
+                len = min(200, server->size - i);
+                send(s, (char *)server->data + i, len, 0);
             }
             break;
         case SERVER_NOT_FOUND:
@@ -5985,7 +5986,8 @@ static void test_retrieval_limits(void)
     for (i = 0; i < ARRAY_SIZE(tests); i++)
     {
         winetest_push_context("%u", i);
-        server.cert = issuer;
+        server.data = issuer->pbCertEncoded;
+        server.size = issuer->cbCertEncoded;
         start_server(&server, tests[i].mode);
         cert = create_cert(csp, "CN=test", "CN=test issuer", -1, NULL, tests[i].url_type, server.url, tests[i].url_count);
 
@@ -6096,10 +6098,107 @@ static void test_untrusted_revocation(void)
     WSACleanup();
 }
 
+/* A list of revoked certificates counts only when the issuer of the certificate signed it. */
+static void test_revocation_list(void)
+{
+    static const struct
+    {
+        BOOL other_name;
+        DWORD key;          /* AT_SIGNATURE is the one of the issuer */
+        BOOL revoked, old;
+        DWORD error;
+    }
+    tests[] =
+    {
+        { FALSE, AT_SIGNATURE, FALSE, FALSE, 0 },
+        { FALSE, AT_SIGNATURE, TRUE, FALSE, CRYPT_E_REVOKED },
+        { FALSE, AT_KEYEXCHANGE, FALSE, FALSE, CRYPT_E_REVOCATION_OFFLINE },
+        { FALSE, AT_KEYEXCHANGE, TRUE, FALSE, CRYPT_E_REVOCATION_OFFLINE },
+        { TRUE, AT_SIGNATURE, FALSE, FALSE, CRYPT_E_REVOCATION_OFFLINE },
+        { TRUE, AT_SIGNATURE, TRUE, FALSE, CRYPT_E_REVOCATION_OFFLINE },
+        { FALSE, AT_SIGNATURE, FALSE, TRUE, CRYPT_E_REVOCATION_OFFLINE },
+        { FALSE, AT_SIGNATURE, TRUE, TRUE, CRYPT_E_REVOKED },
+    };
+    CERT_REVOCATION_PARA para = { sizeof(para) };
+    const CERT_CONTEXT *cert, *issuer;
+    CERT_REVOCATION_STATUS status;
+    struct server server;
+    HCRYPTPROV csp;
+    HCRYPTKEY key, other;
+    unsigned int i;
+    WSADATA data;
+    BOOL ret;
+
+    WSAStartup(MAKEWORD(2, 2), &data);
+    ret = CryptAcquireContextW(&csp, NULL, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
+    ok(ret, "got error %#lx\n", GetLastError());
+    ret = CryptGenKey(csp, AT_SIGNATURE, 2048 << 16, &key);
+    ok(ret, "got error %#lx\n", GetLastError());
+    ret = CryptGenKey(csp, AT_KEYEXCHANGE, 2048 << 16, &other);
+    ok(ret, "got error %#lx\n", GetLastError());
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        BYTE name[128], encoded[1024];
+        char issuer_name[32];
+        CRL_INFO info = { CRL_V2 };
+        CRL_ENTRY entry = {{ 0 }};
+        ULARGE_INTEGER time;
+        DWORD size;
+
+        winetest_push_context("%u", i);
+        start_server(&server, SERVER_SLOW);
+        /* Windows doesn't ask again for an issuer whose list it has */
+        sprintf(issuer_name, "CN=test issuer %u", i);
+        issuer = create_cert(csp, issuer_name, NULL, 1, NULL, NULL, NULL, 0);
+        para.pIssuerCert = issuer;
+        cert = create_cert(csp, "CN=test", issuer_name, -1, NULL, szOID_CRL_DIST_POINTS, server.url, 1);
+
+        info.SignatureAlgorithm.pszObjId = (char *)szOID_RSA_SHA1RSA;
+        info.Issuer.cbData = sizeof(name);
+        info.Issuer.pbData = name;
+        ret = CertStrToNameA(X509_ASN_ENCODING, tests[i].other_name ? "CN=somebody else" : issuer_name, CERT_X500_NAME_STR,
+                             NULL, name, &info.Issuer.cbData, NULL);
+        ok(ret, "got error %#lx\n", GetLastError());
+        GetSystemTimeAsFileTime((FILETIME *)&time);
+        time.QuadPart -= (ULONGLONG)10 * 24 * 3600 * 10000000;
+        info.ThisUpdate = entry.RevocationDate = *(FILETIME *)&time;
+        time.QuadPart += (ULONGLONG)(tests[i].old ? 5 : 20) * 24 * 3600 * 10000000;
+        info.NextUpdate = *(FILETIME *)&time;
+        entry.SerialNumber = cert->pCertInfo->SerialNumber;
+        info.cCRLEntry = tests[i].revoked;
+        info.rgCRLEntry = &entry;
+        size = sizeof(encoded);
+        ret = CryptSignAndEncodeCertificate(csp, tests[i].key, X509_ASN_ENCODING, X509_CERT_CRL_TO_BE_SIGNED, &info,
+                                            &info.SignatureAlgorithm, NULL, encoded, &size);
+        ok(ret, "got error %#lx\n", GetLastError());
+        server.data = encoded;
+        server.size = size;
+
+        memset(&status, 0, sizeof(status));
+        status.cbSize = sizeof(status);
+        ret = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, (void **)&cert, 0, &para, &status);
+        ok(ret == !tests[i].error, "got %d\n", ret);
+        ok(status.dwError == tests[i].error, "got %#lx, expected %#lx\n", status.dwError, tests[i].error);
+        /* Windows asks twice when it doesn't take the first answer */
+        ok(server.requests >= 1, "got %ld requests\n", server.requests);
+
+        stop_server(&server);
+        CertFreeCertificateContext(cert);
+        CertFreeCertificateContext(issuer);
+        winetest_pop_context();
+    }
+
+    CryptDestroyKey(other);
+    CryptDestroyKey(key);
+    CryptReleaseContext(csp, 0);
+    WSACleanup();
+}
+
 START_TEST(chain)
 {
     test_retrieval_limits(); /* first: later ones keep cryptnet.dll loaded */
     test_untrusted_revocation();
+    test_revocation_list();
     testCreateCertChainEngine();
     testVerifyCertChainPolicy();
     testGetCertChain();

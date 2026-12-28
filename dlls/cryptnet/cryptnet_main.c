@@ -1716,17 +1716,31 @@ static void cache_revocation_status(const CERT_CONTEXT *cert, const CERT_REVOCAT
     fclose(file);
 }
 
-static DWORD verify_cert_revocation_with_crl_online(const CERT_CONTEXT *cert,
+static DWORD verify_cert_revocation_with_crl_online(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
         const CRL_CONTEXT *crl, FILETIME *pTime, CERT_REVOCATION_STATUS *pRevStatus)
 {
+    const FILETIME *next_update = &crl->pCrlInfo->NextUpdate;
     PCRL_ENTRY entry = NULL;
+
+    /* anybody could have sent the list */
+    if (!CertCompareCertificateName(X509_ASN_ENCODING, &crl->pCrlInfo->Issuer, &issuer->pCertInfo->Subject) ||
+        !CryptVerifyCertificateSignatureEx(0, X509_ASN_ENCODING, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CRL, (void *)crl,
+                                           CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, (void *)issuer, 0, NULL))
+    {
+        WARN("the list isn't signed by the issuer of the certificate\n");
+        return CRYPT_E_REVOCATION_OFFLINE;
+    }
 
     CertFindCertificateInCRL(cert, crl, 0, NULL, &entry);
     if (entry)
         return CRYPT_E_REVOKED;
 
-    /* Since the CRL was retrieved for the cert being checked, then it's
-     * guaranteed to be fresh, and the cert is not revoked. */
+    /* an old one doesn't tell whether the certificate was revoked since */
+    if ((next_update->dwLowDateTime || next_update->dwHighDateTime) && CompareFileTime(pTime, next_update) > 0)
+    {
+        WARN("the list is out of date\n");
+        return CRYPT_E_REVOCATION_OFFLINE;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -1814,7 +1828,7 @@ static DWORD verify_cert_revocation_from_dist_points_ext(const CRYPT_DATA_BLOB *
         return CRYPT_E_REVOCATION_OFFLINE;
     }
 
-    error = verify_cert_revocation_with_crl_online(cert, crl, time, status);
+    error = verify_cert_revocation_with_crl_online(cert, params->pIssuerCert, crl, time, status);
 
     *next_update = crl->pCrlInfo->NextUpdate;
 
@@ -2173,11 +2187,7 @@ static DWORD verify_cert_revocation_with_ocsp(const CERT_CONTEXT *cert, const WC
     memcpy(context->body, request_data, request_len);
 
     comp.lpszHostName[comp.dwHostNameLength] = 0;
-    if (!CRYPT_Connect(&comp, L"CryptoAPI", context, NULL, &ses, &con))
-    {
-        ret = GetLastError();
-        goto done;
-    }
+    if (!CRYPT_Connect(&comp, L"CryptoAPI", context, NULL, &ses, &con)) goto done;
     comp.lpszHostName[comp.dwHostNameLength] = '/';
     ret = send_ocsp_request(cert, revpara->pIssuerCert, con, context, comp.lpszUrlPath, flags, 0, next_update);
     if (ret == ERROR_SUCCESS || ret == CRYPT_E_REVOKED || GetTickCount64() >= context->end_time) goto done;
