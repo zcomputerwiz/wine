@@ -33,6 +33,7 @@
 #include "sddl.h"
 #include "wincrypt.h"
 #include "winternl.h"
+#include "shlobj.h"
 #define COBJMACROS
 #include "qmgr.h"
 #include "wine/debug.h"
@@ -376,10 +377,10 @@ static BOOL open_store_folder(void)
 {
     static const WCHAR *names[] = { NULL, L"Microsoft", L"Network", L"Downloader", L"wine-jobs" };
     static const ACCESS_MASK access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL;
-    WCHAR common[MAX_PATH], sddl[300], *sid;
+    WCHAR sddl[300], *sid, *common;
     const unsigned int last = ARRAY_SIZE(names) - 1;
     unsigned int i;
-    DWORD len;
+    HRESULT hr;
 
     C_ASSERT(ARRAY_SIZE(names) == ARRAY_SIZE(store_folders));
 
@@ -388,9 +389,14 @@ static BOOL open_store_folder(void)
     LocalFree(sid);
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &store_sd, NULL)) return FALSE;
 
-    len = GetEnvironmentVariableW(L"ALLUSERSPROFILE", common, ARRAY_SIZE(common));
-    if (!len || len >= ARRAY_SIZE(common)) return FALSE;
+    /* not from the environment: services have no ALLUSERSPROFILE until the first restart after the prefix was made */
+    if (FAILED(hr = SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, NULL, &common)))
+    {
+        SetLastError(HRESULT_CODE(hr));
+        return FALSE;
+    }
     store_folders[0] = CreateFileW(common, access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    CoTaskMemFree(common);
     if (store_folders[0] == INVALID_HANDLE_VALUE)
     {
         store_folders[0] = NULL;
