@@ -8507,6 +8507,6 @@ union generic_reply
     struct set_power_request_reply set_power_request_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1025
+#define SERVER_PROTOCOL_VERSION 1024
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
