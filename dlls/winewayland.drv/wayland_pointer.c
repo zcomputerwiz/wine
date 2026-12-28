@@ -127,6 +127,7 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
 {
     INPUT input = {0};
     RECT *window_rect;
+    BOOL held;
     HWND hwnd;
     POINT screen = { wl_fixed_to_double(sx), wl_fixed_to_double(sy) };
     struct wayland_surface *surface;
@@ -142,13 +143,20 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
 
     window_rect = &surface->window.rect;
 
+    pthread_mutex_lock(&process_wayland.pointer.mutex);
+    held = process_wayland.pointer.buttons_held != 0;
+    pthread_mutex_unlock(&process_wayland.pointer.mutex);
+
     screen = map_point_from_surface(surface, screen);
     screen.x += window_rect->left;
     screen.y += window_rect->top;
     /* A hosted frame's explicit compositor capture deliberately reports points
      * outside its old buffer during sizing. Clamping those points prevents a
-     * real foot window from growing past its original right/bottom edge. */
-    if (!surface->wex_window || !NtUserGetProp(hwnd, WEX_WAYLAND_CAPTURE_PROP))
+     * real foot window from growing past its original right/bottom edge.
+     * While a button is held the compositor goes on naming the window where it
+     * was pressed: a program that has the mouse captured needs the real place,
+     * and without a capture the server gives it to the window that is there. */
+    if (!held && (!surface->wex_window || !NtUserGetProp(hwnd, WEX_WAYLAND_CAPTURE_PROP)))
     {
         /* Rounding can put ordinary, uncaptured events just outside the window. */
         if (screen.x >= window_rect->right) screen.x = window_rect->right - 1;
@@ -203,6 +211,7 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
     pthread_mutex_lock(&pointer->mutex);
     pointer->focused_hwnd = hwnd;
     pointer->enter_serial = serial;
+    pointer->buttons_held = 0;
     pthread_mutex_unlock(&pointer->mutex);
 
     /* The cursor is undefined at every enter, so we set it again with
@@ -270,6 +279,8 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
     pthread_mutex_lock(&pointer->mutex);
     pointer->button_serial = state == WL_POINTER_BUTTON_STATE_PRESSED ?
                              serial : 0;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) pointer->buttons_held++;
+    else if (pointer->buttons_held) pointer->buttons_held--;
     pthread_mutex_unlock(&pointer->mutex);
 
     TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
