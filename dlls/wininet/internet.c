@@ -486,6 +486,17 @@ static LONG INTERNET_SaveProxySettings( proxyinfo_t *lpwpi )
     return ERROR_SUCCESS;
 }
 
+/* finds the next entry in a list of proxies and the '=' in it */
+static const WCHAR *next_proxy(const WCHAR *ptr, const WCHAR **end, const WCHAR **equal)
+{
+    if (!ptr) return NULL;
+    ptr += wcsspn(ptr, L" \t\r\n;,");
+    if (!*ptr) return NULL;
+    *end = ptr + wcscspn(ptr, L" \t\r\n;,");
+    *equal = wmemchr(ptr, '=', *end - ptr);
+    return ptr;
+}
+
 /***********************************************************************
  *           INTERNET_FindProxyForProtocol
  *
@@ -506,52 +517,75 @@ static LONG INTERNET_SaveProxySettings( proxyinfo_t *lpwpi )
  */
 WCHAR *INTERNET_FindProxyForProtocol(LPCWSTR szProxy, LPCWSTR proto)
 {
-    WCHAR *ret = NULL;
-    const WCHAR *ptr;
+    const WCHAR *ptr, *end, *equal;
+    WCHAR *ret;
 
     TRACE("(%s, %s)\n", debugstr_w(szProxy), debugstr_w(proto));
 
     /* First, look for the specified protocol (proto=scheme://host:port) */
-    for (ptr = szProxy; ptr && *ptr; )
+    for (ptr = szProxy; (ptr = next_proxy(ptr, &end, &equal)); ptr = end)
     {
-        LPCWSTR end, equal;
-
-        if (!(end = wcschr(ptr, ' ')))
-            end = ptr + lstrlenW(ptr);
-        if ((equal = wcschr(ptr, '=')) && equal < end &&
-             equal - ptr == lstrlenW(proto) &&
-             !wcsnicmp(proto, ptr, lstrlenW(proto)))
+        if (equal && equal + 1 < end && equal - ptr == lstrlenW(proto) && !wcsnicmp(proto, ptr, lstrlenW(proto)))
         {
             ret = strndupW(equal + 1, end - equal - 1);
             TRACE("found proxy for %s: %s\n", debugstr_w(proto), debugstr_w(ret));
             return ret;
         }
-        if (*end == ' ')
-            ptr = end + 1;
-        else
-            ptr = end;
     }
 
     /* It wasn't found: look for no protocol */
-    for (ptr = szProxy; ptr && *ptr; )
+    for (ptr = szProxy; (ptr = next_proxy(ptr, &end, &equal)); ptr = end)
     {
-        LPCWSTR end;
-
-        if (!(end = wcschr(ptr, ' ')))
-            end = ptr + lstrlenW(ptr);
-        if (!wcschr(ptr, '='))
+        if (!equal)
         {
             ret = strndupW(ptr, end - ptr);
             TRACE("found proxy for %s: %s\n", debugstr_w(proto), debugstr_w(ret));
             return ret;
         }
-        if (*end == ' ')
-            ptr = end + 1;
-        else
-            ptr = end;
     }
 
     return NULL;
+}
+
+/* splits the address of a proxy, which may have no scheme; url must be freed by the caller */
+BOOL INTERNET_CrackProxy(const WCHAR *proxy, WCHAR **url, URL_COMPONENTSW *comp)
+{
+    DWORD len = lstrlenW(proxy) + ARRAY_SIZE(L"http://");
+
+    if (!(*url = malloc(len * sizeof(WCHAR)))) return FALSE;
+    swprintf(*url, len, L"%s%s", wcsnicmp(proxy, L"http://", 7) ? L"http://" : L"", proxy);
+
+    memset(comp, 0, sizeof(*comp));
+    comp->dwStructSize = sizeof(*comp);
+    comp->dwHostNameLength = 1;
+    return InternetCrackUrlW(*url, 0, 0, comp) && comp->dwHostNameLength;
+}
+
+/* Windows doesn't take a list in which one entry can't be read */
+static BOOL is_valid_proxy_list(const WCHAR *list)
+{
+    const WCHAR *ptr, *end, *equal, *p;
+
+    for (ptr = list; (ptr = next_proxy(ptr, &end, &equal)); ptr = end)
+    {
+        WCHAR *entry, *url = NULL;
+        URL_COMPONENTSW comp;
+        BOOL ret;
+
+        if (equal)
+        {
+            for (p = ptr; p < equal && iswalnum(*p); p++) ;
+            if (p == ptr || p < equal) return FALSE;
+            ptr = equal + 1;
+            if (ptr == end) continue;
+        }
+        if (!(entry = strndupW(ptr, end - ptr))) return FALSE;
+        ret = INTERNET_CrackProxy(entry, &url, &comp);
+        free(url);
+        free(entry);
+        if (!ret) return FALSE;
+    }
+    return TRUE;
 }
 
 /***********************************************************************
@@ -617,8 +651,8 @@ static BOOL parse_proxy_url( proxyinfo_t *info, const WCHAR *url )
     uc.dwUserNameLength = 1;
     uc.dwPasswordLength = 1;
 
-    if (!InternetCrackUrlW( url, 0, 0, &uc )) return FALSE;
-    if (!uc.dwHostNameLength)
+    if (!*url) return FALSE;
+    if (!InternetCrackUrlW( url, 0, 0, &uc ) || !uc.dwHostNameLength)
     {
         if (!(info->proxy = wcsdup( url ))) return FALSE;
         info->proxyUsername = NULL;
@@ -1362,7 +1396,7 @@ HINTERNET WINAPI InternetOpenW(LPCWSTR lpszAgent, DWORD dwAccessType,
     /* Clear any error information */
     INTERNET_SetLastError(0);
 
-    if((dwAccessType == INTERNET_OPEN_TYPE_PROXY) && !lpszProxy) {
+    if (dwAccessType == INTERNET_OPEN_TYPE_PROXY && (!lpszProxy || !is_valid_proxy_list(lpszProxy))) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return NULL;
     }

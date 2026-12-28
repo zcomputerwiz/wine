@@ -1718,45 +1718,32 @@ static BOOL HTTP_ShouldBypassProxy(appinfo_t *lpwai, LPCWSTR server)
 /***********************************************************************
  *           HTTP_DealWithProxy
  */
-static BOOL HTTP_DealWithProxy(appinfo_t *hIC, http_session_t *session, http_request_t *request)
+static void HTTP_DealWithProxy(appinfo_t *hIC, http_session_t *session, http_request_t *request)
 {
     static WCHAR szNul[] = L"";
-    URL_COMPONENTSW UrlComponents = { sizeof(UrlComponents) };
-    server_t *new_server = NULL;
-    WCHAR *proxy;
+    URL_COMPONENTSW UrlComponents;
+    WCHAR *proxy, *url = NULL;
 
     proxy = INTERNET_FindProxyForProtocol(hIC->proxy, L"http");
     if(!proxy)
-        return FALSE;
-    if(CSTR_EQUAL != CompareStringW(LOCALE_SYSTEM_DEFAULT, NORM_IGNORECASE,
-                                    proxy, lstrlenW(L"http://"), L"http://", lstrlenW(L"http://"))) {
-        WCHAR *proxy_url = malloc(wcslen(proxy) * sizeof(WCHAR) + sizeof(L"http://"));
-        if(!proxy_url) {
-            free(proxy);
-            return FALSE;
-        }
-        lstrcpyW(proxy_url, L"http://");
-        lstrcatW(proxy_url, proxy);
-        free(proxy);
-        proxy = proxy_url;
-    }
+        return;
 
-    UrlComponents.dwHostNameLength = 1;
-    if(InternetCrackUrlW(proxy, 0, 0, &UrlComponents) && UrlComponents.dwHostNameLength) {
+    if(INTERNET_CrackProxy(proxy, &url, &UrlComponents)) {
         if( !request->path )
             request->path = szNul;
 
-        new_server = get_server(substr(UrlComponents.lpszHostName, UrlComponents.dwHostNameLength),
-                                UrlComponents.nPort, UrlComponents.nScheme == INTERNET_SCHEME_HTTPS, TRUE);
+        request->proxy = get_server(substr(UrlComponents.lpszHostName, UrlComponents.dwHostNameLength),
+                                    UrlComponents.nPort, FALSE, TRUE);
+    }
+    free(url);
+
+    if(request->proxy) {
+        TRACE("proxy server=%s port=%d\n", debugstr_w(request->proxy->name), request->proxy->port);
+    }else {
+        WARN("can't use proxy %s\n", debugstr_w(proxy));
+        request->bad_proxy = TRUE;
     }
     free(proxy);
-    if(!new_server)
-        return FALSE;
-
-    request->proxy = new_server;
-
-    TRACE("proxy server=%s port=%d\n", debugstr_w(new_server->name), new_server->port);
-    return TRUE;
 }
 
 static DWORD HTTP_ResolveName(http_request_t *request)
@@ -4929,6 +4916,10 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
     server_t *server;
     netconn_t *netconn = NULL;
     DWORD res;
+
+    /* never go past a proxy that can't be used */
+    if (request->bad_proxy)
+        return ERROR_INTERNET_CANNOT_CONNECT;
 
     if (request->netconn)
     {
