@@ -276,8 +276,9 @@ static IInspectable *create_int32( INT32 value )
     return result;
 }
 
-/* MapChanged of a composite value: raised at once on the caller's thread with null arguments, once per change, and
- * Clear once per entry and once more (Windows 11, x64 and x86, tests/uwp/u1_1 mode appdata) */
+/* MapChanged of a composite value: raised at once on the caller's thread with null arguments, once per change, also for the
+ * removal of a name that is not there, and by Clear once per entry and once more, but not of an empty one (Windows 11, x64;
+ * the first also x86, tests/uwp/u1_1 mode appdata). Insert says TRUE for a new name as well. */
 static void test_composite_MapChanged(void)
 {
     static const WCHAR *class_name = L"Windows.Storage.ApplicationDataCompositeValue";
@@ -305,7 +306,7 @@ static void test_composite_MapChanged(void)
     if (!(one = create_int32( 1 )) || !(two = create_int32( 2 ))) return;
 
     hr = IObservableMap_HSTRING_IInspectable_add_MapChanged( observable, NULL, &token );
-    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
     handler.sender = observable;
     handler.thread = GetCurrentThreadId();
     hr = IObservableMap_HSTRING_IInspectable_add_MapChanged( observable, &handler.IMapChangedEventHandler_HSTRING_IInspectable_iface, &token );
@@ -315,7 +316,7 @@ static void test_composite_MapChanged(void)
     WindowsCreateString( L"x", 1, &x );
     WindowsCreateString( L"y", 1, &y );
     hr = IMap_HSTRING_IInspectable_Insert( map, x, one, &replaced );
-    ok( hr == S_OK && !replaced, "got hr %#lx, replaced %d.\n", hr, replaced );
+    ok( hr == S_OK && replaced, "got hr %#lx, replaced %d.\n", hr, replaced );
     ok( handler.invoked == 1, "insert: invoked %u times.\n", handler.invoked );
     hr = IMap_HSTRING_IInspectable_Insert( map, x, two, &replaced );
     ok( hr == S_OK && replaced, "got hr %#lx, replaced %d.\n", hr, replaced );
@@ -324,8 +325,8 @@ static void test_composite_MapChanged(void)
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     ok( handler.invoked == 3, "remove: invoked %u times.\n", handler.invoked );
     hr = IMap_HSTRING_IInspectable_Remove( map, x );
-    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
-    ok( handler.invoked == 3, "remove of a missing key: invoked %u times.\n", handler.invoked );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( handler.invoked == 4, "remove of a missing key: invoked %u times.\n", handler.invoked );
 
     IMap_HSTRING_IInspectable_Insert( map, x, one, &replaced );
     IMap_HSTRING_IInspectable_Insert( map, y, two, &replaced );
@@ -335,7 +336,7 @@ static void test_composite_MapChanged(void)
     ok( handler.invoked == 3, "clear of 2: invoked %u times.\n", handler.invoked );
     handler.invoked = 0;
     IMap_HSTRING_IInspectable_Clear( map );
-    ok( handler.invoked == 1, "clear of 0: invoked %u times.\n", handler.invoked );
+    ok( !handler.invoked, "clear of 0: invoked %u times.\n", handler.invoked );
     ok( !handler.args_not_null, "%u events had arguments.\n", handler.args_not_null );
     ok( !handler.other_sender, "%u events had another sender.\n", handler.other_sender );
     ok( !handler.other_thread, "%u events came on another thread.\n", handler.other_thread );
@@ -348,8 +349,9 @@ static void test_composite_MapChanged(void)
     ok( !handler.invoked, "after removal: invoked %u times.\n", handler.invoked );
 
     /* null takes an entry away; without one it is no error either */
+    replaced = TRUE;
     hr = IMap_HSTRING_IInspectable_Insert( map, x, NULL, &replaced );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( hr == S_OK && !replaced, "got hr %#lx, replaced %d.\n", hr, replaced );
     hr = IMap_HSTRING_IInspectable_HasKey( map, x, &found );
     ok( hr == S_OK && !found, "got hr %#lx, found %d.\n", hr, found );
     replaced = TRUE;
@@ -377,6 +379,274 @@ static void check_known_folder( const char *name, HSTRING value, REFKNOWNFOLDERI
         ok( !wcsicmp( WindowsGetStringRawBuffer( value, NULL ), path ), "%s: got %s, expected %s.\n", name,
             debugstr_w( WindowsGetStringRawBuffer( value, NULL ) ), debugstr_w( path ) );
     CoTaskMemFree( path );
+}
+
+/* an object of the program that is no property value */
+static HRESULT WINAPI object_QueryInterface( IInspectable *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI object_AddRef( IInspectable *iface )
+{
+    return 2;
+}
+
+static ULONG WINAPI object_Release( IInspectable *iface )
+{
+    return 1;
+}
+
+static HRESULT WINAPI object_GetIids( IInspectable *iface, ULONG *count, IID **iids )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI object_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI object_GetTrustLevel( IInspectable *iface, TrustLevel *level )
+{
+    return E_NOTIMPL;
+}
+
+static const IInspectableVtbl object_vtbl =
+{
+    object_QueryInterface, object_AddRef, object_Release, object_GetIids, object_GetRuntimeClassName, object_GetTrustLevel,
+};
+
+static IInspectable *activate( const WCHAR *name )
+{
+    IInspectable *object = NULL;
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( name, wcslen( name ), &str );
+    hr = RoActivateInstance( str, &object );
+    ok( hr == S_OK, "%s: got hr %#lx.\n", debugstr_w( name ), hr );
+    WindowsDeleteString( str );
+    return object;
+}
+
+static IInspectable *create_string( UINT32 len )
+{
+    static const WCHAR *name = L"Windows.Foundation.PropertyValue";
+    IPropertyValueStatics *statics;
+    IInspectable *result = NULL;
+    WCHAR *buffer;
+    HSTRING str;
+    UINT32 i;
+
+    WindowsCreateString( name, wcslen( name ), &str );
+    if (SUCCEEDED(RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics )))
+    {
+        HSTRING text;
+
+        buffer = malloc( len * sizeof(WCHAR) );
+        for (i = 0; i < len; i++) buffer[i] = 'x';
+        WindowsCreateString( buffer, len, &text );
+        free( buffer );
+        IPropertyValueStatics_CreateString( statics, text, &result );
+        WindowsDeleteString( text );
+        IPropertyValueStatics_Release( statics );
+    }
+    WindowsDeleteString( str );
+    return result;
+}
+
+/* A composite value checks a value when it is put in, and keeps a copy of it (BXAML-182). Windows 11, x64. */
+static void test_composite_values(void)
+{
+    static const WCHAR *class_name = L"Windows.Storage.ApplicationDataCompositeValue";
+    static IInspectable own = { &object_vtbl };
+    const HRESULT name_limit = HRESULT_FROM_WIN32( ERROR_STATE_SETTING_NAME_SIZE_LIMIT_EXCEEDED );
+    const HRESULT value_limit = HRESULT_FROM_WIN32( ERROR_STATE_SETTING_VALUE_SIZE_LIMIT_EXCEEDED );
+    const HRESULT composite_limit = HRESULT_FROM_WIN32( ERROR_STATE_COMPOSITE_SETTING_VALUE_SIZE_LIMIT_EXCEEDED );
+    struct { const char *name; IInspectable *value; HRESULT hr; } refused[6];
+    IInspectable *object, *one, *two, *value;
+    IMap_HSTRING_IInspectable *map;
+    IPropertyValue *number;
+    WCHAR name[256];
+    boolean replaced, found;
+    HSTRING str, key;
+    unsigned int i;
+    UINT32 size;
+    INT32 v;
+    HRESULT hr;
+
+    WindowsCreateString( class_name, wcslen( class_name ), &str );
+    hr = RoActivateInstance( str, &object );
+    WindowsDeleteString( str );
+    if (FAILED(hr))
+    {
+        win_skip( "%s is not available, hr %#lx.\n", wine_dbgstr_w( class_name ), hr );
+        return;
+    }
+    hr = IInspectable_QueryInterface( object, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (!(one = create_int32( 1 ))) return;
+    WindowsCreateString( L"key", 3, &key );
+
+    hr = IMap_HSTRING_IInspectable_Insert( map, key, one, &replaced );
+    ok( hr == S_OK && replaced, "got hr %#lx, replaced %d.\n", hr, replaced );
+    hr = IMap_HSTRING_IInspectable_Lookup( map, key, &value );
+    ok( hr == S_OK && value, "got hr %#lx, value %p.\n", hr, value );
+    ok( value != one, "the value is not a copy.\n" );
+    if (value) IInspectable_Release( value );
+
+    i = 0;
+#define REFUSED( n, o, h ) refused[i].name = n; refused[i].value = o; refused[i++].hr = h
+    REFUSED( "an own object", &own, E_INVALIDARG );
+    REFUSED( "PropertySet", activate( L"Windows.Foundation.Collections.PropertySet" ), E_INVALIDARG );
+    REFUSED( "ValueSet", activate( L"Windows.Foundation.Collections.ValueSet" ), E_INVALIDARG );
+    REFUSED( "a composite value", activate( class_name ), HRESULT_FROM_WIN32( ERROR_UNSUPPORTED_TYPE ) );
+    REFUSED( "itself", object, HRESULT_FROM_WIN32( ERROR_UNSUPPORTED_TYPE ) );
+    REFUSED( "a string of 4096", create_string( 4096 ), value_limit );
+#undef REFUSED
+    for (i = 0; i < ARRAY_SIZE(refused); i++)
+    {
+        winetest_push_context( "%s", refused[i].name );
+        if (refused[i].value)
+        {
+            hr = IMap_HSTRING_IInspectable_Insert( map, key, refused[i].value, &replaced );
+            ok( hr == refused[i].hr, "got hr %#lx.\n", hr );
+            if (refused[i].value != object) IInspectable_Release( refused[i].value );
+        }
+        else ok( 0, "it is not there.\n" );
+        /* the old value stays */
+        v = 0;
+        value = NULL;
+        hr = IMap_HSTRING_IInspectable_Lookup( map, key, &value );
+        ok( hr == S_OK && value, "got hr %#lx, value %p.\n", hr, value );
+        if (value && SUCCEEDED(IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&number )))
+        {
+            IPropertyValue_GetInt32( number, &v );
+            IPropertyValue_Release( number );
+        }
+        ok( v == 1, "got %d.\n", v );
+        if (value) IInspectable_Release( value );
+        winetest_pop_context();
+    }
+    WindowsDeleteString( key );
+    IMap_HSTRING_IInspectable_Clear( map );
+
+    /* names */
+    for (i = 0; i < ARRAY_SIZE(name); i++) name[i] = 'k';
+    WindowsCreateString( name, 255, &key );
+    hr = IMap_HSTRING_IInspectable_Insert( map, key, one, &replaced );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsDeleteString( key );
+    WindowsCreateString( name, 256, &key );
+    hr = IMap_HSTRING_IInspectable_Insert( map, key, one, &replaced );
+    ok( hr == name_limit, "got hr %#lx.\n", hr );
+    WindowsDeleteString( key );
+    hr = IMap_HSTRING_IInspectable_Insert( map, NULL, one, &replaced );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME ), "got hr %#lx.\n", hr );
+    hr = IMap_HSTRING_IInspectable_Insert( map, NULL, NULL, &replaced );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME ), "got hr %#lx.\n", hr );
+    hr = IMap_HSTRING_IInspectable_Remove( map, NULL );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME ), "got hr %#lx.\n", hr );
+    hr = IMap_HSTRING_IInspectable_Lookup( map, NULL, &value );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME ), "got hr %#lx.\n", hr );
+    hr = IMap_HSTRING_IInspectable_HasKey( map, NULL, &found );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME ), "got hr %#lx.\n", hr );
+    IMap_HSTRING_IInspectable_Clear( map );
+
+    /* nothing is lost on the way */
+    {
+        static const WCHAR zero[] = { 'a', 0, 'b' };
+        static const UINT64 nan = 0x7ff8000000001234;
+        IPropertyValueStatics *statics;
+        const WCHAR *buffer;
+        UINT32 len = 0;
+        HSTRING text;
+        DOUBLE d;
+
+        WindowsCreateString( L"n", 1, &key );
+        WindowsCreateString( RuntimeClass_Windows_Foundation_PropertyValue, wcslen( RuntimeClass_Windows_Foundation_PropertyValue ), &str );
+        hr = RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( str );
+
+        WindowsCreateString( zero, 3, &text );
+        hr = IPropertyValueStatics_CreateString( statics, text, &two );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( text );
+        hr = IMap_HSTRING_IInspectable_Insert( map, key, two, &replaced );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IInspectable_Release( two );
+        hr = IMap_HSTRING_IInspectable_Lookup( map, key, &value );
+        ok( hr == S_OK && value, "got hr %#lx, value %p.\n", hr, value );
+        IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&number );
+        text = NULL;
+        IPropertyValue_GetString( number, &text );
+        buffer = WindowsGetStringRawBuffer( text, &len );
+        ok( len == 3 && !memcmp( buffer, zero, sizeof(zero) ), "got %s.\n", debugstr_wn( buffer, len ) );
+        WindowsDeleteString( text );
+        IPropertyValue_Release( number );
+        IInspectable_Release( value );
+
+        memcpy( &d, &nan, sizeof(d) );
+        hr = IPropertyValueStatics_CreateDouble( statics, d, &two );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMap_HSTRING_IInspectable_Insert( map, key, two, &replaced );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IInspectable_Release( two );
+        hr = IMap_HSTRING_IInspectable_Lookup( map, key, &value );
+        ok( hr == S_OK && value, "got hr %#lx, value %p.\n", hr, value );
+        IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&number );
+        d = 0;
+        IPropertyValue_GetDouble( number, &d );
+        ok( !memcmp( &d, &nan, sizeof(d) ), "got %s.\n", wine_dbgstr_longlong( *(UINT64 *)&d ) );
+        IPropertyValue_Release( number );
+        IInspectable_Release( value );
+        IPropertyValueStatics_Release( statics );
+        WindowsDeleteString( key );
+        IMap_HSTRING_IInspectable_Clear( map );
+    }
+
+    /* how much it takes: eight strings of 4000, one of them again, and after a removal another */
+    two = create_string( 4000 );
+    for (i = 0; i < 9; i++)
+    {
+        name[0] = 'n';
+        name[1] = '0' + i;
+        WindowsCreateString( name, 2, &key );
+        hr = IMap_HSTRING_IInspectable_Insert( map, key, two, &replaced );
+        ok( hr == (i < 8 ? S_OK : composite_limit), "%u: got hr %#lx.\n", i, hr );
+        if (i == 7)
+        {
+            hr = IMap_HSTRING_IInspectable_Insert( map, key, two, &replaced );
+            ok( hr == S_OK, "again: got hr %#lx.\n", hr );
+        }
+        if (i == 8)
+        {
+            HSTRING first;
+
+            WindowsCreateString( L"n0", 2, &first );
+            hr = IMap_HSTRING_IInspectable_Remove( map, first );
+            ok( hr == S_OK, "got hr %#lx.\n", hr );
+            WindowsDeleteString( first );
+            hr = IMap_HSTRING_IInspectable_Insert( map, key, two, &replaced );
+            ok( hr == S_OK, "after a removal: got hr %#lx.\n", hr );
+        }
+        WindowsDeleteString( key );
+    }
+    hr = IMap_HSTRING_IInspectable_get_Size( map, &size );
+    ok( hr == S_OK && size == 8, "got hr %#lx, size %u.\n", hr, size );
+
+    IInspectable_Release( one );
+    IInspectable_Release( two );
+    IMap_HSTRING_IInspectable_Release( map );
+    IInspectable_Release( object );
 }
 
 static void test_AppDataPaths(void)
@@ -505,7 +775,7 @@ static void test_UserDataPaths(void)
 #undef CHECK_PATH
 
     hr = IUserDataPaths_get_Cookies( paths, NULL );
-    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+    ok( hr == E_POINTER || broken( hr == E_INVALIDARG ) /* Windows 11 build 26300 */, "got hr %#lx.\n", hr );
 
     ref = IUserDataPaths_Release( paths );
     ok( !ref, "got ref %ld.\n", ref );
@@ -524,6 +794,7 @@ START_TEST(data)
     test_UserDataPaths();
     test_ApplicationDataCompositeValue();
     test_composite_MapChanged();
+    test_composite_values();
 
     RoUninitialize();
 }

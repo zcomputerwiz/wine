@@ -1095,6 +1095,95 @@ static void test_shutdown_completed_handler_waits(void)
     CloseHandle( handler.done );
 }
 
+/* a ShutdownStarting handler whose last reference is the queue's, and which waits for another thread using the queue when it goes */
+struct waiting_starting_handler
+{
+    ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs ITypedEventHandler_iface;
+    LONG ref;
+    IDispatcherQueue *queue;
+    HANDLE done;
+    DWORD wait_result;
+};
+
+static HRESULT WINAPI waiting_starting_QueryInterface( ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs ))
+    {
+        IUnknown_AddRef( iface );
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI waiting_starting_AddRef( ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct waiting_starting_handler, ITypedEventHandler_iface )->ref );
+}
+
+static ULONG WINAPI waiting_starting_Release( ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs *iface )
+{
+    struct waiting_starting_handler *impl = CONTAINING_RECORD( iface, struct waiting_starting_handler, ITypedEventHandler_iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        HANDLE thread = CreateThread( NULL, 0, use_queue_thread, impl->queue, 0, NULL );
+
+        impl->wait_result = WaitForSingleObject( thread, 3000 );
+        CloseHandle( thread );
+        SetEvent( impl->done );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI waiting_starting_Invoke( ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs *iface,
+                                               IDispatcherQueue *queue, IDispatcherQueueShutdownStartingEventArgs *args )
+{
+    return S_OK;
+}
+
+static const ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgsVtbl waiting_starting_vtbl =
+{
+    waiting_starting_QueryInterface,
+    waiting_starting_AddRef,
+    waiting_starting_Release,
+    waiting_starting_Invoke,
+};
+
+static void test_shutdown_starting_handler_released(void)
+{
+    struct DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_DEDICATED, DQTAT_COM_STA };
+    struct waiting_starting_handler handler = { { &waiting_starting_vtbl }, 1 };
+    IDispatcherQueueController *controller;
+    EventRegistrationToken token;
+    IAsyncAction *operation;
+    HRESULT hr;
+
+    hr = CreateDispatcherQueueController( options, &controller );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (FAILED(hr)) return;
+    hr = IDispatcherQueueController_get_DispatcherQueue( controller, &handler.queue );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    handler.done = CreateEventW( NULL, TRUE, FALSE, NULL );
+    handler.wait_result = 0xdeadbeef;
+    hr = IDispatcherQueue_add_ShutdownStarting( handler.queue, &handler.ITypedEventHandler_iface, &token );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ITypedEventHandler_DispatcherQueue_DispatcherQueueShutdownStartingEventArgs_Release( &handler.ITypedEventHandler_iface );
+
+    hr = IDispatcherQueueController_ShutdownQueueAsync( controller, &operation );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ok( !WaitForSingleObject( handler.done, 10000 ), "the handler was not released.\n" );
+    ok( handler.wait_result == WAIT_OBJECT_0, "the other thread could not use the queue, wait %lu.\n", handler.wait_result );
+
+    if (SUCCEEDED(hr)) IAsyncAction_Release( operation );
+    IDispatcherQueue_Release( handler.queue );
+    IDispatcherQueueController_Release( controller );
+    CloseHandle( handler.done );
+}
+
 START_TEST(coremessaging)
 {
     HRESULT hr;
@@ -1108,6 +1197,7 @@ START_TEST(coremessaging)
     test_DispatcherQueue_Statics();
     test_GetDispatcherQueueForCurrentThread();
     test_shutdown_completed_handler_waits();
+    test_shutdown_starting_handler_released();
     test_weak_references();
 
     RoUninitialize();

@@ -399,10 +399,12 @@ static void queue_run_shutdown( struct dispatcher_queue *queue )
     }
     queue->raising = NULL;
     queue->raising_thread = 0;
-    event_handlers_clear( &queue->starting_handlers );
-    event_handlers_clear( &queue->completed_handlers );
+    /* nobody calls the ones that are left; they are released without the lock as well */
+    list_move_tail( &completed, &queue->starting_handlers );
+    list_move_tail( &completed, &queue->completed_handlers );
     queue->finished = TRUE;
     LeaveCriticalSection( &queue->cs );
+    event_handlers_clear( &completed );
 
     if (queue_get_current() == queue) TlsSetValue( queue_tls, NULL );
     /* nothing is posted to the window once it is taken away under the lock; the messages still queued carry
