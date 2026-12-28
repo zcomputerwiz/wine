@@ -2201,6 +2201,18 @@ static BOOL host_matches_target( const struct hostdata *iter, const WCHAR *targe
     return TRUE;
 }
 
+/* A request must not get a connection that it wouldn't have made itself. As on Windows, a session trusts the server of a
+ * connection that it has made, also when it wants to know more now; another one has to ask for the same checks. */
+static BOOL is_usable_connection( const struct netconn *netconn, const struct request *request )
+{
+    const struct session *session = request->connect->session;
+
+    if (!netconn->secure) return TRUE;
+    if (netconn->secure_protocols != session->secure_protocols) return FALSE;
+    return netconn->session_id == session->id || (netconn->security_flags == request->security_flags &&
+                                                  !netconn->check_revocation == !request->check_revocation);
+}
+
 static DWORD open_connection( struct request *request )
 {
     BOOL is_secure = request->hdr.flags & WINHTTP_FLAG_SECURE;
@@ -2333,11 +2345,15 @@ static DWORD open_connection( struct request *request )
 
         for (;;)
         {
+            struct netconn *cached;
+
             EnterCriticalSection( &connection_pool_cs );
-            if (!list_empty( &host->connections ))
+            LIST_FOR_EACH_ENTRY( cached, &host->connections, struct netconn, entry )
             {
-                netconn = LIST_ENTRY( list_head( &host->connections ), struct netconn, entry );
+                if (!is_usable_connection( cached, request )) continue;
+                netconn = cached;
                 list_remove( &netconn->entry );
+                break;
             }
             LeaveCriticalSection( &connection_pool_cs );
             if (!netconn) break;
@@ -2441,9 +2457,13 @@ static DWORD open_connection( struct request *request )
                 CertFreeCertificateContext( request->server_cert );
                 request->server_cert = NULL;
 
+                netconn->session_id = connect->session->id;
+                netconn->secure_protocols = connect->session->secure_protocols;
+                netconn->security_flags = request->security_flags;
+                netconn->check_revocation = request->check_revocation;
                 if ((ret = ensure_cred_handle( request )) ||
-                    (ret = netconn_secure_connect( netconn, connect->hostname, request->security_flags,
-                                                   &request->cred_handle, request->check_revocation, &failure )))
+                    (ret = netconn_secure_connect( netconn, connect->hostname, netconn->security_flags,
+                                                   &request->cred_handle, netconn->check_revocation, &failure )))
                 {
                     request->netconn = NULL;
                     free( addressW );

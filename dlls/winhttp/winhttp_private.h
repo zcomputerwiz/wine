@@ -76,6 +76,7 @@ struct proxy_candidate
 struct session
 {
     struct object_header hdr;
+    LONG id;
     CRITICAL_SECTION cs;
     WCHAR *agent;
     DWORD access;
@@ -118,6 +119,10 @@ struct netconn
     int socket;
     struct sockaddr_storage sockaddr;
     BOOL secure; /* SSL active on connection? */
+    LONG session_id;         /* who checked the certificate, and how */
+    DWORD secure_protocols;
+    DWORD security_flags;
+    BOOL check_revocation;
     struct hostdata *host;
     ULONGLONG keep_until;
     CtxtHandle ssl_ctx;

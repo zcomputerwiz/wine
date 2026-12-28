@@ -67,6 +67,7 @@ static const char content[] = "the file of the server";
 static IBackgroundCopyManager *manager;
 static WCHAR container[64], target[MAX_PATH];
 static struct server http_server, https_server;
+static LONG keep_requests;
 
 /* A certificate for the server, signed by itself or by an issuer that nobody knows. The key is always the same. */
 static const CERT_CONTEXT *create_certificate( HCRYPTPROV prov, const WCHAR *name, const char *usage, BOOL expired,
@@ -275,13 +276,15 @@ static void send_data( SOCKET s, CtxtHandle *ctx, const char *data )
     send( s, buf, bufs[0].cbBuffer + bufs[1].cbBuffer + bufs[2].cbBuffer, 0 );
 }
 
-static void send_answer( struct server *server, SOCKET s, CtxtHandle *ctx, const char *request )
+/* whether there can be another request */
+static BOOL send_answer( struct server *server, SOCKET s, CtxtHandle *ctx, const char *request )
 {
+    BOOL keep = FALSE;
     const char *path = strchr( request, '/' );
     char answer[512], location[64] = "";
     int status = 302;
 
-    if (!path) return;
+    if (!path) return FALSE;
     if (!strncmp( path, "/http ", 6 )) sprintf( location, "%lsfile", http_server.url );
     else if (!strncmp( path, "/https ", 7 )) sprintf( location, "%lsfile", https_server.url );
     else if (!strncmp( path, "/relative ", 10 )) strcpy( location, "/file" );
@@ -297,9 +300,14 @@ static void send_answer( struct server *server, SOCKET s, CtxtHandle *ctx, const
                               status, location );
     else if (!strncmp( path, "/nothing ", 9 ))
         strcpy( answer, "HTTP/1.1 404 Nothing\r\nConnection: close\r\nContent-Length: 0\r\n\r\n" );
-    else sprintf( answer, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", (int)strlen( content ),
-                  strncmp( request, "HEAD ", 5 ) ? content : "" );
+    else
+    {
+        if ((keep = !strncmp( path, "/keep ", 6 ))) InterlockedIncrement( &keep_requests );
+        sprintf( answer, "HTTP/1.1 200 OK\r\n%sContent-Length: %d\r\n\r\n%s", keep ? "" : "Connection: close\r\n",
+                 (int)strlen( content ), strncmp( request, "HEAD ", 5 ) ? content : "" );
+    }
     send_data( s, ctx, answer );
+    return keep;
 }
 
 struct connection
@@ -325,7 +333,7 @@ static DWORD CALLBACK connection_thread( void *arg )
     }
     else if (server_handshake( server, s, &ctx ))
     {
-        if (receive_request( s, &ctx, request, sizeof(request) )) send_answer( server, s, &ctx, request );
+        while (receive_request( s, &ctx, request, sizeof(request) ) && send_answer( server, s, &ctx, request )) /* nothing */;
         DeleteSecurityContext( &ctx );
     }
     shutdown( s, SD_SEND );
@@ -606,6 +614,31 @@ static void test_redirects( const CERT_CONTEXT *cert )
     stop_server( &http_server );
 }
 
+/* A job doesn't get the connection of one that wanted to know less, and so the server gets no request. */
+static void test_kept_connections( HCRYPTPROV prov )
+{
+    const CERT_CONTEXT *cert, *issuer;
+    LONG count;
+
+    issuer = create_certificate( prov, L"winetest issuer", NULL, FALSE, NULL );
+    cert = create_certificate( prov, L"localhost", szOID_PKIX_KP_SERVER_AUTH, FALSE, issuer );
+    if (start_server( &https_server, cert ))
+    {
+        test_job( &https_server, "keep", IGNORE_ALL, S_OK, FALSE, NULL );
+        count = keep_requests;
+        ok( count == 2, "got %ld requests\n", count );
+        test_job( &https_server, "keep", 0, E_CA, FALSE, NULL );
+        ok( keep_requests == count, "got %ld requests\n", keep_requests - count );
+        test_job( &https_server, "keep", IGNORE_ALL, S_OK, FALSE, NULL );
+        count = keep_requests;
+        test_job( &https_server, "keep", IGNORE_ALL | CHECK, E_UNKNOWN, FALSE, NULL );
+        ok( keep_requests == count, "got %ld requests\n", keep_requests - count );
+        stop_server( &https_server );
+    }
+    CertFreeCertificateContext( cert );
+    CertFreeCertificateContext( issuer );
+}
+
 static void test_certificates( HCRYPTPROV prov )
 {
     static const struct
@@ -694,6 +727,7 @@ START_TEST(https)
     test_redirects( cert );
     CertFreeCertificateContext( cert );
     test_certificates( prov );
+    test_kept_connections( prov );
 
     CryptDestroyKey( key );
     CryptReleaseContext( prov, 0 );

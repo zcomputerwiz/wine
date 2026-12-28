@@ -53,6 +53,7 @@ enum server_mode
     MODE_CLOSE,     /* takes the first message and closes the connection */
     MODE_RESET,     /* the same with a reset */
     MODE_PLAIN,     /* answers in plain HTTP */
+    MODE_KEEP,      /* answers requests, and keeps the connections */
 };
 
 struct server
@@ -61,10 +62,12 @@ struct server
     enum server_mode mode;
     CredHandle cred;
     WORD port;
+    LONG handshakes;
 };
 
 static WCHAR container[64];
 static BOOL check_revocation;
+static BOOL server_may_fail; /* the client asks for a protocol that the server hasn't got */
 
 static const CERT_CONTEXT *create_certificate( const WCHAR *name, const char *usage, BOOL expired, BOOL ca, BYTE key_usage,
                                                BOOL unknown )
@@ -186,8 +189,69 @@ static BOOL server_handshake( struct server *server, SOCKET c, CtxtHandle *ctx )
         }
         else len = 0;
     }
-    ok( status == SEC_E_OK, "got %#lx\n", status );
+    ok( status == SEC_E_OK || server_may_fail, "got %#lx\n", status );
     return have_ctx;
+}
+
+struct connection
+{
+    struct server *server;
+    SOCKET s;
+};
+
+static DWORD CALLBACK keep_proc( void *arg )
+{
+    static const char response[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    struct connection *conn = arg;
+    struct server *server = conn->server;
+    SecPkgContext_StreamSizes sizes;
+    SecBuffer bufs[4];
+    SecBufferDesc desc = { SECBUFFER_VERSION, 4, bufs };
+    SECURITY_STATUS status;
+    SOCKET s = conn->s;
+    char buf[4096];
+    CtxtHandle ctx;
+    DWORD len = 0;
+    int ret;
+
+    free( conn );
+    if (server_handshake( server, s, &ctx ))
+    {
+        InterlockedIncrement( &server->handshakes );
+        status = QueryContextAttributesW( &ctx, SECPKG_ATTR_STREAM_SIZES, &sizes );
+        ok( status == SEC_E_OK, "got %#lx\n", status );
+        while (len < sizeof(buf) && (ret = recv( s, buf + len, sizeof(buf) - len, 0 )) > 0)
+        {
+            /* a request is one record */
+            len += ret;
+            memset( bufs, 0, sizeof(bufs) );
+            bufs[0].BufferType = SECBUFFER_DATA;
+            bufs[0].pvBuffer = buf;
+            bufs[0].cbBuffer = len;
+            status = DecryptMessage( &ctx, &desc, 0, NULL );
+            if (status == SEC_E_INCOMPLETE_MESSAGE) continue;
+            if (status != SEC_E_OK) break; /* the end, too */
+            len = 0;
+
+            memset( bufs, 0, sizeof(bufs) );
+            bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
+            bufs[0].pvBuffer = buf;
+            bufs[0].cbBuffer = sizes.cbHeader;
+            bufs[1].BufferType = SECBUFFER_DATA;
+            bufs[1].pvBuffer = buf + sizes.cbHeader;
+            bufs[1].cbBuffer = sizeof(response) - 1;
+            bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
+            bufs[2].pvBuffer = buf + sizes.cbHeader + sizeof(response) - 1;
+            bufs[2].cbBuffer = sizes.cbTrailer;
+            memcpy( bufs[1].pvBuffer, response, sizeof(response) - 1 );
+            status = EncryptMessage( &ctx, 0, &desc, 0 );
+            ok( status == SEC_E_OK, "got %#lx\n", status );
+            send( s, buf, bufs[0].cbBuffer + bufs[1].cbBuffer + bufs[2].cbBuffer, 0 );
+        }
+        DeleteSecurityContext( &ctx );
+    }
+    closesocket( s );
+    return 0;
 }
 
 static DWORD CALLBACK server_proc( void *arg )
@@ -195,7 +259,9 @@ static DWORD CALLBACK server_proc( void *arg )
     static const char response[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
     struct linger linger = { 1, 0 };
     struct server *server = arg;
-    DWORD timeout = 10000;
+    DWORD timeout = 10000, count = 0;
+    HANDLE threads[8];
+    struct connection *conn;
     CtxtHandle ctx;
     char buf[1024];
     SOCKET c;
@@ -203,6 +269,20 @@ static DWORD CALLBACK server_proc( void *arg )
     while ((c = accept( server->s, NULL, NULL )) != INVALID_SOCKET)
     {
         setsockopt( c, SOL_SOCKET, SO_RCVTIMEO, (char *)&timeout, sizeof(timeout) );
+        if (server->mode == MODE_KEEP)
+        {
+            if (count == ARRAY_SIZE(threads))
+            {
+                ok( 0, "too many connections\n" );
+                closesocket( c );
+                continue;
+            }
+            conn = malloc( sizeof(*conn) );
+            conn->server = server;
+            conn->s = c;
+            threads[count++] = CreateThread( NULL, 0, keep_proc, conn, 0, NULL );
+            continue;
+        }
         if (server->mode == MODE_TLS)
         {
             if (server_handshake( server, c, &ctx )) DeleteSecurityContext( &ctx );
@@ -222,6 +302,11 @@ static DWORD CALLBACK server_proc( void *arg )
         while (recv( c, buf, sizeof(buf), 0 ) > 0) {}
         closesocket( c );
     }
+    while (count)
+    {
+        WaitForSingleObject( threads[--count], INFINITE );
+        CloseHandle( threads[count] );
+    }
     return 0;
 }
 
@@ -233,7 +318,8 @@ static HANDLE start_server( struct server *server, enum server_mode mode, const 
     SECURITY_STATUS status;
 
     server->mode = mode;
-    if (mode == MODE_TLS)
+    server->handshakes = 0;
+    if (mode == MODE_TLS || mode == MODE_KEEP)
     {
         cred.cCreds = 1;
         cred.paCred = &cert;
@@ -255,7 +341,7 @@ static HANDLE start_server( struct server *server, enum server_mode mode, const 
     {
         skip( "no server, error %d\n", WSAGetLastError() );
         closesocket( server->s );
-        if (mode == MODE_TLS) FreeCredentialsHandle( &server->cred );
+        if (mode == MODE_TLS || mode == MODE_KEEP) FreeCredentialsHandle( &server->cred );
         return NULL;
     }
     server->port = ntohs( addr.sin6_port );
@@ -267,7 +353,7 @@ static void stop_server( struct server *server, HANDLE thread )
     closesocket( server->s );
     ok( !WaitForSingleObject( thread, 20000 ), "the server doesn't end\n" );
     CloseHandle( thread );
-    if (server->mode == MODE_TLS) FreeCredentialsHandle( &server->cred );
+    if (server->mode == MODE_TLS || server->mode == MODE_KEEP) FreeCredentialsHandle( &server->cred );
 }
 
 struct result
@@ -536,6 +622,107 @@ static void test_revocation(void)
     CertFreeCertificateContext( cert );
 }
 
+static DWORD get_answer( HINTERNET ses, WORD port, DWORD ignore, BOOL revocation )
+{
+    DWORD err = 0, feature = WINHTTP_ENABLE_SSL_REVOCATION, size;
+    HINTERNET con, req;
+    char buf[16];
+    BOOL ret;
+
+    con = WinHttpConnect( ses, L"localhost", port, 0 );
+    ok( con != NULL, "got %lu\n", GetLastError() );
+    req = WinHttpOpenRequest( con, NULL, L"/", NULL, NULL, NULL, WINHTTP_FLAG_SECURE );
+    ok( req != NULL, "got %lu\n", GetLastError() );
+    ret = WinHttpSetOption( req, WINHTTP_OPTION_SECURITY_FLAGS, &ignore, sizeof(ignore) );
+    ok( ret, "got %lu\n", GetLastError() );
+    if (revocation)
+    {
+        ret = WinHttpSetOption( req, WINHTTP_OPTION_ENABLE_FEATURE, &feature, sizeof(feature) );
+        ok( ret, "got %lu\n", GetLastError() );
+    }
+    if (!WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) || !WinHttpReceiveResponse( req, NULL )) err = GetLastError();
+    /* to the end, so that the connection can be used again */
+    else while (WinHttpReadData( req, buf, sizeof(buf), &size ) && size) {}
+    WinHttpCloseHandle( req );
+    WinHttpCloseHandle( con );
+    return err;
+}
+
+/* what a request may do with the connection of another one */
+static void test_kept_connections(void)
+{
+    static const struct
+    {
+        const char *test;
+        BOOL two_sessions;
+        struct { DWORD ignore; BOOL revocation; DWORD protocols; } first, second;
+        DWORD error;
+        LONG handshakes; /* 0 when it doesn't matter */
+    }
+    tests[] =
+    {
+        /* what a session has seen it trusts */
+        { "same", FALSE, { IGNORE_ALL }, { IGNORE_ALL }, 0, 1 },
+        { "strict", FALSE, { IGNORE_ALL }, { 0 }, 0, 1 },
+        { "revocation", FALSE, { IGNORE_ALL }, { IGNORE_ALL, TRUE }, 0, 1 },
+        { "protocols", FALSE, { IGNORE_ALL, FALSE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 },
+          { IGNORE_ALL, FALSE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 }, ERROR_WINHTTP_CANNOT_CONNECT },
+        /* but not what another one has seen */
+        { "same", TRUE, { IGNORE_ALL }, { IGNORE_ALL }, 0, 1 },
+        { "strict", TRUE, { IGNORE_ALL }, { 0 }, ERROR_WINHTTP_SECURE_FAILURE },
+        { "enough", TRUE, { IGNORE_ALL }, { IGNORE_CA }, 0 },
+        { "not enough", TRUE, { IGNORE_ALL }, { IGNORE_NAME }, ERROR_WINHTTP_SECURE_FAILURE },
+        { "revocation", TRUE, { IGNORE_ALL }, { IGNORE_ALL, TRUE }, ERROR_WINHTTP_SECURE_FAILURE },
+        { "protocols", TRUE, { IGNORE_ALL, FALSE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 },
+          { IGNORE_ALL, FALSE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 }, ERROR_WINHTTP_CANNOT_CONNECT },
+    };
+    const CERT_CONTEXT *cert, *issued;
+    struct server server;
+    HINTERNET ses, ses2;
+    unsigned int i;
+    HANDLE thread;
+    DWORD err;
+    BOOL ret;
+
+    if (!(cert = create_certificate( L"localhost", szOID_PKIX_KP_SERVER_AUTH, FALSE, FALSE, 0, FALSE ))) return;
+    issued = create_issued_certificate( cert );
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        /* a new port each time, without connections */
+        if (!(thread = start_server( &server, MODE_KEEP, issued ))) break;
+        winetest_push_context( "%s, %s", tests[i].two_sessions ? "two sessions" : "one session", tests[i].test );
+        ses = WinHttpOpen( L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+        ok( ses != NULL, "got %lu\n", GetLastError() );
+        ses2 = tests[i].two_sessions ? WinHttpOpen( L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 ) : ses;
+        ok( ses2 != NULL, "got %lu\n", GetLastError() );
+
+        if (tests[i].first.protocols)
+        {
+            ret = WinHttpSetOption( ses, WINHTTP_OPTION_SECURE_PROTOCOLS, (void *)&tests[i].first.protocols, sizeof(DWORD) );
+            ok( ret, "got %lu\n", GetLastError() );
+        }
+        err = get_answer( ses, server.port, tests[i].first.ignore, tests[i].first.revocation );
+        ok( !err, "got error %lu\n", err );
+        if (tests[i].second.protocols)
+        {
+            ret = WinHttpSetOption( ses2, WINHTTP_OPTION_SECURE_PROTOCOLS, (void *)&tests[i].second.protocols, sizeof(DWORD) );
+            ok( ret, "got %lu\n", GetLastError() );
+        }
+        server_may_fail = !!tests[i].second.protocols;
+        err = get_answer( ses2, server.port, tests[i].second.ignore, tests[i].second.revocation );
+        ok( err == tests[i].error, "got error %lu, expected %lu\n", err, tests[i].error );
+        if (tests[i].handshakes) ok( server.handshakes == tests[i].handshakes, "got %ld handshakes\n", server.handshakes );
+
+        if (ses2 != ses) WinHttpCloseHandle( ses2 );
+        WinHttpCloseHandle( ses );
+        stop_server( &server, thread );
+        server_may_fail = FALSE;
+        winetest_pop_context();
+    }
+    CertFreeCertificateContext( issued );
+    CertFreeCertificateContext( cert );
+}
+
 static void test_failed_handshake(void)
 {
     struct server server;
@@ -581,6 +768,7 @@ START_TEST(certificate)
 
     test_refused_certificates();
     test_revocation();
+    test_kept_connections();
     test_failed_handshake();
 
     CryptAcquireContextW( &prov, container, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET );
