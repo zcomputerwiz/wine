@@ -133,6 +133,33 @@ static void free_user_entry( user_entry_t *entry )
     freelist = index;
 }
 
+/* what other processes can read of an icon: its picture. The server object of an icon is this, or ICON_NO_COPY. */
+struct icon_copy
+{
+    int           is_icon;
+    int           hotspot_x;
+    int           hotspot_y;
+    unsigned int  width;
+    unsigned int  height;
+    unsigned int  flags;    /* ICON_COPY_* */
+    data_size_t   size;     /* of the data */
+    char          data[1];
+};
+
+#define ICON_NO_COPY          ((void *)-1)          /* not 0: set_cursor looks whether there is an object */
+#define MAX_PROCESS_ICONS     (16 * 1024 * 1024)    /* pictures of one process */
+
+static void free_icon_copy( const user_entry_t *entry, struct process *process )
+{
+    struct icon_copy *copy;
+
+    if (entry->type != NTUSER_OBJ_ICON) return;
+    copy = set_server_object( entry, NULL );
+    if (!copy || copy == ICON_NO_COPY) return;
+    if (process) process->icon_copies -= copy->size;
+    free( copy );
+}
+
 /* allocate a user handle for a given object */
 user_handle_t alloc_user_handle( void *ptr, volatile void *shared, unsigned short type )
 {
@@ -248,7 +275,9 @@ void free_process_user_handles( struct process *process )
         case NTUSER_OBJ_WINPOS:
         case NTUSER_OBJ_ACCEL:
         case NTUSER_OBJ_IMC:
-            if (entry->pid == pid) free_user_entry( entry );
+            if (entry->pid != pid) break;
+            free_icon_copy( entry, process );
+            free_user_entry( entry );
             break;
         case NTUSER_OBJ_HOOK:
         case NTUSER_OBJ_WINDOW:
@@ -261,7 +290,7 @@ void free_process_user_handles( struct process *process )
 /* allocate an arbitrary user handle */
 DECL_HANDLER(alloc_user_handle)
 {
-    reply->handle = alloc_user_handle( (void *)-1 /* never used */, NULL, req->type );
+    reply->handle = alloc_user_handle( ICON_NO_COPY /* only used for icons */, NULL, req->type );
 }
 
 
@@ -271,9 +300,90 @@ DECL_HANDLER(free_user_handle)
     user_entry_t *entry;
 
     if ((entry = handle_to_entry( req->handle )) && entry->type == req->type)
+    {
+        if (entry->type == NTUSER_OBJ_ICON)
+        {
+            struct process *process = get_process_from_id( entry->pid );
+
+            free_icon_copy( entry, process );
+            if (process) release_object( process );
+            clear_error();
+        }
         free_user_entry( entry );
+    }
     else
         set_error( STATUS_INVALID_HANDLE );
+}
+
+/* keep the picture of an icon of the current process for the others */
+DECL_HANDLER(set_icon_copy)
+{
+    const user_entry_t *entry = handle_to_entry( req->handle );
+    struct process *process = current->process;
+    data_size_t size;
+    struct icon_copy *copy;
+
+    if (!entry || entry->type != NTUSER_OBJ_ICON || entry->pid != get_process_id( process ))
+    {
+        set_error( STATUS_INVALID_HANDLE );
+        return;
+    }
+    if (get_server_object( entry ) != ICON_NO_COPY)
+    {
+        set_error( STATUS_OBJECT_NAME_EXISTS );
+        return;
+    }
+    if (!req->width || !req->height || req->width > ICON_COPY_MAX_SIZE || req->height > ICON_COPY_MAX_SIZE ||
+        (req->flags & ~(ICON_COPY_COLOR | ICON_COPY_ALPHA)) || req->flags == ICON_COPY_ALPHA)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    size = (req->width + 15) / 16 * 2 * req->height;
+    if (!(req->flags & ICON_COPY_COLOR)) size *= 2;
+    if (req->flags & ICON_COPY_COLOR) size += req->width * req->height * 4;
+    if (req->flags & ICON_COPY_ALPHA) size += req->width * req->height * 4;
+    if (size != get_req_data_size())
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (size > MAX_PROCESS_ICONS - process->icon_copies)
+    {
+        set_error( STATUS_QUOTA_EXCEEDED );
+        return;
+    }
+    if (!(copy = mem_alloc( offsetof( struct icon_copy, data[size] )))) return;
+    copy->is_icon   = !!req->is_icon;
+    copy->hotspot_x = req->hotspot_x;
+    copy->hotspot_y = req->hotspot_y;
+    copy->width     = req->width;
+    copy->height    = req->height;
+    copy->flags     = req->flags;
+    copy->size      = size;
+    memcpy( copy->data, get_req_data(), size );
+    process->icon_copies += size;
+    set_server_object( entry, copy );
+}
+
+/* read the picture of an icon */
+DECL_HANDLER(get_icon_copy)
+{
+    struct icon_copy *copy = get_user_object( req->handle, NTUSER_OBJ_ICON );
+
+    if (!copy || copy == ICON_NO_COPY)
+    {
+        set_error( STATUS_INVALID_HANDLE );
+        return;
+    }
+    reply->is_icon   = copy->is_icon;
+    reply->hotspot_x = copy->hotspot_x;
+    reply->hotspot_y = copy->hotspot_y;
+    reply->width     = copy->width;
+    reply->height    = copy->height;
+    reply->flags     = copy->flags;
+    reply->total     = copy->size;
+    if (get_reply_max_size() >= copy->size) set_reply_data( copy->data, copy->size );
 }
 
 /* query a process's GUI object counts and peaks (GetGuiResources) */

@@ -5061,3 +5061,34 @@ struct wex_protect_key
 @REQ(set_gdi_handles_addr)
     client_ptr_t   addr;          /* address of unsigned int[2] { current, peak } on unix side */
 @END
+
+
+/* WineExplorer: the picture of an icon of the calling process, for the other processes (once for an icon) */
+@REQ(set_icon_copy)
+    user_handle_t  handle;        /* the icon */
+    int            is_icon;       /* icon or cursor */
+    int            hotspot_x;
+    int            hotspot_y;
+    unsigned int   width;         /* at most ICON_COPY_MAX_SIZE */
+    unsigned int   height;
+    unsigned int   flags;         /* ICON_COPY_* */
+    VARARG(data,bytes);           /* bitmap bits: mask (1 bpp, twice the height without color), color and alpha (32 bpp) */
+@END
+#define ICON_COPY_COLOR     0x01  /* there is a color bitmap */
+#define ICON_COPY_ALPHA     0x02  /* there is an alpha bitmap */
+#define ICON_COPY_MAX_SIZE  256
+
+
+/* WineExplorer: read the picture of an icon of another process */
+@REQ(get_icon_copy)
+    user_handle_t  handle;        /* the icon */
+@REPLY
+    int            is_icon;
+    int            hotspot_x;
+    int            hotspot_y;
+    unsigned int   width;
+    unsigned int   height;
+    unsigned int   flags;         /* ICON_COPY_* */
+    data_size_t    total;         /* size of the whole data */
+    VARARG(data,bytes);           /* as in set_icon_copy; nothing when the buffer is too small */
+@END

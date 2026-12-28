@@ -686,6 +686,9 @@ ATOM WINAPI NtUserRegisterClassExWOW( const WNDCLASSEXW *wc, UNICODE_STRING *nam
     else list_add_tail( &class_list, &class->entry );
 
     release_class_ptr( class );
+    /* other processes get them from GetClassLongPtr */
+    share_icon( wc->hIcon );
+    share_icon( wc->hIconSm );
     return atom;
 
 failed:
@@ -972,6 +975,7 @@ static ULONG_PTR set_class_long_size( HWND hwnd, INT offset, LONG_PTR newval, UI
     }
 
     release_class_ptr( class );
+    if (offset == GCLP_HICON || offset == GCLP_HICONSM) share_icon( (HICON)newval );
     return retval;
 }
 

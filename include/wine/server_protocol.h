@@ -7326,6 +7326,49 @@ struct set_gdi_handles_addr_reply
 };
 
 
+
+struct set_icon_copy_request
+{
+    struct request_header __header;
+    user_handle_t  handle;
+    int            is_icon;
+    int            hotspot_x;
+    int            hotspot_y;
+    unsigned int   width;
+    unsigned int   height;
+    unsigned int   flags;
+    /* VARARG(data,bytes); */
+};
+struct set_icon_copy_reply
+{
+    struct reply_header __header;
+};
+#define ICON_COPY_COLOR     0x01
+#define ICON_COPY_ALPHA     0x02
+#define ICON_COPY_MAX_SIZE  256
+
+
+
+struct get_icon_copy_request
+{
+    struct request_header __header;
+    user_handle_t  handle;
+};
+struct get_icon_copy_reply
+{
+    struct reply_header __header;
+    int            is_icon;
+    int            hotspot_x;
+    int            hotspot_y;
+    unsigned int   width;
+    unsigned int   height;
+    unsigned int   flags;
+    data_size_t    total;
+    /* VARARG(data,bytes); */
+    char __pad_36[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7694,6 +7737,8 @@ enum request
     REQ_set_low_folders,
     REQ_get_gui_resources,
     REQ_set_gdi_handles_addr,
+    REQ_set_icon_copy,
+    REQ_get_icon_copy,
     REQ_NB_REQUESTS
 };
 
@@ -8067,6 +8112,8 @@ union generic_request
     struct set_low_folders_request set_low_folders_request;
     struct get_gui_resources_request get_gui_resources_request;
     struct set_gdi_handles_addr_request set_gdi_handles_addr_request;
+    struct set_icon_copy_request set_icon_copy_request;
+    struct get_icon_copy_request get_icon_copy_request;
 };
 union generic_reply
 {
@@ -8438,6 +8485,8 @@ union generic_reply
     struct set_low_folders_reply set_low_folders_reply;
     struct get_gui_resources_reply get_gui_resources_reply;
     struct set_gdi_handles_addr_reply set_gdi_handles_addr_reply;
+    struct set_icon_copy_reply set_icon_copy_reply;
+    struct get_icon_copy_reply get_icon_copy_reply;
 };
 
 #define SERVER_PROTOCOL_VERSION 1024

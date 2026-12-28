@@ -963,9 +963,6 @@ static BOOL unpack_message( HWND hwnd, UINT message, WPARAM *wparam, LPARAM *lpa
     case WM_PAINTCLIPBOARD:
     case WM_SIZECLIPBOARD:
     /* these contain HICON */
-    case WM_GETICON:
-    case WM_SETICON:
-    case WM_QUERYDRAGICON:
     case WM_QUERYPARKICON:
     /* these contain pointers */
     case WM_DROPOBJECT:
@@ -999,6 +996,9 @@ static size_t pack_message( HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     data->count = 0;
     switch(message)
     {
+    case WM_SETICON:
+        share_icon( (HICON)lparam );  /* the other process can read its picture */
+        break;
     case WM_NCCREATE:
     case WM_CREATE:
     {
@@ -1316,9 +1316,6 @@ static size_t pack_message( HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     case WM_PAINTCLIPBOARD:
     case WM_SIZECLIPBOARD:
     /* these contain HICON */
-    case WM_GETICON:
-    case WM_SETICON:
-    case WM_QUERYDRAGICON:
     case WM_QUERYPARKICON:
     /* these contain pointers */
     case WM_DROPOBJECT:
@@ -1344,6 +1341,10 @@ static void pack_reply( HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
     data->count = 0;
     switch(message)
     {
+    case WM_GETICON:
+    case WM_QUERYDRAGICON:
+        share_icon( (HICON)res );
+        break;
     case WM_NCCREATE:
     case WM_CREATE:
     {
