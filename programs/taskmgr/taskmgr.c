@@ -1175,6 +1175,31 @@ TaskManagerWndProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
     return 0;
 }
 
+/* Ctrl+Tab and Ctrl+Shift+Tab go to the next page and back.  The main window is a modal dialog, whose loop would take them for Tab. */
+static LRESULT CALLBACK MessageFilterProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    const MSG *msg = (const MSG *)lParam;
+    HWND focus, page;
+    int count;
+
+    if (code != MSGF_DIALOGBOX || msg->message != WM_KEYDOWN || msg->wParam != VK_TAB || GetKeyState(VK_CONTROL) >= 0 ||
+        GetAncestor(msg->hwnd, GA_ROOT) != hMainWnd)
+        return CallNextHookEx(NULL, code, wParam, lParam);
+
+    focus = GetFocus();
+    count = SendMessageW(hTabWnd, TCM_GETITEMCOUNT, 0, 0);
+    SendMessageW(hTabWnd, TCM_SETCURFOCUS,
+                 (TaskManagerSettings.ActiveTabPage + (GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1)) % count, 0);
+    if (focus != hTabWnd)
+    {
+        /* from inside a page into the next one */
+        page = get_page(TaskManagerSettings.ActiveTabPage);
+        focus = GetNextDlgTabItem(page, NULL, FALSE);
+        SetFocus(focus && focus != page ? focus : hTabWnd);
+    }
+    return TRUE;
+}
+
 int APIENTRY WinMain(HINSTANCE hInstance,
                      HINSTANCE hPrevInstance,
                      LPSTR     lpCmdLine,
@@ -1226,6 +1251,7 @@ int APIENTRY WinMain(HINSTANCE hInstance,
         return -1;
     }
 
+    SetWindowsHookExW(WH_MSGFILTER, MessageFilterProc, NULL, GetCurrentThreadId());
     DialogBoxW(hInst, (LPWSTR)IDD_TASKMGR_DIALOG, NULL, TaskManagerWndProc);
  
     /* Save our settings to the registry */
