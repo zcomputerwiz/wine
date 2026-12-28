@@ -197,6 +197,23 @@ static void write_bytes( struct writer *w, const void *data, size_t size )
     free( text );
 }
 
+/* a string that a text cannot hold: "sx:" and its bytes */
+static void write_string_value( struct writer *w, HSTRING value )
+{
+    UINT32 length;
+    const WCHAR *text = WindowsGetStringRawBuffer( value, &length );
+
+    w->size = (length + 1) * sizeof(WCHAR);
+    if (wcslen( text ) == length)
+    {
+        write_string( w, L"s:" );
+        write_string( w, text );
+        return;
+    }
+    write_string( w, L"sx:" );
+    write_bytes( w, text, length * sizeof(WCHAR) );
+}
+
 /* "a<type>:" and the bytes, "as:<count>:" and length-prefixed strings; FALSE when it is no array of these. An empty
  * one is refused, as on Windows. */
 static BOOL encode_array( struct writer *w, IPropertyValue *pv, PropertyType type )
@@ -246,7 +263,7 @@ static BOOL encode_array( struct writer *w, IPropertyValue *pv, PropertyType typ
     }
 }
 
-/* "s:text", "i4:-7", ...; FALSE when it is no property value */
+/* "s:text", "i4:-7", ..., "fx:" and the bytes of what is not a number; FALSE when it is no property value */
 static BOOL encode_property( struct writer *w, IInspectable *value )
 {
     IPropertyValue *pv;
@@ -266,8 +283,8 @@ static BOOL encode_property( struct writer *w, IInspectable *value )
         case PropertyType_UInt32: { UINT32 v; IPropertyValue_GetUInt32( pv, &v ); write_format( w, L"u4:%u", v ); w->size = sizeof(v); break; }
         case PropertyType_Int64:  { INT64 v; IPropertyValue_GetInt64( pv, &v ); write_format( w, L"i8:%I64d", v ); w->size = sizeof(v); break; }
         case PropertyType_UInt64: { UINT64 v; IPropertyValue_GetUInt64( pv, &v ); write_format( w, L"u8:%I64u", v ); w->size = sizeof(v); break; }
-        case PropertyType_Single: { FLOAT v; IPropertyValue_GetSingle( pv, &v ); write_format( w, L"f4:%.9g", v ); w->size = sizeof(v); break; }
-        case PropertyType_Double: { DOUBLE v; IPropertyValue_GetDouble( pv, &v ); write_format( w, L"f8:%.17g", v ); w->size = sizeof(v); break; }
+        case PropertyType_Single: { FLOAT v; IPropertyValue_GetSingle( pv, &v ); if (v == v) write_format( w, L"f4:%.9g", v ); else { write_string( w, L"fx:" ); write_bytes( w, &v, sizeof(v) ); } w->size = sizeof(v); break; }
+        case PropertyType_Double: { DOUBLE v; IPropertyValue_GetDouble( pv, &v ); if (v == v) write_format( w, L"f8:%.17g", v ); else { write_string( w, L"fx:" ); write_bytes( w, &v, sizeof(v) ); } w->size = sizeof(v); break; }
         case PropertyType_Boolean: { boolean v; IPropertyValue_GetBoolean( pv, &v ); write_string( w, v ? L"b:1" : L"b:0" ); w->size = sizeof(v); break; }
         case PropertyType_Char16: { WCHAR v; IPropertyValue_GetChar16( pv, &v ); write_format( w, L"c:%u", v ); w->size = sizeof(v); break; }
         case PropertyType_DateTime: { DateTime v; IPropertyValue_GetDateTime( pv, &v ); write_format( w, L"dt:%I64d", v.UniversalTime ); w->size = sizeof(v); break; }
@@ -279,9 +296,7 @@ static BOOL encode_property( struct writer *w, IInspectable *value )
         case PropertyType_String:
             if (SUCCEEDED(IPropertyValue_GetString( pv, &text )))
             {
-                write_string( w, L"s:" );
-                write_string( w, WindowsGetStringRawBuffer( text, NULL ) );
-                w->size = (WindowsGetStringLen( text ) + 1) * sizeof(WCHAR);
+                write_string_value( w, text );
                 WindowsDeleteString( text );
             }
             else w->failed = E_FAIL;
@@ -324,7 +339,7 @@ static void encode_value( struct writer *w, IInspectable *value )
         IPropertySet_Release( set );
         return;
     }
-    w->failed = HRESULT_FROM_WIN32( ERROR_UNSUPPORTED_TYPE );
+    w->failed = E_INVALIDARG;   /* also for a PropertySet or a ValueSet (Windows 10 19045) */
 }
 
 static HRESULT decode_value( const WCHAR *text, size_t len, IInspectable **value );
@@ -419,21 +434,31 @@ static int hex_digit( WCHAR c )
     return -1;
 }
 
-static HRESULT decode_array( IPropertyValueStatics *statics, PropertyType type, const WCHAR *text, IInspectable **value )
+/* what write_bytes wrote; NULL when it is not that */
+static BYTE *read_bytes( const WCHAR *text, size_t *size )
 {
-    size_t i, size = wcslen( text ) / 2;
-    HRESULT hr = E_FAIL;
+    size_t i;
     BYTE *bytes;
 
-    if (wcslen( text ) % 2) return E_FAIL;
-    if (!(bytes = malloc( max( size, 1 ) ))) return E_OUTOFMEMORY;
-    for (i = 0; i < size; i++)
+    *size = wcslen( text ) / 2;
+    if (wcslen( text ) % 2 || !(bytes = malloc( max( *size, 1 ) ))) return NULL;
+    for (i = 0; i < *size; i++)
     {
         int high = hex_digit( text[i * 2] ), low = hex_digit( text[i * 2 + 1] );
 
-        if (high < 0 || low < 0) { free( bytes ); return E_FAIL; }
+        if (high < 0 || low < 0) { free( bytes ); return NULL; }
         bytes[i] = high << 4 | low;
     }
+    return bytes;
+}
+
+static HRESULT decode_array( IPropertyValueStatics *statics, PropertyType type, const WCHAR *text, IInspectable **value )
+{
+    HRESULT hr = E_FAIL;
+    BYTE *bytes;
+    size_t size;
+
+    if (!(bytes = read_bytes( text, &size ))) return E_FAIL;
     switch (type)
     {
 #define X(name, ctype) \
@@ -499,6 +524,28 @@ static HRESULT decode_value( const WCHAR *text, size_t len, IInspectable **value
                 hr = IPropertyValueStatics_CreateString( statics, string, value );
                 WindowsDeleteString( string );
             }
+        }
+        else if (!wcscmp( copy, L"sx" ))
+        {
+            HSTRING string;
+            size_t size;
+            BYTE *bytes = read_bytes( data, &size );
+
+            if (bytes && SUCCEEDED(hr = WindowsCreateString( (WCHAR *)bytes, size / sizeof(WCHAR), &string )))
+            {
+                hr = IPropertyValueStatics_CreateString( statics, string, value );
+                WindowsDeleteString( string );
+            }
+            free( bytes );
+        }
+        else if (!wcscmp( copy, L"fx" ))
+        {
+            size_t size;
+            BYTE *bytes = read_bytes( data, &size );
+
+            if (bytes && size == sizeof(FLOAT)) hr = IPropertyValueStatics_CreateSingle( statics, *(FLOAT *)bytes, value );
+            else if (bytes && size == sizeof(DOUBLE)) hr = IPropertyValueStatics_CreateDouble( statics, *(DOUBLE *)bytes, value );
+            free( bytes );
         }
         else if (!wcscmp( copy, L"i4" )) hr = IPropertyValueStatics_CreateInt32( statics, wcstol( data, NULL, 10 ), value );
         else if (!wcscmp( copy, L"u4" )) hr = IPropertyValueStatics_CreateUInt32( statics, wcstoul( data, NULL, 10 ), value );
@@ -702,7 +749,7 @@ static HRESULT settings_lookup( void *context, const WCHAR *key, IInspectable **
 }
 
 /* when the value cannot be stored nothing is written */
-static HRESULT settings_insert( void *context, const WCHAR *key, IInspectable *value, boolean *replaced )
+static HRESULT settings_insert( void *context, const WCHAR *key, IInspectable *value )
 {
     struct container *container = context;
     struct writer text = {0};
@@ -717,14 +764,11 @@ static HRESULT settings_insert( void *context, const WCHAR *key, IInspectable *v
         free( text.text );
         return text.failed ? text.failed : E_FAIL;
     }
-    if (RegCreateKeyExW( HKEY_CURRENT_USER, container->key, 0, NULL, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &hkey, NULL ))
+    if (RegCreateKeyExW( HKEY_CURRENT_USER, container->key, 0, NULL, 0, KEY_SET_VALUE, NULL, &hkey, NULL ))
     {
         free( text.text );
         return E_FAIL;
     }
-    /* whether it replaced one is asked first: with another writer of the name at this moment it can be wrong, the
-     * stored value cannot */
-    *replaced = !RegQueryValueExW( hkey, key, NULL, NULL, NULL, NULL );
     err = RegSetValueExW( hkey, key, 0, REG_SZ, (const BYTE *)text.text, (wcslen( text.text ) + 1) * sizeof(WCHAR) );
     RegCloseKey( hkey );
     free( text.text );
@@ -738,10 +782,11 @@ static HRESULT settings_remove( void *context, const WCHAR *key )
     HKEY hkey;
 
     if (!key[0]) return HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME );
-    if (RegOpenKeyExW( HKEY_CURRENT_USER, container->key, 0, KEY_SET_VALUE, &hkey )) return E_BOUNDS;
+    /* a name that is not there is no error (Windows 10 19045) */
+    if (RegOpenKeyExW( HKEY_CURRENT_USER, container->key, 0, KEY_SET_VALUE, &hkey )) return S_OK;
     err = RegDeleteValueW( hkey, key );
     RegCloseKey( hkey );
-    if (err == ERROR_FILE_NOT_FOUND) return E_BOUNDS;
+    if (err == ERROR_FILE_NOT_FOUND) return S_OK;
     return HRESULT_FROM_WIN32( err );
 }
 

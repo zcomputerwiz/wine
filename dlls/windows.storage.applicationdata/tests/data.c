@@ -560,6 +560,59 @@ static void test_composite_values(void)
     ok( hr == HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME ), "got hr %#lx.\n", hr );
     IMap_HSTRING_IInspectable_Clear( map );
 
+    /* nothing is lost on the way */
+    {
+        static const WCHAR zero[] = { 'a', 0, 'b' };
+        static const UINT64 nan = 0x7ff8000000001234;
+        IPropertyValueStatics *statics;
+        const WCHAR *buffer;
+        UINT32 len = 0;
+        HSTRING text;
+        DOUBLE d;
+
+        WindowsCreateString( L"n", 1, &key );
+        WindowsCreateString( RuntimeClass_Windows_Foundation_PropertyValue, wcslen( RuntimeClass_Windows_Foundation_PropertyValue ), &str );
+        hr = RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( str );
+
+        WindowsCreateString( zero, 3, &text );
+        hr = IPropertyValueStatics_CreateString( statics, text, &two );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        WindowsDeleteString( text );
+        hr = IMap_HSTRING_IInspectable_Insert( map, key, two, &replaced );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IInspectable_Release( two );
+        hr = IMap_HSTRING_IInspectable_Lookup( map, key, &value );
+        ok( hr == S_OK && value, "got hr %#lx, value %p.\n", hr, value );
+        IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&number );
+        text = NULL;
+        IPropertyValue_GetString( number, &text );
+        buffer = WindowsGetStringRawBuffer( text, &len );
+        ok( len == 3 && !memcmp( buffer, zero, sizeof(zero) ), "got %s.\n", debugstr_wn( buffer, len ) );
+        WindowsDeleteString( text );
+        IPropertyValue_Release( number );
+        IInspectable_Release( value );
+
+        memcpy( &d, &nan, sizeof(d) );
+        hr = IPropertyValueStatics_CreateDouble( statics, d, &two );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = IMap_HSTRING_IInspectable_Insert( map, key, two, &replaced );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IInspectable_Release( two );
+        hr = IMap_HSTRING_IInspectable_Lookup( map, key, &value );
+        ok( hr == S_OK && value, "got hr %#lx, value %p.\n", hr, value );
+        IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&number );
+        d = 0;
+        IPropertyValue_GetDouble( number, &d );
+        ok( !memcmp( &d, &nan, sizeof(d) ), "got %s.\n", wine_dbgstr_longlong( *(UINT64 *)&d ) );
+        IPropertyValue_Release( number );
+        IInspectable_Release( value );
+        IPropertyValueStatics_Release( statics );
+        WindowsDeleteString( key );
+        IMap_HSTRING_IInspectable_Clear( map );
+    }
+
     /* how much it takes: eight strings of 4000, one of them again, and after a removal another */
     two = create_string( 4000 );
     for (i = 0; i < 9; i++)

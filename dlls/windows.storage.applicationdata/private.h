@@ -49,8 +49,8 @@ typedef void (*property_set_enum_callback)( void *context, const WCHAR *key, IIn
 struct property_set_backend
 {
     HRESULT (*lookup)( void *context, const WCHAR *key, IInspectable **value );     /* S_OK and NULL: no such key */
-    HRESULT (*insert)( void *context, const WCHAR *key, IInspectable *value, boolean *replaced );
-    HRESULT (*remove)( void *context, const WCHAR *key );                           /* E_BOUNDS: no such key */
+    HRESULT (*insert)( void *context, const WCHAR *key, IInspectable *value );
+    HRESULT (*remove)( void *context, const WCHAR *key );                           /* S_OK also without such a key */
     HRESULT (*clear)( void *context, UINT32 *removed );
     HRESULT (*enumerate)( void *context, property_set_enum_callback callback, void *arg );
 };

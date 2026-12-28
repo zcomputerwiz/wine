@@ -398,37 +398,33 @@ static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key,
     struct store *store = impl->store;
     IInspectable *old = NULL, *copy;
     HRESULT hr = S_OK;
-    boolean was_there;
     UINT32 bytes;
 
     TRACE( "iface %p, key %s, value %p, replaced %p.\n", iface, debugstr_hstring( key ), value, replaced );
 
     if (!value)
     {
-        /* null takes the entry away; whether there was one or not settings say TRUE (Windows 10 19045), and a composite
-         * value FALSE (Windows 11) */
-        hr = map_Remove( iface, key );
-        if (FAILED(hr) && hr != E_BOUNDS) return hr;
+        /* null takes the entry away; whether there was one or not, settings say TRUE and raise a second event, a composite
+         * value says FALSE and raises one (Windows 10 19045) */
+        if (FAILED(hr = map_Remove( iface, key ))) return hr;
         if (replaced) *replaced = !!store->backend;
+        if (store->backend) raise_map_changed( impl, 1 );
         return S_OK;
     }
     if (store->backend)
     {
         /* the backend can refuse the value (a type that cannot be stored); then nothing has changed */
-        was_there = FALSE;
-        hr = store->backend->insert( store->context, WindowsGetStringRawBuffer( key, NULL ), value, &was_there );
-        if (SUCCEEDED(hr))
-        {
-            if (replaced) *replaced = was_there;
-            raise_map_changed( impl, 1 );
-        }
+        hr = store->backend->insert( store->context, WindowsGetStringRawBuffer( key, NULL ), value );
+        if (FAILED(hr)) return hr;
+        if (replaced) *replaced = TRUE;     /* also for a new name (Windows 10 and 11) */
+        raise_map_changed( impl, 1 );
         return hr;
     }
     if (FAILED(hr = composite_entry_copy( WindowsGetStringRawBuffer( key, NULL ), value, &copy, &bytes ))) return hr;
     if (FAILED(hr = store_put( store, key, copy, bytes, &old ))) old = copy;    /* not taken: the old value stays */
     if (old) IInspectable_Release( old );
     if (FAILED(hr)) return hr;
-    if (replaced) *replaced = TRUE;     /* also for a new name (Windows 11) */
+    if (replaced) *replaced = TRUE;
     raise_map_changed( impl, 1 );
     return hr;
 }
