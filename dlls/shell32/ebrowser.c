@@ -70,6 +70,8 @@ typedef struct _ExplorerBrowserImpl {
         DWORD nstc_cookie;
         UINT width;
         BOOL show;
+        BOOL stale;      /* the tree does not show the current folder yet */
+        BOOL selecting;  /* navpane_show_current() is changing the selection */
         RECT rc;
     } navpane;
 
@@ -96,6 +98,7 @@ typedef struct _ExplorerBrowserImpl {
 } ExplorerBrowserImpl;
 
 static void initialize_navpane(ExplorerBrowserImpl *This, HWND hwnd_parent, RECT *rc);
+static void navpane_show_current(ExplorerBrowserImpl *This);
 
 /**************************************************************************
  * Event functions.
@@ -336,6 +339,8 @@ static void size_panes(ExplorerBrowserImpl *This)
                This->sv_rc.left, This->sv_rc.top,
                This->sv_rc.right - This->sv_rc.left, This->sv_rc.bottom - This->sv_rc.top,
                TRUE);
+
+    if(This->navpane.stale && (This->eb_options & EBO_SHOWFRAMES)) navpane_show_current(This);
 }
 
 static HRESULT create_new_shellview(ExplorerBrowserImpl *This, IShellItem *psi)
@@ -625,6 +630,7 @@ static LRESULT navpane_on_wm_create(HWND hwnd, CREATESTRUCTW *crs)
 
             This->navpane.pnstc2 = pnstc2;
             This->navpane.nstc_cookie = cookie;
+            This->navpane.stale = TRUE;
 
             return TRUE;
         }
@@ -634,6 +640,49 @@ static LRESULT navpane_on_wm_create(HWND hwnd, CREATESTRUCTW *crs)
     ERR("Failed (0x%08lx)\n", hr);
 
     return FALSE;
+}
+
+/* Open the tree down to the current folder and select it there. When a folder on the way is not in the tree (a hidden one),
+ * the last one that is gets selected. */
+static void navpane_show_current(ExplorerBrowserImpl *This)
+{
+    IShellItem *psi, *found = NULL;
+    LPITEMIDLIST pidl, end;
+    HRESULT hr;
+    USHORT cb;
+
+    This->navpane.stale = FALSE;
+    if(!This->navpane.show || !This->navpane.pnstc2 || !This->current_pidl) return;
+    if(!(pidl = ILClone(This->current_pidl))) return;
+
+    This->navpane.selecting = TRUE;
+    for(end = pidl; end; end = ILGetNext(end))
+    {
+        /* the folder on the way that ends here */
+        cb = end->mkid.cb;
+        end->mkid.cb = 0;
+        hr = SHCreateItemFromIDList(pidl, &IID_IShellItem, (void**)&psi);
+        end->mkid.cb = cb;
+        if(FAILED(hr)) break;
+        if(cb)
+            hr = INameSpaceTreeControl2_SetItemState(This->navpane.pnstc2, psi, NSTCIS_EXPANDED, NSTCIS_EXPANDED);
+        else
+            hr = INameSpaceTreeControl2_EnsureItemVisible(This->navpane.pnstc2, psi);
+        if(FAILED(hr))
+        {
+            IShellItem_Release(psi);
+            break;
+        }
+        if(found) IShellItem_Release(found);
+        found = psi;
+    }
+    ILFree(pidl);
+    if(found)
+    {
+        INameSpaceTreeControl2_SetItemState(This->navpane.pnstc2, found, NSTCIS_SELECTED, NSTCIS_SELECTED);
+        IShellItem_Release(found);
+    }
+    This->navpane.selecting = FALSE;
 }
 
 static LRESULT navpane_on_wm_size_move(ExplorerBrowserImpl *This)
@@ -1041,6 +1090,7 @@ static HRESULT WINAPI IExplorerBrowser_fnSetOptions(IExplorerBrowser *iface,
                                                     EXPLORER_BROWSER_OPTIONS dwFlag)
 {
     ExplorerBrowserImpl *This = impl_from_IExplorerBrowser(iface);
+    BOOL changed;
     static const EXPLORER_BROWSER_OPTIONS unsupported_options =
         EBO_ALWAYSNAVIGATE | EBO_NOWRAPPERWINDOW | EBO_HTMLSHAREPOINTVIEW | EBO_NOPERSISTVIEWSTATE;
 
@@ -1049,7 +1099,16 @@ static HRESULT WINAPI IExplorerBrowser_fnSetOptions(IExplorerBrowser *iface,
     if(dwFlag & unsupported_options)
         FIXME("Flags 0x%08x contains unsupported options.\n", dwFlag);
 
+    changed = (dwFlag ^ This->eb_options) & EBO_SHOWFRAMES;
     This->eb_options = dwFlag;
+    if(changed && This->hwnd_main)
+    {
+        /* The caller may set the same rectangle again, or none. The tree may also be somewhere else since it was hidden:
+         * size_panes() brings it to the current folder. */
+        This->navpane.stale = TRUE;
+        update_layout(This);
+        size_panes(This);
+    }
 
     return S_OK;
 }
@@ -1202,16 +1261,7 @@ static HRESULT WINAPI IExplorerBrowser_fnBrowseToIDList(IExplorerBrowser *iface,
     This->current_pidl = absolute_pidl;
 
     /* Expand the NameSpaceTree to the current location. */
-    if(This->navpane.show && This->navpane.pnstc2)
-    {
-        IShellItem *psi;
-        hr = SHCreateItemFromIDList(This->current_pidl, &IID_IShellItem, (void**)&psi);
-        if(SUCCEEDED(hr))
-        {
-            INameSpaceTreeControl2_EnsureItemVisible(This->navpane.pnstc2, psi);
-            IShellItem_Release(psi);
-        }
-    }
+    if(This->eb_options & EBO_SHOWFRAMES) navpane_show_current(This);
 
     return S_OK;
 }
@@ -1880,6 +1930,9 @@ static HRESULT WINAPI NSTCEvents_fnOnSelectionChanged(INameSpaceTreeControlEvent
     IShellItem *psi;
     HRESULT hr;
     TRACE("%p (%p)\n", This, psiaSelection);
+
+    /* the selection follows the folder that is shown, not the other way round */
+    if(This->navpane.selecting) return S_OK;
 
     hr = IShellItemArray_GetItemAt(psiaSelection, 0, &psi);
     if(SUCCEEDED(hr))
