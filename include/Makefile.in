@@ -1214,6 +1214,7 @@ SOURCES = \
 	wine/wex_appx_record.h \
 	wine/wex_bootmode.h \
 	wine/wex_caller.h \
+	wine/wex_command_image.h \
 	wine/wex_eventlog.h \
 	wine/wex_evtlog_write.h \
 	wine/wex_hotkey.h \
