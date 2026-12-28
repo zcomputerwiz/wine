@@ -4837,6 +4837,33 @@ static void check_cow_break_symlink( HANDLE root, int root_fd, const char *unix_
 }
 
 
+/* WineExplorer B429: who overwrites a file replaces its attributes, too. Unix keeps the mode. A read-only file can be overwritten
+ * only by those who don't need its write permission: an elevated program in the machine root, and root. */
+static void replace_readonly_attribute( HANDLE handle, UINT attributes )
+{
+    int fd, needs_close;
+    struct stat st;
+
+    if (server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )) return;
+    if (!fstat( fd, &st ) && S_ISREG( st.st_mode ) && !(st.st_mode & S_IWUSR) &&
+        fd_set_file_info( fd, attributes, FALSE ) && sysrun_client_is_system())
+    {
+        /* the file belongs to another uid */
+        SERVER_START_REQ( set_owned_file_info )
+        {
+            req->handle      = wine_server_obj_handle( handle );
+            req->attributes  = attributes;
+            req->atime       = 0;
+            req->mtime       = 0;
+            req->force_xattr = FALSE;
+            if (wine_server_call( req )) WARN( "%p stays read-only\n", handle );
+        }
+        SERVER_END_REQ;
+    }
+    if (needs_close) close( fd );
+}
+
+
 /******************************************************************************
  *              NtCreateFile   (NTDLL.@)
  */
@@ -4963,6 +4990,9 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
                 if (needs_close) close( fd );
             }
         }
+        else if ((io->Information == FILE_OVERWRITTEN || io->Information == FILE_SUPERSEDED) &&
+                 !(attributes & FILE_ATTRIBUTE_READONLY))
+            replace_readonly_attribute( *handle, attributes | FILE_ATTRIBUTE_NORMAL );
     }
     else if (status == STATUS_TOO_MANY_OPENED_FILES)
     {
