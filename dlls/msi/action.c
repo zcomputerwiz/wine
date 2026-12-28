@@ -5116,6 +5116,8 @@ static UINT unpublish_icons( MSIPACKAGE *package )
     return ERROR_SUCCESS;
 }
 
+/* WineExplorer (B421): the key goes with its last product only. Stock Wine asks for the longest class name instead of the
+ * number of values, which is always 0: the other products of the upgrade code were lost, and no upgrade found them */
 static void remove_product_upgrade_code( MSIPACKAGE *package )
 {
     WCHAR *code, product[SQUASHED_GUID_SIZE];
@@ -5132,21 +5134,21 @@ static void remove_product_upgrade_code( MSIPACKAGE *package )
     if (!MSIREG_OpenUpgradeCodesKey( code, package->Context, &hkey, FALSE ))
     {
         RegDeleteValueW( hkey, product );
-        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL );
+        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
         RegCloseKey( hkey );
         if (!res && !count) MSIREG_DeleteUpgradeCodesKey( code, package->Context );
     }
     if (!MSIREG_OpenUserUpgradeCodesKey( code, &hkey, FALSE ))
     {
         RegDeleteValueW( hkey, product );
-        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL );
+        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
         RegCloseKey( hkey );
         if (!res && !count) MSIREG_DeleteUserUpgradeCodesKey( code );
     }
     if (!MSIREG_OpenClassesUpgradeCodesKey( code, &hkey, FALSE ))
     {
         RegDeleteValueW( hkey, product );
-        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL );
+        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
         RegCloseKey( hkey );
         if (!res && !count) MSIREG_DeleteClassesUpgradeCodesKey( code );
     }
