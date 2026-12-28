@@ -318,7 +318,7 @@ static void paint_graph(HWND hwnd, HDC hdc)
     FillSolidRect(mem, &rc, RGB(0, 0, 0));
 
     plot = rc;
-    if (TaskManagerSettings.NetShowScale) plot.left = SCALE_WIDTH;
+    if (TaskManagerSettings.NetShowScale) plot.left = TaskManager_Scale(SCALE_WIDTH);
     scale = graph_scale(a, (plot.right - plot.left) / GRAPH_STEP + 1);
 
     grid = CreatePen(PS_SOLID, 1, GRID_COLOR);
