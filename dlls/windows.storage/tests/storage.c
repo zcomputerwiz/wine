@@ -3284,6 +3284,7 @@ static const WCHAR *picked_path( void *item )
 static void set_answer( const WCHAR *dir, const WCHAR *name )
 {
     if (!dir) picker_answer[0] = 0;
+    else if (!dir[0]) lstrcpynW( picker_answer, name, ARRAY_SIZE(picker_answer) );
     else swprintf( picker_answer, ARRAY_SIZE(picker_answer), L"%s\\%s", dir, name );
 }
 
@@ -3623,50 +3624,47 @@ static void test_Pickers(void)
     }
     IFileOpenPicker_Release( open );
 
-    /* SettingsIdentifier remembers the last folder per app+identifier */
-    if (!picker_stuck && (open = (IFileOpenPicker *)create_picker( L"Windows.Storage.Pickers.FileOpenPicker", &IID_IFileOpenPicker )))
+    /* a picker starts where the last one of the application with this SettingsIdentifier was left: a name without a path tells */
+    if (!picker_stuck)
     {
-        HSTRING ident;
-        bind_picker( open );
-        IFileOpenPicker_get_FileTypeFilter( open, &filter );
-        vector_append( filter, L".txt" );
-        IVector_HSTRING_Release( filter );
-        IFileOpenPicker_put_ViewMode( open, PickerViewMode_Thumbnail );
-        WindowsCreateString( L"WexTestIdent1", wcslen( L"WexTestIdent1" ), &ident );
-        IFileOpenPicker_put_SettingsIdentifier( open, ident );
-        WindowsDeleteString( ident );
-        file = pick_file( open, NULL, dir, L"a.txt", &done );
-        if (file) IStorageFile_Release( file );
-        IFileOpenPicker_Release( open );
-
-        if (GetProcAddress( GetModuleHandleA( "ntdll" ), "wine_get_version" ))
+        static const struct { const WCHAR *ident; BOOL path; } picks[] =
         {
-            HKEY root = NULL;
-            BOOL found_dir = FALSE;
-            if (!RegOpenKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\Windows.Storage\\Pickers", 0,
-                                KEY_ENUMERATE_SUB_KEYS, &root ))
+            { L"WexTestIdent1", TRUE },   /* there by a path */
+            { L"WexTestIdent1", FALSE },  /* and there is the start of the next */
+            { NULL, TRUE },               /* another memory without one */
+            { NULL, FALSE },
+        };
+
+        WCHAR kept[MAX_PATH];   /* a folder for temporary files is not remembered */
+
+        GetEnvironmentVariableW( L"USERPROFILE", kept, MAX_PATH );
+        wcscat( kept, L"\\wextestpick" );
+        CreateDirectoryW( kept, NULL );
+        create_test_file( kept, L"b.txt", 4 );
+        for (i = 0; i < ARRAY_SIZE(picks) && !picker_stuck; i++)
+        {
+            if (!(open = (IFileOpenPicker *)create_picker( L"Windows.Storage.Pickers.FileOpenPicker", &IID_IFileOpenPicker ))) break;
+            bind_picker( open );
+            IFileOpenPicker_get_FileTypeFilter( open, &filter );
+            vector_append( filter, L".txt" );
+            IVector_HSTRING_Release( filter );
+            IFileOpenPicker_put_ViewMode( open, PickerViewMode_Thumbnail );
+            IFileOpenPicker_put_SuggestedStartLocation( open, PickerLocationId_Desktop );
+            if (picks[i].ident)
             {
-                WCHAR app[MAX_PATH], saved[MAX_PATH];
-                DWORD idx = 0, app_len, val_len, type;
-                while (app_len = ARRAY_SIZE(app), !RegEnumKeyExW( root, idx++, app, &app_len, NULL, NULL, NULL, NULL ))
-                {
-                    HKEY sub = NULL;
-                    WCHAR subkey[MAX_PATH + 64];
-                    swprintf( subkey, ARRAY_SIZE(subkey), L"%s\\WexTestIdent1", app );
-                    if (!RegOpenKeyExW( root, subkey, 0, KEY_QUERY_VALUE, &sub ))
-                    {
-                        val_len = sizeof(saved);
-                        if (!RegQueryValueExW( sub, L"LastFolder", NULL, &type, (BYTE *)saved, &val_len ) &&
-                            type == REG_SZ && !wcsicmp( saved, dir ))
-                            found_dir = TRUE;
-                        RegCloseKey( sub );
-                        RegDeleteKeyW( root, subkey );
-                    }
-                }
-                RegCloseKey( root );
+                WindowsCreateString( picks[i].ident, wcslen( picks[i].ident ), &str );
+                IFileOpenPicker_put_SettingsIdentifier( open, str );
+                WindowsDeleteString( str );
             }
-            ok( found_dir, "SettingsIdentifier did not remember picked folder %s\n", debugstr_w( dir ) );
+            file = pick_file( open, NULL, picks[i].path ? kept : L"", L"b.txt", &done );
+            swprintf( path, MAX_PATH, L"%s\\b.txt", kept );
+            ok( done && file && !wcsicmp( picked_path( file ), path ), "%u: got done %d, path %s\n", i, done, debugstr_w( picked_path( file ) ) );
+            if (file) IStorageFile_Release( file );
+            IFileOpenPicker_Release( open );
         }
+        swprintf( path, MAX_PATH, L"%s\\b.txt", kept );
+        DeleteFileW( path );
+        RemoveDirectoryW( kept );
     }
 
     /* the save picker creates the file, and gives a name the extension of the chosen type */

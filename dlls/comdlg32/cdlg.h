@@ -178,6 +178,17 @@ int FILEDLG95_ValidatePathAction(LPWSTR lpstrPathAndFile, IShellFolder **ppsf,
                                  HWND hwnd, DWORD flags, BOOL isSaveDlg, int defAction);
 int COMDLG32_SplitFileNames(LPWSTR lpstrEdit, UINT nStrLen, LPWSTR *lpstrFileList, UINT *sizeUsed);
 void FILEDLG95_OnOpenMessage(HWND hwnd, int idCaption, int idText);
+DWORD mru_get_list(HKEY hkey, DWORD *list, DWORD max);
+void mru_set_first(HKEY hkey, DWORD *list, DWORD count, DWORD pos, DWORD max, const void *data, DWORD size);
+
+/* lastfolder.c */
+IShellItem *last_folder_load(const GUID *client);
+void last_folder_save(const GUID *client, IShellItem *folder);
+void last_folder_clear(const GUID *client);
+BOOL last_folder_load_path(WCHAR path[MAX_PATH]);
+void last_folder_save_path(const WCHAR *filename);
+void last_rect_apply(const GUID *client, HWND hwnd);
+void last_rect_save(const GUID *client, HWND hwnd);
 
 extern BOOL GetFileName31A( OPENFILENAMEA *lpofn, UINT dlgType );
 extern BOOL GetFileName31W( OPENFILENAMEW *lpofn, UINT dlgType );

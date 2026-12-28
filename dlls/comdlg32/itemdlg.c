@@ -40,6 +40,9 @@
 #define IDC_NAVFORWARD       202
 #define IDC_NAVUP            203
 
+/* go to the folder of SetFolder, which was called in an event */
+#define WM_ITEMDLG_BROWSE    (WM_USER + 0x301)
+
 #include <initguid.h>
 /* This seems to be another version of IID_IFileDialogCustomize. If
  * there is any difference I have yet to find it. */
@@ -145,6 +148,7 @@ typedef struct FileDialogImpl {
     DWORD opendropdown_selection;
 
     GUID client_guid;
+    BOOL folder_changing, folder_change;    /* in these events of the program */
 
     HANDLE user_actctx;
 } FileDialogImpl;
@@ -192,7 +196,9 @@ static HRESULT events_OnFolderChanging(FileDialogImpl *This, IShellItem *folder)
     LIST_FOR_EACH_ENTRY(cursor, &This->events_clients, events_client, entry)
     {
         TRACE("Notifying %p\n", cursor);
+        This->folder_changing = TRUE;
         hr = IFileDialogEvents_OnFolderChanging(cursor->pfde, (IFileDialog*)&This->IFileDialog2_iface, folder);
+        This->folder_changing = FALSE;
         if(FAILED(hr) && hr != E_NOTIMPL)
             break;
     }
@@ -218,7 +224,9 @@ static void events_OnFolderChange(FileDialogImpl *This)
     LIST_FOR_EACH_ENTRY(cursor, &This->events_clients, events_client, entry)
     {
         TRACE("Notifying %p\n", cursor);
+        This->folder_change = TRUE;
         IFileDialogEvents_OnFolderChange(cursor->pfde, (IFileDialog*)&This->IFileDialog2_iface);
+        This->folder_change = FALSE;
     }
 
     if (This->user_actctx != INVALID_HANDLE_VALUE)
@@ -599,6 +607,92 @@ static BOOL shell_item_exists(IShellItem* shellitem)
     return result;
 }
 
+/* the folder of the result is where the next dialog of the program, or with its client GUID, starts */
+static void remember_folder(FileDialogImpl *This)
+{
+    IShellItem *item, *folder;
+
+    if(FAILED(IShellItemArray_GetItemAt(This->psia_results, 0, &item)))
+        return;
+    if(This->options & FOS_PICKFOLDERS)
+        IShellItem_AddRef(folder = item);
+    else if(FAILED(IShellItem_GetParent(item, &folder)))
+        folder = NULL;
+    if(folder)
+    {
+        last_folder_save(&This->client_guid, folder);
+        IShellItem_Release(folder);
+    }
+    IShellItem_Release(item);
+}
+
+/* What the program has set, else the last folder, else the program's default, else the documents (Windows 10 19045), and the
+ * desktop, which is always there. *next is 0 at first; a further call gives the one after it, NULL at the end. */
+static IShellItem *get_start_folder(FileDialogImpl *This, UINT *next)
+{
+    IShellItem *folder = NULL;
+    WCHAR path[MAX_PATH];
+    ITEMIDLIST *pidl;
+
+    while(!folder)
+    {
+        switch((*next)++)
+        {
+        case 0:
+            if((folder = This->psi_setfolder))
+                IShellItem_AddRef(folder);
+            break;
+        case 1:
+            folder = last_folder_load(&This->client_guid);
+            break;
+        case 2:
+            if((folder = This->psi_defaultfolder))
+                IShellItem_AddRef(folder);
+            break;
+        case 3:
+            /* the folder itself and not the entry of the desktop for it, which has no path */
+            if(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, SHGFP_TYPE_CURRENT, path) != S_OK ||
+               FAILED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void**)&folder)))
+                folder = NULL;
+            break;
+        case 4:
+            if(FAILED(SHGetFolderLocation(NULL, CSIDL_DESKTOP, NULL, 0, &pidl)))
+                break;
+            if(FAILED(SHCreateItemFromIDList(pidl, &IID_IShellItem, (void**)&folder)))
+                folder = NULL;
+            ILFree(pidl);
+            break;
+        default:
+            return NULL;
+        }
+    }
+    return folder;
+}
+
+/* OK in a folder dialog without a name takes the folder that is shown */
+static HRESULT pick_shown_folder(FileDialogImpl *This)
+{
+    WCHAR *path;
+
+    if(!This->psi_folder)
+        return E_FAIL;
+    if(This->options & FOS_FORCEFILESYSTEM)
+    {
+        if(FAILED(IShellItem_GetDisplayName(This->psi_folder, SIGDN_FILESYSPATH, &path)))
+            return E_FAIL;
+        CoTaskMemFree(path);
+    }
+    if(This->psia_results)
+        IShellItemArray_Release(This->psia_results);
+    This->psia_results = NULL;
+    if(FAILED(SHCreateShellItemArrayFromShellItem(This->psi_folder, &IID_IShellItemArray, (void**)&This->psia_results)))
+        return E_FAIL;
+    if(events_OnFileOk(This) != S_OK)
+        return E_FAIL;
+    remember_folder(This);
+    return S_OK;
+}
+
 static HRESULT on_default_action(FileDialogImpl *This)
 {
     IShellFolder *psf_parent, *psf_desktop;
@@ -616,7 +710,8 @@ static HRESULT on_default_action(FileDialogImpl *This)
         file_count = COMDLG32_SplitFileNames(tmp_files, len, &files, &size_used);
         CoTaskMemFree(tmp_files);
     }
-    if(!file_count) return E_FAIL;
+    if(!file_count)
+        return This->options & FOS_PICKFOLDERS ? pick_shown_folder(This) : E_FAIL;
 
     hr = SHGetIDListFromObject((IUnknown*)This->psi_folder, &current_folder);
     if(FAILED(hr))
@@ -784,7 +879,10 @@ static HRESULT on_default_action(FileDialogImpl *This)
             }
 
             if(events_OnFileOk(This) == S_OK)
+            {
+                remember_folder(This);
                 ret = S_OK;
+            }
         }
         break;
 
@@ -1943,12 +2041,39 @@ static void update_layout(FileDialogImpl *This)
     return;
 }
 
+/* the browser goes to a folder that this user may not list, or that is gone, and shows it empty */
+static BOOL folder_can_be_shown(IShellItem *folder)
+{
+    WIN32_FIND_DATAW data;
+    WCHAR *path, *pattern;
+    BOOL ret = TRUE;
+    HANDLE find;
+
+    if(FAILED(IShellItem_GetDisplayName(folder, SIGDN_FILESYSPATH, &path)))
+        return TRUE;
+    if((pattern = malloc((lstrlenW(path) + 3) * sizeof(WCHAR))))
+    {
+        lstrcpyW(pattern, path);
+        if(pattern[0] && pattern[lstrlenW(pattern) - 1] != '\\')
+            lstrcatW(pattern, L"\\");
+        lstrcatW(pattern, L"*");
+        if((find = FindFirstFileW(pattern, &data)) != INVALID_HANDLE_VALUE)
+            FindClose(find);
+        else
+            ret = GetLastError() == ERROR_FILE_NOT_FOUND;   /* an empty drive */
+        free(pattern);
+    }
+    CoTaskMemFree(path);
+    return ret;
+}
+
 static HRESULT init_explorerbrowser(FileDialogImpl *This)
 {
     IShellItem *psi_folder;
     IObjectWithSite *client;
     FOLDERSETTINGS fos;
     RECT rc = {0};
+    UINT next = 0;
     HRESULT hr;
 
     /* Create ExplorerBrowser instance */
@@ -1992,9 +2117,18 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
             ERR("SetSite failed, 0x%08lx\n", hr);
     }
 
-    /* Browse somewhere */
-    psi_folder = This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder;
-    IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psi_folder, SBSP_DEFBROWSER);
+    /* Browse to the first folder that can be shown, also when it is the one of SetFolder that cannot (Windows 10 19045) */
+    while((psi_folder = get_start_folder(This, &next)))
+    {
+        if(folder_can_be_shown(psi_folder))
+            hr = IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)psi_folder, SBSP_DEFBROWSER);
+        else
+            hr = E_ACCESSDENIED;
+        IShellItem_Release(psi_folder);
+        if(SUCCEEDED(hr))
+            break;
+        TRACE("folder %u is not shown, hr 0x%08lx\n", next, hr);
+    }
 
     return S_OK;
 }
@@ -2187,6 +2321,7 @@ static LRESULT on_wm_initdialog(HWND hwnd, LPARAM lParam)
     init_toolbar(This, hwnd);
     update_control_text(This);
     update_layout(This);
+    last_rect_apply(&This->client_guid, hwnd);
 
     if(This->filterspec_count)
         events_OnTypeChange(This);
@@ -2218,6 +2353,8 @@ static LRESULT on_wm_getminmaxinfo(FileDialogImpl *This, LPARAM lparam)
 static LRESULT on_wm_destroy(FileDialogImpl *This)
 {
     TRACE("%p\n", This);
+
+    last_rect_save(&This->client_guid, This->dlg_hwnd);
 
     if(This->peb)
     {
@@ -2353,6 +2490,8 @@ static LRESULT on_wm_command(FileDialogImpl *This, WPARAM wparam, LPARAM lparam)
     return FALSE;
 }
 
+static void browse_to_set_folder(FileDialogImpl *This);
+
 static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam, LPARAM lparam)
 {
     FileDialogImpl *This = (FileDialogImpl*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -2378,6 +2517,9 @@ static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam,
         }
         return FALSE;
     case WM_DESTROY:          return on_wm_destroy(This);
+    case WM_ITEMDLG_BROWSE:
+        browse_to_set_folder(This);
+        return TRUE;
     }
 
     return FALSE;
@@ -2732,6 +2874,19 @@ static HRESULT WINAPI IFileDialog2_fnSetDefaultFolder(IFileDialog2 *iface, IShel
     return S_OK;
 }
 
+static void browse_to_set_folder(FileDialogImpl *This)
+{
+    int order;
+
+    if(!This->peb || !This->psi_setfolder)
+        return;
+    /* nothing to do in the folder itself: it would raise the events again, in which a program may call SetFolder (on Windows
+     * that has no end) */
+    if(This->psi_folder && IShellItem_Compare(This->psi_setfolder, This->psi_folder, SICHINT_CANONICAL, &order) == S_OK && !order)
+        return;
+    IExplorerBrowser_BrowseToObject(This->peb, (IUnknown*)This->psi_setfolder, SBSP_DEFBROWSER);
+}
+
 static HRESULT WINAPI IFileDialog2_fnSetFolder(IFileDialog2 *iface, IShellItem *psi)
 {
     FileDialogImpl *This = impl_from_IFileDialog2(iface);
@@ -2744,12 +2899,23 @@ static HRESULT WINAPI IFileDialog2_fnSetFolder(IFileDialog2 *iface, IShellItem *
     if(This->psi_setfolder)
         IShellItem_AddRef(This->psi_setfolder);
 
+    /* A dialog that is shown goes there; from OnFolderChange only afterwards, when the browser has done with the other folder.
+     * In OnFolderChanging the change that is under way is the later one and wins (Windows 10 19045). */
+    if(psi && This->dlg_hwnd && This->peb && !This->folder_changing)
+    {
+        if(This->folder_change)
+            PostMessageW(This->dlg_hwnd, WM_ITEMDLG_BROWSE, 0, 0);
+        else
+            browse_to_set_folder(This);
+    }
+
     return S_OK;
 }
 
 static HRESULT WINAPI IFileDialog2_fnGetFolder(IFileDialog2 *iface, IShellItem **ppsi)
 {
     FileDialogImpl *This = impl_from_IFileDialog2(iface);
+    UINT next = 0;
     TRACE("%p (%p)\n", This, ppsi);
     if(!ppsi)
         return E_INVALIDARG;
@@ -2757,21 +2923,12 @@ static HRESULT WINAPI IFileDialog2_fnGetFolder(IFileDialog2 *iface, IShellItem *
     /* FIXME:
        If the dialog is shown, return the current(ly selected) folder. */
 
-    *ppsi = NULL;
-    if(This->psi_folder)
-        *ppsi = This->psi_folder;
-    else if(This->psi_setfolder)
-        *ppsi = This->psi_setfolder;
-    else if(This->psi_defaultfolder)
-        *ppsi = This->psi_defaultfolder;
-
-    if(*ppsi)
-    {
+    if((*ppsi = This->psi_folder))
         IShellItem_AddRef(*ppsi);
-        return S_OK;
-    }
+    else
+        *ppsi = get_start_folder(This, &next);
 
-    return E_FAIL;
+    return *ppsi ? S_OK : E_FAIL;
 }
 
 static HRESULT WINAPI IFileDialog2_fnGetCurrentSelection(IFileDialog2 *iface, IShellItem **ppsi)
@@ -2922,8 +3079,10 @@ static HRESULT WINAPI IFileDialog2_fnSetClientGuid(IFileDialog2 *iface, REFGUID 
 static HRESULT WINAPI IFileDialog2_fnClearClientData(IFileDialog2 *iface)
 {
     FileDialogImpl *This = impl_from_IFileDialog2(iface);
-    FIXME("stub - %p\n", This);
-    return E_NOTIMPL;
+    TRACE("%p\n", This);
+    last_folder_clear(&This->client_guid);
+    /* the folder is forgotten and this is the answer all the same (Windows 10 19045) */
+    return E_FAIL;
 }
 
 static HRESULT WINAPI IFileDialog2_fnSetFilter(IFileDialog2 *iface, IShellItemFilter *pFilter)
@@ -3400,8 +3559,26 @@ static HRESULT WINAPI IFileSaveDialog_fnSetFilter(IFileSaveDialog *iface, IShell
 static HRESULT WINAPI IFileSaveDialog_fnSetSaveAsItem(IFileSaveDialog* iface, IShellItem *psi)
 {
     FileDialogImpl *This = impl_from_IFileSaveDialog(iface);
-    FIXME("stub - %p (%p)\n", This, psi);
-    return E_NOTIMPL;
+    IShellItem *folder;
+    WCHAR *name;
+    HRESULT hr;
+
+    TRACE("%p (%p)\n", This, psi);
+
+    if(!psi)
+        return S_OK;
+    /* the dialog starts in the folder of the item, with its name (Windows 10 19045) */
+    if(FAILED(IShellItem_GetParent(psi, &folder)))
+        return MK_E_NOOBJECT;
+    if(SUCCEEDED(hr = IShellItem_GetDisplayName(psi, SIGDN_PARENTRELATIVEPARSING, &name)))
+    {
+        hr = IFileDialog2_SetFolder(&This->IFileDialog2_iface, folder);
+        if(SUCCEEDED(hr))
+            hr = IFileDialog2_SetFileName(&This->IFileDialog2_iface, name);
+        CoTaskMemFree(name);
+    }
+    IShellItem_Release(folder);
+    return hr;
 }
 
 static HRESULT WINAPI IFileSaveDialog_fnSetProperties(IFileSaveDialog* iface, IPropertyStore *pStore)
@@ -4784,7 +4961,6 @@ static HRESULT FileDialog_constructor(IUnknown *pUnkOuter, REFIID riid, void **p
 {
     FileDialogImpl *fdimpl;
     HRESULT hr;
-    IShellFolder *psf;
     TRACE("%p, %s, %p\n", pUnkOuter, debugstr_guid(riid), ppv);
 
     if(!ppv)
@@ -4824,12 +5000,6 @@ static HRESULT FileDialog_constructor(IUnknown *pUnkOuter, REFIID riid, void **p
     }
 
     list_init(&fdimpl->events_clients);
-
-    /* FIXME: The default folder setting should be restored for the
-     * application if it was previously set. */
-    SHGetDesktopFolder(&psf);
-    SHGetItemFromObject((IUnknown*)psf, &IID_IShellItem, (void**)&fdimpl->psi_defaultfolder);
-    IShellFolder_Release(psf);
 
     hr = init_custom_controls(fdimpl);
     if(FAILED(hr))

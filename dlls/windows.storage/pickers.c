@@ -44,6 +44,7 @@
 #include "objbase.h"
 #include "winuser.h"
 #include "roapi.h"
+#include "appmodel.h"
 #include "shlobj.h"
 #include "knownfolders.h"
 
@@ -736,77 +737,29 @@ static HRESULT save_path_fixup( struct pick_params *params, IFileDialog *dialog 
     return S_OK;
 }
 
-/* Per-app + SettingsIdentifier last-folder memory (HKCU\Software\Wine\Windows.Storage\Pickers\<app>_<hash>\<id>).
- * Per Windows documentation, a remembered folder for SettingsIdentifier takes precedence over SuggestedStartLocation. */
-static BOOL picker_settings_key( const WCHAR *ident, WCHAR *out, DWORD out_len )
+/* The file dialog remembers the folder for a client GUID: one for each application and SettingsIdentifier (which may be empty).
+ * The application is the package's family, so that an update keeps it, or the program's file. */
+static void picker_client_guid( const WCHAR *ident, GUID *guid )
 {
-    WCHAR exe[MAX_PATH], clean_id[128];
-    const WCHAR *base;
-    unsigned __int64 hash = 14695981039346656037ull;
-    DWORD len, i, j = 0;
+    static const UINT64 prime = 1099511628211ull;
+    UINT64 hash[2] = { 14695981039346656037ull, 1469598103934665603ull };   /* FNV-1a, from two starts */
+    const WCHAR *parts[2];
+    WCHAR app[MAX_PATH], ch;
+    UINT32 length = ARRAY_SIZE(app);
+    unsigned int i, j, k;
 
-    if (!ident || !ident[0]) return FALSE;
-    len = GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) );
-    if (!len || len >= ARRAY_SIZE(exe)) return FALSE;
-    for (i = 0; i < len; i++)
-    {
-        WCHAR ch = exe[i];
-        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-        hash ^= ch;
-        hash *= 1099511628211ull;
-    }
-    base = wcsrchr( exe, '\\' );
-    base = base ? base + 1 : exe;
-
-    for (i = 0; ident[i] && j + 1 < ARRAY_SIZE(clean_id); i++)
-    {
-        WCHAR ch = ident[i];
-        if (ch == '\\' || ch == '/' || ch == ':') ch = '_';
-        clean_id[j++] = ch;
-    }
-    clean_id[j] = 0;
-    swprintf( out, out_len, L"Software\\Wine\\Windows.Storage\\Pickers\\%s_%016I64x\\%s", base, hash, clean_id );
-    return TRUE;
-}
-
-static BOOL picker_load_folder( const WCHAR *ident, WCHAR *out, DWORD out_len )
-{
-    WCHAR subkey[MAX_PATH + 192];
-    DWORD type = 0, bytes = out_len * sizeof(WCHAR), attr;
-    HKEY key;
-    LONG err;
-
-    if (!picker_settings_key( ident, subkey, ARRAY_SIZE(subkey) )) return FALSE;
-    if (RegOpenKeyExW( HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE, &key )) return FALSE;
-    err = RegQueryValueExW( key, L"LastFolder", NULL, &type, (BYTE *)out, &bytes );
-    RegCloseKey( key );
-    if (err || type != REG_SZ || !out[0]) return FALSE;
-    attr = GetFileAttributesW( out );
-    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
-}
-
-static void picker_save_folder( const WCHAR *ident, const WCHAR *path, BOOL is_folder )
-{
-    WCHAR subkey[MAX_PATH + 192], dir[MAX_PATH];
-    DWORD bytes;
-    HKEY key;
-
-    if (!path || !path[0] || !picker_settings_key( ident, subkey, ARRAY_SIZE(subkey) )) return;
-    lstrcpynW( dir, path, ARRAY_SIZE(dir) );
-    if (!is_folder)
-    {
-        WCHAR *slash = wcsrchr( dir, '\\' );
-        if (!slash) return;
-        if (slash > dir && slash[-1] == ':') slash[1] = 0;
-        else *slash = 0;
-    }
-    if (!dir[0]) return;
-    if (!RegCreateKeyExW( HKEY_CURRENT_USER, subkey, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL ))
-    {
-        bytes = (wcslen( dir ) + 1) * sizeof(WCHAR);
-        RegSetValueExW( key, L"LastFolder", 0, REG_SZ, (const BYTE *)dir, bytes );
-        RegCloseKey( key );
-    }
+    if (GetCurrentPackageFamilyName( &length, app ) && !GetModuleFileNameW( NULL, app, ARRAY_SIZE(app) )) app[0] = 0;
+    app[ARRAY_SIZE(app) - 1] = 0;
+    parts[0] = wcslwr( app );
+    parts[1] = ident ? ident : L"";
+    for (i = 0; i < ARRAY_SIZE(parts); i++)
+        for (j = 0;; j++)
+        {
+            ch = parts[i][j];
+            for (k = 0; k < ARRAY_SIZE(hash); k++) hash[k] = (hash[k] ^ ch) * prime;
+            if (!ch) break;
+        }
+    memcpy( guid, hash, sizeof(*guid) );
 }
 
 struct picker_dialog_events
@@ -918,7 +871,7 @@ static HRESULT run_dialog( struct pick_params *params )
     IFileSaveDialog *save = NULL;
     IFileDialog *dialog;
     FILEOPENDIALOGOPTIONS options;
-    WCHAR remembered[MAX_PATH];
+    GUID client;
     IShellItem *item;
     const GUID *folder;
     DWORD cookie = 0;
@@ -960,14 +913,11 @@ static HRESULT run_dialog( struct pick_params *params )
         }
     }
     if (params->commit) IFileDialog_SetOkButtonLabel( dialog, params->commit );
-    if (params->settings && picker_load_folder( params->settings, remembered, ARRAY_SIZE(remembered) ) &&
-        SUCCEEDED(SHCreateItemFromParsingName( remembered, NULL, &IID_IShellItem, (void **)&item )))
-    {
-        IFileDialog_SetFolder( dialog, item );
-        IShellItem_Release( item );
-    }
-    else if ((folder = start_folder( params->start )) &&
-             SUCCEEDED(SHCreateItemInKnownFolder( folder, 0, NULL, &IID_IShellItem, (void **)&item )))
+    /* the dialog starts where the user was last, and only without that in SuggestedStartLocation */
+    picker_client_guid( params->settings, &client );
+    IFileDialog_SetClientGuid( dialog, &client );
+    if ((folder = start_folder( params->start )) &&
+        SUCCEEDED(SHCreateItemInKnownFolder( folder, 0, NULL, &IID_IShellItem, (void **)&item )))
     {
         IFileDialog_SetDefaultFolder( dialog, item );
         IShellItem_Release( item );
@@ -1007,9 +957,6 @@ static HRESULT run_dialog( struct pick_params *params )
         IShellItem_Release( item );
         if (SUCCEEDED(hr) && save) hr = save_path_fixup( params, dialog );
     }
-
-    if (SUCCEEDED(hr) && params->path_count && params->settings)
-        picker_save_folder( params->settings, params->paths[0], params->kind == PICK_FOLDER );
 
     free( specs );
     IFileDialog_Release( dialog );

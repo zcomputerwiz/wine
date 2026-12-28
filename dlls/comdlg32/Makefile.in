@@ -18,6 +18,7 @@ SOURCES = \
 	finddlg.c \
 	fontdlg.c \
 	itemdlg.c \
+	lastfolder.c \
 	pd32_collate.svg \
 	pd32_landscape.svg \
 	pd32_nocollate.svg \

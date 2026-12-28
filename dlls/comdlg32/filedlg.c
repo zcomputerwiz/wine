@@ -142,6 +142,12 @@ static BOOL is_dialog_hooked(const FileOpenDlgInfos *info)
     return (info->ofnInfos->Flags & OFN_ENABLEHOOK) && info->ofnInfos->lpfnHook;
 }
 
+/* a dialog that a program changes is one of the old kind on Windows and remembers for itself (Windows 10 19045, with a hook) */
+static inline BOOL has_own_memory(const FileOpenDlgInfos *info)
+{
+    return !!(info->ofnInfos->Flags & (OFN_ENABLEHOOK | OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE));
+}
+
 static BOOL filedialog_is_readonly_hidden(const FileOpenDlgInfos *info)
 {
     return (info->ofnInfos->Flags & OFN_HIDEREADONLY) || (info->DlgInfos.dwDlgProp & FODPROP_SAVEDLG);
@@ -1816,7 +1822,8 @@ static LRESULT FILEDLG95_InitControls(HWND hwnd)
           fodInfos->initdir = malloc(MAX_PATH * sizeof(WCHAR));
           fodInfos->initdir[0] = '\0';
 
-          FILEDLG95_MRU_load_filename(fodInfos->initdir);
+          if (has_own_memory(fodInfos)) FILEDLG95_MRU_load_filename(fodInfos->initdir);
+          else if (!last_folder_load_path(fodInfos->initdir)) fodInfos->initdir[0] = 0;
 
           if (fodInfos->initdir[0] && PathFileExistsW(fodInfos->initdir)){
              handledPath = TRUE;
@@ -1870,9 +1877,9 @@ static LRESULT FILEDLG95_InitControls(HWND hwnd)
       if (!handledPath && (win2000plus || win98plus)) {
           fodInfos->initdir = malloc(MAX_PATH * sizeof(WCHAR));
 
-          if (SHGetFolderPathW(hwnd, CSIDL_PERSONAL, 0, 0, fodInfos->initdir) == S_OK)
+          if (SHGetFolderPathW(hwnd, CSIDL_PERSONAL, 0, 0, fodInfos->initdir) != S_OK)
           {
-              if (SHGetFolderPathW(hwnd, CSIDL_DESKTOPDIRECTORY|CSIDL_FLAG_CREATE, 0, 0, fodInfos->initdir) == S_OK)
+              if (SHGetFolderPathW(hwnd, CSIDL_DESKTOPDIRECTORY|CSIDL_FLAG_CREATE, 0, 0, fodInfos->initdir) != S_OK)
               {
                   /* last fallback */
                   GetCurrentDirectoryW(MAX_PATH, fodInfos->initdir);
@@ -2639,7 +2646,8 @@ static HKEY mru_open_opensave_key(const WCHAR *ext, BOOL create)
     return res ? NULL : ret_key;
 }
 
-static DWORD mru_get_opensave_list(HKEY hkey, DWORD *list)
+/* the names of the values in an MRUListEx, the most recent first */
+DWORD mru_get_list(HKEY hkey, DWORD *list, DWORD max)
 {
     DWORD type, size, *data, i, count = 0;
 
@@ -2647,11 +2655,39 @@ static DWORD mru_get_opensave_list(HKEY hkey, DWORD *list)
     if (!(data = malloc(size))) return 0;
     if (!RegQueryValueExW(hkey, L"MRUListEx", NULL, &type, (BYTE *)data, &size))
     {
-        for (i = 0; i < size / sizeof(DWORD) && data[i] != ~0u && count < MRU_OPENSAVE_MAX_PIDL; i++)
+        for (i = 0; i < size / sizeof(DWORD) && data[i] != ~0u && count < max; i++)
             list[count++] = data[i];
     }
     free(data);
     return count;
+}
+
+/* Writes the data as the most recent value: over the one at pos in the list, or for pos == count as a new one, which takes the
+ * place of the oldest when there are max. The list has room for max + 1. */
+void mru_set_first(HKEY hkey, DWORD *list, DWORD count, DWORD pos, DWORD max, const void *data, DWORD size)
+{
+    WCHAR name[11];
+    DWORD i, j;
+
+    if (pos < count) i = list[pos];
+    else if (count == max) i = list[--pos];
+    else
+    {
+        for (i = 0; i < count; i++)
+        {
+            for (j = 0; j < count; j++) if (list[j] == i) break;
+            if (j == count) break;
+        }
+        pos = count++;
+    }
+
+    memmove(list + 1, list, pos * sizeof(DWORD));
+    list[0] = i;
+    list[count] = ~0u;
+
+    swprintf(name, ARRAY_SIZE(name), L"%lu", i);
+    if (!RegSetValueExW(hkey, name, 0, REG_BINARY, data, size))
+        RegSetValueExW(hkey, L"MRUListEx", 0, REG_BINARY, (const BYTE *)list, (count + 1) * sizeof(DWORD));
 }
 
 static WCHAR *mru_get_opensave_path(HKEY hkey, DWORD index)
@@ -2697,13 +2733,13 @@ static WCHAR *mru_get_opensave_path(HKEY hkey, DWORD index)
 
 static void mru_add_opensave_pidl(const WCHAR *filename, const WCHAR *ext, const ITEMIDLIST *pidl)
 {
-    DWORD list[MRU_OPENSAVE_MAX_PIDL + 1], count, pos, i, j;
-    WCHAR name[11], *path;
+    DWORD list[MRU_OPENSAVE_MAX_PIDL + 1], count, pos;
     BOOL exists = FALSE;
+    WCHAR *path;
     HKEY hkey;
 
     if (!(hkey = mru_open_opensave_key(ext, TRUE))) return;
-    count = mru_get_opensave_list(hkey, list);
+    count = mru_get_list(hkey, list, MRU_OPENSAVE_MAX_PIDL);
 
     for (pos = 0; pos < count; pos++)
     {
@@ -2715,25 +2751,7 @@ static void mru_add_opensave_pidl(const WCHAR *filename, const WCHAR *ext, const
         }
     }
 
-    if (pos < count) i = list[pos];
-    else if (count == MRU_OPENSAVE_MAX_PIDL) i = list[--pos];
-    else
-    {
-        for (i = 0; i < count; i++)
-        {
-            for (j = 0; j < count; j++) if (list[j] == i) break;
-            if (j == count) break;
-        }
-        pos = count++;
-    }
-
-    memmove(list + 1, list, pos * sizeof(DWORD));
-    list[0] = i;
-    list[count] = ~0u;
-
-    swprintf(name, ARRAY_SIZE(name), L"%lu", i);
-    if (!RegSetValueExW(hkey, name, 0, REG_BINARY, (const BYTE *)pidl, ILGetSize(pidl)))
-        RegSetValueExW(hkey, L"MRUListEx", 0, REG_BINARY, (const BYTE *)list, (count + 1) * sizeof(DWORD));
+    mru_set_first(hkey, list, count, pos, MRU_OPENSAVE_MAX_PIDL, pidl, ILGetSize(pidl));
     RegCloseKey(hkey);
 }
 
@@ -2759,7 +2777,7 @@ static void mru_load_opensave_pidls(const FileOpenDlgInfos *info)
     HKEY hkey;
 
     if (!(hkey = mru_open_opensave_key(ext, FALSE))) return;
-    count = mru_get_opensave_list(hkey, list);
+    count = mru_get_list(hkey, list, MRU_OPENSAVE_MAX_PIDL);
 
     for (i = 0; i < count; i++)
     {
@@ -3131,7 +3149,8 @@ BOOL FILEDLG95_OnOpen(HWND hwnd)
           if ( !FILEDLG95_SendFileOK(hwnd, fodInfos) )
 	      goto ret;
 
-          FILEDLG95_MRU_save_filename(lpstrPathAndFile);
+          if (has_own_memory(fodInfos)) FILEDLG95_MRU_save_filename(lpstrPathAndFile);
+            else last_folder_save_path(lpstrPathAndFile);
           if (!(fodInfos->ofnInfos->Flags & OFN_DONTADDTORECENT)) mru_save_opensave_pidl(lpstrPathAndFile);
 
           TRACE("close\n");
