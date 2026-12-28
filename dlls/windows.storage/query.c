@@ -44,222 +44,6 @@ static HRESULT string_dup( HSTRING value, HSTRING *out )
     return WindowsDuplicateString( value, out );
 }
 
-/* ---- the file type filter: a vector of strings that are "*" or start with a dot ------------------------------- */
-
-struct type_vector
-{
-    IVector_HSTRING IVector_HSTRING_iface;
-    IIterable_HSTRING IIterable_HSTRING_iface;
-    IVector_HSTRING *inner;
-    LONG ref;
-};
-
-static BOOL type_valid( HSTRING value )
-{
-    UINT32 length;
-    const WCHAR *text = WindowsGetStringRawBuffer( value, &length );
-
-    return length && (text[0] == '.' || (length == 1 && text[0] == '*'));
-}
-
-static inline struct type_vector *impl_from_IVector_HSTRING( IVector_HSTRING *iface )
-{
-    return CONTAINING_RECORD( iface, struct type_vector, IVector_HSTRING_iface );
-}
-
-static HRESULT WINAPI type_vector_QueryInterface( IVector_HSTRING *iface, REFIID iid, void **out )
-{
-    struct type_vector *impl = impl_from_IVector_HSTRING( iface );
-
-    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
-
-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
-        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVector_HSTRING ))
-        *out = &impl->IVector_HSTRING_iface;
-    else if (IsEqualGUID( iid, &IID_IIterable_HSTRING ))
-        *out = &impl->IIterable_HSTRING_iface;
-    else
-    {
-        *out = NULL;
-        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
-        return E_NOINTERFACE;
-    }
-    IInspectable_AddRef( (IInspectable *)*out );
-    return S_OK;
-}
-
-static ULONG WINAPI type_vector_AddRef( IVector_HSTRING *iface )
-{
-    return InterlockedIncrement( &impl_from_IVector_HSTRING( iface )->ref );
-}
-
-static ULONG WINAPI type_vector_Release( IVector_HSTRING *iface )
-{
-    struct type_vector *impl = impl_from_IVector_HSTRING( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
-
-    if (!ref)
-    {
-        IVector_HSTRING_Release( impl->inner );
-        free( impl );
-    }
-    return ref;
-}
-
-static HRESULT WINAPI type_vector_GetIids( IVector_HSTRING *iface, ULONG *iid_count, IID **iids )
-{
-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI type_vector_GetRuntimeClassName( IVector_HSTRING *iface, HSTRING *class_name )
-{
-    static const WCHAR name[] = L"Windows.Storage.Pickers.FileExtensionVector";
-    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
-}
-
-static HRESULT WINAPI type_vector_GetTrustLevel( IVector_HSTRING *iface, TrustLevel *trust_level )
-{
-    *trust_level = BaseTrust;
-    return S_OK;
-}
-
-static HRESULT WINAPI type_vector_GetAt( IVector_HSTRING *iface, UINT32 index, HSTRING *value )
-{
-    return IVector_HSTRING_GetAt( impl_from_IVector_HSTRING( iface )->inner, index, value );
-}
-
-static HRESULT WINAPI type_vector_get_Size( IVector_HSTRING *iface, UINT32 *value )
-{
-    return IVector_HSTRING_get_Size( impl_from_IVector_HSTRING( iface )->inner, value );
-}
-
-static HRESULT WINAPI type_vector_GetView( IVector_HSTRING *iface, IVectorView_HSTRING **value )
-{
-    return IVector_HSTRING_GetView( impl_from_IVector_HSTRING( iface )->inner, value );
-}
-
-static HRESULT WINAPI type_vector_IndexOf( IVector_HSTRING *iface, HSTRING element, UINT32 *index, boolean *found )
-{
-    return IVector_HSTRING_IndexOf( impl_from_IVector_HSTRING( iface )->inner, element, index, found );
-}
-
-static HRESULT WINAPI type_vector_SetAt( IVector_HSTRING *iface, UINT32 index, HSTRING value )
-{
-    if (!type_valid( value )) return E_INVALIDARG;
-    return IVector_HSTRING_SetAt( impl_from_IVector_HSTRING( iface )->inner, index, value );
-}
-
-static HRESULT WINAPI type_vector_InsertAt( IVector_HSTRING *iface, UINT32 index, HSTRING value )
-{
-    if (!type_valid( value )) return E_INVALIDARG;
-    return IVector_HSTRING_InsertAt( impl_from_IVector_HSTRING( iface )->inner, index, value );
-}
-
-static HRESULT WINAPI type_vector_RemoveAt( IVector_HSTRING *iface, UINT32 index )
-{
-    return IVector_HSTRING_RemoveAt( impl_from_IVector_HSTRING( iface )->inner, index );
-}
-
-static HRESULT WINAPI type_vector_Append( IVector_HSTRING *iface, HSTRING value )
-{
-    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
-    if (!type_valid( value )) return E_INVALIDARG;
-    return IVector_HSTRING_Append( impl_from_IVector_HSTRING( iface )->inner, value );
-}
-
-static HRESULT WINAPI type_vector_RemoveAtEnd( IVector_HSTRING *iface )
-{
-    return IVector_HSTRING_RemoveAtEnd( impl_from_IVector_HSTRING( iface )->inner );
-}
-
-static HRESULT WINAPI type_vector_Clear( IVector_HSTRING *iface )
-{
-    return IVector_HSTRING_Clear( impl_from_IVector_HSTRING( iface )->inner );
-}
-
-static HRESULT WINAPI type_vector_GetMany( IVector_HSTRING *iface, UINT32 start, UINT32 size, HSTRING *items, UINT32 *count )
-{
-    return IVector_HSTRING_GetMany( impl_from_IVector_HSTRING( iface )->inner, start, size, items, count );
-}
-
-static HRESULT WINAPI type_vector_ReplaceAll( IVector_HSTRING *iface, UINT32 count, HSTRING *items )
-{
-    UINT32 i;
-
-    for (i = 0; i < count; i++) if (!type_valid( items[i] )) return E_INVALIDARG;
-    return IVector_HSTRING_ReplaceAll( impl_from_IVector_HSTRING( iface )->inner, count, items );
-}
-
-static const struct IVector_HSTRINGVtbl type_vector_vtbl =
-{
-    type_vector_QueryInterface,
-    type_vector_AddRef,
-    type_vector_Release,
-    /* IInspectable methods */
-    type_vector_GetIids,
-    type_vector_GetRuntimeClassName,
-    type_vector_GetTrustLevel,
-    /* IVector<HSTRING> methods */
-    type_vector_GetAt,
-    type_vector_get_Size,
-    type_vector_GetView,
-    type_vector_IndexOf,
-    type_vector_SetAt,
-    type_vector_InsertAt,
-    type_vector_RemoveAt,
-    type_vector_Append,
-    type_vector_RemoveAtEnd,
-    type_vector_Clear,
-    type_vector_GetMany,
-    type_vector_ReplaceAll,
-};
-
-DEFINE_IINSPECTABLE( type_iterable, IIterable_HSTRING, struct type_vector, IVector_HSTRING_iface )
-
-static HRESULT WINAPI type_iterable_First( IIterable_HSTRING *iface, IIterator_HSTRING **value )
-{
-    struct type_vector *impl = impl_from_IIterable_HSTRING( iface );
-    IIterable_HSTRING *iterable;
-    HRESULT hr;
-
-    if (FAILED(hr = IVector_HSTRING_QueryInterface( impl->inner, &IID_IIterable_HSTRING, (void **)&iterable ))) return hr;
-    hr = IIterable_HSTRING_First( iterable, value );
-    IIterable_HSTRING_Release( iterable );
-    return hr;
-}
-
-static const struct IIterable_HSTRINGVtbl type_iterable_vtbl =
-{
-    type_iterable_QueryInterface,
-    type_iterable_AddRef,
-    type_iterable_Release,
-    /* IInspectable methods */
-    type_iterable_GetIids,
-    type_iterable_GetRuntimeClassName,
-    type_iterable_GetTrustLevel,
-    /* IIterable<HSTRING> methods */
-    type_iterable_First,
-};
-
-static HRESULT type_vector_create( IVector_HSTRING **out )
-{
-    struct type_vector *impl;
-    HRESULT hr;
-
-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
-    if (FAILED(hr = vector_hstring_create( &impl->inner )))
-    {
-        free( impl );
-        return hr;
-    }
-    impl->IVector_HSTRING_iface.lpVtbl = &type_vector_vtbl;
-    impl->IIterable_HSTRING_iface.lpVtbl = &type_iterable_vtbl;
-    impl->ref = 1;
-    *out = &impl->IVector_HSTRING_iface;
-    return S_OK;
-}
-
 /* ---- the sort order: a vector of SortEntry, its views and iterators ------------------------------------------- */
 
 struct sort_entries
@@ -1241,7 +1025,7 @@ static HRESULT options_create( struct query_options **out )
     impl->depth = FolderDepth_Shallow;
     impl->indexer = IndexerOption_DoNotUseIndexer;
     impl->date_stack = DateStackOption_None;
-    if (SUCCEEDED(hr = type_vector_create( &impl->file_types )) && SUCCEEDED(hr = sort_vector_create( &impl->sort )) &&
+    if (SUCCEEDED(hr = extension_vector_create( TRUE, &impl->file_types )) && SUCCEEDED(hr = sort_vector_create( &impl->sort )) &&
         SUCCEEDED(hr = vector_hstring_create( &impl->providers )))
         hr = options_set_sort( impl, by_name, ARRAY_SIZE(by_name) );
     if (FAILED(hr))
@@ -1256,10 +1040,10 @@ static HRESULT options_create( struct query_options **out )
 /* a copy that does not change with the original */
 static HRESULT options_copy( struct query_options *source, struct query_options **out )
 {
-    IIterable_HSTRING *types;
+    HSTRING *types;
     struct query_options *impl;
     HRESULT hr;
-    UINT32 i;
+    UINT32 size = 0, count = 0, i;
 
     if (FAILED(hr = options_create( &impl ))) return hr;
     impl->depth = source->depth;
@@ -1272,25 +1056,17 @@ static HRESULT options_copy( struct query_options *source, struct query_options 
         hr = string_dup( source->group_property, &impl->group_property );
     ReleaseSRWLockShared( &source->lock );
 
-    if (SUCCEEDED(hr) && SUCCEEDED(hr = IVector_HSTRING_QueryInterface( source->file_types, &IID_IIterable_HSTRING, (void **)&types )))
+    /* by ReplaceAll, which takes what the original has: that may be from a ReplaceAll, too, which checks nothing */
+    if (SUCCEEDED(hr)) hr = IVector_HSTRING_get_Size( source->file_types, &size );
+    if (SUCCEEDED(hr) && size)
     {
-        IVector_HSTRING *copy;
-
-        if (SUCCEEDED(hr = vector_hstring_create_copy( types, &copy )))
+        if (!(types = calloc( size, sizeof(*types) ))) hr = E_OUTOFMEMORY;
+        else if (SUCCEEDED(hr = IVector_HSTRING_GetMany( source->file_types, 0, size, types, &count )))
         {
-            UINT32 size = 0;
-            HSTRING value;
-
-            IVector_HSTRING_get_Size( copy, &size );
-            for (i = 0; i < size && SUCCEEDED(hr); i++)
-            {
-                if (FAILED(hr = IVector_HSTRING_GetAt( copy, i, &value ))) break;
-                hr = IVector_HSTRING_Append( impl->file_types, value );
-                WindowsDeleteString( value );
-            }
-            IVector_HSTRING_Release( copy );
+            hr = IVector_HSTRING_ReplaceAll( impl->file_types, count, types );
+            for (i = 0; i < count; i++) WindowsDeleteString( types[i] );
         }
-        IIterable_HSTRING_Release( types );
+        free( types );
     }
     if (SUCCEEDED(hr))
     {
