@@ -67,6 +67,7 @@ static BOOL WININET_GetAuthRealm( HINTERNET hRequest, LPWSTR szBuf, DWORD sz, BO
 
     /* extract the Realm from the response and show it */
     index = 0;
+    sz *= sizeof(WCHAR);
     if( !HttpQueryInfoW( hRequest, query, szBuf, &sz, &index) )
         return FALSE;
 
