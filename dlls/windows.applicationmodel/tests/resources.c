@@ -27,10 +27,13 @@
 #include "winbase.h"
 #include "winstring.h"
 #include "roapi.h"
+#include "shcore.h"
 
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
+#define WIDL_using_Windows_Storage_Streams
+#include "windows.storage.streams.h"
 #define WIDL_using_Windows_ApplicationModel_Resources_Core
 #include "windows.applicationmodel.resources.core.h"
 
@@ -42,8 +45,10 @@ static const GUID iid_context_statics2 = { 0x41f752ef, 0x12af, 0x41b9, { 0xab, 0
 static const GUID iid_mapview_named_resource = { 0x4825d6c4, 0x835a, 0x5da1, { 0x9b, 0xdd, 0x12, 0xe9, 0x7e, 0x16, 0xfb, 0x7a } };
 static const GUID iid_iterable_named_resource = { 0xbf16482e, 0x80ed, 0x51f0, { 0xb9, 0xc9, 0x3a, 0x80, 0x4e, 0x2d, 0x64, 0x03 } };
 
+static const GUID iid_candidate2 = { 0x69e5b468, 0xf6fc, 0x4013, { 0xaa, 0xa2, 0xd5, 0x3f, 0x17, 0x57, 0xd3, 0xb5 } };
+
 /* A program without a package reads the resources.pri beside it, once. The test makes such a file, copies itself beside it and
- * runs the copy. Text I of language L is "L:I". */
+ * runs the copy. Value I of language L is the text "L:I", embedded data with these characters, or the file "L_I.txt". */
 
 static const WCHAR *const languages[] =
 {
@@ -57,10 +62,23 @@ static const WCHAR *const languages[] =
 enum variant
 {
     VARIANT_GOOD,
+    VARIANT_FILES,
+    VARIANT_EMBEDDED,
     VARIANT_COUNTS,     /* the 32-bit part claims more entries than it has */
     VARIANT_QUALIFIERS, /* the index table names qualifiers that the file does not have */
     VARIANT_COUNT
 };
+
+/* the numbers of the types are those of the file format */
+static UINT32 value_type( enum variant variant )
+{
+    return variant == VARIANT_FILES ? 1 : variant == VARIANT_EMBEDDED ? 2 : 0;
+}
+
+static UINT32 write_value( WCHAR text[32], enum variant variant, UINT32 language, UINT32 item )
+{
+    return swprintf( text, 32, variant == VARIANT_FILES ? L"%s_%u.txt" : L"%s:%u", languages[language], item );
+}
 
 struct buffer
 {
@@ -203,11 +221,11 @@ static void write_map( struct buffer *b, enum variant variant )
     put32( b, ITEMS16 );
     put32( b, ITEMS * LANGUAGES );
     for (i = 0; i < ITEMS; i++)
-        for (l = 0; l < LANGUAGES; l++) offset += (swprintf( text, ARRAY_SIZE(text), L"%s:%u", languages[l], i ) + 1) * sizeof(WCHAR);
+        for (l = 0; l < LANGUAGES; l++) offset += (write_value( text, variant, l, i ) + 1) * sizeof(WCHAR);
     put32( b, offset );
     put32( b, 12 + 8 * (1 + 1 + ITEMS32) );
-    put32( b, 4 );              /* a UTF-16 string */
-    put32( b, 0 );
+    put32( b, 4 );
+    put32( b, value_type( variant ) );
     put16( b, 0 );              /* the first item, its group */
     put16( b, 0 );
     put16( b, ITEMS16 );        /* the size of the group, its first item information */
@@ -225,7 +243,7 @@ static void write_map( struct buffer *b, enum variant variant )
     {
         for (l = 0; l < LANGUAGES; l++)
         {
-            UINT32 size = (swprintf( text, ARRAY_SIZE(text), L"%s:%u", languages[l], i ) + 1) * sizeof(WCHAR);
+            UINT32 size = (write_value( text, variant, l, i ) + 1) * sizeof(WCHAR);
             put8( b, 0 );       /* in the data below */
             put8( b, 0 );
             put16( b, size );
@@ -237,7 +255,7 @@ static void write_map( struct buffer *b, enum variant variant )
     {
         for (l = 0; l < LANGUAGES; l++)
         {
-            swprintf( text, ARRAY_SIZE(text), L"%s:%u", languages[l], i );
+            write_value( text, variant, l, i );
             put_text( b, text );
         }
     }
@@ -329,6 +347,58 @@ static HRESULT get_statics( const WCHAR *name, REFIID iid, void **out )
     return hr;
 }
 
+/* the value as a stream; Windows gives the same stream over embedded data and over a file */
+static void check_stream( IResourceCandidate *candidate, enum variant variant, const void *want, UINT32 size )
+{
+    IAsyncOperation_IRandomAccessStream *operation = NULL;
+    IRandomAccessStream *stream = NULL;
+    AsyncStatus status = Started;
+    IResourceCandidate2 *candidate2;
+    BYTE buffer[128];
+    IStream *reader;
+    IAsyncInfo *info;
+    HRESULT hr, error;
+    UINT64 value;
+    ULONG got;
+    int i;
+
+    hr = IResourceCandidate_QueryInterface( candidate, &iid_candidate2, (void **)&candidate2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IResourceCandidate2_GetValueAsStreamAsync( candidate2, &operation );
+    IResourceCandidate2_Release( candidate2 );
+    if (variant == VARIANT_GOOD)
+    {
+        ok( hr == 0x80073b0d /* ERROR_MRM_RESOURCE_TYPE_MISMATCH */ && !operation, "got hr %#lx, operation %p.\n", hr, operation );
+        return;
+    }
+    ok( hr == S_OK && operation, "got hr %#lx, operation %p.\n", hr, operation );
+    if (!operation) return;
+    hr = IAsyncOperation_IRandomAccessStream_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    for (i = 0; i < 500; i++)
+    {
+        IAsyncInfo_get_Status( info, &status );
+        if (status != Started) break;
+        Sleep( 10 );
+    }
+    hr = IAsyncInfo_get_ErrorCode( info, &error );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    IAsyncInfo_Release( info );
+    ok( status == Completed, "got status %d, error %#lx.\n", status, error );
+    hr = IAsyncOperation_IRandomAccessStream_GetResults( operation, &stream );
+    ok( hr == S_OK && stream, "got hr %#lx, stream %p.\n", hr, stream );
+    IAsyncOperation_IRandomAccessStream_Release( operation );
+    if (!stream) return;
+    hr = IRandomAccessStream_get_Size( stream, &value );
+    ok( hr == S_OK && value == size, "got hr %#lx, size %I64u, expected %u.\n", hr, value, size );
+    hr = CreateStreamOverRandomAccessStream( (IUnknown *)stream, &IID_IStream, (void **)&reader );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IStream_Read( reader, buffer, sizeof(buffer), &got );
+    ok( SUCCEEDED( hr ) && got == size && !memcmp( buffer, want, size ), "got hr %#lx, %lu bytes.\n", hr, got );
+    IStream_Release( reader );
+    IRandomAccessStream_Release( stream );
+}
+
 /* in the copy beside the file */
 static void test_texts( enum variant variant )
 {
@@ -353,7 +423,7 @@ static void test_texts( enum variant variant )
         hr = IResourceManager_get_MainResourceMap( manager, &map );
         IResourceManager_Release( manager );
     }
-    if (variant != VARIANT_GOOD)
+    if (variant >= VARIANT_COUNTS)
     {
         ok( FAILED( hr ), "a damaged file was read.\n" );
         if (SUCCEEDED( hr ) && map) IResourceMap_Release( map );
@@ -394,8 +464,31 @@ static void test_texts( enum variant variant )
             hr = IResourceMap_GetValueForContext( map, str, context, &candidate );
             WindowsDeleteString( str );
             ok( hr == S_OK && candidate, "got hr %#lx, candidate %p.\n", hr, candidate );
-            if (SUCCEEDED( hr ) && candidate)
+            if (SUCCEEDED( hr ) && candidate && variant == VARIANT_FILES)
             {
+                static const char contents[] = "the file";
+                HANDLE file;
+                DWORD done;
+
+                write_value( want, variant, l, i );
+                file = CreateFileW( want, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+                ok( file != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu.\n", GetLastError() );
+                WriteFile( file, contents, sizeof(contents), &done, NULL );
+                CloseHandle( file );
+                check_stream( candidate, variant, contents, sizeof(contents) );
+                ok( DeleteFileW( want ), "DeleteFile failed, error %lu.\n", GetLastError() );
+                IResourceCandidate_Release( candidate );
+            }
+            else if (SUCCEEDED( hr ) && candidate && variant == VARIANT_EMBEDDED)
+            {
+                UINT32 length = write_value( want, variant, l, i );
+
+                check_stream( candidate, variant, want, (length + 1) * sizeof(WCHAR) );
+                IResourceCandidate_Release( candidate );
+            }
+            else if (SUCCEEDED( hr ) && candidate)
+            {
+                if (!i && !l) check_stream( candidate, variant, NULL, 0 );
                 hr = IResourceCandidate_get_ValueAsString( candidate, &str );
                 ok( hr == S_OK, "got hr %#lx.\n", hr );
                 swprintf( want, ARRAY_SIZE(want), L"%s:%u", languages[l], i );
@@ -639,7 +732,7 @@ START_TEST(resources)
     for (i = 0; ret && i < VARIANT_COUNT; i++)
     {
         /* Windows 11 (26300) crashes on the damaged file with unknown qualifiers, and its 32-bit version reads the other one */
-        if (i != VARIANT_GOOD && strcmp( winetest_platform, "wine" )) continue;
+        if (i >= VARIANT_COUNTS && strcmp( winetest_platform, "wine" )) continue;
         winetest_push_context( "variant %d", i );
         write_file( pri, i );
         swprintf( command, ARRAY_SIZE(command), L"\"%s\" resources %d", copy, i );

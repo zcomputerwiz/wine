@@ -124,6 +124,8 @@ struct pri_candidate
 {
     int kind;
     WCHAR *value;            /* the text, or the path relative to the package */
+    UINT64 offset;           /* embedded data: where it is in resources.pri */
+    UINT32 length;
     UINT32 *qualifiers;      /* indexes into pri->qualifiers */
     UINT32 qualifier_count;
 };
@@ -151,6 +153,7 @@ struct pri
 extern const WCHAR *const pri_qualifier_names[PRI_QUALIFIER_TYPES];
 HRESULT pri_load( const WCHAR *root, struct pri **out );
 void pri_free( struct pri *pri );
+HRESULT pri_read_embedded( const struct pri *pri, const struct pri_candidate *candidate, BYTE **data );
 const struct pri_item *pri_find( const struct pri *pri, const WCHAR *name, UINT32 length );
 void pri_order( const struct pri *pri, const struct pri_item *item, const WCHAR *const *context, UINT32 *order );
 BOOL pri_candidate_matches( const struct pri *pri, const struct pri_candidate *candidate, const WCHAR *const *context );
