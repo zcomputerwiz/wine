@@ -120,6 +120,22 @@ BOOL x11drv_secure_desktop(void)
     return secure_state == 2;
 }
 
+/* for the root: during a grab only the grab's window and those inside it show their own cursor */
+static BOOL grab_pointer( Display *display )
+{
+    return !XGrabPointer( display, DefaultRootWindow( display ), True, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                          GrabModeAsync, GrabModeAsync, None, None, CurrentTime );
+}
+
+/* Instead of XUngrabPointer: a client has one grab only, so on the secure desktop the driver's other grabs take the place of
+ * the one made below, and that one has to come back. For the thread that covers the screen: each thread is a client of its
+ * own, and another one is refused. */
+void x11drv_ungrab_pointer( Display *display )
+{
+    if (!x11drv_secure_desktop()) XUngrabPointer( display, CurrentTime );
+    else if (!grab_pointer( display )) WARN( "could not grab the pointer again\n" );
+}
+
 /* cover the screen with the snapshot, and grab the keyboard and the pointer */
 static void make_exclusive( Display *display )
 {
@@ -160,9 +176,7 @@ static void make_exclusive( Display *display )
     if (i == 40) WARN( "could not grab the keyboard\n" );
     for (i = 0; i < 40; i++)
     {
-        /* for the root: during a grab only the grab's window and those inside it show their own cursor */
-        if (XGrabPointer( display, root, True, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
-                          GrabModeAsync, GrabModeAsync, None, None, CurrentTime ) == GrabSuccess) break;
+        if (grab_pointer( display )) break;
         usleep( 50000 );
     }
     if (i == 40) WARN( "could not grab the pointer\n" );

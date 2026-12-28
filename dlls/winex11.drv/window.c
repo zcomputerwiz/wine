@@ -3508,8 +3508,13 @@ void X11DRV_SetCapture( HWND hwnd, UINT flags, HWND previous )
     }
     else if (previous)  /* release capture */
     {
-        if (!(data = get_win_data( previous ))) return;
-        XUngrabPointer( data->display, CurrentTime );
+        if (!(data = get_win_data( previous )))
+        {
+            /* the grab went with the window */
+            if (x11drv_secure_desktop()) x11drv_ungrab_pointer( thread_init_display() );
+            return;
+        }
+        x11drv_ungrab_pointer( data->display );
         XFlush( data->display );
         release_win_data( data );
     }

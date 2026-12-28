@@ -528,7 +528,7 @@ void ungrab_clipping_window(void)
 
     TRACE( "no longer clipping\n" );
     if (clip_window) XUnmapWindow( data->display, clip_window );
-    if (clipping_cursor) XUngrabPointer( data->display, CurrentTime );
+    if (clipping_cursor) x11drv_ungrab_pointer( data->display );
     clipping_cursor = FALSE;
     data->clipping_cursor = FALSE;
 
@@ -1459,7 +1459,7 @@ BOOL X11DRV_SetCursorPos( INT x, INT y )
     data->warp_serial = NextRequest( data->display );
 
     if (!clipping_cursor)
-        XUngrabPointer( data->display, CurrentTime );
+        x11drv_ungrab_pointer( data->display );
 
     XNoOp( data->display );
     XFlush( data->display ); /* avoids bad mouse lag in games that do their own mouse warping */
