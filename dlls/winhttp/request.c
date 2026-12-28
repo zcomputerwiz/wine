@@ -2151,7 +2151,7 @@ static DWORD open_connection( struct request *request )
     unsigned int cand_count = 0, i;
     struct connect *connect = request->connect;
     INTERNET_PORT host_port = connect->hostport ? connect->hostport : (is_secure ? 443 : 80);
-    DWORD ret = ERROR_WINHTTP_CANNOT_CONNECT;
+    DWORD ret = ERROR_WINHTTP_CANNOT_CONNECT, failure = 0;
 
     if ((ret = resolve_request_proxies( request, is_secure, &cands, &cand_count )))
         return ret;
@@ -2386,11 +2386,12 @@ static DWORD open_connection( struct request *request )
 
                 if ((ret = ensure_cred_handle( request )) ||
                     (ret = netconn_secure_connect( netconn, connect->hostname, request->security_flags,
-                                                   &request->cred_handle, request->check_revocation )))
+                                                   &request->cred_handle, request->check_revocation, &failure )))
                 {
                     request->netconn = NULL;
                     free( addressW );
                     netconn_release( netconn );
+                    if (failure) send_callback( &request->hdr, WINHTTP_CALLBACK_STATUS_SECURE_FAILURE, &failure, sizeof(failure) );
                     break;
                 }
             }
@@ -4133,6 +4134,7 @@ struct winhttp_request
     BOOL async;
     UINT url_codepage;
     DWORD security_flags;
+    DWORD secure_failure;
 };
 
 static inline struct winhttp_request *impl_from_IWinHttpRequest( IWinHttpRequest *iface )
@@ -4762,6 +4764,26 @@ done:
     return HRESULT_FROM_WIN32( err );
 }
 
+/* IWinHttpRequest has one error for the reasons, in this order */
+static DWORD error_from_secure_failure( DWORD failure )
+{
+    static const struct { DWORD flag, error; } errors[] =
+    {
+        { WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR, ERROR_WINHTTP_SECURE_CHANNEL_ERROR },
+        { WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED, ERROR_WINHTTP_SECURE_CERT_REVOKED },
+        { WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED, ERROR_WINHTTP_SECURE_CERT_REV_FAILED },
+        { WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE, ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE },
+        { WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT, ERROR_WINHTTP_SECURE_INVALID_CERT },
+        { WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA, ERROR_WINHTTP_SECURE_INVALID_CA },
+        { WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID, ERROR_WINHTTP_SECURE_CERT_CN_INVALID },
+        { WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID, ERROR_WINHTTP_SECURE_CERT_DATE_INVALID },
+    };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(errors); i++) if (failure & errors[i].flag) return errors[i].error;
+    return ERROR_WINHTTP_SECURE_FAILURE;
+}
+
 static void CALLBACK wait_status_callback( HINTERNET handle, DWORD_PTR context, DWORD status, LPVOID buffer, DWORD size )
 {
     struct winhttp_request *request = (struct winhttp_request *)context;
@@ -4779,9 +4801,13 @@ static void CALLBACK wait_status_callback( HINTERNET handle, DWORD_PTR context, 
     case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
     {
         WINHTTP_ASYNC_RESULT *result = (WINHTTP_ASYNC_RESULT *)buffer;
-        request->error = result->dwError;
+        if (result->dwError != ERROR_WINHTTP_SECURE_FAILURE || !request->secure_failure) request->error = result->dwError;
+        else request->error = error_from_secure_failure( request->secure_failure );
         break;
     }
+    case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
+        request->secure_failure = *(DWORD *)buffer;
+        return;     /* WINHTTP_CALLBACK_STATUS_REQUEST_ERROR follows */
     default:
         request->error = ERROR_SUCCESS;
         break;
@@ -4791,7 +4817,8 @@ static void CALLBACK wait_status_callback( HINTERNET handle, DWORD_PTR context, 
 
 static void wait_set_status_callback( struct winhttp_request *request, DWORD status )
 {
-    status |= WINHTTP_CALLBACK_STATUS_REQUEST_ERROR;
+    status |= WINHTTP_CALLBACK_STATUS_REQUEST_ERROR | WINHTTP_CALLBACK_STATUS_SECURE_FAILURE;
+    request->secure_failure = 0;
     WinHttpSetStatusCallback( request->hrequest, wait_status_callback, status, 0 );
 }
 
