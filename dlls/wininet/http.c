@@ -750,18 +750,30 @@ static void destroy_authinfo( struct HttpAuthInfo *authinfo )
  * A new name or password can go to any one again. */
 void set_login_server(http_session_t *session, server_t *server)
 {
-    if(session->login_server == server)
-        return;
+    server_t *old_server;
+
     if(server)
         server_addref(server);
-    if(session->login_server)
-        server_release(session->login_server);
+    EnterCriticalSection(&connection_pool_cs);
+    old_server = session->login_server;
     session->login_server = server;
+    LeaveCriticalSection(&connection_pool_cs);
+    if(old_server)
+        server_release(old_server);
 }
 
 static BOOL is_login_for_server(const http_session_t *session, const server_t *server)
 {
-    return !session->login_server || session->login_server == server;
+    const server_t *login_server;
+    BOOL ret;
+
+    EnterCriticalSection(&connection_pool_cs);
+    login_server = session->login_server;
+    /* http and https on the same port are one for this */
+    ret = !login_server || login_server == server ||
+          (login_server->port == server->port && !wcsicmp(login_server->name, server->name));
+    LeaveCriticalSection(&connection_pool_cs);
+    return ret;
 }
 
 static UINT retrieve_cached_basic_authorization(http_request_t *req, const WCHAR *host, const WCHAR *realm, char **auth_data)
@@ -969,7 +981,7 @@ void free_authorization_cache(void)
 static BOOL HTTP_DoAuthorization( http_request_t *request, LPCWSTR pszAuthValue,
                                   struct HttpAuthInfo **ppAuthInfo,
                                   LPWSTR domain_and_username, LPWSTR password,
-                                  LPWSTR host )
+                                  LPWSTR host, BOOL use_default )
 {
     SECURITY_STATUS sec_status;
     struct HttpAuthInfo *pAuthInfo = *ppAuthInfo;
@@ -1044,9 +1056,15 @@ static BOOL HTTP_DoAuthorization( http_request_t *request, LPCWSTR pszAuthValue,
             }
             else if(retrieve_cached_authorization(host, pAuthInfo->scheme, &nt_auth_identity))
                 pAuthData = &nt_auth_identity;
-            else
-                /* use default credentials */
+            else if(use_default)
                 pAuthData = NULL;
+            else
+            {
+                TRACE("the program has named somebody, but not for this server\n");
+                free(pAuthInfo->scheme);
+                free(pAuthInfo);
+                return FALSE;
+            }
 
             sec_status = AcquireCredentialsHandleW(NULL, pAuthInfo->scheme,
                                                    SECPKG_CRED_OUTBOUND, NULL,
@@ -1631,9 +1649,8 @@ static BOOL HTTP_InsertAuthorization( http_request_t *request, struct HttpAuthIn
         UINT data_len;
         char *data;
 
-        /* Don't use cached credentials when a username or Authorization was specified */
-        if ((request->session->userName && request->session->userName[0] && is_login_for_server(request->session, request->server))
-            || wcscmp(header, L"Authorization"))
+        /* Don't use cached credentials when a username or Authorization was specified, also not for another server that hasn't asked */
+        if ((request->session->userName && request->session->userName[0]) || wcscmp(header, L"Authorization"))
             return TRUE;
 
         if (!(host = get_host_header(request)))
@@ -4381,7 +4398,8 @@ static DWORD HTTP_HandleRedirect(http_request_t *request, WCHAR *url)
         host = substr(urlComponents.lpszHostName, urlComponents.dwHostNameLength);
 
         if(host.len != lstrlenW(request->server->name) || wcsnicmp(request->server->name, host.str, host.len)
-           || request->server->port != urlComponents.nPort) {
+           || request->server->port != urlComponents.nPort
+           || request->server->is_https != !!(request->hdr.dwFlags & INTERNET_FLAG_SECURE)) {
             server_t *new_server;
 
             new_server = get_server(host, urlComponents.nPort, urlComponents.nScheme == INTERNET_SCHEME_HTTPS, TRUE);
@@ -5014,7 +5032,7 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
             }
             http_release_netconn(request, TRUE);
         }
-        else
+        if (request->netconn)
         {
             TRACE("freeing netconn\n");
             free_netconn(request->netconn);
@@ -5032,6 +5050,9 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
 
     LIST_FOR_EACH_ENTRY_SAFE(iter, next, &request->server->conn_pool, netconn_t, pool_entry) {
         if(is_netconn_of_another_user(iter, request))
+            continue;
+        /* also not one to a proxy that has not become a tunnel */
+        if(iter->secure != !!(request->hdr.dwFlags & INTERNET_FLAG_SECURE))
             continue;
 
         list_remove(&iter->pool_entry);
@@ -5285,6 +5306,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                 if (request->status_code == HTTP_STATUS_DENIED)
                 {
                     WCHAR *host = wcsdup(request->server->canon_host_port), *user = NULL, *password = NULL;
+                    BOOL use_default = TRUE;
                     DWORD dwIndex = 0;
 
                     if (is_login_for_server(request->session, request->server))
@@ -5292,11 +5314,13 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                         user = request->session->userName;
                         password = request->session->password;
                     }
+                    else if (request->session->userName && request->session->userName[0])
+                        use_default = FALSE;
                     while (HTTP_HttpQueryInfoW(request,HTTP_QUERY_WWW_AUTHENTICATE,szAuthValue,&dwBufferSize,&dwIndex) == ERROR_SUCCESS)
                     {
                         if (HTTP_DoAuthorization(request, szAuthValue,
                                                  &request->authInfo,
-                                                 user, password, host))
+                                                 user, password, host, use_default))
                         {
                             if (user)
                                 set_login_server(request->session, request->server);
@@ -5332,7 +5356,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                                                  &request->proxyAuthInfo,
                                                  request->session->appInfo->proxyUsername,
                                                  request->session->appInfo->proxyPassword,
-                                                 NULL))
+                                                 NULL, TRUE))
                         {
                             if (drain_content(request, TRUE) != ERROR_SUCCESS)
                             {

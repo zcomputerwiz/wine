@@ -106,6 +106,7 @@ struct server
     SOCKET s;
     WORD port;
     CredHandle *cred; /* NULL for plain HTTP */
+    BOOL both;        /* plain HTTP too, as the client begins */
     LONG connections;
     LONG requests;
 };
@@ -186,7 +187,12 @@ static DWORD CALLBACK connection_proc( void *arg )
     DWORD size;
 
     free( arg );
-    if (conn.server->cred)
+    if (conn.server->both && recv( conn.s, buf, 1, MSG_PEEK ) != 1)
+    {
+        closesocket( conn.s );
+        return 0;
+    }
+    if (conn.server->cred && (!conn.server->both || buf[0] == 0x16))
     {
         if (!server_handshake( conn.server->cred, conn.s, &ctx ))
         {
@@ -248,13 +254,17 @@ static DWORD CALLBACK connection_proc( void *arg )
         if ((to = strstr( buf, "/to=" )) && to < strstr( buf, "\r\n" ))
         {
             *strchr( to, ' ' ) = 0;
-            sprintf( response, "HTTP/1.1 302 Go\r\nLocation: http://127.0.0.1:%s\r\nContent-Length: 0\r\n\r\n", to + 4 );
+            sprintf( response, "HTTP/1.1 302 Go\r\nLocation: http%s://%s127.0.0.1:%s\r\nContent-Length: 0\r\n\r\n",
+                     strstr( buf, "/tls/" ) ? "s" : "", strstr( buf, "/named/" ) ? "bob:any@" : "", to + 4 );
             send_response( conn.s, tls, &sizes, response );
             continue;
         }
         sprintf( body, "%ld %s", conn.number, basic[0] ? basic : user );
-        sprintf( response, "HTTP/1.1 200 OK\r\nContent-Length: %u\r\n\r\n%s", (int)strlen( body ), body );
+        if (conn.server->both) strcat( body, tls ? " tls" : " plain" );
+        sprintf( response, "HTTP/1.1 200 OK\r\n%sContent-Length: %u\r\n\r\n%s",
+                 strstr( buf, "/close" ) ? "Connection: close\r\n" : "", (int)strlen( body ), body );
         send_response( conn.s, tls, &sizes, response );
+        if (strstr( buf, "/close" )) break;
     }
     if (tls) DeleteSecurityContext( tls );
     closesocket( conn.s );
@@ -286,6 +296,7 @@ static HANDLE start_server( struct server *server, CredHandle *cred )
     int len = sizeof(addr);
 
     server->cred = cred;
+    server->both = FALSE;
     server->connections = 0;
     server->requests = 0;
     server->s = socket( AF_INET, SOCK_STREAM, 0 );
@@ -316,7 +327,7 @@ static DWORD get_answer( HINTERNET ses, WORD port, BOOL secure, const char *path
                          DWORD ignore, char *answer, DWORD answer_size )
 {
     DWORD flags = INTERNET_FLAG_KEEP_CONNECTION | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_COOKIES |
-                  INTERNET_FLAG_NO_UI, error_mask = INTERNET_ERROR_MASK_COMBINED_SEC_CERT, size, err = 0, value;
+                  INTERNET_FLAG_NO_UI | INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP | INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTPS, error_mask = INTERNET_ERROR_MASK_COMBINED_SEC_CERT, size, err = 0, value;
     HINTERNET con, req;
     char buf[16];
     BOOL ret;
@@ -361,6 +372,66 @@ static DWORD get_answer( HINTERNET ses, WORD port, BOOL secure, const char *path
     InternetCloseHandle( req );
     InternetCloseHandle( con );
     return err;
+}
+
+/* only the scheme changes, on the same port */
+static void test_redirect_scheme( CredHandle *handle )
+{
+    static const struct
+    {
+        BOOL tls;          /* the first address */
+        const char *first, *path, *user;
+    }
+    tests[] =
+    {
+        { FALSE, "", "/", NULL },
+        { TRUE, "", "/", NULL },
+        { FALSE, "", "/basic", "ann" },
+        { TRUE, "", "/basic", "ann" },
+        { FALSE, "/basic", "/", "ann" },
+        { TRUE, "/basic", "/", "ann" },
+        { FALSE, "/basic", "/basic", "ann" },
+        { TRUE, "/basic", "/basic", "ann" },
+    };
+    char path[64], answer[64], user[32], scheme[16];
+    struct server server;
+    unsigned int i, j;
+    HANDLE thread;
+    HINTERNET ses;
+    BOOL tls;
+    int number;
+    DWORD err;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s to %s, %s to %s", tests[i].tls ? "https" : "http", tests[i].tls ? "http" : "https",
+                               tests[i].first, tests[i].path );
+        thread = start_server( &server, handle );
+        server.both = TRUE;
+        ses = InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0 );
+        ok( ses != NULL, "got %lu\n", GetLastError() );
+
+        sprintf( path, "%s%s/to=%u%s", tests[i].first, tests[i].tls ? "" : "/tls", server.port, tests[i].path );
+        err = get_answer( ses, server.port, tests[i].tls, path, tests[i].user, tests[i].tls ? FROM_START : ASKED, FALSE, IGNORE_ALL,
+                          answer, sizeof(answer) );
+        ok( !err, "got %lu\n", err );
+        ok( sscanf( answer, "%d %31s %15s", &number, user, scheme ) == 3, "got %s\n", answer );
+        ok( !strcmp( scheme, tests[i].tls ? "plain" : "tls" ), "got %s\n", answer );
+        ok( !strcmp( user, !strcmp( tests[i].path, "/basic" ) ? "ann:any" : "-" ), "got %s\n", answer );
+        /* and then each of them again */
+        for (j = 0; j < 4; j++)
+        {
+            tls = (j & 1) == tests[i].tls;
+            err = get_answer( ses, server.port, tls, "/", NULL, FROM_START, FALSE, tls ? IGNORE_ALL : 0, answer, sizeof(answer) );
+            ok( !err, "%u: got %lu\n", j, err );
+            ok( sscanf( answer, "%d %31s %15s", &number, user, scheme ) == 3 && !strcmp( scheme, tls ? "tls" : "plain" ),
+                "%u: got %s\n", j, answer );
+        }
+
+        InternetCloseHandle( ses );
+        stop_server( &server, thread );
+        winetest_pop_context();
+    }
 }
 
 static void test_ignored_errors(void)
@@ -439,6 +510,7 @@ static void test_ignored_errors(void)
         stop_server( &server, thread );
         winetest_pop_context();
     }
+    test_redirect_scheme( &handle );
     FreeCredentialsHandle( &handle );
     CertFreeCertificateContext( cert );
 }
@@ -559,6 +631,14 @@ static void test_redirect_login(void)
         { "header of the program", "", "/", TRUE, "Authorization: Basic b3duOng=\r\n", 200, "-" },
         { "NTLM, not asked, asked", "", "/login", FALSE, NULL, 200, "ann" },
         { "NTLM, asked, not asked", "/login", "/", FALSE, NULL, 200, "-" },
+        { "NTLM, asked, asked", "/login", "/login", FALSE, NULL, 401 },
+        { "NTLM, asked, asked, cached", "/login", "/login", FALSE, NULL, 200, "bob" },
+        { "Basic, asked, asked, cached", "/basic", "/basic", FALSE, NULL, 200, "bob:any" },
+        { "Basic, asked, not asked, cached", "/basic", "/", FALSE, NULL, 200, "-" },
+        { "NTLM, asked, Basic, asked", "/basic", "/login", FALSE, NULL, 401 },
+        /* a name in the new address counts for nothing */
+        { "named, asked", "/basic/named", "/basic", FALSE, NULL, 401 },
+        { "named, not asked, asked", "/named", "/basic", FALSE, NULL, 200, "ann:any" },
         /* there is no proxy */
         { "proxy", NULL, "/proxy", FALSE, NULL, 407 },
     };
@@ -579,6 +659,11 @@ static void test_redirect_login(void)
         other_thread = start_server( &other, NULL );
         ses = InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0 );
         ok( ses != NULL, "got %lu\n", GetLastError() );
+        if (strstr( tests[i].test, "cached" ))
+        {
+            status = get_answer( ses, other.port, FALSE, tests[i].test[0] == 'N' ? "/login/close" : "/basic/close", "bob", FROM_START, FALSE, 0, answer, sizeof(answer) );
+            ok( !status, "got %lu\n", status );
+        }
         con = InternetConnectA( ses, "127.0.0.1", server.port, "ann", "any", INTERNET_SERVICE_HTTP, 0, 0 );
         ok( con != NULL, "got %lu\n", GetLastError() );
         if (tests[i].first) sprintf( path, "%s/to=%u%s", tests[i].first, tests[i].same_server ? server.port : other.port, tests[i].path );
@@ -600,7 +685,7 @@ static void test_redirect_login(void)
         ret = InternetReadFile( req, answer, sizeof(answer) - 1, &size );
         ok( ret, "got %lu\n", GetLastError() );
         answer[size] = 0;
-        if (!strncmp( tests[i].test, "NTLM", 4 ) && !answer[0] && strcmp( winetest_platform, "windows" )) skip( "no NTLM\n" );
+        if (!strncmp( tests[i].test, "NTLM", 4 ) && tests[i].expect && !answer[0] && strcmp( winetest_platform, "windows" )) skip( "no NTLM\n" );
         else
         {
             ok( status == tests[i].status, "got %lu\n", status );
