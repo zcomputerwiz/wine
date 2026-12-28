@@ -28,6 +28,7 @@
 #include "winreg.h"
 #include "ntsecapi.h"
 #include "evntprov.h"
+#include "sddl.h"
 #include "ddk/csq.h"
 #include "wine/server.h"
 #include "wine/svcctl.h"
@@ -1678,6 +1679,54 @@ static struct _OBJECT_TYPE device_type = { L"Device" };
 
 POBJECT_TYPE IoDeviceObjectType = &device_type;
 
+/* BXSRV-61: give a device the descriptor its driver names in SDDL. An SDDL string often names no owner, group or
+ * label; the server's check needs an owner and a group, so Windows' (Administrators, SYSTEM) are added, and Medium
+ * with no write up, the label Windows gives an object without one */
+static NTSTATUS set_device_sddl( DEVICE_OBJECT *device, const UNICODE_STRING *sddl )
+{
+    static const WCHAR medium_label[] = L"S:(ML;;NW;;;ME)";
+    SECURITY_INFORMATION info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    NTSTATUS status;
+    HANDLE handle;
+    WCHAR *given, *str;
+    size_t len = sddl->Length / sizeof(WCHAR);
+
+    if (!(given = malloc( (len + 1) * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
+    memcpy( given, sddl->Buffer, len * sizeof(WCHAR) );
+    given[len] = 0;
+    if (!(str = malloc( (len + 10 + ARRAY_SIZE(medium_label)) * sizeof(WCHAR) )))
+    {
+        free( given );
+        return STATUS_NO_MEMORY;
+    }
+    str[0] = 0;
+    if (!wcsstr( given, L"O:" )) wcscat( str, L"O:BA" );
+    if (!wcsstr( given, L"G:" )) wcscat( str, L"G:SY" );
+    wcscat( str, given );
+    if (!wcsstr( given, L"S:" )) wcscat( str, medium_label );
+    free( given );
+
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW( str, SDDL_REVISION_1, &sd, NULL ))
+    {
+        WARN( "invalid SDDL %s\n", debugstr_w(str) );
+        free( str );
+        return STATUS_INVALID_PARAMETER;
+    }
+    free( str );
+
+    if (!(status = ObOpenObjectByPointer( device, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC | WRITE_OWNER, NULL,
+                                          KernelMode, &handle )))
+    {
+        status = NtSetSecurityObject( handle, info, sd );
+        NtClose( handle );
+    }
+    if (status) ERR( "failed to set the descriptor of device %p: %#lx\n", device, status );
+    LocalFree( sd );
+    return status;
+}
+
 /***********************************************************************
  *           IoCreateDeviceSecure   (NTOSKRNL.EXE.@)
  */
@@ -1687,11 +1736,26 @@ NTSTATUS WINAPI IoCreateDeviceSecure( DRIVER_OBJECT *driver, ULONG ext_size,
                                       PCUNICODE_STRING sddl, LPCGUID guid,
                                       DEVICE_OBJECT **ret_device )
 {
-    FIXME( "(%p, %lu, %s, %lu, %lx, %u, %s, %s, %p): semi-stub\n",
+    NTSTATUS status;
+
+    TRACE( "(%p, %lu, %s, %lu, %lx, %u, %s, %s, %p)\n",
            driver, ext_size, debugstr_us(name), type, characteristics, exclusive,
            debugstr_us(sddl), wine_dbgstr_guid(guid), ret_device );
 
-    return IoCreateDevice( driver, ext_size, name, type, characteristics, exclusive, ret_device );
+    if (guid) FIXME( "class guid %s not stored\n", wine_dbgstr_guid(guid) );
+
+    status = IoCreateDevice( driver, ext_size, name, type, characteristics, exclusive, ret_device );
+    if (status || !sddl || !sddl->Length) return status;
+
+    /* an invalid SDDL fails the call, as on Windows; a descriptor the server would not set is logged
+     * (set_device_sddl), and the device is kept, so that a driver everything needs (mountmgr) still starts */
+    if ((status = set_device_sddl( *ret_device, sddl )) == STATUS_INVALID_PARAMETER)
+    {
+        IoDeleteDevice( *ret_device );
+        *ret_device = NULL;
+        return status;
+    }
+    return STATUS_SUCCESS;
 }
 
 /***********************************************************************

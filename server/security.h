@@ -185,6 +185,7 @@ extern unsigned int map_request_access( struct object *obj, unsigned int access 
 extern int check_object_access( struct token *token, struct object *obj, unsigned int *access );
 extern unsigned int token_implicit_owner_rights( struct token *token );
 extern int token_is_confined( const struct token *token );
+extern int token_is_app_container( const struct token *token );
 extern unsigned int token_get_integrity( const struct token *token );
 extern int token_may_label( struct token *token, unsigned int rid );
 extern int sd_get_label( const struct security_descriptor *sd, unsigned int *rid, unsigned int *policy,
@@ -203,6 +204,8 @@ static inline int elevation_enforced(void) { return !elevation_helper_unset(); }
 extern int object_is_registry_key( struct object *obj );
 extern struct security_descriptor *pipe_client_sd( struct object *obj );
 extern unsigned int pipe_client_request( struct object *obj, unsigned int access, unsigned int *instance );
+extern const struct security_descriptor *device_file_sd( struct object *obj, struct token *token );
+extern int is_device_object( struct object *obj );
 extern const struct luid SeAssignPrimaryTokenPrivilege;
 extern const struct luid SeTcbPrivilege;
 extern int token_has_privilege( struct token *token, struct luid priv );

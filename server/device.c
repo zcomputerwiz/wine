@@ -37,6 +37,7 @@
 #include "handle.h"
 #include "request.h"
 #include "process.h"
+#include "security.h"
 
 /* IRP object */
 
@@ -427,6 +428,73 @@ static struct object *device_open_file( struct object *obj, unsigned int access,
 
     allow_fd_caching( file->fd );
     return &file->obj;
+}
+
+/* BXSRV-61: the descriptor Windows' IoCreateDevice gives a device made without one: owner Administrators, group
+ * SYSTEM; all access for SYSTEM and Administrators, read, write and execute for Everyone, read and execute for
+ * restricted code, nothing for an AppContainer; and Medium with no write up, the label Windows gives an object without
+ * one (spelled out here, as the label check only counts a label that is there) */
+static const struct security_descriptor *device_default_sd(void)
+{
+    static const struct sid restricted_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_RESTRICTED_CODE_RID } };
+    static const struct sid medium_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY,
+                                           { SECURITY_MANDATORY_MEDIUM_RID } };
+    static struct security_descriptor *sd;
+    size_t owner_len = sid_len( &builtin_admins_sid ), group_len = sid_len( &local_system_sid );
+    size_t sacl_len = sizeof(struct acl) + sizeof(struct ace) + sid_len( &medium_sid );
+    size_t dacl_len = sizeof(struct acl) + 4 * sizeof(struct ace) + sid_len( &local_system_sid ) +
+                      sid_len( &builtin_admins_sid ) + sid_len( &world_sid ) + sid_len( &restricted_sid );
+    struct acl *acl;
+    struct ace *ace;
+    char *p;
+
+    if (sd) return sd;
+    if (!(sd = mem_alloc( sizeof(*sd) + owner_len + group_len + sacl_len + dacl_len ))) return NULL;
+    sd->control   = SE_DACL_PRESENT | SE_SACL_PRESENT;
+    sd->owner_len = owner_len;
+    sd->group_len = group_len;
+    sd->sacl_len  = sacl_len;
+    sd->dacl_len  = dacl_len;
+    p = copy_sid( (struct sid *)(sd + 1), &builtin_admins_sid );
+    p = copy_sid( (struct sid *)p, &local_system_sid );
+    acl = (struct acl *)p;
+    acl->revision = ACL_REVISION;
+    acl->pad1     = 0;
+    acl->size     = sacl_len;
+    acl->count    = 1;
+    acl->pad2     = 0;
+    set_ace( ace_first( acl ), &medium_sid, SYSTEM_MANDATORY_LABEL_ACE_TYPE, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP );
+    acl = (struct acl *)(p + sacl_len);
+    acl->revision = ACL_REVISION;
+    acl->pad1     = 0;
+    acl->size     = dacl_len;
+    acl->count    = 4;
+    acl->pad2     = 0;
+    ace = set_ace( ace_first( acl ), &local_system_sid, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_ALL_ACCESS );
+    ace = set_ace( ace_next( ace ), &builtin_admins_sid, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_ALL_ACCESS );
+    ace = set_ace( ace_next( ace ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, 0,
+                   FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE );
+    set_ace( ace_next( ace ), &restricted_sid, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE );
+    return sd;
+}
+
+/* BXSRV-61: a device object itself (not a file opened on it) */
+int is_device_object( struct object *obj )
+{
+    return obj->ops == &device_ops;
+}
+
+/* BXSRV-61: the descriptor a handle to an open device file is checked against: its device's (the file has none of its
+ * own, and none would grant everything). A device its driver made without a descriptor is judged by Windows' default
+ * for a confined or container token; for any other token it stays as it was, open to all */
+const struct security_descriptor *device_file_sd( struct object *obj, struct token *token )
+{
+    struct device_file *file = (struct device_file *)obj;
+
+    if (obj->ops != &device_file_ops || !file->device) return NULL;
+    if (file->device->obj.sd) return file->device->obj.sd;
+    if (token_is_confined( token ) || token_is_app_container( token )) return device_default_sd();
+    return NULL;
 }
 
 static struct list *device_get_kernel_obj_list( struct object *obj )
