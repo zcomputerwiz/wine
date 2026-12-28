@@ -624,8 +624,20 @@ static BOOL CertContext_GetProperty(cert_t *cert, DWORD dwPropId,
     return ret;
 }
 
-static const WCHAR *get_cng_sign_alg( const char *oid )
+/* the CNG name of a hash algorithm that signatures can have, NULL for others */
+static const WCHAR *get_cng_hash_alg( const char *oid )
 {
+    if (!strcmp( oid, szOID_OIWSEC_sha1 )) return BCRYPT_SHA1_ALGORITHM;
+    if (!strcmp( oid, szOID_NIST_sha256 )) return BCRYPT_SHA256_ALGORITHM;
+    if (!strcmp( oid, szOID_NIST_sha384 )) return BCRYPT_SHA384_ALGORITHM;
+    if (!strcmp( oid, szOID_NIST_sha512 )) return BCRYPT_SHA512_ALGORITHM;
+    return NULL;
+}
+
+static const WCHAR *get_cng_sign_alg( const CRYPT_ALGORITHM_IDENTIFIER *algo )
+{
+    const char *oid = algo->pszObjId;
+
     if (!strcmp( oid, szOID_RSA_SHA1RSA ) || !strcmp( oid, szOID_OIWSEC_sha1RSASign )) return L"RSA/SHA1";
     if (!strcmp( oid, szOID_RSA_SHA256RSA )) return L"RSA/SHA256";
     if (!strcmp( oid, szOID_RSA_SHA384RSA )) return L"RSA/SHA384";
@@ -633,6 +645,24 @@ static const WCHAR *get_cng_sign_alg( const char *oid )
     if (!strcmp( oid, szOID_ECDSA_SHA256 ))  return L"ECDSA/SHA256";
     if (!strcmp( oid, szOID_ECDSA_SHA384 ))  return L"ECDSA/SHA384";
     if (!strcmp( oid, szOID_ECDSA_SHA512 ))  return L"ECDSA/SHA512";
+    if (!strcmp( oid, szOID_ECDSA_SHA1 ))    return L"ECDSA/SHA1";
+    if (!strcmp( oid, szOID_RSA_SSA_PSS ))
+    {
+        CRYPT_RSA_SSA_PSS_PARAMETERS *params;
+        const WCHAR *hash;
+        DWORD size;
+
+        if (!CryptDecodeObjectEx( X509_ASN_ENCODING, PKCS_RSA_SSA_PSS_PARAMETERS, algo->Parameters.pbData,
+                                  algo->Parameters.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &params, &size ))
+            return NULL;
+        hash = get_cng_hash_alg( params->HashAlgorithm.pszObjId );
+        LocalFree( params );
+        if (!hash) return NULL;
+        if (!wcscmp( hash, BCRYPT_SHA1_ALGORITHM ))   return L"RSA/SHA1";
+        if (!wcscmp( hash, BCRYPT_SHA256_ALGORITHM )) return L"RSA/SHA256";
+        if (!wcscmp( hash, BCRYPT_SHA384_ALGORITHM )) return L"RSA/SHA384";
+        return L"RSA/SHA512";
+    }
 
     FIXME( "unhandled oid %s\n", debugstr_a(oid) );
     return NULL;
@@ -707,7 +737,7 @@ BOOL WINAPI CertGetCertificateContextProperty(PCCERT_CONTEXT pCertContext,
         break;
     case CERT_SIGN_HASH_CNG_ALG_PROP_ID:
     {
-        const WCHAR *alg = get_cng_sign_alg(cert->ctx.pCertInfo->SignatureAlgorithm.pszObjId);
+        const WCHAR *alg = get_cng_sign_alg(&cert->ctx.pCertInfo->SignatureAlgorithm);
 
         if (alg)
             ret = CertContext_CopyParam(pvData, pcbData, alg, (wcslen(alg) + 1) * sizeof(WCHAR));
@@ -2761,6 +2791,11 @@ static BOOL CNG_ImportECCPubKey(CERT_PUBLIC_KEY_INFO *pubKeyInfo, BCRYPT_KEY_HAN
         alg_handle = BCRYPT_ECDSA_P384_ALG_HANDLE;
         blob_magic = BCRYPT_ECDSA_PUBLIC_P384_MAGIC;
     }
+    else if (!strcmp(*ecc_curve, szOID_ECC_CURVE_P521))
+    {
+        alg_handle = BCRYPT_ECDSA_P521_ALG_HANDLE;
+        blob_magic = BCRYPT_ECDSA_PUBLIC_P521_MAGIC;
+    }
     else
     {
         FIXME("Unsupported ecc curve type: %s\n", *ecc_curve);
@@ -2864,7 +2899,7 @@ BOOL CNG_ImportPubKey(CERT_PUBLIC_KEY_INFO *pubKeyInfo, BCRYPT_KEY_HANDLE *key)
     if (!strcmp(pubKeyInfo->Algorithm.pszObjId, szOID_ECC_PUBLIC_KEY))
         return CNG_ImportECCPubKey(pubKeyInfo, key);
 
-    if (!strcmp(pubKeyInfo->Algorithm.pszObjId, szOID_RSA_RSA))
+    if (!strcmp(pubKeyInfo->Algorithm.pszObjId, szOID_RSA_RSA) || !strcmp(pubKeyInfo->Algorithm.pszObjId, szOID_RSA_SSA_PSS))
         return CNG_ImportRSAPubKey(pubKeyInfo, key);
 
     FIXME("Unsupported public key type: %s\n", debugstr_a(pubKeyInfo->Algorithm.pszObjId));
@@ -2872,8 +2907,10 @@ BOOL CNG_ImportPubKey(CERT_PUBLIC_KEY_INFO *pubKeyInfo, BCRYPT_KEY_HANDLE *key)
     return FALSE;
 }
 
-static BOOL CNG_PrepareSignatureECC(BYTE *encoded_sig, DWORD encoded_size, BYTE **sig_value, DWORD *sig_len)
+static BOOL CNG_PrepareSignatureECC(const CERT_PUBLIC_KEY_INFO *key_info, BYTE *encoded_sig, DWORD encoded_size,
+    BYTE **sig_value, DWORD *sig_len)
 {
+    DWORD key_size = key_info->PublicKey.cbData ? (key_info->PublicKey.cbData - 1) / 2 : 0;
     CERT_ECC_SIGNATURE *ecc_sig;
     DWORD size, r_size, s_size, r_offset, s_offset;
     int i;
@@ -2882,13 +2919,13 @@ static BOOL CNG_PrepareSignatureECC(BYTE *encoded_sig, DWORD encoded_size, BYTE 
             CRYPT_DECODE_ALLOC_FLAG, NULL, &ecc_sig, &size))
         return FALSE;
 
-    if (!(r_size = ecc_sig->r.cbData) || !(s_size = ecc_sig->s.cbData))
+    if (!ecc_sig->r.cbData || !ecc_sig->s.cbData || ecc_sig->r.cbData > key_size || ecc_sig->s.cbData > key_size)
     {
         LocalFree(ecc_sig);
         SetLastError(ERROR_INVALID_DATA);
         return FALSE;
     }
-    r_size = s_size = max( r_size, s_size );
+    r_size = s_size = key_size;  /* both can be shorter than the key */
 
     *sig_len = r_size + s_size;
     if (!(*sig_value = CryptMemAlloc(*sig_len)))
@@ -2911,19 +2948,19 @@ static BOOL CNG_PrepareSignatureECC(BYTE *encoded_sig, DWORD encoded_size, BYTE 
     return TRUE;
 }
 
-BOOL cng_prepare_signature(const char *alg_oid, BYTE *encoded_sig, DWORD encoded_sig_len,
+BOOL cng_prepare_signature(const CERT_PUBLIC_KEY_INFO *key_info, BYTE *encoded_sig, DWORD encoded_sig_len,
     BYTE **sig_value, DWORD *sig_len)
 {
-    if (!strcmp(alg_oid, szOID_ECC_PUBLIC_KEY))
-        return CNG_PrepareSignatureECC(encoded_sig, encoded_sig_len, sig_value, sig_len);
+    if (!strcmp(key_info->Algorithm.pszObjId, szOID_ECC_PUBLIC_KEY))
+        return CNG_PrepareSignatureECC(key_info, encoded_sig, encoded_sig_len, sig_value, sig_len);
 
-    FIXME("Unsupported public key type: %s\n", debugstr_a(alg_oid));
+    FIXME("Unsupported public key type: %s\n", debugstr_a(key_info->Algorithm.pszObjId));
     SetLastError(NTE_BAD_ALGID);
     return FALSE;
 }
 
 static BOOL CNG_PrepareCertSignature(CERT_PUBLIC_KEY_INFO *pubKeyInfo, const CERT_SIGNED_CONTENT_INFO *signedCert,
-    BYTE **sig_value, DWORD *sig_len)
+    BOOL ecc, BYTE **sig_value, DWORD *sig_len)
 {
     BYTE *encoded_sig;
     BOOL ret = FALSE;
@@ -2944,31 +2981,75 @@ static BOOL CNG_PrepareCertSignature(CERT_PUBLIC_KEY_INFO *pubKeyInfo, const CER
     for (i = 0; i < signedCert->Signature.cbData; i++)
         encoded_sig[i] = signedCert->Signature.pbData[signedCert->Signature.cbData - i - 1];
 
-    ret = cng_prepare_signature(pubKeyInfo->Algorithm.pszObjId, encoded_sig, signedCert->Signature.cbData,
-            sig_value, sig_len);
+    if (!ecc)
+    {
+        *sig_value = encoded_sig;
+        *sig_len = signedCert->Signature.cbData;
+        return TRUE;
+    }
+
+    ret = cng_prepare_signature(pubKeyInfo, encoded_sig, signedCert->Signature.cbData, sig_value, sig_len);
     CryptMemFree(encoded_sig);
     return ret;
+}
+
+/* the hash and the salt of an RSASSA-PSS signature; as on Windows, the mask has to be made with the same hash */
+static BOOL CNG_GetPssPadding(const CRYPT_ALGORITHM_IDENTIFIER *algo, BCRYPT_PSS_PADDING_INFO *padding)
+{
+    CRYPT_RSA_SSA_PSS_PARAMETERS *params;
+    DWORD size, err = ERROR_SUCCESS;
+
+    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, PKCS_RSA_SSA_PSS_PARAMETERS, algo->Parameters.pbData,
+            algo->Parameters.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &params, &size))
+        return FALSE;
+
+    padding->pszAlgId = get_cng_hash_alg(params->HashAlgorithm.pszObjId);
+    padding->cbSalt = params->dwSaltLength;
+    if (!padding->pszAlgId) err = ERROR_NOT_SUPPORTED;
+    else if (params->dwTrailerField != PKCS_RSA_SSA_PSS_TRAILER_FIELD_BC) err = NTE_BAD_SIGNATURE;
+    else if (strcmp(params->MaskGenAlgorithm.pszObjId, szOID_RSA_MGF1) ||
+             strcmp(params->MaskGenAlgorithm.HashAlgorithm.pszObjId, params->HashAlgorithm.pszObjId))
+        err = NTE_BAD_SIGNATURE;
+    LocalFree(params);
+    if (err) SetLastError(err);
+    return !err;
 }
 
 static BOOL CNG_VerifySignature(HCRYPTPROV_LEGACY hCryptProv, DWORD dwCertEncodingType,
     CERT_PUBLIC_KEY_INFO *pubKeyInfo, const CERT_SIGNED_CONTENT_INFO *signedCert, const CRYPT_OID_INFO *info)
 {
+    BOOL ecc = !strcmp(pubKeyInfo->Algorithm.pszObjId, szOID_ECC_PUBLIC_KEY);
+    BOOL pss = !strcmp(signedCert->SignatureAlgorithm.pszObjId, szOID_RSA_SSA_PSS);
+    const WCHAR *hash_alg = info->pwszCNGAlgid;
+    BCRYPT_PSS_PADDING_INFO padding;
     BCRYPT_KEY_HANDLE key = NULL;
     BYTE *hash_value = NULL, *sig_value;
     DWORD hash_len, sig_len;
     NTSTATUS status;
     BOOL ret;
 
+    if (ecc == pss)
+    {
+        SetLastError(NTE_BAD_ALGID);
+        return FALSE;
+    }
+    if (pss)
+    {
+        if (!CNG_GetPssPadding(&signedCert->SignatureAlgorithm, &padding)) return FALSE;
+        hash_alg = padding.pszAlgId;
+    }
+
     ret = CNG_ImportPubKey(pubKeyInfo, &key);
     if (ret)
     {
-        ret = CNG_CalcHash(info->pwszCNGAlgid, signedCert, &hash_value, &hash_len);
+        ret = CNG_CalcHash(hash_alg, signedCert, &hash_value, &hash_len);
         if (ret)
         {
-            ret = CNG_PrepareCertSignature(pubKeyInfo, signedCert, &sig_value, &sig_len);
+            ret = CNG_PrepareCertSignature(pubKeyInfo, signedCert, ecc, &sig_value, &sig_len);
             if (ret)
             {
-                status = BCryptVerifySignature(key, NULL, hash_value, hash_len, sig_value, sig_len, 0);
+                status = BCryptVerifySignature(key, pss ? &padding : NULL, hash_value, hash_len, sig_value, sig_len,
+                        pss ? BCRYPT_PAD_PSS : 0);
                 if (status)
                 {
                     FIXME("Failed to verify signature: %08lx\n", status);
@@ -2991,13 +3072,15 @@ static BOOL CRYPT_VerifyCertSignatureFromPublicKeyInfo(HCRYPTPROV_LEGACY hCryptP
     CCRYPT_OID_INFO *info;
 
     info = CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, signedCert->SignatureAlgorithm.pszObjId, 0);
-    if (!info || info->dwGroupId != CRYPT_SIGN_ALG_OID_GROUP_ID)
+    if (info && info->dwGroupId != CRYPT_SIGN_ALG_OID_GROUP_ID)  /* RSASSA-PSS is a kind of key too */
+        info = CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, signedCert->SignatureAlgorithm.pszObjId, CRYPT_SIGN_ALG_OID_GROUP_ID);
+    if (!info)
     {
         SetLastError(NTE_BAD_ALGID);
         return FALSE;
     }
 
-    if (info->Algid == CALG_OID_INFO_CNG_ONLY)
+    if (info->Algid == CALG_OID_INFO_CNG_ONLY || !strcmp(info->pszOID, szOID_RSA_SSA_PSS))
         return CNG_VerifySignature(hCryptProv, dwCertEncodingType, pubKeyInfo, signedCert, info);
     else
         return CRYPT_VerifySignature(hCryptProv, dwCertEncodingType, pubKeyInfo, signedCert, info);
