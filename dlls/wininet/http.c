@@ -112,6 +112,7 @@ static CRITICAL_SECTION_DEBUG critsect_debug =
 };
 static CRITICAL_SECTION authcache_cs = { &critsect_debug, -1, 0, 0, 0, 0 };
 
+static void HTTP_clear_response_headers( http_request_t *request );
 static DWORD HTTP_GetResponseHeaders(http_request_t *req, INT *len);
 static DWORD HTTP_ProcessHeader(http_request_t *req, LPCWSTR field, LPCWSTR value, DWORD dwModifier);
 static LPWSTR * HTTP_InterpretHttpHeader(LPCWSTR buffer);
@@ -746,6 +747,36 @@ static void destroy_authinfo( struct HttpAuthInfo *authinfo )
     free(authinfo);
 }
 
+/* As on Windows the first server that asks gets the name and the password, also after a redirect, and then no other one.
+ * A new name or password can go to any one again. */
+void set_login_server(http_session_t *session, server_t *server)
+{
+    server_t *old_server;
+
+    if(server)
+        server_addref(server);
+    EnterCriticalSection(&connection_pool_cs);
+    old_server = session->login_server;
+    session->login_server = server;
+    LeaveCriticalSection(&connection_pool_cs);
+    if(old_server)
+        server_release(old_server);
+}
+
+static BOOL is_login_for_server(const http_session_t *session, const server_t *server)
+{
+    const server_t *login_server;
+    BOOL ret;
+
+    EnterCriticalSection(&connection_pool_cs);
+    login_server = session->login_server;
+    /* http and https on the same port are one for this */
+    ret = !login_server || login_server == server ||
+          (login_server->port == server->port && !wcsicmp(login_server->name, server->name));
+    LeaveCriticalSection(&connection_pool_cs);
+    return ret;
+}
+
 static UINT retrieve_cached_basic_authorization(http_request_t *req, const WCHAR *host, const WCHAR *realm, char **auth_data)
 {
     basicAuthorizationData *ad;
@@ -766,6 +797,10 @@ static UINT retrieve_cached_basic_authorization(http_request_t *req, const WCHAR
             memcpy(*auth_data,ad->authorization,ad->authorizationLen);
             rc = ad->authorizationLen;
 
+            /* those of the session are for another server */
+            if (!is_login_for_server(req->session, req->server))
+                break;
+
             /* update session username and password to reflect current credentials */
             colon = strchr(ad->authorization, ':');
             length = colon - ad->authorization;
@@ -776,6 +811,7 @@ static UINT retrieve_cached_basic_authorization(http_request_t *req, const WCHAR
             req->session->userName = strndupAtoW(ad->authorization, length, &length);
             length++;
             req->session->password = strndupAtoW(&ad->authorization[length], ad->authorizationLen - length, &length);
+            set_login_server(req->session, req->server);
             break;
         }
     }
@@ -946,7 +982,7 @@ void free_authorization_cache(void)
 static BOOL HTTP_DoAuthorization( http_request_t *request, LPCWSTR pszAuthValue,
                                   struct HttpAuthInfo **ppAuthInfo,
                                   LPWSTR domain_and_username, LPWSTR password,
-                                  LPWSTR host )
+                                  LPWSTR host, BOOL use_default )
 {
     SECURITY_STATUS sec_status;
     struct HttpAuthInfo *pAuthInfo = *ppAuthInfo;
@@ -1021,9 +1057,15 @@ static BOOL HTTP_DoAuthorization( http_request_t *request, LPCWSTR pszAuthValue,
             }
             else if(retrieve_cached_authorization(host, pAuthInfo->scheme, &nt_auth_identity))
                 pAuthData = &nt_auth_identity;
-            else
-                /* use default credentials */
+            else if(use_default)
                 pAuthData = NULL;
+            else
+            {
+                TRACE("the program has named somebody, but not for this server\n");
+                free(pAuthInfo->scheme);
+                free(pAuthInfo);
+                return FALSE;
+            }
 
             sec_status = AcquireCredentialsHandleW(NULL, pAuthInfo->scheme,
                                                    SECPKG_CRED_OUTBOUND, NULL,
@@ -1564,6 +1606,17 @@ static WCHAR *encode_auth_data( const WCHAR *scheme, const char *data, UINT data
  *
  *   Insert or delete the authorization field in the request header.
  */
+static void remove_header( http_request_t *request, const WCHAR *str, BOOL from_request );
+
+/* another user begins a login of his own */
+static void clear_login( http_request_t *request )
+{
+    if (!request->authInfo) return;
+    destroy_authinfo(request->authInfo);
+    request->authInfo = NULL;
+    remove_header(request, L"Authorization", TRUE);
+}
+
 static BOOL HTTP_InsertAuthorization( http_request_t *request, struct HttpAuthInfo *pAuthInfo, LPCWSTR header )
 {
     WCHAR *host, *authorization = NULL;
@@ -1597,7 +1650,7 @@ static BOOL HTTP_InsertAuthorization( http_request_t *request, struct HttpAuthIn
         UINT data_len;
         char *data;
 
-        /* Don't use cached credentials when a username or Authorization was specified */
+        /* Don't use cached credentials when a username or Authorization was specified, also not for another server that hasn't asked */
         if ((request->session->userName && request->session->userName[0]) || wcscmp(header, L"Authorization"))
             return TRUE;
 
@@ -1862,6 +1915,28 @@ static void HTTPREQ_Destroy(object_header_t *hdr)
     free(request->custHeaders);
 }
 
+static BOOL is_cert_error(DWORD error)
+{
+    switch(error) {
+    case ERROR_INTERNET_SEC_CERT_ERRORS:
+    case ERROR_INTERNET_SEC_CERT_REV_FAILED:
+    case ERROR_INTERNET_SEC_CERT_CN_INVALID:
+    case ERROR_INTERNET_SEC_CERT_DATE_INVALID:
+    case ERROR_INTERNET_SEC_INVALID_CERT:
+    case ERROR_INTERNET_INVALID_CA:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+/* Errors that the certificate has and a program ignores from the start are its own affair, and others don't get the connection.
+ * When it has seen the error first and then ignored it for the same request, that counts for the process, as on Windows. */
+static BOOL is_private_netconn(const netconn_t *netconn, DWORD request_flags)
+{
+    return netconn->secure && netconn->ignored_errors && ((netconn->security_flags | request_flags) & SECURITY_SET_MASK & ~netconn->server->security_flags);
+}
+
 static void http_release_netconn(http_request_t *req, BOOL reuse)
 {
     TRACE("%p %p %x\n",req, req->netconn, reuse);
@@ -1871,6 +1946,12 @@ static void http_release_netconn(http_request_t *req, BOOL reuse)
 
     if(reuse && req->netconn->keep_alive) {
         BOOL run_collector;
+
+        if(is_private_netconn(req->netconn, req->security_flags)) {
+            free_netconn(req->netconn);
+            req->netconn = NULL;
+            return;
+        }
 
         EnterCriticalSection(&connection_pool_cs);
 
@@ -2383,11 +2464,15 @@ static DWORD HTTPREQ_SetOption(object_header_t *hdr, DWORD option, void *buffer,
     }
 
     case INTERNET_OPTION_USERNAME:
+        clear_login(req);
+        set_login_server(req->session, NULL);
         free(req->session->userName);
         if (!(req->session->userName = wcsdup(buffer))) return ERROR_OUTOFMEMORY;
         return ERROR_SUCCESS;
 
     case INTERNET_OPTION_PASSWORD:
+        clear_login(req);
+        set_login_server(req->session, NULL);
         free(req->session->password);
         if (!(req->session->password = wcsdup(buffer))) return ERROR_OUTOFMEMORY;
         return ERROR_SUCCESS;
@@ -2469,7 +2554,7 @@ static void create_cache_entry(http_request_t *req)
         req->req_file = NULL;
     }
 
-    if(req->hdr.dwFlags & INTERNET_FLAG_NO_CACHE_WRITE)
+    if((req->hdr.dwFlags & INTERNET_FLAG_NO_CACHE_WRITE) || req->proxy_refused)
         b = FALSE;
 
     if(b) {
@@ -3367,9 +3452,11 @@ static DWORD HTTPREQ_WriteFile(object_header_t *hdr, const void *buffer, DWORD s
     DWORD res;
     http_request_t *request = (http_request_t*)hdr;
 
+    *written = 0;
+    if (!is_valid_netconn(request->netconn)) return ERROR_INTERNET_INCORRECT_HANDLE_STATE;
+
     INTERNET_SendCallback(&request->hdr, request->hdr.dwContext, INTERNET_STATUS_SENDING_REQUEST, NULL, 0);
 
-    *written = 0;
     res = NETCON_send(request->netconn, buffer, size, 0, (LPINT)written);
     if (res == ERROR_SUCCESS)
         request->bytesWritten += *written;
@@ -3468,6 +3555,15 @@ static const object_vtbl_t HTTPREQVtbl = {
     HTTPREQ_LockRequestFile
 };
 
+static DWORD get_open_security_flags(DWORD flags)
+{
+    DWORD ret = 0;
+
+    if (flags & INTERNET_FLAG_IGNORE_CERT_CN_INVALID) ret |= SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+    if (flags & INTERNET_FLAG_IGNORE_CERT_DATE_INVALID) ret |= SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+    return ret;
+}
+
 /***********************************************************************
  *           HTTP_HttpOpenRequestW (internal)
  *
@@ -3526,10 +3622,7 @@ static DWORD HTTP_HttpOpenRequestW(http_session_t *session,
         return ERROR_OUTOFMEMORY;
     }
 
-    if (dwFlags & INTERNET_FLAG_IGNORE_CERT_CN_INVALID)
-        request->security_flags |= SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
-    if (dwFlags & INTERNET_FLAG_IGNORE_CERT_DATE_INVALID)
-        request->security_flags |= SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+    request->security_flags = get_open_security_flags(dwFlags);
 
     if (lpszObjectName && *lpszObjectName) {
         HRESULT rc;
@@ -4201,7 +4294,6 @@ static WCHAR *get_redirect_url(http_request_t *request)
 {
     static WCHAR szHttp[] = L"http";
     static WCHAR szHttps[] = L"https";
-    http_session_t *session = request->session;
     URL_COMPONENTSW urlComponents = { sizeof(urlComponents) };
     WCHAR *orig_url = NULL, *redirect_url = NULL, *combined_url = NULL;
     DWORD url_length = 0, res;
@@ -4230,7 +4322,6 @@ static WCHAR *get_redirect_url(http_request_t *request)
     urlComponents.dwSchemeLength = 0;
     urlComponents.lpszHostName = request->server->name;
     urlComponents.nPort = request->server->port;
-    urlComponents.lpszUserName = session->userName;
     urlComponents.lpszUrlPath = request->path;
 
     b = InternetCreateUrlW(&urlComponents, 0, NULL, &url_length);
@@ -4267,19 +4358,17 @@ static WCHAR *get_redirect_url(http_request_t *request)
 static DWORD HTTP_HandleRedirect(http_request_t *request, WCHAR *url)
 {
     URL_COMPONENTSW urlComponents = { sizeof(urlComponents) };
-    http_session_t *session = request->session;
     size_t url_len = lstrlenW(url);
 
     if(url[0] == '/')
     {
-        /* if it's an absolute path, keep the same session info */
+        /* if it's an absolute path, keep the same server */
         urlComponents.lpszUrlPath = url;
         urlComponents.dwUrlPathLength = url_len;
     }
     else
     {
         urlComponents.dwHostNameLength = 1;
-        urlComponents.dwUserNameLength = 1;
         urlComponents.dwUrlPathLength = 1;
         if(!InternetCrackUrlW(url, url_len, 0, &urlComponents))
             return INTERNET_GetLastError();
@@ -4313,27 +4402,22 @@ static DWORD HTTP_HandleRedirect(http_request_t *request, WCHAR *url)
             custom_port = urlComponents.nPort != INTERNET_DEFAULT_HTTPS_PORT;
         }
 
-        free(session->hostName);
-
-        session->hostName = strndupW(urlComponents.lpszHostName, urlComponents.dwHostNameLength);
-        session->hostPort = urlComponents.nPort;
-
-        free(session->userName);
-        session->userName = NULL;
-        if (urlComponents.dwUserNameLength)
-            session->userName = strndupW(urlComponents.lpszUserName, urlComponents.dwUserNameLength);
-
         reset_data_stream(request);
 
         host = substr(urlComponents.lpszHostName, urlComponents.dwHostNameLength);
 
         if(host.len != lstrlenW(request->server->name) || wcsnicmp(request->server->name, host.str, host.len)
-           || request->server->port != urlComponents.nPort) {
+           || request->server->port != urlComponents.nPort
+           || request->server->is_https != !!(request->hdr.dwFlags & INTERNET_FLAG_SECURE)) {
             server_t *new_server;
 
             new_server = get_server(host, urlComponents.nPort, urlComponents.nScheme == INTERNET_SCHEME_HTTPS, TRUE);
             server_release(request->server);
             request->server = new_server;
+            request->cert_error = FALSE;
+            /* As on Windows only what was given with the request itself goes on. Errors that the program has ignored later were those
+             * of the server before. */
+            request->security_flags = get_open_security_flags(request->hdr.dwFlags);
         }
 
         if (custom_port)
@@ -4367,6 +4451,12 @@ static DWORD HTTP_HandleRedirect(http_request_t *request, WCHAR *url)
         }
         free(path);
     }
+
+    /* As on Windows no login goes on to the new address, not even one that the program has written into the headers. Who
+     * wants one has to ask. */
+    destroy_authinfo(request->authInfo);
+    request->authInfo = NULL;
+    remove_header(request, L"Authorization", TRUE);
 
     /* Remove custom content-type/length headers on redirects.  */
     remove_header(request, L"Content-Type", TRUE);
@@ -4402,6 +4492,14 @@ static void HTTP_InsertCookies(http_request_t *request)
 {
     WCHAR *cookies;
     DWORD res;
+    int index;
+
+    /* The cookies are those that are stored for the address, each time anew. As on Windows a header of the program is not sent, unless it
+     * has asked for INTERNET_FLAG_NO_COOKIES. */
+    EnterCriticalSection(&request->headers_section);
+    while((index = HTTP_GetCustomHeaderIndex(request, L"Cookie", 0, TRUE)) != -1)
+        HTTP_DeleteCustomHeader(request, index);
+    LeaveCriticalSection(&request->headers_section);
 
     res = get_cookie_header(request->server->name, request->path, &cookies);
     if(res != ERROR_SUCCESS || !cookies)
@@ -4924,24 +5022,42 @@ static void http_process_keep_alive(http_request_t *req)
     LeaveCriticalSection( &req->headers_section );
 }
 
+/* The program names somebody, and the connection is another one's. As on Windows, a program that names nobody gets it. */
+static BOOL is_netconn_of_another_user(const netconn_t *netconn, const http_request_t *request)
+{
+    const http_session_t *session = request->session;
+
+    if(!netconn->signed_in || !session->userName || !session->userName[0] || !is_login_for_server(session, request->server))
+        return FALSE;
+    if(!netconn->user || !netconn->password) /* out of memory */
+        return TRUE;
+    return wcscmp(netconn->user, session->userName) || wcscmp(netconn->password, session->password ? session->password : L"");
+}
+
 static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
 {
     server_t *server;
-    netconn_t *netconn = NULL;
+    netconn_t *netconn = NULL, *iter, *next;
     DWORD res;
 
     if (request->netconn)
     {
         if (NETCON_is_alive(request->netconn) && drain_content(request, TRUE) == ERROR_SUCCESS)
         {
-            reset_data_stream(request);
-            *reusing = TRUE;
-            return ERROR_SUCCESS;
+            if (!is_netconn_of_another_user(request->netconn, request))
+            {
+                reset_data_stream(request);
+                *reusing = TRUE;
+                return ERROR_SUCCESS;
+            }
+            http_release_netconn(request, TRUE);
         }
-
-        TRACE("freeing netconn\n");
-        free_netconn(request->netconn);
-        request->netconn = NULL;
+        if (request->netconn)
+        {
+            TRACE("freeing netconn\n");
+            free_netconn(request->netconn);
+            request->netconn = NULL;
+        }
     }
 
     reset_data_stream(request);
@@ -4952,16 +5068,22 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
 
     EnterCriticalSection(&connection_pool_cs);
 
-    while(!list_empty(&request->server->conn_pool)) {
-        netconn = LIST_ENTRY(list_head(&request->server->conn_pool), netconn_t, pool_entry);
-        list_remove(&netconn->pool_entry);
+    LIST_FOR_EACH_ENTRY_SAFE(iter, next, &request->server->conn_pool, netconn_t, pool_entry) {
+        if(is_netconn_of_another_user(iter, request))
+            continue;
+        /* also not one to a proxy that has not become a tunnel */
+        if(iter->secure != !!(request->hdr.dwFlags & INTERNET_FLAG_SECURE))
+            continue;
 
-        if(is_valid_netconn(netconn) && NETCON_is_alive(netconn))
+        list_remove(&iter->pool_entry);
+
+        if(is_valid_netconn(iter) && NETCON_is_alive(iter)) {
+            netconn = iter;
             break;
+        }
 
-        TRACE("connection %p closed during idle\n", netconn);
-        free_netconn(netconn);
-        netconn = NULL;
+        TRACE("connection %p closed during idle\n", iter);
+        free_netconn(iter);
     }
 
     LeaveCriticalSection(&connection_pool_cs);
@@ -4985,6 +5107,7 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
         return res;
     }
 
+    netconn->remember_flags = request->cert_error;
     request->netconn = netconn;
     *reusing = FALSE;
     TRACE("Created connection to %s: %p\n", debugstr_w(request->server->name), netconn);
@@ -5015,15 +5138,16 @@ static void set_content_length_header( http_request_t *request, DWORD len, DWORD
 static DWORD create_request(http_request_t *request, void *optional, DWORD optlen, DWORD content_length,
                             BOOL end_request)
 {
-    BOOL redirected = FALSE, secure_proxy_connect = FALSE, loop_next;
+    BOOL redirected = FALSE, new_tunnel = FALSE, loop_next;
     WCHAR *request_header = NULL;
     INT responseLen, cnt;
     DWORD res;
 
+    request->proxy_refused = FALSE;
     do
     {
         DWORD len, data_len = optlen;
-        BOOL reusing_connection;
+        BOOL reusing_connection, secure_proxy_connect = FALSE;
         char *ascii_req;
 
         loop_next = FALSE;
@@ -5055,11 +5179,15 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
         if (!(request->hdr.dwFlags & INTERNET_FLAG_NO_COOKIES))
             HTTP_InsertCookies(request);
 
-        res = open_http_connection(request, &reusing_connection);
-        if (res != ERROR_SUCCESS)
+        /* a server that closes a new tunnel is not one whose old connection has run out, it isn't asked again */
+        if (new_tunnel)
+            reusing_connection = new_tunnel = FALSE;
+        else if ((res = open_http_connection(request, &reusing_connection)) != ERROR_SUCCESS)
             break;
 
-        if (!reusing_connection && (request->hdr.dwFlags & INTERNET_FLAG_SECURE))
+        request->reused_netconn = reusing_connection;
+
+        if ((request->hdr.dwFlags & INTERNET_FLAG_SECURE) && !request->netconn->secure)
         {
             if (request->proxy) secure_proxy_connect = TRUE;
             else
@@ -5068,6 +5196,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                 if (res != ERROR_SUCCESS)
                 {
                     WARN("failed to upgrade to secure connection\n");
+                    if (is_cert_error(res)) request->cert_error = TRUE;
                     http_release_netconn(request, FALSE);
                     break;
                 }
@@ -5127,7 +5256,8 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                               INTERNET_STATUS_REQUEST_SENT,
                               &len, sizeof(DWORD));
 
-        if (end_request)
+        /* what the proxy says to CONNECT comes before anything else is sent, and isn't an answer of the server */
+        if (end_request || secure_proxy_connect)
         {
             DWORD dwBufferSize;
 
@@ -5153,18 +5283,30 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                                 INTERNET_STATUS_RESPONSE_RECEIVED, &responseLen,
                                 sizeof(DWORD));
 
+            if (!responseLen && !secure_proxy_connect)
+            {
+                http_release_netconn(request, FALSE);
+                res = ERROR_HTTP_INVALID_SERVER_RESPONSE;
+                goto lend;
+            }
+
             http_process_keep_alive(request);
-            HTTP_ProcessCookies(request);
-            HTTP_ProcessExpires(request);
-            HTTP_ProcessLastModified(request);
+            if (!secure_proxy_connect)
+            {
+                HTTP_ProcessCookies(request);
+                HTTP_ProcessExpires(request);
+                HTTP_ProcessLastModified(request);
+            }
 
             res = set_content_length(request);
             if(res != ERROR_SUCCESS)
                 goto lend;
-            if(!request->contentLength && !secure_proxy_connect)
+            /* the next step of a login needs the same connection */
+            if(!request->contentLength && !secure_proxy_connect
+               && request->status_code != HTTP_STATUS_DENIED && request->status_code != HTTP_STATUS_PROXY_AUTH_REQ)
                 http_release_netconn(request, TRUE);
 
-            if (!(request->hdr.dwFlags & INTERNET_FLAG_NO_AUTO_REDIRECT) && responseLen)
+            if (!(request->hdr.dwFlags & INTERNET_FLAG_NO_AUTO_REDIRECT) && responseLen && !secure_proxy_connect)
             {
                 WCHAR *new_url;
 
@@ -5197,17 +5339,29 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
             {
                 WCHAR szAuthValue[2048];
                 dwBufferSize=2048;
-                if (request->status_code == HTTP_STATUS_DENIED)
+                if (request->status_code == HTTP_STATUS_DENIED && !secure_proxy_connect)
                 {
-                    WCHAR *host = wcsdup(request->server->canon_host_port);
+                    WCHAR *host = wcsdup(request->server->canon_host_port), *user = NULL, *password = NULL;
+                    BOOL use_default = TRUE;
                     DWORD dwIndex = 0;
+
+                    if (is_login_for_server(request->session, request->server))
+                    {
+                        user = request->session->userName;
+                        password = request->session->password;
+                    }
+                    else if (request->session->userName && request->session->userName[0])
+                        use_default = FALSE;
                     while (HTTP_HttpQueryInfoW(request,HTTP_QUERY_WWW_AUTHENTICATE,szAuthValue,&dwBufferSize,&dwIndex) == ERROR_SUCCESS)
                     {
                         if (HTTP_DoAuthorization(request, szAuthValue,
                                                  &request->authInfo,
-                                                 request->session->userName,
-                                                 request->session->password, host))
+                                                 user, password, host, use_default))
                         {
+                            if (user)
+                                set_login_server(request->session, request->server);
+                            if (wcsicmp(request->authInfo->scheme, L"Basic") && request->netconn)
+                                netconn_set_user(request->netconn, user, password);
                             if (drain_content(request, TRUE) != ERROR_SUCCESS)
                             {
                                 FIXME("Could not drain content\n");
@@ -5227,7 +5381,9 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                         request->authInfo = NULL;
                     }
                 }
-                if (request->status_code == HTTP_STATUS_PROXY_AUTH_REQ)
+                /* the login at the proxy is only for an answer of the proxy, and not for one that comes through its tunnel */
+                if (request->status_code == HTTP_STATUS_PROXY_AUTH_REQ && request->proxy && responseLen &&
+                    (secure_proxy_connect || !(request->hdr.dwFlags & INTERNET_FLAG_SECURE)))
                 {
                     DWORD dwIndex = 0;
                     while (HTTP_HttpQueryInfoW(request,HTTP_QUERY_PROXY_AUTHENTICATE,szAuthValue,&dwBufferSize,&dwIndex) == ERROR_SUCCESS)
@@ -5236,7 +5392,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                                                  &request->proxyAuthInfo,
                                                  request->session->appInfo->proxyUsername,
                                                  request->session->appInfo->proxyPassword,
-                                                 NULL))
+                                                 NULL, TRUE))
                         {
                             if (drain_content(request, TRUE) != ERROR_SUCCESS)
                             {
@@ -5257,23 +5413,34 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                     }
                 }
             }
-            if (secure_proxy_connect && request->status_code == HTTP_STATUS_OK)
+            if (secure_proxy_connect && !loop_next && (!responseLen || request->status_code != HTTP_STATUS_OK))
             {
+                WARN("no tunnel, status %lu\n", request->status_code);
+                http_release_netconn(request, FALSE);
+                reset_data_stream(request);
+                request->contentLength = request->netconn_stream.content_length = 0;
+                if (responseLen && request->status_code >= HTTP_STATUS_BAD_REQUEST) request->proxy_refused = TRUE;
+                else res = ERROR_HTTP_INVALID_SERVER_RESPONSE;
+            }
+            else if (secure_proxy_connect && !loop_next)
+            {
+                /* nothing of what the proxy said is left for the server's answer */
+                HTTP_clear_response_headers(request);
+                reset_data_stream(request);
+                request->contentLength = request->netconn_stream.content_length = 0;
+
                 res = NETCON_secure_connect(request->netconn, request->server);
                 if (res != ERROR_SUCCESS)
                 {
                     WARN("failed to upgrade to secure proxy connection\n");
+                    if (is_cert_error(res)) request->cert_error = TRUE;
                     http_release_netconn( request, FALSE );
                     break;
                 }
                 remove_header(request, L"Proxy-Authorization", TRUE);
                 destroy_authinfo(request->proxyAuthInfo);
                 request->proxyAuthInfo = NULL;
-                request->contentLength = 0;
-                request->netconn_stream.content_length = 0;
-
-                secure_proxy_connect = FALSE;
-                loop_next = TRUE;
+                loop_next = new_tunnel = TRUE;
             }
         }
         else
@@ -5411,6 +5578,11 @@ static DWORD HTTP_HttpEndRequestW(http_request_t *request, DWORD dwFlags, DWORD_
     INT responseLen;
     DWORD res = ERROR_SUCCESS;
 
+    if (request->proxy_refused)
+    {
+        send_request_complete(request, 1, ERROR_SUCCESS);
+        return ERROR_SUCCESS;
+    }
     if(!is_valid_netconn(request->netconn)) {
         WARN("Not connected\n");
         send_request_complete(request, 0, ERROR_INTERNET_OPERATION_CANCELLED);
@@ -5420,11 +5592,20 @@ static DWORD HTTP_HttpEndRequestW(http_request_t *request, DWORD dwFlags, DWORD_
     INTERNET_SendCallback(&request->hdr, request->hdr.dwContext,
                   INTERNET_STATUS_RECEIVING_RESPONSE, NULL, 0);
 
-    if (HTTP_GetResponseHeaders(request, &responseLen) || !responseLen)
-        res = ERROR_HTTP_HEADER_NOT_FOUND;
+    if (HTTP_GetResponseHeaders(request, &responseLen))
+        res = ERROR_INTERNET_CONNECTION_ABORTED;
+    else if (!responseLen) /* the program has to send its data again when only the old connection has run out */
+        res = request->reused_netconn ? ERROR_INTERNET_FORCE_RETRY : ERROR_HTTP_INVALID_SERVER_RESPONSE;
 
     INTERNET_SendCallback(&request->hdr, request->hdr.dwContext,
                   INTERNET_STATUS_RESPONSE_RECEIVED, &responseLen, sizeof(DWORD));
+
+    if (res != ERROR_SUCCESS)
+    {
+        http_release_netconn(request, FALSE);
+        send_request_complete(request, 0, res);
+        return res;
+    }
 
     /* process cookies here. Is this right? */
     http_process_keep_alive(request);
@@ -5859,6 +6040,7 @@ static void HTTPSESSION_Destroy(object_header_t *hdr)
 
     WININET_Release(&session->appInfo->hdr);
 
+    set_login_server(session, NULL);
     free(session->hostName);
     free(session->password);
     free(session->userName);
@@ -5889,12 +6071,14 @@ static DWORD HTTPSESSION_SetOption(object_header_t *hdr, DWORD option, void *buf
     switch(option) {
     case INTERNET_OPTION_USERNAME:
     {
+        set_login_server(ses, NULL);
         free(ses->userName);
         if (!(ses->userName = wcsdup(buffer))) return ERROR_OUTOFMEMORY;
         return ERROR_SUCCESS;
     }
     case INTERNET_OPTION_PASSWORD:
     {
+        set_login_server(ses, NULL);
         free(ses->password);
         if (!(ses->password = wcsdup(buffer))) return ERROR_OUTOFMEMORY;
         return ERROR_SUCCESS;
@@ -6022,6 +6206,9 @@ static void HTTP_clear_response_headers( http_request_t *request )
         HTTP_DeleteCustomHeader( request, i );
         i--;
     }
+    request->status_code = 0;
+    free( request->statusText );
+    request->statusText = NULL;
 
     LeaveCriticalSection( &request->headers_section );
 }

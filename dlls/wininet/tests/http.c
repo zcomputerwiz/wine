@@ -4636,8 +4636,8 @@ static void test_premature_disconnect(int port)
     SetLastError(0xdeadbeef);
     ret = HttpSendRequestA(req.request, NULL, 0, NULL, 0);
     err = GetLastError();
-    todo_wine ok(!ret, "HttpSendRequest succeeded\n");
-    todo_wine ok(err == ERROR_HTTP_INVALID_SERVER_RESPONSE, "got %lu\n", err);
+    ok(!ret, "HttpSendRequest succeeded\n");
+    ok(err == ERROR_HTTP_INVALID_SERVER_RESPONSE, "got %lu\n", err);
 
     close_request(&req);
 }

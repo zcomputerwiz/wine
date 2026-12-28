@@ -84,6 +84,11 @@ typedef struct
     size_t peek_len;
     DWORD security_flags;
     BOOL mask_errors;
+    BOOL remember_flags;
+    BOOL ignored_errors;     /* the certificate has errors that the flags allow */
+    BOOL signed_in;          /* with a login that is that of the connection */
+    WCHAR *user;             /* empty for the default one */
+    WCHAR *password;
 
     BOOL keep_alive;
     DWORD64 keep_until;
@@ -281,7 +286,10 @@ typedef struct
     LPWSTR  userName;
     LPWSTR  password;
     INTERNET_PORT hostPort; /* the final destination port of the request */
+    server_t *login_server; /* the only one that gets the name and the password, once it has asked for them */
 } http_session_t;
+
+void set_login_server(http_session_t*,server_t*);
 
 #define HDR_ISREQUEST		0x0001
 #define HDR_COMMADELIMITED	0x0002
@@ -323,11 +331,14 @@ typedef struct
     LPWSTR verb;
     netconn_t *netconn;
     DWORD security_flags;
+    BOOL cert_error; /* the program has been told of an error in the server's certificate */
     LPWSTR version;
     DWORD status_code;
     LPWSTR statusText;
     DWORD bytesToWrite;
     DWORD bytesWritten;
+    BOOL proxy_refused; /* the proxy gives no tunnel to the server, only its status is known */
+    BOOL reused_netconn; /* the connection has had a request before this one */
     BOOL clear_auth; /* Flag to clear the password field on the authorization dialog */
 
     CRITICAL_SECTION headers_section;  /* section to protect the headers array */
@@ -403,6 +414,7 @@ WCHAR *INTERNET_FindProxyForProtocol(LPCWSTR szProxy, LPCWSTR proto);
 
 DWORD create_netconn(server_t*,object_header_t*,DWORD,BOOL,DWORD,netconn_t**);
 void free_netconn(netconn_t*);
+void netconn_set_user(netconn_t*,const WCHAR*,const WCHAR*);
 void NETCON_unload(void);
 DWORD NETCON_secure_connect(netconn_t*,server_t*);
 DWORD NETCON_send(netconn_t *connection, const void *msg, size_t len, int flags,
