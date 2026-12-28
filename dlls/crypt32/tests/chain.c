@@ -6564,6 +6564,29 @@ static void test_shared_address(void)
         winetest_pop_context();
     }
 
+    /* a certificate that the cache has got for the address of a list doesn't keep others from the list */
+    start_server(&server, SERVER_SLOW);
+    sprintf(issuer_name, "CN=test issuer %lx-%lx-c", GetCurrentProcessId(), GetTickCount());
+    issuer = create_cert(csp, issuer_name, NULL, 1, NULL, NULL, NULL, 0);
+    strange_issuer = create_cert(strange_csp, "CN=another", NULL, 1, NULL, NULL, NULL, 0);
+    cert = create_cert(csp, "CN=test", issuer_name, -1, NULL, szOID_CRL_DIST_POINTS, server.url, 1);
+    stranger = create_cert(strange_csp, "CN=test", "CN=stranger", -1, NULL, szOID_PKIX_CA_ISSUERS, server.url, 1);
+    server.data = strange_issuer->pbCertEncoded;
+    server.size = strange_issuer->cbCertEncoded;
+    error = get_chain_status(stranger);
+    ok(error == CERT_TRUST_IS_PARTIAL_CHAIN, "got %#lx\n", error);
+    requests = server.requests;
+    ok(requests == 1, "got %ld requests\n", requests);
+    server.data = list;
+    server.size = create_list(csp, AT_SIGNATURE, issuer_name, cert, 1, 20, list, sizeof(list));
+    check_revocation(cert, issuer, 0, CRYPT_E_REVOKED);
+    ok(server.requests == requests + 1, "got %ld requests\n", server.requests);
+    stop_server(&server);
+    CertFreeCertificateContext(stranger);
+    CertFreeCertificateContext(strange_issuer);
+    CertFreeCertificateContext(cert);
+    CertFreeCertificateContext(issuer);
+
     /* a program that asks for a certificate where the cache has a page */
     start_server(&server, SERVER_SLOW);
     server.headers = "Expires: Tue, 01 Jan 2047 00:00:00 GMT\r\n";
@@ -6606,6 +6629,7 @@ static void test_shared_address(void)
 /* a certificate must not make a program open files */
 static void test_file_issuer(void)
 {
+    static const WCHAR *schemes[] = { L"file:///", L"FILE:", L"fi:" };
     WCHAR path[MAX_PATH], file_name[MAX_PATH], url[MAX_PATH + 8];
     const CERT_CONTEXT *cert, *issuer;
     char issuer_name[64];
@@ -6631,11 +6655,11 @@ static void test_file_issuer(void)
     ok(ret, "got error %lu\n", GetLastError());
     CloseHandle(file);
 
-    for (i = 0; i < 2; i++)
+    for (i = 0; i < ARRAY_SIZE(schemes); i++)
     {
         DWORD status;
 
-        swprintf(url, ARRAY_SIZE(url), L"%s%s", i ? L"FILE:" : L"file:///", path);
+        swprintf(url, ARRAY_SIZE(url), L"%s%s", schemes[i], path);
         cert = create_cert(csp, "CN=test", issuer_name, -1, NULL, szOID_PKIX_CA_ISSUERS, url, 1);
         status = get_chain_status(cert);
         ok(status == CERT_TRUST_IS_PARTIAL_CHAIN, "%u: got %#lx\n", i, status);
@@ -6662,6 +6686,7 @@ static void test_retrieval_redirect(void)
     WCHAR url[64];
     HCRYPTKEY key;
     WSADATA data;
+    DWORD error;
     BOOL ret;
 
     WSAStartup(MAKEWORD(2, 2), &data);
@@ -6682,7 +6707,8 @@ static void test_retrieval_redirect(void)
         cert = create_cert(csp, "CN=test", issuer_name, -1, NULL, szOID_CRL_DIST_POINTS, url, 1);
         server.data = list;
         server.size = create_list(csp, AT_SIGNATURE, issuer_name, NULL, 10, 20, list, sizeof(list));
-        check_revocation(cert, issuer, 0, 0);
+        error = get_revocation(cert, issuer);
+        ok(!error, "got error %#lx after request %ld, expected %u\n", error, server.requests, 4 * i + 2);
         CertFreeCertificateContext(cert);
 
         swprintf(url, ARRAY_SIZE(url), L"%sissuer%u/", server.url, i);

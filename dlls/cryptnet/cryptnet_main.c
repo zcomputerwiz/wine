@@ -745,11 +745,7 @@ static BOOL CRYPT_DownloadObject(HINTERNET hHttp, struct InetContext *context, D
     return ret;
 }
 
-/* Finds the object specified by pszURL in the cache.  If it's not found,
- * creates a new cache entry for the object and writes the object to it.
- * Sets the expiration time of the cache entry to expires.
- */
-/* Replaces what the cache has for this address. */
+/* Replaces what the cache has for this address. The entry is good until expires. */
 static void CRYPT_CacheURL(LPCWSTR pszURL, const CRYPT_BLOB_ARRAY *pObject,
  DWORD dwRetrievalFlags, FILETIME expires)
 {
@@ -1816,7 +1812,6 @@ static DWORD verify_cert_revocation_with_dist_points(const CRYPT_URL_ARRAY *arra
         CERT_REVOCATION_STATUS *status, FILETIME *next_update)
 {
     DWORD i, timeout, error = CRYPT_E_REVOCATION_OFFLINE;
-    const CERT_CONTEXT *other;
     const CRL_CONTEXT *crl;
     ULONGLONG now, end_time;
     unsigned int pass;
@@ -1847,11 +1842,7 @@ static DWORD verify_cert_revocation_with_dist_points(const CRYPT_URL_ARRAY *arra
                     if (GetLastError() == CRYPT_E_NO_MATCH) bad = TRUE;
                     break;
                 }
-                if (!CryptRetrieveObjectByUrlW(array->rgwszUrl[i], CONTEXT_OID_CERTIFICATE, CRYPT_CACHE_ONLY_RETRIEVAL,
-                        0, (void **)&other, NULL, NULL, NULL, NULL)) continue;
-                WARN("%s is the address of a certificate\n", debugstr_w(array->rgwszUrl[i]));
-                CertFreeCertificateContext(other);
-                break;
+                continue;
             }
             error = verify_cert_revocation_with_crl_online(cert, issuer, crl, time, status);
             *next_update = crl->pCrlInfo->NextUpdate;

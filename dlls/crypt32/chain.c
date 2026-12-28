@@ -2007,6 +2007,15 @@ static BOOL get_cert_hash(const CERT_CONTEXT *cert, BYTE hash[20])
     return CertGetCertificateContextProperty(cert, CERT_SHA1_HASH_PROP_ID, hash, &size);
 }
 
+/* asked in the same way as cryptnet does, which takes short forms of the scheme too */
+static BOOL is_file_url(const WCHAR *url)
+{
+    URL_COMPONENTSW comp = { sizeof(comp) };
+
+    comp.dwSchemeLength = 1;
+    return InternetCrackUrlW(url, 0, 0, &comp) && comp.nScheme == INTERNET_SCHEME_FILE;
+}
+
 static BOOL is_failed_url(const WCHAR *url, const CERT_CONTEXT *cert)
 {
     BOOL ret = FALSE;
@@ -2096,7 +2105,7 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
         {
             TRACE("Trying URL %s, %s\n", debugstr_w(urls->rgwszUrl[i]), pass ? "server" : "cache");
             if (pass && (cache_only || is_failed_url(urls->rgwszUrl[i], cert))) continue;
-            if (!wcsnicmp(urls->rgwszUrl[i], L"file:", 5))
+            if (is_file_url(urls->rgwszUrl[i]))
             {
                 WARN("a certificate must not open files\n");
                 pass = 1;
