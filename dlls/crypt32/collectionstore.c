@@ -71,10 +71,12 @@ static DWORD Collection_release(WINECRYPT_CERTSTORE *store, DWORD flags)
     return ERROR_SUCCESS;
 }
 
-static void Collection_releaseContext(WINECRYPT_CERTSTORE *store, context_t *context)
+static BOOL Collection_releaseContext(WINECRYPT_CERTSTORE *store, context_t *context)
 {
+    if (InterlockedDecrement(&context->ref)) return FALSE;
     /* We don't cache context links, so just free them. */
     Context_Free(context);
+    return TRUE;
 }
 
 static context_t *CRYPT_CollectionCreateContextFromChild(WINE_COLLECTIONSTORE *store,

@@ -331,7 +331,8 @@ typedef enum _CertStoreType {
 typedef struct {
     void (*addref)(struct WINE_CRYPTCERTSTORE*);
     DWORD (*release)(struct WINE_CRYPTCERTSTORE*,DWORD);
-    void (*releaseContext)(struct WINE_CRYPTCERTSTORE*,context_t*);
+    /* drops a reference; FALSE if it was not the last one */
+    BOOL (*releaseContext)(struct WINE_CRYPTCERTSTORE*,context_t*);
     BOOL (*control)(struct WINE_CRYPTCERTSTORE*,DWORD,DWORD,void const*);
     CONTEXT_FUNCS certs;
     CONTEXT_FUNCS crls;
@@ -459,6 +460,12 @@ CONTEXT_PROPERTY_LIST *ContextPropertyList_Create(void);
  * Otherwise returns FALSE.
  */
 BOOL ContextPropertyList_FindProperty(CONTEXT_PROPERTY_LIST *list, DWORD id,
+ PCRYPT_DATA_BLOB blob);
+
+/* The same with a copy of the data, for lists that other threads may change.
+ * Free it with CryptMemFree.
+ */
+BOOL ContextPropertyList_CopyProperty(CONTEXT_PROPERTY_LIST *list, DWORD id,
  PCRYPT_DATA_BLOB blob);
 
 BOOL ContextPropertyList_SetProperty(CONTEXT_PROPERTY_LIST *list, DWORD id,

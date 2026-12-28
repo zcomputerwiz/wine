@@ -521,7 +521,7 @@ static BOOL CRLContext_GetProperty(crl_t *crl, DWORD dwPropId,
     TRACE("(%p, %ld, %p, %p)\n", crl, dwPropId, pvData, pcbData);
 
     if (crl->base.properties)
-        ret = ContextPropertyList_FindProperty(crl->base.properties, dwPropId, &blob);
+        ret = ContextPropertyList_CopyProperty(crl->base.properties, dwPropId, &blob);
     else
         ret = FALSE;
     if (ret)
@@ -539,6 +539,7 @@ static BOOL CRLContext_GetProperty(crl_t *crl, DWORD dwPropId,
             memcpy(pvData, blob.pbData, blob.cbData);
             *pcbData = blob.cbData;
         }
+        CryptMemFree(blob.pbData);
     }
     else
     {

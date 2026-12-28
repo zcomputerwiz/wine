@@ -3986,6 +3986,107 @@ static void test_root_import_lock(void)
     CloseHandle( pi.hThread );
 }
 
+struct threads_data
+{
+    HCERTSTORE store;
+    const CERT_CONTEXT *cert;
+    LONG stop;
+    LONG missing, mixed;
+};
+
+static DWORD WINAPI enum_store_thread(void *arg)
+{
+    struct threads_data *data = arg;
+    const CERT_CONTEXT *cert;
+    unsigned int count;
+
+    while (!ReadNoFence(&data->stop))
+    {
+        cert = NULL;
+        count = 0;
+        while ((cert = CertEnumCertificatesInStore(data->store, cert))) count++;
+        if (!count) InterlockedIncrement(&data->missing);
+    }
+    return 0;
+}
+
+static DWORD WINAPI get_property_thread(void *arg)
+{
+    struct threads_data *data = arg;
+    BYTE value[64];
+    DWORD size, i;
+
+    while (!ReadNoFence(&data->stop))
+    {
+        size = sizeof(value);
+        if (!CertGetCertificateContextProperty(data->cert, CERT_FIRST_USER_PROP_ID, value, &size) ||
+            size != sizeof(value))
+            InterlockedIncrement(&data->missing);
+        for (i = 1; i < size; i++) if (value[i] != value[0]) break;
+        if (i < size) InterlockedIncrement(&data->mixed);
+    }
+    return 0;
+}
+
+/* certificates and properties are used while another thread replaces them */
+static void test_threads(void)
+{
+    struct threads_data data = {0};
+    BYTE value[64] = {0};
+    CRYPT_DATA_BLOB blob = { sizeof(value), value };
+    const CERT_CONTEXT *cert;
+    HANDLE threads[2];
+    unsigned int i, count;
+    ULONGLONG end;
+    BOOL ret;
+
+    data.store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+    ok(!!data.store, "got error %#lx\n", GetLastError());
+    ret = CertAddEncodedCertificateToStore(data.store, X509_ASN_ENCODING, bigCert, sizeof(bigCert),
+     CERT_STORE_ADD_ALWAYS, NULL);
+    ok(ret, "got error %#lx\n", GetLastError());
+
+    for (i = 0; i < ARRAY_SIZE(threads); i++) threads[i] = CreateThread(NULL, 0, enum_store_thread, &data, 0, NULL);
+    for (end = GetTickCount64() + 1000, ret = TRUE; ret && GetTickCount64() < end;)
+        ret = CertAddEncodedCertificateToStore(data.store, X509_ASN_ENCODING, bigCert, sizeof(bigCert),
+         CERT_STORE_ADD_REPLACE_EXISTING, NULL);
+    ok(ret, "got error %#lx\n", GetLastError());
+    WriteNoFence(&data.stop, TRUE);
+    for (i = 0; i < ARRAY_SIZE(threads); i++)
+    {
+        ok(!WaitForSingleObject(threads[i], 10000), "thread %u does not end\n", i);
+        CloseHandle(threads[i]);
+    }
+    cert = NULL;
+    count = 0;
+    while ((cert = CertEnumCertificatesInStore(data.store, cert))) count++;
+    ok(count == 1, "got %u certificates\n", count);
+    ret = CertCloseStore(data.store, CERT_CLOSE_STORE_CHECK_FLAG);
+    ok(ret, "got error %#lx\n", GetLastError());
+
+    data.cert = CertCreateCertificateContext(X509_ASN_ENCODING, bigCert, sizeof(bigCert));
+    ok(!!data.cert, "got error %#lx\n", GetLastError());
+    ret = CertSetCertificateContextProperty(data.cert, CERT_FIRST_USER_PROP_ID, 0, &blob);
+    ok(ret, "got error %#lx\n", GetLastError());
+    data.stop = data.missing = 0;
+    for (i = 0; i < ARRAY_SIZE(threads); i++) threads[i] = CreateThread(NULL, 0, get_property_thread, &data, 0, NULL);
+    for (end = GetTickCount64() + 1000, ret = TRUE; ret && GetTickCount64() < end;)
+    {
+        memset(value, value[0] + 1, sizeof(value));
+        ret = CertSetCertificateContextProperty(data.cert, CERT_FIRST_USER_PROP_ID, 0, &blob);
+    }
+    ok(ret, "got error %#lx\n", GetLastError());
+    WriteNoFence(&data.stop, TRUE);
+    for (i = 0; i < ARRAY_SIZE(threads); i++)
+    {
+        ok(!WaitForSingleObject(threads[i], 10000), "thread %u does not end\n", i);
+        CloseHandle(threads[i]);
+    }
+    ok(!data.missing, "the property was missing %ld times\n", data.missing);
+    ok(!data.mixed, "got %ld values from two\n", data.mixed);
+    CertFreeCertificateContext(data.cert);
+}
+
 START_TEST(store)
 {
     char **argv;
@@ -3998,6 +4099,7 @@ START_TEST(store)
 
     /* various combinations of CertOpenStore */
     testMemStore();
+    test_threads();
     testCollectionStore();
     testStoresInCollection();
 
