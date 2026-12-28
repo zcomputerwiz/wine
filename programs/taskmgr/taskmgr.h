@@ -188,6 +188,7 @@ void TaskManager_OnFileNew(void);
 
 LPWSTR GetLastErrorText( LPWSTR lpwszBuf, DWORD dwSize );
 int TaskManager_HeaderWidth(HWND hList, LPCWSTR heading);
+int TaskManager_Scale(int pixels);
 void TaskManager_UpdateStatusParts(void);
 
 void OnAbout(void);
