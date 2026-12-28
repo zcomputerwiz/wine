@@ -542,8 +542,13 @@ static HRESULT WINAPI entry_iterator_MoveNext( IIterator_AccessListEntry *iface,
 static HRESULT WINAPI entry_iterator_GetMany( IIterator_AccessListEntry *iface, UINT32 size, AccessListEntry *items, UINT32 *count )
 {
     struct entry_iterator *impl = impl_from_IIterator_AccessListEntry( iface );
+    HRESULT hr;
+
     TRACE( "iface %p, size %u, items %p, count %p.\n", iface, size, items, count );
-    return IVectorView_AccessListEntry_GetMany( &impl->view->IVectorView_AccessListEntry_iface, impl->index, size, items, count );
+
+    hr = IVectorView_AccessListEntry_GetMany( &impl->view->IVectorView_AccessListEntry_iface, impl->index, size, items, count );
+    if (SUCCEEDED(hr)) impl->index += *count;
+    return hr;
 }
 
 static const struct IIterator_AccessListEntryVtbl entry_iterator_vtbl =

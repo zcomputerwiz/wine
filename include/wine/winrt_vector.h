@@ -32,7 +32,7 @@
  * Semantics:
  *   - IIterator::GetMany advances the iterator index by the number of items written on success.
  *   - IVectorView::GetMany and IVector::GetMany return S_OK with *count = 0 when start_index == size,
- *     and E_BOUNDS when start_index > size.
+ *     and E_BOUNDS when start_index > size. The places of the array that are not filled are cleared.
  *   - IVector::InsertAt checks index <= size (E_BOUNDS otherwise).
  *   - IVector<IInspectable>::SetAt AddRefs the new value before Releasing the old one.
  *   - IVector<HSTRING>::IndexOf compares string contents using WindowsCompareStringOrdinal.
@@ -314,6 +314,7 @@ static HRESULT winrt_hstring_get_many( const HSTRING *elements, UINT32 size, UIN
     UINT32 i;
 
     *count = 0;
+    if (items_size) memset( items, 0, items_size * sizeof(*items) );
     if (start_index > size) return E_BOUNDS;
 
     for (i = start_index; i < size && i - start_index < items_size; ++i)
@@ -324,7 +325,11 @@ static HRESULT winrt_hstring_get_many( const HSTRING *elements, UINT32 size, UIN
     return S_OK;
 
 error:
-    while (i-- > start_index) WindowsDeleteString( items[i - start_index] );
+    while (i-- > start_index)
+    {
+        WindowsDeleteString( items[i - start_index] );
+        items[i - start_index] = NULL;
+    }
     return hr;
 }
 
@@ -427,6 +432,25 @@ static const struct IIterable_HSTRINGVtbl winrt_iterable_view_hstring_vtbl =
     winrt_iterable_view_hstring_GetTrustLevel,
     winrt_iterable_view_hstring_First,
 };
+
+/* a view of these strings; it takes them over when it succeeds */
+static inline HRESULT winrt_vector_view_hstring_create( HSTRING *elements, UINT32 size, IVectorView_HSTRING **out )
+{
+    struct winrt_vector_view_hstring *impl;
+
+    TRACE( "elements %p, size %u, out %p.\n", elements, size, out );
+
+    *out = NULL;
+    if (!(impl = calloc( 1, offsetof( struct winrt_vector_view_hstring, elements[size] ) ))) return E_OUTOFMEMORY;
+    impl->IVectorView_HSTRING_iface.lpVtbl = &winrt_vector_view_hstring_vtbl;
+    impl->IIterable_HSTRING_iface.lpVtbl = &winrt_iterable_view_hstring_vtbl;
+    impl->ref = 1;
+    impl->size = size;
+    if (size) memcpy( impl->elements, elements, size * sizeof(*elements) );
+
+    *out = &impl->IVectorView_HSTRING_iface;
+    return S_OK;
+}
 
 struct winrt_vector_hstring
 {
@@ -1121,6 +1145,7 @@ static HRESULT winrt_inspectable_get_many( IInspectable *const *elements, UINT32
     UINT32 i;
 
     *count = 0;
+    if (items_size) memset( items, 0, items_size * sizeof(*items) );
     if (start_index > size) return E_BOUNDS;
 
     for (i = start_index; i < size && i - start_index < items_size; ++i)
