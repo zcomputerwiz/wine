@@ -749,6 +749,7 @@ static BOOL CRYPT_DownloadObject(HINTERNET hHttp, struct InetContext *context, D
  * creates a new cache entry for the object and writes the object to it.
  * Sets the expiration time of the cache entry to expires.
  */
+/* Replaces what the cache has for this address. */
 static void CRYPT_CacheURL(LPCWSTR pszURL, const CRYPT_BLOB_ARRAY *pObject,
  DWORD dwRetrievalFlags, FILETIME expires)
 {
@@ -756,40 +757,7 @@ static void CRYPT_CacheURL(LPCWSTR pszURL, const CRYPT_BLOB_ARRAY *pObject,
     HANDLE hCacheFile;
     DWORD size = 0, entryType;
     FILETIME ft;
-
-    GetUrlCacheEntryInfoW(pszURL, NULL, &size);
-    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
-    {
-        INTERNET_CACHE_ENTRY_INFOW *info = CryptMemAlloc(size);
-
-        if (!info)
-        {
-            ERR("out of memory\n");
-            return;
-        }
-
-        if (GetUrlCacheEntryInfoW(pszURL, info, &size))
-        {
-            lstrcpyW(cacheFileName, info->lpszLocalFileName);
-            /* Check if the existing cache entry is up to date.  If it isn't,
-             * remove the existing cache entry, and create a new one with the
-             * new value.
-             */
-            GetSystemTimeAsFileTime(&ft);
-            if (CompareFileTime(&info->ExpireTime, &ft) < 0)
-            {
-                DeleteUrlCacheEntryW(pszURL);
-            }
-            else
-            {
-                info->ExpireTime = expires;
-                SetUrlCacheEntryInfoW(pszURL, info, CACHE_ENTRY_EXPTIME_FC);
-                CryptMemFree(info);
-                return;
-            }
-        }
-        CryptMemFree(info);
-    }
+    BOOL ret;
 
     if (!CreateUrlCacheEntryW(pszURL, pObject->rgBlob[0].cbData, NULL, cacheFileName, 0))
         return;
@@ -799,7 +767,7 @@ static void CRYPT_CacheURL(LPCWSTR pszURL, const CRYPT_BLOB_ARRAY *pObject,
     if(hCacheFile == INVALID_HANDLE_VALUE)
         return;
 
-    WriteFile(hCacheFile, pObject->rgBlob[0].pbData,
+    ret = WriteFile(hCacheFile, pObject->rgBlob[0].pbData,
             pObject->rgBlob[0].cbData, &size, NULL);
     CloseHandle(hCacheFile);
 
@@ -808,8 +776,16 @@ static void CRYPT_CacheURL(LPCWSTR pszURL, const CRYPT_BLOB_ARRAY *pObject,
     else
         entryType = STICKY_CACHE_ENTRY;
     memset(&ft, 0, sizeof(ft));
-    CommitUrlCacheEntryW(pszURL, cacheFileName, expires, ft, entryType,
-            NULL, 0, NULL, NULL);
+    if (!ret || !CommitUrlCacheEntryW(pszURL, cacheFileName, expires, ft, entryType,
+            NULL, 0, NULL, NULL))
+        DeleteFileW(cacheFileName);
+}
+
+/* These are kept only when they could be read, and until the day they name themselves. */
+static BOOL CRYPT_HasExpiration(const char *pszObjectOid)
+{
+    return pszObjectOid == CONTEXT_OID_CERTIFICATE || pszObjectOid == CONTEXT_OID_CRL ||
+           pszObjectOid == CONTEXT_OID_CTL;
 }
 
 static void CALLBACK CRYPT_InetStatusCallback(HINTERNET hInt,
@@ -913,6 +889,8 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
  void **ppvFreeContext, HCRYPTASYNC hAsyncRetrieve,
  PCRYPT_CREDENTIALS pCredentials, PCRYPT_RETRIEVE_AUX_INFO pAuxInfo)
 {
+    /* the page of an error, or of a network that wants a password first, must not get into the cache */
+    BOOL dont_cache = (dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT) || CRYPT_HasExpiration(pszObjectOid);
     BOOL ret = FALSE;
     DWORD max_size = MAX_OBJECT_SIZE;
 
@@ -957,7 +935,8 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
                 };
                 HINTERNET hHttp = HttpOpenRequestW(hHost, NULL,
                  components.lpszUrlPath, NULL, NULL, types,
-                 INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI,
+                 INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI |
+                 (dont_cache ? INTERNET_FLAG_NO_CACHE_WRITE : 0),
                  (DWORD_PTR)context);
 
                 if (hHttp)
@@ -989,7 +968,7 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
                             pObject->rgBlob = NULL;
                         }
                     }
-                    if (ret && !(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT))
+                    if (ret && !dont_cache)
                     {
                         SYSTEMTIME st;
                         FILETIME ft;
@@ -1516,6 +1495,29 @@ static BOOL CRYPT_GetExpiration(const void *object, const char *pszObjectOid, FI
     return FALSE;
 }
 
+static BOOL CRYPT_RetrieveObject(SchemeDllRetrieveEncodedObjectW retrieve, ContextDllCreateObjectContext create,
+ LPCWSTR pszURL, LPCSTR pszObjectOid, DWORD dwRetrievalFlags, DWORD dwTimeout, LPVOID *ppvObject,
+ HCRYPTASYNC hAsyncRetrieve, PCRYPT_CREDENTIALS pCredentials, PCRYPT_RETRIEVE_AUX_INFO pAuxInfo)
+{
+    BOOL ret, cached = (dwRetrievalFlags & (CRYPT_CACHE_ONLY_RETRIEVAL | CRYPT_WIRE_ONLY_RETRIEVAL)) == CRYPT_CACHE_ONLY_RETRIEVAL;
+    CRYPT_BLOB_ARRAY object = { 0, NULL };
+    PFN_FREE_ENCODED_OBJECT_FUNC freeObject;
+    void *freeContext;
+    FILETIME expires;
+
+    if (!(ret = retrieve(pszURL, pszObjectOid, dwRetrievalFlags, dwTimeout, &object, &freeObject, &freeContext,
+     hAsyncRetrieve, pCredentials, pAuxInfo))) return FALSE;
+
+    ret = create(pszObjectOid, dwRetrievalFlags, &object, ppvObject);
+    if (ret && !cached && !(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT) &&
+        CRYPT_GetExpiration(*ppvObject, pszObjectOid, &expires))
+    {
+        CRYPT_CacheURL(pszURL, &object, dwRetrievalFlags, expires);
+    }
+    freeObject(pszObjectOid, &object, freeContext);
+    return ret;
+}
+
 /***********************************************************************
  *    CryptRetrieveObjectByUrlW (CRYPTNET.@)
  */
@@ -1541,35 +1543,18 @@ BOOL WINAPI CryptRetrieveObjectByUrlW(LPCWSTR pszURL, LPCSTR pszObjectOid,
     ret = CRYPT_GetRetrieveFunction(pszURL, &retrieve, &hRetrieve);
     if (ret)
         ret = CRYPT_GetCreateFunction(pszObjectOid, &create, &hCreate);
-    if (ret)
+    if (ret && retrieve == HTTP_RetrieveEncodedObjectW &&
+        !(dwRetrievalFlags & (CRYPT_CACHE_ONLY_RETRIEVAL | CRYPT_WIRE_ONLY_RETRIEVAL)))
     {
-        CRYPT_BLOB_ARRAY object = { 0, NULL };
-        PFN_FREE_ENCODED_OBJECT_FUNC freeObject;
-        void *freeContext;
-        FILETIME expires;
-
-        ret = retrieve(pszURL, pszObjectOid, dwRetrievalFlags, dwTimeout,
-         &object, &freeObject, &freeContext, hAsyncRetrieve, pCredentials,
-         pAuxInfo);
-        if (ret)
-        {
-            ret = create(pszObjectOid, dwRetrievalFlags, &object, ppvObject);
-            if (ret && !(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT) &&
-                CRYPT_GetExpiration(*ppvObject, pszObjectOid, &expires))
-            {
-                CRYPT_CacheURL(pszURL, &object, dwRetrievalFlags, expires);
-            }
-            else if (!ret)
-            {
-                DWORD error = GetLastError();
-
-                /* The page of an error, or of a network that wants a password first. The next answer may be better. */
-                DeleteUrlCacheEntryW(pszURL);
-                SetLastError(error);
-            }
-            freeObject(pszObjectOid, &object, freeContext);
-        }
+        /* the server is asked too when the cache has something that can't be read */
+        ret = CRYPT_RetrieveObject(retrieve, create, pszURL, pszObjectOid, dwRetrievalFlags | CRYPT_CACHE_ONLY_RETRIEVAL,
+         dwTimeout, ppvObject, hAsyncRetrieve, pCredentials, pAuxInfo) ||
+              CRYPT_RetrieveObject(retrieve, create, pszURL, pszObjectOid, dwRetrievalFlags | CRYPT_WIRE_ONLY_RETRIEVAL,
+         dwTimeout, ppvObject, hAsyncRetrieve, pCredentials, pAuxInfo);
     }
+    else if (ret)
+        ret = CRYPT_RetrieveObject(retrieve, create, pszURL, pszObjectOid, dwRetrievalFlags, dwTimeout, ppvObject,
+         hAsyncRetrieve, pCredentials, pAuxInfo);
     if (hCreate)
         CryptFreeOIDFunctionAddress(hCreate, 0);
     if (hRetrieve)
@@ -1779,41 +1764,114 @@ static DWORD get_next_timeout(const struct time_limit *limit)
     return now < limit->end_time ? (limit->end_time - now) / 2 : 0;
 }
 
+#define BAD_LIST_LIFETIME 15000 /* as on Windows */
+
+/* Servers that have sent a list that can't be used. The issuer belongs to it, or the certificate of a stranger who names
+ * the address could keep others from their list. */
+static struct { WCHAR *url; BYTE issuer[20]; ULONGLONG until; } bad_lists[16];
+static unsigned int next_bad_list;
+static SRWLOCK bad_lists_lock = SRWLOCK_INIT;
+
+static BOOL get_cert_hash(const CERT_CONTEXT *cert, BYTE hash[20])
+{
+    DWORD size = 20;
+    return CertGetCertificateContextProperty(cert, CERT_SHA1_HASH_PROP_ID, hash, &size);
+}
+
+static BOOL is_bad_list(const WCHAR *url, const CERT_CONTEXT *issuer)
+{
+    BOOL ret = FALSE;
+    unsigned int i;
+    BYTE hash[20];
+
+    if (!get_cert_hash(issuer, hash)) return FALSE;
+    AcquireSRWLockShared(&bad_lists_lock);
+    for (i = 0; i < ARRAY_SIZE(bad_lists) && !ret; i++)
+        ret = bad_lists[i].url && !wcscmp(bad_lists[i].url, url) && !memcmp(bad_lists[i].issuer, hash, sizeof(hash)) &&
+              GetTickCount64() < bad_lists[i].until;
+    ReleaseSRWLockShared(&bad_lists_lock);
+    return ret;
+}
+
+static void add_bad_list(const WCHAR *url, const CERT_CONTEXT *issuer)
+{
+    DWORD size = (wcslen(url) + 1) * sizeof(WCHAR);
+    BYTE hash[20];
+    WCHAR *copy;
+
+    if (!get_cert_hash(issuer, hash) || !(copy = CryptMemAlloc(size))) return;
+    memcpy(copy, url, size);
+    AcquireSRWLockExclusive(&bad_lists_lock);
+    CryptMemFree(bad_lists[next_bad_list].url);
+    bad_lists[next_bad_list].url = copy;
+    memcpy(bad_lists[next_bad_list].issuer, hash, sizeof(hash));
+    bad_lists[next_bad_list].until = GetTickCount64() + BAD_LIST_LIFETIME;
+    next_bad_list = (next_bad_list + 1) % ARRAY_SIZE(bad_lists);
+    ReleaseSRWLockExclusive(&bad_lists_lock);
+}
+
 /* Looks for the certificate in the list of one of the addresses, the first one that sends a good list. */
 static DWORD verify_cert_revocation_with_dist_points(const CRYPT_URL_ARRAY *array, const CERT_CONTEXT *cert,
         const CERT_CONTEXT *issuer, FILETIME *time, DWORD verify_flags, const struct time_limit *limit,
         CERT_REVOCATION_STATUS *status, FILETIME *next_update)
 {
     DWORD i, timeout, error = CRYPT_E_REVOCATION_OFFLINE;
+    const CERT_CONTEXT *other;
     const CRL_CONTEXT *crl;
     ULONGLONG now, end_time;
     unsigned int pass;
+    BOOL bad;
 
     for (i = 0; i < array->cUrl; ++i)
     {
         if (!(timeout = get_next_timeout(limit))) break;
         end_time = GetTickCount64() + timeout;
+        bad = FALSE;
 
         /* The cache first, then the server, and as on Windows once more if its list can't be used. */
         for (pass = 0; pass < 3; pass++)
         {
             if (pass && (verify_flags & CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION)) break;
+            if (pass == 1 && is_bad_list(array->rgwszUrl[i], issuer))
+            {
+                WARN("not asking %s again so soon\n", debugstr_w(array->rgwszUrl[i]));
+                break;
+            }
             if ((now = GetTickCount64()) >= end_time) break;
             if (!CryptRetrieveObjectByUrlW(array->rgwszUrl[i], CONTEXT_OID_CRL,
-                    pass ? CRYPT_WIRE_ONLY_RETRIEVAL : CRYPT_CACHE_ONLY_RETRIEVAL,
+                    pass ? CRYPT_WIRE_ONLY_RETRIEVAL | CRYPT_DONT_CACHE_RESULT : CRYPT_CACHE_ONLY_RETRIEVAL,
                     end_time - now, (void **)&crl, NULL, NULL, NULL, NULL))
             {
-                if (pass) break;
-                continue;
+                if (pass)
+                {
+                    if (GetLastError() == CRYPT_E_NO_MATCH) bad = TRUE;
+                    break;
+                }
+                if (!CryptRetrieveObjectByUrlW(array->rgwszUrl[i], CONTEXT_OID_CERTIFICATE, CRYPT_CACHE_ONLY_RETRIEVAL,
+                        0, (void **)&other, NULL, NULL, NULL, NULL)) continue;
+                WARN("%s is the address of a certificate\n", debugstr_w(array->rgwszUrl[i]));
+                CertFreeCertificateContext(other);
+                break;
             }
             error = verify_cert_revocation_with_crl_online(cert, issuer, crl, time, status);
             *next_update = crl->pCrlInfo->NextUpdate;
-            CertFreeCRLContext(crl);
-            if (error != CRYPT_E_REVOCATION_OFFLINE) return error;
+            if (error != CRYPT_E_REVOCATION_OFFLINE)
+            {
+                /* Only now, because another certificate may need what the cache has. */
+                if (pass && CompareFileTime(next_update, time) > 0)
+                {
+                    CRYPT_DATA_BLOB blob = { crl->cbCrlEncoded, crl->pbCrlEncoded };
+                    CRYPT_BLOB_ARRAY object = { 1, &blob };
 
-            /* Whoever sent this list, it must not stay in the way of a good one. */
-            DeleteUrlCacheEntryW(array->rgwszUrl[i]);
+                    CRYPT_CacheURL(array->rgwszUrl[i], &object, 0, *next_update);
+                }
+                CertFreeCRLContext(crl);
+                return error;
+            }
+            CertFreeCRLContext(crl);
+            if (pass) bad = TRUE;
         }
+        if (bad) add_bad_list(array->rgwszUrl[i], issuer);
     }
 
     return error;

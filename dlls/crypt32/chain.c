@@ -1996,32 +1996,46 @@ struct retrieval
     ULONGLONG end_time; /* no certificate is fetched after that */
 };
 
-static struct { WCHAR *url; ULONGLONG until; } failed_urls[16];
+/* For all certificates, or only for the one with this hash when the address has the issuer of another one. */
+static struct { WCHAR *url; BOOL one_cert; BYTE cert[20]; ULONGLONG until; } failed_urls[16];
 static unsigned int next_failed_url;
 static SRWLOCK failed_urls_lock = SRWLOCK_INIT;
 
-static BOOL is_failed_url(const WCHAR *url)
+static BOOL get_cert_hash(const CERT_CONTEXT *cert, BYTE hash[20])
+{
+    DWORD size = 20;
+    return CertGetCertificateContextProperty(cert, CERT_SHA1_HASH_PROP_ID, hash, &size);
+}
+
+static BOOL is_failed_url(const WCHAR *url, const CERT_CONTEXT *cert)
 {
     BOOL ret = FALSE;
     unsigned int i;
+    BYTE hash[20];
 
+    if (!get_cert_hash(cert, hash)) memset(hash, 0, sizeof(hash));
     AcquireSRWLockShared(&failed_urls_lock);
     for (i = 0; i < ARRAY_SIZE(failed_urls) && !ret; i++)
-        ret = failed_urls[i].url && !wcscmp(failed_urls[i].url, url) && GetTickCount64() < failed_urls[i].until;
+        ret = failed_urls[i].url && !wcscmp(failed_urls[i].url, url) && GetTickCount64() < failed_urls[i].until &&
+              (!failed_urls[i].one_cert || !memcmp(failed_urls[i].cert, hash, sizeof(hash)));
     ReleaseSRWLockShared(&failed_urls_lock);
     if (ret) TRACE("%s failed a short time ago\n", debugstr_w(url));
     return ret;
 }
 
-static void add_failed_url(const WCHAR *url)
+static void add_failed_url(const WCHAR *url, const CERT_CONTEXT *cert)
 {
+    BYTE hash[20];
     WCHAR *copy;
 
+    if (cert && !get_cert_hash(cert, hash)) return;
     if (!(copy = CryptMemAlloc((lstrlenW(url) + 1) * sizeof(*copy)))) return;
     lstrcpyW(copy, url);
     AcquireSRWLockExclusive(&failed_urls_lock);
     CryptMemFree(failed_urls[next_failed_url].url);
     failed_urls[next_failed_url].url = copy;
+    failed_urls[next_failed_url].one_cert = !!cert;
+    if (cert) memcpy(failed_urls[next_failed_url].cert, hash, sizeof(hash));
     failed_urls[next_failed_url].until = GetTickCount64() + FAILED_URL_LIFETIME;
     next_failed_url = (next_failed_url + 1) % ARRAY_SIZE(failed_urls);
     ReleaseSRWLockExclusive(&failed_urls_lock);
@@ -2072,6 +2086,7 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
         CRYPT_RETRIEVE_AUX_INFO info = { sizeof(info), NULL, MAX_ISSUER_SIZE };
         unsigned int i, pass, failures = 0;
         CERT_CONTEXT *new_cert;
+        const CRL_CONTEXT *crl;
         HCERTSTORE new_store;
         ULONGLONG start;
         DWORD timeout;
@@ -2080,7 +2095,13 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
         for(i=pass=0; i < urls->cUrl && failures < MAX_ISSUER_FAILURES; pass ? i++ : 0, pass = !pass)
         {
             TRACE("Trying URL %s, %s\n", debugstr_w(urls->rgwszUrl[i]), pass ? "server" : "cache");
-            if (pass && (cache_only || is_failed_url(urls->rgwszUrl[i]))) continue;
+            if (pass && (cache_only || is_failed_url(urls->rgwszUrl[i], cert))) continue;
+            if (!wcsnicmp(urls->rgwszUrl[i], L"file:", 5))
+            {
+                WARN("a certificate must not open files\n");
+                pass = 1;
+                continue;
+            }
 
             start = GetTickCount64();
             if (start >= retrieval->end_time)
@@ -2097,11 +2118,22 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
                 DWORD error = GetLastError();
 
                 TRACE("CryptRetrieveObjectByUrlW failed: %lu\n", error);
-                if (!pass) continue;
+                if (!pass)
+                {
+                    /* somebody else's list of revoked certificates must not be replaced by what the server sends now */
+                    if (error == CRYPT_E_NO_MATCH && CryptRetrieveObjectByUrlW(urls->rgwszUrl[i], CONTEXT_OID_CRL,
+                        CRYPT_CACHE_ONLY_RETRIEVAL, 0, (void **)&crl, NULL, NULL, NULL, NULL))
+                    {
+                        WARN("%s is the address of a list\n", debugstr_w(urls->rgwszUrl[i]));
+                        CertFreeCRLContext(crl);
+                        pass = 1;
+                    }
+                    continue;
+                }
                 failures++;
                 /* an address that got less time than usual may be a good one */
                 if ((error != ERROR_TIMEOUT && error != ERROR_INTERNET_TIMEOUT) || timeout > ISSUER_URL_TIMEOUT - 1000)
-                    add_failed_url(urls->rgwszUrl[i]);
+                    add_failed_url(urls->rgwszUrl[i], NULL);
                 continue;
             }
 
@@ -2115,6 +2147,12 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
             {
                 TRACE("Found downloaded issuer %p\n", issuer);
                 break;
+            }
+            if (pass)
+            {
+                WARN("%s has another certificate\n", debugstr_w(urls->rgwszUrl[i]));
+                failures++;
+                add_failed_url(urls->rgwszUrl[i], cert);
             }
         }
     }
