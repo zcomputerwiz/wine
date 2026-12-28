@@ -4874,6 +4874,7 @@ struct credentials_server
     int port;
     LONG count;
     char requests[8][128]; /* "HOST PATH CREDENTIALS TEST" */
+    char cookies[8][64];
 };
 
 static const char *find_header(const char *buf, const char *name, char *value, int size)
@@ -4898,6 +4899,7 @@ static DWORD CALLBACK credentials_connection_thread(void *arg)
     struct credentials_connection *connection = arg;
     struct credentials_server *server = connection->server;
     char buf[2048], host[64], path[64], auth[64], test[64], *p;
+    const char *set_cookie = "";
     SOCKET c = connection->s;
     int len, i;
 
@@ -4916,7 +4918,15 @@ static DWORD CALLBACK credentials_connection_thread(void *arg)
         snprintf(server->requests[i], sizeof(server->requests[0]), "%s %s %s %s", strstr(host, "127.") ? "127" : "localhost",
                  path, find_header(buf, "Authorization: ", auth, sizeof(auth)), find_header(buf, "X-Test: ", test, sizeof(test)));
 
+    if (i < ARRAY_SIZE(server->cookies)) find_header(buf, "\r\nCookie: ", server->cookies[i], sizeof(server->cookies[0]));
+
     p = path;
+    if (!strncmp(p, "/cookie", 7) || !strncmp(p, "/change", 7))
+    {
+        set_cookie = p[2] == 'h' ? "Set-Cookie: a=7; path=/\r\n" :
+                     strstr(host, "127.") ? "Set-Cookie: b=2; path=/\r\n" : "Set-Cookie: a=1; path=/\r\n";
+        p += 7;
+    }
     if (!strncmp(p, "/auth", 5) && !strstr(buf, "Authorization: "))
         strcpy(buf, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\n");
     else
@@ -4928,6 +4938,7 @@ static DWORD CALLBACK credentials_connection_thread(void *arg)
                     p + (p[1] == 's' ? 5 : 6));
         else strcpy(buf, "HTTP/1.1 200 OK\r\n");
     }
+    strcat(buf, set_cookie);
     strcat(buf, "Content-Length: 0\r\nConnection: close\r\n\r\n");
     send(c, buf, strlen(buf), 0);
     shutdown(c, SD_SEND);
@@ -5265,6 +5276,118 @@ static void test_connection_login(void)
     closesocket(s);
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
+}
+
+/* the stored cookies are those of the current address */
+static void test_cookies_redirect(void)
+{
+    static const struct
+    {
+        const WCHAR *first[2]; /* requests that get cookies, one from each server */
+        const WCHAR *path;
+        const WCHAR *header;
+        BOOL disable, again;
+        const char *cookies[4];
+    }
+    tests[] =
+    {
+        { { L"/cookie" }, L"/other/ok", NULL, FALSE, FALSE, { "a=1", "" } },
+        { { L"/cookie", L"/cookie" }, L"/other/ok", NULL, FALSE, FALSE, { "a=1", "b=2" } },
+        { { NULL, L"/cookie" }, L"/other/ok", NULL, FALSE, FALSE, { "", "b=2" } },
+        { { L"/cookie", L"/cookie" }, L"/other/other/ok", NULL, FALSE, FALSE, { "a=1", "b=2", "a=1" } },
+        { { L"/cookie" }, L"/same/ok", NULL, FALSE, FALSE, { "a=1", "a=1" } },
+        { { L"/cookie" }, L"/change/same/ok", NULL, FALSE, FALSE, { "a=1", "a=7" } },
+        { { L"/cookie" }, L"/auth", NULL, FALSE, FALSE, { "a=1", "a=1" } },
+        { { L"/cookie" }, L"/change/auth/other/ok", NULL, FALSE, FALSE, { "a=1", "a=7", "" } },
+        { { L"/cookie" }, L"/ok", NULL, FALSE, TRUE, { "a=1", "a=1" } },
+        /* the program's own one goes everywhere, and is the only one that it sees */
+        { { NULL }, L"/other/ok", L"Cookie: p=9", FALSE, FALSE, { "p=9", "p=9" } },
+        { { L"/cookie", L"/cookie" }, L"/other/ok", L"Cookie: p=9", FALSE, FALSE, { "p=9; a=1", "p=9; b=2" } },
+        { { L"/cookie" }, L"/same/ok", L"Cookie: p=9", FALSE, FALSE, { "p=9; a=1", "p=9; a=1" } },
+        { { L"/cookie" }, L"/auth", L"Cookie: p=9", FALSE, FALSE, { "p=9; a=1", "p=9; a=1" } },
+        { { L"/cookie" }, L"/ok", L"Cookie: p=9", FALSE, TRUE, { "p=9; a=1", "p=9; a=1" } },
+        { { L"/cookie", L"/cookie" }, L"/other/ok", L"Cookie: p=9", TRUE, FALSE, { "p=9", "p=9" } },
+    };
+    static const WCHAR *const hosts[] = { L"localhost", L"127.0.0.1" };
+    struct sockaddr_in addr = { AF_INET };
+    struct credentials_server server;
+    int len = sizeof(addr), count;
+    DWORD size, disable, err;
+    HINTERNET ses, con, req;
+    unsigned int i, j;
+    WCHAR buf[64];
+    HANDLE thread;
+    WSADATA data;
+    BOOL ret;
+
+    WSAStartup(MAKEWORD(2, 2), &data);
+    memset(&server, 0, sizeof(server));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    server.s = socket(AF_INET, SOCK_STREAM, 0);
+    ok(!bind(server.s, (struct sockaddr *)&addr, sizeof(addr)), "got error %d\n", WSAGetLastError());
+    ok(!listen(server.s, 8), "got error %d\n", WSAGetLastError());
+    getsockname(server.s, (struct sockaddr *)&addr, &len);
+    server.port = ntohs(addr.sin_port);
+    thread = CreateThread(NULL, 0, credentials_server_thread, &server, 0, NULL);
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context("%u", i);
+        ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+        ok(ses != NULL, "got error %lu\n", GetLastError());
+        for (j = 0; j < ARRAY_SIZE(tests[i].first); j++)
+        {
+            if (!tests[i].first[j]) continue;
+            con = WinHttpConnect(ses, hosts[j], server.port, 0);
+            req = WinHttpOpenRequest(con, NULL, tests[i].first[j], NULL, NULL, NULL, 0);
+            ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL);
+            ok(ret, "got error %lu\n", GetLastError());
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(con);
+        }
+        server.count = 0;
+        memset(server.cookies, 0, sizeof(server.cookies));
+
+        con = WinHttpConnect(ses, L"localhost", server.port, 0);
+        ok(con != NULL, "got error %lu\n", GetLastError());
+        req = WinHttpOpenRequest(con, NULL, tests[i].path, NULL, NULL, NULL, 0);
+        ok(req != NULL, "got error %lu\n", GetLastError());
+        if (tests[i].disable)
+        {
+            disable = WINHTTP_DISABLE_COOKIES;
+            ret = WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
+            ok(ret, "got error %lu\n", GetLastError());
+        }
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_USERNAME, (void *)L"user", 4);
+        ok(ret, "got error %lu\n", GetLastError());
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_PASSWORD, (void *)L"opt", 3);
+        ok(ret, "got error %lu\n", GetLastError());
+        for (j = 0; j <= tests[i].again; j++)
+        {
+            ret = WinHttpSendRequest(req, j ? NULL : tests[i].header, j || !tests[i].header ? 0 : -1, NULL, 0, 0, 0);
+            ok(ret, "got error %lu\n", GetLastError());
+            ret = WinHttpReceiveResponse(req, NULL);
+            ok(ret, "got error %lu\n", GetLastError());
+        }
+        for (count = 0; count < ARRAY_SIZE(tests[i].cookies) && tests[i].cookies[count]; count++)
+            ok(!strcmp(server.cookies[count], tests[i].cookies[count]), "request %d: got %s\n", count, server.cookies[count]);
+        ok(server.count == count, "got %ld requests\n", server.count);
+
+        size = sizeof(buf);
+        ret = WinHttpQueryHeaders(req, WINHTTP_QUERY_COOKIE | WINHTTP_QUERY_FLAG_REQUEST_HEADERS, NULL, buf, &size, NULL);
+        err = GetLastError();
+        if (tests[i].header) ok(ret && !wcscmp(buf, tests[i].header + 8), "got %d, %s\n", ret, wine_dbgstr_w(buf));
+        else ok(!ret && err == ERROR_WINHTTP_HEADER_NOT_FOUND, "got %d, error %lu\n", ret, err);
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(con);
+        WinHttpCloseHandle(ses);
+        winetest_pop_context();
+    }
+
+    closesocket(server.s);
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    WSACleanup();
 }
 
 /* credentials are for one request to one address, and headers of the program go everywhere */
@@ -9131,6 +9254,7 @@ START_TEST (winhttp)
     test_resolve_timeout();
     test_credentials();
     test_credentials_redirect();
+    test_cookies_redirect();
     test_connection_login();
     test_IWinHttpRequest_Invoke();
     test_WinHttpDetectAutoProxyConfigUrl();

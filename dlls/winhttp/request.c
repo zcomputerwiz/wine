@@ -2767,8 +2767,10 @@ static char *build_wire_request( struct request *request, DWORD *len )
     BOOL plain_proxy = request->proxy_server && !(request->netconn && request->netconn->secure);
     char *path, *ptr, *ret;
     DWORD i, len_path;
+    int cookie_index;
 
     if (!(path = build_wire_path( request, &len_path ))) return NULL;
+    cookie_index = request->cookies ? get_header_index( request, L"Cookie", 0, TRUE ) : -1;
 
     *len = str_to_wire( request->verb, -1, NULL, 0 ) + 1; /* ' ' */
     *len += len_path + 1; /* ' ' */
@@ -2783,6 +2785,7 @@ static char *build_wire_request( struct request *request, DWORD *len )
             *len += str_to_wire( request->headers[i].value, -1, NULL, 0 ) + 2; /* '\r\n' */
         }
     }
+    if (request->cookies) *len += strlen( "\r\nCookie: " ) + str_to_wire( request->cookies, -1, NULL, 0 ); /* or '; ' */
     *len += 4; /* '\r\n\r\n' */
 
     if ((ret = ptr = malloc( *len + 1 )))
@@ -2805,8 +2808,21 @@ static char *build_wire_request( struct request *request, DWORD *len )
                 *ptr++ = ':';
                 *ptr++ = ' ';
                 ptr += str_to_wire( request->headers[i].value, -1, ptr, 0 );
+                if (i == cookie_index)
+                {
+                    *ptr++ = ';';
+                    *ptr++ = ' ';
+                    ptr += str_to_wire( request->cookies, -1, ptr, 0 );
+                }
             }
         }
+        if (request->cookies && cookie_index == -1)
+        {
+            memcpy( ptr, "\r\nCookie: ", strlen( "\r\nCookie: " ) );
+            ptr += strlen( "\r\nCookie: " );
+            ptr += str_to_wire( request->cookies, -1, ptr, 0 );
+        }
+        *len = ptr - ret + 4;
         memcpy( ptr, "\r\n\r\n", sizeof("\r\n\r\n") );
     }
 
@@ -2942,9 +2958,11 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
         else if (request->hdr.decompression == WINHTTP_DECOMPRESSION_FLAG_DEFLATE) wcscpy( encoding, L"deflate" );
         process_header( request, L"Accept-Encoding", encoding, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE, TRUE );
     }
-    if (!(request->hdr.disable_flags & WINHTTP_DISABLE_COOKIES) && (ret = add_cookie_headers( request )))
+    free( request->cookies ); /* those for the address before */
+    request->cookies = NULL;
+    if (!(request->hdr.disable_flags & WINHTTP_DISABLE_COOKIES) && (ret = find_cookies( request )))
     {
-        WARN( "failed to add cookie headers: %lu\n", ret );
+        WARN( "failed to get the cookies: %lu\n", ret );
         goto end;
     }
 

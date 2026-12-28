@@ -1595,6 +1595,7 @@ static void request_destroy( struct object_header *hdr )
     free( request->password );
     free( request->reply );
     free( request->raw_headers );
+    free( request->cookies );
     free( request->status_text );
     for (i = 0; i < request->num_headers; i++)
     {

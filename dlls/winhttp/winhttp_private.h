@@ -255,6 +255,7 @@ struct request
     DWORD optional_len;
     char  *reply;
     WCHAR *raw_headers;
+    WCHAR *cookies; /* the stored ones for the address, not visible to the program */
     struct netconn *netconn;
     DWORD security_flags;
     BOOL check_revocation;
@@ -483,7 +484,7 @@ const void *netconn_get_certificate( struct netconn * );
 int netconn_get_cipher_strength( struct netconn * );
 
 BOOL set_cookies( struct request *, const WCHAR * );
-DWORD add_cookie_headers( struct request * );
+DWORD find_cookies( struct request * );
 DWORD add_request_headers( struct request *, const WCHAR *, DWORD, DWORD );
 void destroy_cookies( struct session * );
 struct connect *create_private_connect( struct connect * );
