@@ -352,6 +352,7 @@ static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT
     if (!exit_code && !job->all_users && !job->full_name[0]) remember_source( text, path );
     /* the errors of a deployment are its exit code (a higher version is there, the package is in use, ...) */
     if (!exit_code) hr = S_OK;
+    else if (exit_code == ERROR_INSTALL_PACKAGE_NOT_FOUND && job->full_name[0]) hr = HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );   /* it is not staged */
     else if (exit_code >= ERROR_INSTALL_OPEN_PACKAGE_FAILED && exit_code < ERROR_INSTALL_OPEN_PACKAGE_FAILED + 100) hr = HRESULT_FROM_WIN32( exit_code );
     else hr = HRESULT_FROM_WIN32( ERROR_INSTALL_FAILURE );
     if (SUCCEEDED(result_create( text ? text : L"", hr, &deployment )))
