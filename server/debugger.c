@@ -652,7 +652,7 @@ DECL_HANDLER(queue_exception_event)
 
         if ((event = alloc_debug_event( thread, DbgExceptionStateChange, &data )))
         {
-            if ((reply->handle = alloc_handle( thread->process, event, SYNCHRONIZE, 0 )))
+            if ((reply->handle = alloc_handle_no_access_check( thread->process, event, SYNCHRONIZE, 0 )))  /* B430: the server's own wait object */
             {
                 link_event( debug_obj, event );
                 suspend_process( thread->process );
