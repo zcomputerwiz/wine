@@ -2736,6 +2736,9 @@ static BOOL chunked_end_of_data(data_stream_t *stream, http_request_t *req)
 {
     chunked_stream_t *chunked_stream = (chunked_stream_t*)stream;
     switch(chunked_stream->state) {
+    case CHUNKED_STREAM_STATE_DISCARD_EOL_AFTER_SIZE:
+        /* the last chunk is empty: no data follows, even if the end of its line is still on the way */
+        return !chunked_stream->chunk_size;
     case CHUNKED_STREAM_STATE_DISCARD_EOL_AT_END:
     case CHUNKED_STREAM_STATE_END_OF_STREAM:
     case CHUNKED_STREAM_STATE_ERROR:
