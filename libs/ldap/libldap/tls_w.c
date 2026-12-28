@@ -196,6 +196,10 @@ tlsw_session_connect( LDAP *ld, tls_session *session, const char *name_in )
 	SSIZE_T size, max_token, recv_offset = 0, expected = TLS_HEADER_SIZE;
 	SecPkgInfoA *info;
 
+	/* the program checks the certificate */
+	if ( ld->ld_options.ldo_tls_require_cert == LDAP_OPT_X_TLS_NEVER )
+		flags |= ISC_REQ_MANUAL_CRED_VALIDATION;
+
 	status = QuerySecurityPackageInfoA( UNISP_NAME_A, &info );
 	if ( status != SEC_E_OK )
 		return -1;
