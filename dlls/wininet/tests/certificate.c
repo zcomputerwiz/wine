@@ -1,0 +1,430 @@
+/*
+ * Tests for the connections that WinINet keeps
+ *
+ * Copyright 2026 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#define SECURITY_WIN32
+#include <stdarg.h>
+#include <windef.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <schannel.h>
+#include <wininet.h>
+#include <wincrypt.h>
+#include <sspi.h>
+
+#include "wine/test.h"
+
+#define IGNORE_CA      SECURITY_FLAG_IGNORE_UNKNOWN_CA
+#define IGNORE_NAME    SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+#define IGNORE_ALL     (SECURITY_SET_MASK)
+
+static WCHAR container[64];
+
+static const CERT_CONTEXT *create_certificate(void)
+{
+    WCHAR provider[] = MS_ENH_RSA_AES_PROV_W;
+    CRYPT_KEY_PROV_INFO key = { container, provider, PROV_RSA_AES, 0, 0, NULL, AT_KEYEXCHANGE };
+    CRYPT_ALGORITHM_IDENTIFIER algorithm = { (char *)szOID_RSA_SHA256RSA };
+    BYTE subject[64];
+    CERT_NAME_BLOB blob = { sizeof(subject), subject };
+    const CERT_CONTEXT *cert;
+    BOOL ret;
+
+    ret = CertStrToNameW( X509_ASN_ENCODING, L"CN=winetest", CERT_X500_NAME_STR, NULL, subject, &blob.cbData, NULL );
+    ok( ret, "got %#lx\n", GetLastError() );
+    cert = CertCreateSelfSignCertificate( 0, &blob, 0, &key, &algorithm, NULL, NULL, NULL );
+    ok( cert != NULL, "got %#lx\n", GetLastError() );
+    return cert;
+}
+
+static BOOL server_handshake( CredHandle *cred, SOCKET c, CtxtHandle *ctx )
+{
+    SecBuffer in[2], out;
+    SecBufferDesc in_desc = { SECBUFFER_VERSION, 2, in }, out_desc = { SECBUFFER_VERSION, 1, &out };
+    SECURITY_STATUS status = SEC_I_CONTINUE_NEEDED;
+    BOOL have_ctx = FALSE;
+    DWORD len = 0, attrs;
+    BYTE buf[16384];
+    int ret;
+
+    while (status == SEC_I_CONTINUE_NEEDED || status == SEC_E_INCOMPLETE_MESSAGE)
+    {
+        if (!len || status == SEC_E_INCOMPLETE_MESSAGE)
+        {
+            if ((ret = recv( c, (char *)buf + len, sizeof(buf) - len, 0 )) <= 0) break;
+            len += ret;
+        }
+        in[0].BufferType = SECBUFFER_TOKEN;
+        in[0].pvBuffer = buf;
+        in[0].cbBuffer = len;
+        in[1].BufferType = SECBUFFER_EMPTY;
+        in[1].pvBuffer = NULL;
+        in[1].cbBuffer = 0;
+        out.BufferType = SECBUFFER_TOKEN;
+        out.pvBuffer = NULL;
+        out.cbBuffer = 0;
+        status = AcceptSecurityContext( cred, have_ctx ? ctx : NULL, &in_desc,
+                                        ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM | ASC_REQ_CONFIDENTIALITY,
+                                        0, ctx, &out_desc, &attrs, NULL );
+        if (status == SEC_E_INCOMPLETE_MESSAGE) continue;
+        if (status == SEC_E_OK || status == SEC_I_CONTINUE_NEEDED) have_ctx = TRUE;
+        if (out.cbBuffer && out.pvBuffer)
+        {
+            send( c, out.pvBuffer, out.cbBuffer, 0 );
+            FreeContextBuffer( out.pvBuffer );
+        }
+        if (in[1].BufferType == SECBUFFER_EXTRA)
+        {
+            memmove( buf, buf + len - in[1].cbBuffer, in[1].cbBuffer );
+            len = in[1].cbBuffer;
+        }
+        else len = 0;
+    }
+    /* the client may have gone, because of the certificate */
+    if (status != SEC_E_OK && have_ctx) DeleteSecurityContext( ctx );
+    return status == SEC_E_OK;
+}
+
+struct server
+{
+    SOCKET s;
+    WORD port;
+    CredHandle *cred; /* NULL for plain HTTP */
+    LONG connections;
+};
+
+struct connection
+{
+    struct server *server;
+    SOCKET s;
+    LONG number;
+};
+
+/* the response goes into the same buffer, which has room for the header and the trailer */
+static void send_response( SOCKET s, CtxtHandle *ctx, const SecPkgContext_StreamSizes *sizes, const char *response )
+{
+    char buf[4096];
+    SecBuffer bufs[4] = {{ sizes->cbHeader, SECBUFFER_STREAM_HEADER, buf },
+                         { strlen( response ), SECBUFFER_DATA, buf + sizes->cbHeader },
+                         { sizes->cbTrailer, SECBUFFER_STREAM_TRAILER, buf + sizes->cbHeader + strlen( response ) }};
+    SecBufferDesc desc = { SECBUFFER_VERSION, 4, bufs };
+    SECURITY_STATUS status;
+
+    memcpy( bufs[1].pvBuffer, response, bufs[1].cbBuffer );
+    if (ctx)
+    {
+        status = EncryptMessage( ctx, 0, &desc, 0 );
+        ok( status == SEC_E_OK, "got %#lx\n", status );
+    }
+    send( s, buf, bufs[0].cbBuffer + bufs[1].cbBuffer + bufs[2].cbBuffer, 0 );
+}
+
+/* returns 0 at the end; a request is one record */
+static BOOL receive_request( SOCKET s, CtxtHandle *ctx, char *buf, DWORD size )
+{
+    SecBuffer bufs[4];
+    SecBufferDesc desc = { SECBUFFER_VERSION, 4, bufs };
+    DWORD len = 0;
+    int ret;
+
+    while (len < size - 1 && (ret = recv( s, buf + len, size - 1 - len, 0 )) > 0)
+    {
+        SECURITY_STATUS status;
+
+        len += ret;
+        if (!ctx)
+        {
+            buf[len] = 0;
+            if (strstr( buf, "\r\n\r\n" )) return TRUE;
+            continue;
+        }
+        memset( bufs, 0, sizeof(bufs) );
+        bufs[0].BufferType = SECBUFFER_DATA;
+        bufs[0].pvBuffer = buf;
+        bufs[0].cbBuffer = len;
+        status = DecryptMessage( ctx, &desc, 0, NULL );
+        if (status == SEC_E_INCOMPLETE_MESSAGE) continue;
+        if (status != SEC_E_OK || bufs[1].BufferType != SECBUFFER_DATA) return FALSE;
+        memmove( buf, bufs[1].pvBuffer, bufs[1].cbBuffer );
+        buf[bufs[1].cbBuffer] = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* The answer is the number of the connection and its user, or "-". The path "/login" wants an NTLM login, with any password.
+ * The answers to its steps have no content. */
+static DWORD CALLBACK connection_proc( void *arg )
+{
+    /* any names, and 0123456789abcdef as the challenge */
+    static const char challenge[] = "TlRMTVNTUAACAAAABgAGADgAAAAVgoriASNFZ4mrze8AAAAAAAAAAE4ATgA+AAAACgBhSgAAAA9XAEUAWAACAAYAVwBFAFgAAQAM"
+        "AFcARQBYAFMAUgBWAAQAEAB3AGUAeAAuAHQAZQBzAHQAAwAYAHMAcgB2AC4AdwBlAHgALgB0AGUAcwB0AAAAAAA=";
+    struct connection conn = *(struct connection *)arg;
+    char buf[4096], response[512], user[32] = "-", body[64], *auth;
+    SecPkgContext_StreamSizes sizes = { 0 };
+    SECURITY_STATUS status;
+    CtxtHandle ctx, *tls = NULL;
+    BYTE token[1536];
+    DWORD size;
+
+    free( arg );
+    if (conn.server->cred)
+    {
+        if (!server_handshake( conn.server->cred, conn.s, &ctx ))
+        {
+            closesocket( conn.s );
+            return 0;
+        }
+        tls = &ctx;
+        status = QueryContextAttributesW( &ctx, SECPKG_ATTR_STREAM_SIZES, &sizes );
+        ok( status == SEC_E_OK, "got %#lx\n", status );
+    }
+    while (receive_request( conn.s, tls, buf, sizeof(buf) ))
+    {
+        size = sizeof(token);
+        token[8] = 0;
+        if ((auth = strstr( buf, "\r\nAuthorization: NTLM " )))
+        {
+            auth += strlen( "\r\nAuthorization: NTLM " );
+            *strstr( auth, "\r\n" ) = 0;
+            if (!CryptStringToBinaryA( auth, 0, CRYPT_STRING_BASE64, token, &size, NULL, NULL ) || size < 12) token[8] = 0;
+        }
+        if (token[8] == 1)
+        {
+            strcpy( user, "-" );
+            sprintf( response, "HTTP/1.1 401 Go on\r\nWWW-Authenticate: NTLM %s\r\nContent-Length: 0\r\n\r\n", challenge );
+            send_response( conn.s, tls, &sizes, response );
+            continue;
+        }
+        if (token[8] == 3 && size > 44)
+        {
+            DWORD len = *(WORD *)(token + 36), offset = *(DWORD *)(token + 40);
+
+            if (offset <= size && len <= size - offset)
+                user[WideCharToMultiByte( CP_ACP, 0, (WCHAR *)(token + offset), len / sizeof(WCHAR), user, sizeof(user) - 1, NULL, NULL )] = 0;
+        }
+        else if (!strcmp( user, "-" ) && !strncmp( buf, "GET /login ", 11 ))
+        {
+            send_response( conn.s, tls, &sizes, "HTTP/1.1 401 Who\r\nWWW-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n" );
+            continue;
+        }
+        sprintf( body, "%ld %s", conn.number, user );
+        sprintf( response, "HTTP/1.1 200 OK\r\nContent-Length: %u\r\n\r\n%s", (int)strlen( body ), body );
+        send_response( conn.s, tls, &sizes, response );
+    }
+    if (tls) DeleteSecurityContext( tls );
+    closesocket( conn.s );
+    return 0;
+}
+
+static DWORD CALLBACK server_proc( void *arg )
+{
+    struct server *server = arg;
+    DWORD timeout = 10000;
+    SOCKET s;
+
+    while ((s = accept( server->s, NULL, NULL )) != INVALID_SOCKET)
+    {
+        struct connection *conn = malloc( sizeof(*conn) );
+
+        setsockopt( s, SOL_SOCKET, SO_RCVTIMEO, (char *)&timeout, sizeof(timeout) );
+        conn->server = server;
+        conn->s = s;
+        conn->number = ++server->connections;
+        CloseHandle( CreateThread( NULL, 0, connection_proc, conn, 0, NULL ));
+    }
+    return 0;
+}
+
+static HANDLE start_server( struct server *server, CredHandle *cred )
+{
+    struct sockaddr_in addr = { AF_INET };
+    int len = sizeof(addr);
+
+    server->cred = cred;
+    server->connections = 0;
+    server->s = socket( AF_INET, SOCK_STREAM, 0 );
+    addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    ok( !bind( server->s, (struct sockaddr *)&addr, sizeof(addr) ), "got %d\n", WSAGetLastError() );
+    ok( !listen( server->s, 5 ), "got %d\n", WSAGetLastError() );
+    ok( !getsockname( server->s, (struct sockaddr *)&addr, &len ), "got %d\n", WSAGetLastError() );
+    server->port = ntohs( addr.sin_port );
+    return CreateThread( NULL, 0, server_proc, server, 0, NULL );
+}
+
+static void stop_server( struct server *server, HANDLE thread )
+{
+    closesocket( server->s );
+    WaitForSingleObject( thread, INFINITE );
+    CloseHandle( thread );
+}
+
+enum how
+{
+    FROM_START, /* the flags are set before the request is sent */
+    ASKED,      /* after the error, for the same request, as a program does that asks its user */
+};
+
+/* by address, so that nobody is logged on automatically */
+static DWORD get_answer( HINTERNET ses, WORD port, BOOL secure, const char *path, const char *user, enum how how, BOOL mask,
+                         DWORD ignore, char *answer, DWORD answer_size )
+{
+    DWORD flags = INTERNET_FLAG_KEEP_CONNECTION | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_COOKIES |
+                  INTERNET_FLAG_NO_UI, error_mask = INTERNET_ERROR_MASK_COMBINED_SEC_CERT, size, err = 0, value;
+    HINTERNET con, req;
+    char buf[16];
+    BOOL ret;
+
+    if (secure) flags |= INTERNET_FLAG_SECURE;
+    if (!user) flags |= INTERNET_FLAG_NO_AUTH;
+    con = InternetConnectA( ses, "127.0.0.1", port, user, user ? "any" : NULL, INTERNET_SERVICE_HTTP, 0, 0 );
+    ok( con != NULL, "got %lu\n", GetLastError() );
+    req = HttpOpenRequestA( con, NULL, path, NULL, NULL, NULL, flags, 0 );
+    ok( req != NULL, "got %lu\n", GetLastError() );
+    if (mask)
+    {
+        ret = InternetSetOptionA( req, INTERNET_OPTION_ERROR_MASK, &error_mask, sizeof(error_mask) );
+        ok( ret, "got %lu\n", GetLastError() );
+    }
+    if (how == ASKED)
+    {
+        ret = HttpSendRequestA( req, NULL, 0, NULL, 0 );
+        ok( !ret, "unexpected success\n" );
+        if (mask) ok( GetLastError() == ERROR_INTERNET_SEC_CERT_ERRORS, "got %lu\n", GetLastError() );
+        else ok( GetLastError() == ERROR_INTERNET_INVALID_CA, "got %lu\n", GetLastError() );
+    }
+    if (ignore)
+    {
+        size = sizeof(value);
+        ret = InternetQueryOptionA( req, INTERNET_OPTION_SECURITY_FLAGS, &value, &size );
+        ok( ret, "got %lu\n", GetLastError() );
+        value |= ignore;
+        ret = InternetSetOptionA( req, INTERNET_OPTION_SECURITY_FLAGS, &value, sizeof(value) );
+        ok( ret, "got %lu\n", GetLastError() );
+    }
+    answer[0] = 0;
+    if (!HttpSendRequestA( req, NULL, 0, NULL, 0 )) err = GetLastError();
+    else
+    {
+        ret = InternetReadFile( req, answer, answer_size - 1, &size );
+        ok( ret, "got %lu\n", GetLastError() );
+        answer[size] = 0;
+        /* to the end, so that the connection can be used again */
+        while (InternetReadFile( req, buf, sizeof(buf), &size ) && size) {}
+    }
+    InternetCloseHandle( req );
+    InternetCloseHandle( con );
+    return err;
+}
+
+static void test_ignored_errors(void)
+{
+    static const struct
+    {
+        const char *test;
+        BOOL two_sessions;
+        enum how how;
+        BOOL mask;
+        DWORD ignore;
+        DWORD error;
+        BOOL same_connection;
+    }
+    tests[] =
+    {
+        /* the one who has ignored errors from the start has done so for itself only */
+        { "strict", FALSE, FROM_START, FALSE, 0, ERROR_INTERNET_INVALID_CA },
+        { "not enough", FALSE, FROM_START, FALSE, IGNORE_CA, ERROR_INTERNET_SEC_CERT_CN_INVALID },
+        { "same", FALSE, FROM_START, FALSE, IGNORE_ALL },
+        { "masked, strict", FALSE, FROM_START, TRUE, 0, ERROR_INTERNET_INVALID_CA },
+        { "strict", TRUE, FROM_START, FALSE, 0, ERROR_INTERNET_INVALID_CA },
+        { "same", TRUE, FROM_START, FALSE, IGNORE_ALL },
+        /* after the question it counts for the process */
+        { "asked, strict", FALSE, ASKED, FALSE, 0, 0, TRUE },
+        { "asked, masked, strict", FALSE, ASKED, TRUE, 0, 0, TRUE },
+        { "asked, strict", TRUE, ASKED, FALSE, 0, 0, TRUE },
+        { "asked, masked, strict", TRUE, ASKED, TRUE, 0, 0, TRUE },
+    };
+    SCHANNEL_CRED cred = { SCHANNEL_CRED_VERSION };
+    const CERT_CONTEXT *cert;
+    SECURITY_STATUS status;
+    struct server server;
+    HINTERNET ses, ses2;
+    CredHandle handle;
+    unsigned int i;
+    char answer[64];
+    HANDLE thread;
+    LONG count;
+    DWORD err;
+
+    if (!(cert = create_certificate())) return;
+    cred.cCreds = 1;
+    cred.paCred = &cert;
+    cred.grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER;
+    cred.dwFlags = SCH_CRED_NO_SYSTEM_MAPPER;
+    status = AcquireCredentialsHandleW( NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_INBOUND, NULL, &cred, NULL, NULL, &handle, NULL );
+    ok( status == SEC_E_OK, "got %#lx\n", status );
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s, %s", tests[i].two_sessions ? "two sessions" : "one session", tests[i].test );
+        /* a new port each time, of which nothing is known */
+        thread = start_server( &server, &handle );
+        ses = InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0 );
+        ok( ses != NULL, "got %lu\n", GetLastError() );
+        ses2 = tests[i].two_sessions ? InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0 ) : ses;
+
+        err = get_answer( ses, server.port, TRUE, "/", NULL, tests[i].how, tests[i].mask, IGNORE_ALL, answer, sizeof(answer) );
+        ok( !err, "got %lu\n", err );
+        ok( atoi( answer ) == server.connections, "got %s\n", answer );
+        count = server.connections;
+        err = get_answer( ses2, server.port, TRUE, "/", NULL, FROM_START, FALSE, tests[i].ignore, answer, sizeof(answer) );
+        ok( err == tests[i].error, "got %lu, expected %lu\n", err, tests[i].error );
+        ok( server.connections == count + !tests[i].same_connection, "got %ld connections after %ld\n", server.connections, count );
+
+        if (ses2 != ses) InternetCloseHandle( ses2 );
+        InternetCloseHandle( ses );
+        stop_server( &server, thread );
+        winetest_pop_context();
+    }
+    FreeCredentialsHandle( &handle );
+    CertFreeCertificateContext( cert );
+}
+
+START_TEST(certificate)
+{
+    WSADATA data;
+    HCRYPTPROV prov;
+    BOOL ret;
+
+    WSAStartup( MAKEWORD(2, 2), &data );
+    swprintf( container, ARRAY_SIZE(container), L"winetest-wininet-%lu", GetCurrentProcessId() );
+    ret = CryptAcquireContextW( &prov, container, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET );
+    if (ret)
+    {
+        HCRYPTKEY key;
+
+        ret = CryptGenKey( prov, AT_KEYEXCHANGE, 2048 << 16, &key );
+        ok( ret, "got %#lx\n", GetLastError() );
+        CryptDestroyKey( key );
+        CryptReleaseContext( prov, 0 );
+        test_ignored_errors();
+        CryptAcquireContextW( &prov, container, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET );
+    }
+    else ok( 0, "got %#lx\n", GetLastError() );
+    WSACleanup();
+}

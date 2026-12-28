@@ -84,6 +84,7 @@ typedef struct
     size_t peek_len;
     DWORD security_flags;
     BOOL mask_errors;
+    BOOL remember_flags;
 
     BOOL keep_alive;
     DWORD64 keep_until;
@@ -323,6 +324,7 @@ typedef struct
     LPWSTR verb;
     netconn_t *netconn;
     DWORD security_flags;
+    BOOL cert_error; /* the program has been told of an error in the server's certificate */
     LPWSTR version;
     DWORD status_code;
     LPWSTR statusText;

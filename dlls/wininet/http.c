@@ -1862,6 +1862,28 @@ static void HTTPREQ_Destroy(object_header_t *hdr)
     free(request->custHeaders);
 }
 
+static BOOL is_cert_error(DWORD error)
+{
+    switch(error) {
+    case ERROR_INTERNET_SEC_CERT_ERRORS:
+    case ERROR_INTERNET_SEC_CERT_REV_FAILED:
+    case ERROR_INTERNET_SEC_CERT_CN_INVALID:
+    case ERROR_INTERNET_SEC_CERT_DATE_INVALID:
+    case ERROR_INTERNET_SEC_INVALID_CERT:
+    case ERROR_INTERNET_INVALID_CA:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+/* Errors in the certificate that a program ignores from the start are its own affair, and others don't get the connection.
+ * When it has seen the error first and then ignored it for the same request, that counts for the process, as on Windows. */
+static BOOL is_private_netconn(const netconn_t *netconn, DWORD request_flags)
+{
+    return netconn->secure && ((netconn->security_flags | request_flags) & SECURITY_SET_MASK & ~netconn->server->security_flags);
+}
+
 static void http_release_netconn(http_request_t *req, BOOL reuse)
 {
     TRACE("%p %p %x\n",req, req->netconn, reuse);
@@ -1871,6 +1893,12 @@ static void http_release_netconn(http_request_t *req, BOOL reuse)
 
     if(reuse && req->netconn->keep_alive) {
         BOOL run_collector;
+
+        if(is_private_netconn(req->netconn, req->security_flags)) {
+            free_netconn(req->netconn);
+            req->netconn = NULL;
+            return;
+        }
 
         EnterCriticalSection(&connection_pool_cs);
 
@@ -4334,6 +4362,7 @@ static DWORD HTTP_HandleRedirect(http_request_t *request, WCHAR *url)
             new_server = get_server(host, urlComponents.nPort, urlComponents.nScheme == INTERNET_SCHEME_HTTPS, TRUE);
             server_release(request->server);
             request->server = new_server;
+            request->cert_error = FALSE;
         }
 
         if (custom_port)
@@ -4985,6 +5014,7 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
         return res;
     }
 
+    netconn->remember_flags = request->cert_error;
     request->netconn = netconn;
     *reusing = FALSE;
     TRACE("Created connection to %s: %p\n", debugstr_w(request->server->name), netconn);
@@ -5068,6 +5098,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                 if (res != ERROR_SUCCESS)
                 {
                     WARN("failed to upgrade to secure connection\n");
+                    if (is_cert_error(res)) request->cert_error = TRUE;
                     http_release_netconn(request, FALSE);
                     break;
                 }
@@ -5263,6 +5294,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                 if (res != ERROR_SUCCESS)
                 {
                     WARN("failed to upgrade to secure proxy connection\n");
+                    if (is_cert_error(res)) request->cert_error = TRUE;
                     http_release_netconn( request, FALSE );
                     break;
                 }

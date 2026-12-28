@@ -551,7 +551,7 @@ static DWORD netcon_secure_connect_setup(netconn_t *connection, BOOL compat_mode
     else
         connection->security_flags |= SECURITY_FLAG_STRENGTH_WEAK;
 
-    if(connection->mask_errors)
+    if(connection->remember_flags)
         connection->server->security_flags = connection->security_flags;
     return ERROR_SUCCESS;
 }
