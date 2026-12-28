@@ -2423,10 +2423,17 @@ static int confined_open_prepare( struct confined_open *c, const char *name, uns
             return 0;
         }
         /* BXSRV-61: the four devices confined_special_file lets through (null, zero, random, urandom) give nothing
-         * away; their device's descriptor decides (NUL: Windows' own, which lets a Low program write), not the mode's
-         * with its Medium no-write-up default for files */
+         * away, so they are not judged by the file mode's Medium no-write-up default. NUL is judged at its handle by
+         * \Device\Null's descriptor (Windows' own, which lets a Low program write); the others, and /dev/null opened
+         * by its path, are plain files that no descriptor judges, which does no harm. Read, write and execute only:
+         * nobody gets DELETE, WRITE_DAC or WRITE_OWNER on a device node this way */
         if (S_ISCHR( c->st.st_mode ))
         {
+            if (*access & ~(FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | MAXIMUM_ALLOWED))
+            {
+                set_error( STATUS_ACCESS_DENIED );
+                return 0;
+            }
             if (*access & MAXIMUM_ALLOWED) *access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
             if (disposition == FILE_OPEN_IF || disposition == FILE_OVERWRITE_IF || disposition == FILE_SUPERSEDE)
                 *open_disp = FILE_OPEN;
