@@ -1521,6 +1521,99 @@ static void test_DeviceAccessInformation( void )
     ok( ref == 1, "got ref %lu\n", ref );
 }
 
+/* a handler whose last reference is the watcher's, and which waits for another thread using another watcher when it goes */
+struct waiting_handler_data
+{
+    IDeviceWatcher *other;
+    DWORD wait_result;
+};
+
+static void waiting_handler_callback( IInspectable *arg1, IInspectable *arg2, void *data )
+{
+}
+
+static DWORD WINAPI use_watcher_thread( void *arg )
+{
+    ITypedEventHandler_DeviceWatcher_IInspectable *handler;
+    IDeviceWatcher *watcher = arg;
+    EventRegistrationToken token;
+
+    handler = (ITypedEventHandler_DeviceWatcher_IInspectable *)inspectable_event_handler_create(
+            &IID_ITypedEventHandler_DeviceWatcher_IInspectable, waiting_handler_callback, NULL );
+    if (SUCCEEDED(IDeviceWatcher_add_Stopped( watcher, handler, &token ))) IDeviceWatcher_remove_Stopped( watcher, token );
+    ITypedEventHandler_DeviceWatcher_IInspectable_Release( handler );
+    return 0;
+}
+
+static ULONG WINAPI waiting_handler_Release( ITypedEventHandler_IInspectable_IInspectable *iface )
+{
+    struct inspectable_event_handler *impl = impl_from_ITypedEventHandler_IInspectable_IInspectable( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        struct waiting_handler_data *data = impl->data;
+        HANDLE thread = CreateThread( NULL, 0, use_watcher_thread, data->other, 0, NULL );
+
+        data->wait_result = WaitForSingleObject( thread, 3000 );
+        /* with the fault the thread goes on once the lock is free: the other watcher is then kept for it */
+        if (data->wait_result) data->other = NULL;
+        CloseHandle( thread );
+        free( impl );
+    }
+    return ref;
+}
+
+static const ITypedEventHandler_IInspectable_IInspectableVtbl waiting_handler_vtbl =
+{
+    inspectable_event_handler_QueryInterface,
+    inspectable_event_handler_AddRef,
+    waiting_handler_Release,
+    inspectable_event_handler_Invoke,
+};
+
+static void test_watcher_released_handlers( void )
+{
+    static const WCHAR *class_name = RuntimeClass_Windows_Devices_Enumeration_DeviceInformation;
+    ITypedEventHandler_IInspectable_IInspectable *handler;
+    struct waiting_handler_data data = { NULL, 0xdeadbeef };
+    IDeviceInformationStatics *statics;
+    IDeviceWatcher *watcher, *other;
+    EventRegistrationToken token;
+    HSTRING str;
+    HRESULT hr;
+    ULONG ref;
+
+    WindowsCreateString( class_name, wcslen( class_name ), &str );
+    hr = RoGetActivationFactory( str, &IID_IDeviceInformationStatics, (void **)&statics );
+    WindowsDeleteString( str );
+    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx\n", hr );
+    if (FAILED( hr ))
+    {
+        win_skip( "%s is not available.\n", debugstr_w( class_name ) );
+        return;
+    }
+    hr = IDeviceInformationStatics_CreateWatcher( statics, &watcher );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IDeviceInformationStatics_CreateWatcher( statics, &other );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+
+    data.other = other;
+    handler = inspectable_event_handler_create( &IID_ITypedEventHandler_DeviceWatcher_IInspectable, waiting_handler_callback, &data );
+    impl_from_ITypedEventHandler_IInspectable_IInspectable( handler )->iface.lpVtbl = &waiting_handler_vtbl;
+    hr = IDeviceWatcher_add_Stopped( watcher, (ITypedEventHandler_DeviceWatcher_IInspectable *)handler, &token );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    ITypedEventHandler_IInspectable_IInspectable_Release( handler );
+    ok( data.wait_result == 0xdeadbeef, "the watcher has no reference, wait %lu\n", data.wait_result );
+
+    ref = IDeviceWatcher_Release( watcher );
+    ok( !ref, "got ref %lu\n", ref );
+    ok( data.wait_result == WAIT_OBJECT_0, "the other thread could not use its watcher, wait %lu\n", data.wait_result );
+
+    if (data.other) IDeviceWatcher_Release( other );
+    IDeviceInformationStatics_Release( statics );
+}
+
 START_TEST( devices )
 {
     HRESULT hr;
@@ -1529,6 +1622,7 @@ START_TEST( devices )
     ok( hr == S_OK, "got hr %#lx\n", hr );
 
     test_DeviceInformation();
+    test_watcher_released_handlers();
     test_DeviceAccessInformation();
     test_aqs_filters();
 

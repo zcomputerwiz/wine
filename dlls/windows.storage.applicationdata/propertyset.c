@@ -27,7 +27,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(data);
 
 /*
  * A map of strings to inspectable values that is also an IPropertySet: the values of an application data container
- * (LocalSettings.Values), and the ApplicationDataCompositeValue. A composite value keeps its entries here. The
+ * (LocalSettings.Values), and the ApplicationDataCompositeValue. A composite value keeps its entries here: only property
+ * values, and copies of them, so that no object of the program is ever in one (Windows 11, BXAML-182). The
  * values of a container keep none: every call goes to the container's backend (applicationdata.c), which reads and
  * writes the one stored value, so that the processes of a package see each other's changes at once and none writes
  * back what it did not change (tests/uwp/u1_1 applications ViewSettings*, BXAML-63). The backend may refuse a value.
@@ -36,7 +37,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(data);
  * container's store, with MapChanged handlers of its own (Windows 11: Values twice gives two objects, and a change
  * made through one does not raise the handlers of the other). A change raises the handlers of the object it was made
  * through at once, on the caller's thread, with null event arguments; Clear raises one event per entry and one more
- * (Windows 11, x64 and x86, tests/uwp/u1_1 mode appdata).
+ * (Windows 11, x64 and x86, tests/uwp/u1_1 mode appdata), and none for a composite value that is empty.
  */
 
 struct entry
@@ -44,6 +45,7 @@ struct entry
     struct list entry;
     HSTRING key;
     IInspectable *value;
+    UINT32 bytes;       /* of the name and the value, as Windows counts them */
 };
 
 struct store
@@ -51,7 +53,7 @@ struct store
     LONG ref;
     CRITICAL_SECTION cs;
     struct list entries;
-    UINT32 size;
+    UINT32 size, bytes;
     const struct property_set_backend *backend;    /* then there are no entries here: every call goes to it */
     void *context;
 };
@@ -113,24 +115,28 @@ static ULONG WINAPI property_set_AddRef( IPropertySet *iface )
     return weak_reference_strong_add_ref( &impl_from_IPropertySet( iface )->weak_reference_source );
 }
 
-static void entries_clear( struct store *store )
+static void entry_free( struct entry *e )
+{
+    WindowsDeleteString( e->key );
+    if (e->value) IInspectable_Release( e->value );
+    free( e );
+}
+
+static void entries_free( struct list *entries )
 {
     struct entry *e, *next;
 
-    LIST_FOR_EACH_ENTRY_SAFE( e, next, &store->entries, struct entry, entry )
+    LIST_FOR_EACH_ENTRY_SAFE( e, next, entries, struct entry, entry )
     {
         list_remove( &e->entry );
-        WindowsDeleteString( e->key );
-        if (e->value) IInspectable_Release( e->value );
-        free( e );
+        entry_free( e );
     }
-    store->size = 0;
 }
 
 static void store_release( struct store *store )
 {
     if (InterlockedDecrement( &store->ref )) return;
-    entries_clear( store );
+    entries_free( &store->entries );
     store->cs.DebugInfo->Spare[0] = 0;
     DeleteCriticalSection( &store->cs );
     free( store );
@@ -233,7 +239,8 @@ static HRESULT WINAPI observable_map_add_MapChanged( IObservableMap_HSTRING_IIns
 
     TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
 
-    if (!handler || !token) return E_POINTER;
+    if (!handler) return E_INVALIDARG;
+    if (!token) return E_POINTER;
     if (!(h = calloc( 1, sizeof(*h) ))) return E_OUTOFMEMORY;
     IMapChangedEventHandler_HSTRING_IInspectable_AddRef( h->handler = handler );
     AcquireSRWLockExclusive( &impl->handlers_lock );
@@ -295,6 +302,7 @@ static HRESULT WINAPI map_Lookup( IMap_HSTRING_IInspectable *iface, HSTRING key,
     *value = NULL;
     /* a key never set gives null, not E_BOUNDS, for settings and composite values alike (Windows 11) */
     if (store->backend) return store->backend->lookup( store->context, WindowsGetStringRawBuffer( key, NULL ), value );
+    if (!WindowsGetStringLen( key )) return HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME );
     EnterCriticalSection( &store->cs );
     if ((e = find_entry( store, key )) && (*value = e->value)) IInspectable_AddRef( *value );
     LeaveCriticalSection( &store->cs );
@@ -334,6 +342,8 @@ static HRESULT WINAPI map_HasKey( IMap_HSTRING_IInspectable *iface, HSTRING key,
         if (value) IInspectable_Release( value );
         return hr;
     }
+    *found = FALSE;
+    if (!WindowsGetStringLen( key )) return HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME );
     EnterCriticalSection( &store->cs );
     *found = find_entry( store, key ) != NULL;
     LeaveCriticalSection( &store->cs );
@@ -348,63 +358,74 @@ static HRESULT WINAPI map_GetView( IMap_HSTRING_IInspectable *iface, IMapView_HS
 
 static HRESULT WINAPI map_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key );
 
-static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable *value, boolean *replaced )
+/* takes over the reference to the value; *old is the one that was there */
+static HRESULT store_put( struct store *store, HSTRING key, IInspectable *value, UINT32 bytes, IInspectable **old )
 {
-    struct property_set *impl = impl_from_IMap_HSTRING_IInspectable( iface );
-    struct store *store = impl->store;
-    struct entry *e;
-    IInspectable *old = NULL;
     HRESULT hr = S_OK;
-    boolean was_there;
+    struct entry *e;
+    UINT32 others;
 
-    TRACE( "iface %p, key %s, value %p, replaced %p.\n", iface, debugstr_hstring( key ), value, replaced );
-
-    if (!WindowsGetStringRawBuffer( key, NULL )) return E_INVALIDARG;
-    if (!value)
-    {
-        /* null takes the entry away; settings say TRUE whether there was one or not (Windows 10 19045) */
-        hr = map_Remove( iface, key );
-        if (hr == E_BOUNDS) hr = S_FALSE;
-        if (FAILED(hr)) return hr;
-        if (replaced) *replaced = store->backend || hr == S_OK;
-        return S_OK;
-    }
-    if (store->backend)
-    {
-        /* the backend can refuse the value (a type that cannot be stored); then nothing has changed */
-        was_there = FALSE;
-        hr = store->backend->insert( store->context, WindowsGetStringRawBuffer( key, NULL ), value, &was_there );
-        if (SUCCEEDED(hr))
-        {
-            if (replaced) *replaced = was_there;
-            raise_map_changed( impl, 1 );
-        }
-        return hr;
-    }
+    *old = NULL;
     EnterCriticalSection( &store->cs );
-    if ((e = find_entry( store, key )))
-    {
-        old = e->value;
-        e->value = value;
-        if (value) IInspectable_AddRef( value );
-        was_there = TRUE;
-    }
-    else
+    e = find_entry( store, key );
+    others = store->bytes - (e ? e->bytes : 0);
+    if (others + bytes + 8 > MAX_COMPOSITE_SIZE)
+        hr = HRESULT_FROM_WIN32( ERROR_STATE_COMPOSITE_SETTING_VALUE_SIZE_LIMIT_EXCEEDED );
+    else if (!e)
     {
         if (!(e = calloc( 1, sizeof(*e) ))) hr = E_OUTOFMEMORY;
         else if (FAILED(hr = WindowsDuplicateString( key, &e->key ))) free( e );
         else
         {
-            if ((e->value = value)) IInspectable_AddRef( value );
             list_add_tail( &store->entries, &e->entry );
             store->size++;
         }
-        was_there = FALSE;
     }
-    if (SUCCEEDED(hr) && replaced) *replaced = was_there;
+    if (SUCCEEDED(hr))
+    {
+        *old = e->value;
+        e->value = value;
+        e->bytes = bytes;
+        store->bytes = others + bytes;
+    }
     LeaveCriticalSection( &store->cs );
+    return hr;
+}
+
+static HRESULT WINAPI map_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable *value, boolean *replaced )
+{
+    struct property_set *impl = impl_from_IMap_HSTRING_IInspectable( iface );
+    struct store *store = impl->store;
+    IInspectable *old = NULL, *copy;
+    HRESULT hr = S_OK;
+    UINT32 bytes;
+
+    TRACE( "iface %p, key %s, value %p, replaced %p.\n", iface, debugstr_hstring( key ), value, replaced );
+
+    if (!value)
+    {
+        /* null takes the entry away; whether there was one or not, settings say TRUE and raise a second event, a composite
+         * value says FALSE and raises one (Windows 10 19045) */
+        if (FAILED(hr = map_Remove( iface, key ))) return hr;
+        if (replaced) *replaced = !!store->backend;
+        if (store->backend) raise_map_changed( impl, 1 );
+        return S_OK;
+    }
+    if (store->backend)
+    {
+        /* the backend can refuse the value (a type that cannot be stored); then nothing has changed */
+        hr = store->backend->insert( store->context, WindowsGetStringRawBuffer( key, NULL ), value );
+        if (FAILED(hr)) return hr;
+        if (replaced) *replaced = TRUE;     /* also for a new name (Windows 10 and 11) */
+        raise_map_changed( impl, 1 );
+        return hr;
+    }
+    if (FAILED(hr = composite_entry_copy( WindowsGetStringRawBuffer( key, NULL ), value, &copy, &bytes ))) return hr;
+    if (FAILED(hr = store_put( store, key, copy, bytes, &old ))) old = copy;    /* not taken: the old value stays */
     if (old) IInspectable_Release( old );
-    if (SUCCEEDED(hr)) raise_map_changed( impl, 1 );
+    if (FAILED(hr)) return hr;
+    if (replaced) *replaced = TRUE;
+    raise_map_changed( impl, 1 );
     return hr;
 }
 
@@ -423,24 +444,24 @@ static HRESULT WINAPI map_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key 
             raise_map_changed( impl, 1 );
         return hr;
     }
+    if (!WindowsGetStringLen( key )) return HRESULT_FROM_WIN32( ERROR_BAD_PATHNAME );
     EnterCriticalSection( &store->cs );
-    if (!(e = find_entry( store, key ))) hr = E_BOUNDS;
-    else
+    if ((e = find_entry( store, key )))
     {
         list_remove( &e->entry );
         store->size--;
-        WindowsDeleteString( e->key );
-        if (e->value) IInspectable_Release( e->value );
-        free( e );
+        store->bytes -= e->bytes;
     }
     LeaveCriticalSection( &store->cs );
-    if (SUCCEEDED(hr)) raise_map_changed( impl, 1 );
-    return hr;
+    if (e) entry_free( e );
+    raise_map_changed( impl, 1 );   /* also for a name that is not there (Windows 11) */
+    return S_OK;
 }
 
 static HRESULT WINAPI map_Clear( IMap_HSTRING_IInspectable *iface )
 {
     struct property_set *impl = impl_from_IMap_HSTRING_IInspectable( iface );
+    struct list entries = LIST_INIT( entries );
     struct store *store = impl->store;
     UINT32 count;
 
@@ -456,9 +477,11 @@ static HRESULT WINAPI map_Clear( IMap_HSTRING_IInspectable *iface )
         return S_OK;
     }
     EnterCriticalSection( &store->cs );
-    count = store->size + 1;
-    entries_clear( store );
+    count = store->size ? store->size + 1 : 0;
+    list_move_tail( &entries, &store->entries );
+    store->size = store->bytes = 0;
     LeaveCriticalSection( &store->cs );
+    entries_free( &entries );
     raise_map_changed( impl, count );
     return S_OK;
 }
@@ -820,30 +843,32 @@ HRESULT property_set_create_view( IPropertySet *iface, IPropertySet **out )
 HRESULT property_set_load( IPropertySet *iface, HSTRING key, IInspectable *value )
 {
     struct store *store = impl_from_IPropertySet( iface )->store;
-    struct entry *e;
-    HRESULT hr = S_OK;
+    IInspectable *old;
+    UINT32 bytes;
+    HRESULT hr;
 
     if (store->backend) return E_NOTIMPL;
-    if (!WindowsGetStringRawBuffer( key, NULL )) return E_INVALIDARG;
-    EnterCriticalSection( &store->cs );
-    if ((e = find_entry( store, key )))
-    {
-        if (e->value) IInspectable_Release( e->value );
-        if ((e->value = value)) IInspectable_AddRef( value );
-    }
-    else if (!(e = calloc( 1, sizeof(*e) ))) hr = E_OUTOFMEMORY;
-    else if (FAILED(hr = WindowsDuplicateString( key, &e->key ))) free( e );
-    else
-    {
-        if ((e->value = value)) IInspectable_AddRef( value );
-        list_add_tail( &store->entries, &e->entry );
-        store->size++;
-    }
-    LeaveCriticalSection( &store->cs );
+    if (FAILED(hr = composite_entry_copy( WindowsGetStringRawBuffer( key, NULL ), value, NULL, &bytes ))) return hr;
+    IInspectable_AddRef( value );
+    if (FAILED(hr = store_put( store, key, value, bytes, &old ))) old = value;
+    if (old) IInspectable_Release( old );
     return hr;
 }
 
-/* the entries at this moment, for the owner to write them; the keys and values are the set's own, not referenced */
+/* Many classes are an IPropertySet, also of the program: only one of this file has a store. The values of a container are
+ * no composite value either. */
+IPropertySet *property_set_get_composite( IInspectable *value )
+{
+    IPropertySet *set;
+
+    if (FAILED(IInspectable_QueryInterface( value, &IID_IPropertySet, (void **)&set ))) return NULL;
+    if (set->lpVtbl == &property_set_vtbl && !impl_from_IPropertySet( set )->store->backend) return set;
+    IPropertySet_Release( set );
+    return NULL;
+}
+
+/* the entries at this moment, for the owner to write them; the keys and values are the set's own, not referenced. The
+ * callback runs under the lock of a composite value: what it asks are property values of ours, never the program's. */
 void property_set_enum( IPropertySet *iface, property_set_enum_callback enumerate, void *context )
 {
     struct store *store = impl_from_IPropertySet( iface )->store;
