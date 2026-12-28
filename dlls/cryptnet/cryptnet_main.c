@@ -601,19 +601,45 @@ static BOOL CRYPT_CrackUrl(LPCWSTR pszURL, URL_COMPONENTSW *components)
     return ret;
 }
 
+/* wininet writes to these while a request is pending */
+struct InetTransfer
+{
+    INTERNET_BUFFERSA buffer;
+    DWORD             available;
+};
+
+/* When a request takes too long, wininet goes on with it in its own thread and calls the callback later. The context
+ * lives until wininet has closed the connection. */
 struct InetContext
 {
-    HANDLE event;
-    DWORD  timeout;
-    DWORD  error;
+    LONG      refs;
+    HANDLE    event;
+    DWORD     timeout;
+    DWORD     error;
+    HINTERNET host;
+    BYTE     *data;    /* what a pending request writes to */
+    struct InetTransfer transfer;
 };
+
+static void CRYPT_ReleaseInetContext(struct InetContext *context)
+{
+    if (InterlockedDecrement(&context->refs)) return;
+    CloseHandle(context->event);
+    CryptMemFree(context->data);
+    CryptMemFree(context);
+}
 
 static struct InetContext *CRYPT_MakeInetContext(DWORD dwTimeout)
 {
     struct InetContext *context = CryptMemAlloc(sizeof(struct InetContext));
+    HMODULE module;
 
     if (context)
     {
+        memset(context, 0, sizeof(*context));
+        /* the callback can come after the last user of this module is done with it */
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (const WCHAR *)CRYPT_MakeInetContext, &module);
         context->event = CreateEventW(NULL, FALSE, FALSE, NULL);
         if (!context->event)
         {
@@ -622,8 +648,8 @@ static struct InetContext *CRYPT_MakeInetContext(DWORD dwTimeout)
         }
         else
         {
+            context->refs = 1;
             context->timeout = dwTimeout;
-            context->error = ERROR_SUCCESS;
         }
     }
     return context;
@@ -634,33 +660,38 @@ static BOOL CRYPT_DownloadObject(DWORD dwRetrievalFlags, HINTERNET hHttp,
  PCRYPT_RETRIEVE_AUX_INFO pAuxInfo)
 {
     CRYPT_DATA_BLOB object = { 0, NULL };
-    DWORD bytesAvailable;
-    BOOL ret;
+    struct InetTransfer local, *transfer = context ? &context->transfer : &local;
+    BOOL ret, pending = FALSE;
 
     do {
-        if ((ret = InternetQueryDataAvailable(hHttp, &bytesAvailable, 0, 0)))
+        if ((ret = InternetQueryDataAvailable(hHttp, &transfer->available, 0, 0)))
         {
-            if (bytesAvailable)
+            if (transfer->available)
             {
                 if (object.pbData)
                     object.pbData = CryptMemRealloc(object.pbData,
-                     object.cbData + bytesAvailable);
+                     object.cbData + transfer->available);
                 else
-                    object.pbData = CryptMemAlloc(bytesAvailable);
+                    object.pbData = CryptMemAlloc(transfer->available);
                 if (object.pbData)
                 {
-                    INTERNET_BUFFERSA buffer = { sizeof(buffer), 0 };
+                    INTERNET_BUFFERSA *buffer = &transfer->buffer;
 
-                    buffer.dwBufferLength = bytesAvailable;
-                    buffer.lpvBuffer = object.pbData + object.cbData;
-                    if (!(ret = InternetReadFileExA(hHttp, &buffer, IRF_NO_WAIT,
+                    memset(buffer, 0, sizeof(*buffer));
+                    buffer->dwStructSize = sizeof(*buffer);
+                    buffer->dwBufferLength = transfer->available;
+                    buffer->lpvBuffer = object.pbData + object.cbData;
+                    if (!(ret = InternetReadFileExA(hHttp, buffer, IRF_NO_WAIT,
                      (DWORD_PTR)context)))
                     {
                         if (GetLastError() == ERROR_IO_PENDING)
                         {
                             if (WaitForSingleObject(context->event,
                              context->timeout) == WAIT_TIMEOUT)
+                            {
+                                pending = TRUE;
                                 SetLastError(ERROR_TIMEOUT);
+                            }
                             else if (context->error)
                                 SetLastError(context->error);
                             else
@@ -668,7 +699,7 @@ static BOOL CRYPT_DownloadObject(DWORD dwRetrievalFlags, HINTERNET hHttp,
                         }
                     }
                     if (ret)
-                        object.cbData += buffer.dwBufferLength;
+                        object.cbData += buffer->dwBufferLength;
                 }
                 else
                 {
@@ -685,7 +716,7 @@ static BOOL CRYPT_DownloadObject(DWORD dwRetrievalFlags, HINTERNET hHttp,
             else
                 ret = TRUE;
         }
-    } while (ret && bytesAvailable);
+    } while (ret && transfer->available);
     if (ret)
     {
         pObject->rgBlob = CryptMemAlloc(sizeof(CRYPT_DATA_BLOB));
@@ -702,6 +733,8 @@ static BOOL CRYPT_DownloadObject(DWORD dwRetrievalFlags, HINTERNET hHttp,
             pObject->cBlob = 1;
         }
     }
+    else if (pending) context->data = object.pbData;
+    else CryptMemFree(object.pbData);
     TRACE("returning %d\n", ret);
     return ret;
 }
@@ -785,6 +818,11 @@ static void CALLBACK CRYPT_InetStatusCallback(HINTERNET hInt,
         result = statusInfo;
         context->error = result->dwError;
         SetEvent(context->event);
+        break;
+    case INTERNET_STATUS_HANDLE_CLOSING:
+        /* a request keeps its connection, so this is the last call */
+        if (hInt == context->host) CRYPT_ReleaseInetContext(context);
+        break;
     }
 }
 
@@ -827,7 +865,15 @@ static BOOL CRYPT_Connect(const URL_COMPONENTSW *components,
             ret = FALSE;
         }
         else
+        {
+            if (context)
+            {
+                /* released by the callback when the handle is closed */
+                InterlockedIncrement(&context->refs);
+                context->host = *phHost;
+            }
             ret = TRUE;
+        }
     }
     else
         ret = FALSE;
@@ -948,11 +994,7 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
                 InternetCloseHandle(hHost);
                 InternetCloseHandle(hInt);
             }
-            if (context)
-            {
-                CloseHandle(context->event);
-                CryptMemFree(context);
-            }
+            if (context) CRYPT_ReleaseInetContext(context);
             CryptMemFree(components.lpszUrlPath);
             CryptMemFree(components.lpszHostName);
         }
