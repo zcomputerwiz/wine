@@ -28,6 +28,7 @@
 #include "winreg.h"
 #include "ntsecapi.h"
 #include "evntprov.h"
+#include "sddl.h"
 #include "ddk/csq.h"
 #include "wine/server.h"
 #include "wine/svcctl.h"
@@ -1678,6 +1679,122 @@ static struct _OBJECT_TYPE device_type = { L"Device" };
 
 POBJECT_TYPE IoDeviceObjectType = &device_type;
 
+/* BXSRV-61: does a descriptor carry a mandatory label (not only audit entries in its SACL)? */
+static BOOL sd_has_label( PSECURITY_DESCRIPTOR sd )
+{
+    BOOL present, defaulted;
+    ACE_HEADER *ace;
+    ACL *sacl;
+    DWORD i;
+
+    if (!GetSecurityDescriptorSacl( sd, &present, &sacl, &defaulted ) || !present || !sacl) return FALSE;
+    for (i = 0; i < sacl->AceCount; i++)
+        if (GetAce( sacl, i, (void **)&ace ) && ace->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE) return TRUE;
+    return FALSE;
+}
+
+/* BXSRV-61: set part of a device's descriptor through a kernel handle to it */
+static NTSTATUS set_device_security( DEVICE_OBJECT *device, SECURITY_INFORMATION info, PSECURITY_DESCRIPTOR sd )
+{
+    NTSTATUS status;
+    HANDLE handle;
+
+    if (!(status = ObOpenObjectByPointer( device, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC | WRITE_OWNER, NULL,
+                                          KernelMode, &handle )))
+    {
+        status = NtSetSecurityObject( handle, info, sd );
+        NtClose( handle );
+    }
+    return status;
+}
+
+/* BXSRV-61: the SDDL with Medium no-write-up added to its SACL section (made if there is none) */
+static WCHAR *sddl_with_label( const WCHAR *str )
+{
+    static const WCHAR label[] = L"(ML;;NW;;;ME)";
+    const WCHAR *sacl = wcsstr( str, L"S:" ), *insert;
+    WCHAR *ret;
+    size_t pos;
+
+    if (!(ret = malloc( (wcslen( str ) + ARRAY_SIZE(label) + 2) * sizeof(WCHAR) ))) return NULL;
+    if (!sacl)
+    {
+        wcscpy( ret, str );
+        wcscat( ret, L"S:" );
+        wcscat( ret, label );
+        return ret;
+    }
+    /* before the section's first entry, after its flags; or at its end when it has none */
+    insert = sacl + 2;
+    while (*insert && *insert != '(' && !(insert[0] && insert[1] == ':')) insert++;
+    pos = insert - str;
+    memcpy( ret, str, pos * sizeof(WCHAR) );
+    wcscpy( ret + pos, label );
+    wcscat( ret, str + pos );
+    return ret;
+}
+
+/* BXSRV-61: give a device the descriptor its driver names in SDDL, in one call (label and DACL together). An SDDL
+ * string often names no owner, group or label; the server's check needs an owner and a group, so Windows'
+ * (Administrators, SYSTEM) are added, and Medium with no write up, the label Windows gives an object without one, when
+ * the converted descriptor has none (an SACL with audit entries only has none either) */
+static NTSTATUS set_device_sddl( DEVICE_OBJECT *device, const UNICODE_STRING *sddl )
+{
+    SECURITY_INFORMATION info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    NTSTATUS status;
+    WCHAR *given, *str, *labelled;
+    size_t len = sddl->Length / sizeof(WCHAR);
+
+    if (!(given = malloc( (len + 1) * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
+    memcpy( given, sddl->Buffer, len * sizeof(WCHAR) );
+    given[len] = 0;
+    if (!(str = malloc( (len + 9) * sizeof(WCHAR) )))
+    {
+        free( given );
+        return STATUS_NO_MEMORY;
+    }
+    str[0] = 0;
+    if (!wcsstr( given, L"O:" )) wcscat( str, L"O:BA" );
+    if (!wcsstr( given, L"G:" )) wcscat( str, L"G:SY" );
+    wcscat( str, given );
+    free( given );
+
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW( str, SDDL_REVISION_1, &sd, NULL ))
+    {
+        WARN( "invalid SDDL %s\n", debugstr_w(str) );
+        free( str );
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!sd_has_label( sd ))
+    {
+        LocalFree( sd );
+        sd = NULL;
+        if (!(labelled = sddl_with_label( str )))
+        {
+            free( str );
+            return STATUS_NO_MEMORY;
+        }
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW( labelled, SDDL_REVISION_1, &sd, NULL ) ||
+            !sd_has_label( sd ))
+        {
+            WARN( "could not add a label to %s\n", debugstr_w(str) );
+            free( labelled );
+            free( str );
+            if (sd) LocalFree( sd );
+            return STATUS_INVALID_PARAMETER;
+        }
+        free( labelled );
+    }
+    free( str );
+
+    status = set_device_security( device, info, sd );
+    if (status) ERR( "failed to set the descriptor of device %p: %#lx\n", device, status );
+    LocalFree( sd );
+    return status;
+}
+
 /***********************************************************************
  *           IoCreateDeviceSecure   (NTOSKRNL.EXE.@)
  */
@@ -1687,11 +1804,26 @@ NTSTATUS WINAPI IoCreateDeviceSecure( DRIVER_OBJECT *driver, ULONG ext_size,
                                       PCUNICODE_STRING sddl, LPCGUID guid,
                                       DEVICE_OBJECT **ret_device )
 {
-    FIXME( "(%p, %lu, %s, %lu, %lx, %u, %s, %s, %p): semi-stub\n",
+    NTSTATUS status;
+
+    TRACE( "(%p, %lu, %s, %lu, %lx, %u, %s, %s, %p)\n",
            driver, ext_size, debugstr_us(name), type, characteristics, exclusive,
            debugstr_us(sddl), wine_dbgstr_guid(guid), ret_device );
 
-    return IoCreateDevice( driver, ext_size, name, type, characteristics, exclusive, ret_device );
+    if (guid) FIXME( "class guid %s not stored\n", wine_dbgstr_guid(guid) );
+
+    status = IoCreateDevice( driver, ext_size, name, type, characteristics, exclusive, ret_device );
+    if (status || !sddl || !sddl->Length) return status;
+
+    /* an invalid SDDL fails the call, as on Windows; a descriptor the server would not set is logged
+     * (set_device_sddl), and the device is kept, so that a driver everything needs (mountmgr) still starts */
+    if ((status = set_device_sddl( *ret_device, sddl )) == STATUS_INVALID_PARAMETER)
+    {
+        IoDeleteDevice( *ret_device );
+        *ret_device = NULL;
+        return status;
+    }
+    return STATUS_SUCCESS;
 }
 
 /***********************************************************************

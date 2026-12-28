@@ -294,11 +294,24 @@ static DWORD registry_write_credential(HKEY hkey, const CREDENTIALW *credential,
     return ret;
 }
 
+/* BXSRV-61: the host's credential store, through the drive manager. Reading and enumerating need only read access,
+ * which every program has; writing and deleting need write, which a Low or container program does not get: for it
+ * the host store counts as not there (ERROR_NOT_SUPPORTED), as on a host without one, and the local store is used */
+static DWORD open_host_store( DWORD access, HANDLE *mgr )
+{
+    DWORD err;
+
+    *mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, access, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
+    if (*mgr != INVALID_HANDLE_VALUE) return ERROR_SUCCESS;
+    err = GetLastError();
+    return err == ERROR_ACCESS_DENIED ? ERROR_NOT_SUPPORTED : err;
+}
+
 static DWORD host_write_credential( const CREDENTIALW *credential, BOOL preserve_blob )
 {
     struct mountmgr_credential *cred;
     HANDLE mgr;
-    DWORD size;
+    DWORD size, err;
     WCHAR *ptr;
     BOOL ret;
 
@@ -313,9 +326,7 @@ static DWORD host_write_credential( const CREDENTIALW *credential, BOOL preserve
 
     if (credential->CredentialBlobSize % sizeof(WCHAR)) return ERROR_NOT_SUPPORTED;
 
-    mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL,
-                       OPEN_EXISTING, 0, 0 );
-    if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+    if ((err = open_host_store( GENERIC_READ|GENERIC_WRITE, &mgr ))) return err;
 
     size = sizeof(*cred) + (lstrlenW( credential->TargetName ) + lstrlenW( credential->UserName ) + 2) * sizeof(WCHAR);
     size += credential->CredentialBlobSize;
@@ -748,14 +759,12 @@ BOOL WINAPI CredDeleteA(LPCSTR TargetName, DWORD Type, DWORD Flags)
 static DWORD host_delete_credential( const WCHAR *targetname )
 {
     struct mountmgr_credential *cred;
-    DWORD size, name_size = (lstrlenW( targetname ) + 1) * sizeof(WCHAR);
+    DWORD size, err, name_size = (lstrlenW( targetname ) + 1) * sizeof(WCHAR);
     HANDLE mgr;
     WCHAR *ptr;
     BOOL ret;
 
-    mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL,
-                       OPEN_EXISTING, 0, 0 );
-    if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+    if ((err = open_host_store( GENERIC_READ|GENERIC_WRITE, &mgr ))) return err;
 
     size = sizeof(*cred) + name_size;
     if (!(cred = malloc( size )))
@@ -902,7 +911,7 @@ BOOL WINAPI CredEnumerateA(LPCSTR Filter, DWORD Flags, DWORD *Count,
 static DWORD host_enumerate_credentials( const WCHAR *filter, CREDENTIALW **credentials, char *buf, DWORD *len, DWORD *count )
 {
     struct mountmgr_credential_list *list, *tmp;
-    DWORD i, j, ret, size, filter_size, offset = 0;
+    DWORD i, j, ret, err, size, filter_size, offset = 0;
     HANDLE mgr;
     WCHAR *ptr;
 
@@ -913,8 +922,7 @@ static DWORD host_enumerate_credentials( const WCHAR *filter, CREDENTIALW **cred
         filter_size = sizeof(L"");
     }
 
-    mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
-    if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+    if ((err = open_host_store( GENERIC_READ, &mgr ))) return err;
 
     size = FIELD_OFFSET( struct mountmgr_credential_list, creds[CRED_LIST_COUNT] ) + filter_size + CRED_DATA_SIZE;
     if (!(list = malloc( size )))
@@ -1165,9 +1173,8 @@ static DWORD host_read_credential( const WCHAR *targetname, CREDENTIALW **ret_cr
     WCHAR *ptr;
     BOOL ret;
 
-    mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL,
-                       OPEN_EXISTING, 0, 0 );
-    if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+    if ((err = open_host_store( GENERIC_READ, &mgr ))) return err;
+    err = ERROR_OUTOFMEMORY;
 
     size_in = sizeof(*cred_in) + size_name;
     if (!(cred_in = malloc( size_in )))

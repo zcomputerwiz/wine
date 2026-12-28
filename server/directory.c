@@ -515,6 +515,10 @@ void init_directories( struct fd *intl_fd )
     named_pipe_device = create_named_pipe_device( &dir_device->obj, named_pipe_str, OBJ_PERMANENT, NULL );
     mailslot_device   = create_mailslot_device( &dir_device->obj, mailslot_str, OBJ_PERMANENT, NULL );
     null_device       = create_unix_device( &dir_device->obj, null_str, OBJ_PERMANENT, NULL, "/dev/null" );
+    /* BXSRV-61: Windows' descriptor, so that sandboxed programs write to NUL as there; set here, as no process is
+     * current yet for create_named_object's defaults (the descriptor names all it needs) */
+    set_sd_defaults_from_token( null_device, null_device_sd(), OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION, NULL );
     release_object( create_console_device( &dir_device->obj, condrv_str, OBJ_PERMANENT, NULL ));
     release_object( create_socket_device( &dir_device->obj, afd_str, OBJ_PERMANENT, NULL ));
 
