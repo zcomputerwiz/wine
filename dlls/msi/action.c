@@ -5033,7 +5033,7 @@ static UINT ACTION_RegisterProduct(MSIPACKAGE *package)
     if (!msi_get_property_int( package->db, L"ProductToBeRegistered", 0 ) && !check_publish(package))
         return ERROR_SUCCESS;
 
-    rc = MSIREG_OpenUninstallKey(package->ProductCode, package->platform, &hkey, TRUE);
+    rc = MSIREG_OpenUninstallKey(package->ProductCode, package->platform, package->Context, &hkey, TRUE);
     if (rc != ERROR_SUCCESS)
         return rc;
 
@@ -5052,7 +5052,7 @@ static UINT ACTION_RegisterProduct(MSIPACKAGE *package)
     upgrade_code = msi_dup_property(package->db, L"UpgradeCode");
     if (upgrade_code)
     {
-        rc = MSIREG_OpenUpgradeCodesKey( upgrade_code, &upgrade_key, TRUE );
+        rc = MSIREG_OpenUpgradeCodesKey( upgrade_code, package->Context, &upgrade_key, TRUE );
         if (rc == ERROR_SUCCESS)
         {
             squash_guid( package->ProductCode, squashed_pc );
@@ -5129,12 +5129,12 @@ static void remove_product_upgrade_code( MSIPACKAGE *package )
         WARN( "upgrade code not found\n" );
         return;
     }
-    if (!MSIREG_OpenUpgradeCodesKey( code, &hkey, FALSE ))
+    if (!MSIREG_OpenUpgradeCodesKey( code, package->Context, &hkey, FALSE ))
     {
         RegDeleteValueW( hkey, product );
         res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL );
         RegCloseKey( hkey );
-        if (!res && !count) MSIREG_DeleteUpgradeCodesKey( code );
+        if (!res && !count) MSIREG_DeleteUpgradeCodesKey( code, package->Context );
     }
     if (!MSIREG_OpenUserUpgradeCodesKey( code, &hkey, FALSE ))
     {
@@ -5160,7 +5160,7 @@ static UINT ACTION_UnpublishProduct(MSIPACKAGE *package)
 
     MSIREG_DeleteProductKey(package->ProductCode);
     MSIREG_DeleteUserDataProductKey(package->ProductCode, package->Context);
-    MSIREG_DeleteUninstallKey(package->ProductCode, package->platform);
+    MSIREG_DeleteUninstallKey(package->ProductCode, package->platform, package->Context);
 
     MSIREG_DeleteLocalClassesProductKey(package->ProductCode);
     MSIREG_DeleteLocalClassesFeaturesKey(package->ProductCode);

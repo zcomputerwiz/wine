@@ -312,7 +312,59 @@ static WCHAR *get_user_sid(void)
     return ret;
 }
 
-UINT MSIREG_OpenUninstallKey(const WCHAR *product, enum platform platform, HKEY *key, BOOL create)
+/* WineExplorer (B407, docs/MSI_PER_USER.md): with elevation enforced, a program that is not elevated installs for its user only, and cannot
+ * write the machine's keys. What msi writes there about such a product is kept below HKEY_CURRENT_USER then, with the same paths,
+ * and the copy of the package in the user's folders (msi_create_empty_local_file). An elevated program never looks there: any program
+ * of the user could have written it, the path of the package to run included. Without enforcement everything is as in stock Wine. */
+BOOL msi_has_user_part(void)
+{
+    return !msi_elevation_helper_unset() && !msi_install_is_elevated();
+}
+
+/* does this program keep what belongs to CONTEXT (and to the user SID; NULL: its own) in the user's part? Never a product of the machine or a
+ * managed one: an entry of the user's must not stand in for those */
+static BOOL in_user_part( MSIINSTALLCONTEXT context, const WCHAR *sid )
+{
+    WCHAR *own;
+    BOOL ret;
+
+    if (context == MSIINSTALLCONTEXT_MACHINE || context == MSIINSTALLCONTEXT_USERMANAGED || !msi_has_user_part()) return FALSE;
+    if (!sid) return TRUE;
+    if (!(own = get_user_sid())) return FALSE;
+    ret = !wcsicmp( own, sid );
+    LocalFree( own );
+    return ret;
+}
+
+/* a key about products: in the user's part it is made there, and looked for there first; the machine's may hold what an elevated program
+ * installed for the user */
+static UINT open_data_key( BOOL user, const WCHAR *path, REGSAM access, HKEY *key, BOOL create )
+{
+    HKEY root = user ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+
+    if (create) return RegCreateKeyExW( root, path, 0, NULL, 0, access, NULL, key, NULL );
+    if (user && !RegOpenKeyExW( root, path, 0, access, key )) return ERROR_SUCCESS;
+    return RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, access, key );
+}
+
+static LONG delete_data_key( BOOL user, const WCHAR *path, REGSAM access, const WCHAR *name )
+{
+    HKEY parent;
+    LONG r;
+
+    if (user && !RegOpenKeyExW( HKEY_CURRENT_USER, path, 0, access, &parent ))
+    {
+        r = RegDeleteTreeW( parent, name );
+        RegCloseKey( parent );
+        if (!r) return r;
+    }
+    if ((r = RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, access, &parent ))) return r;
+    r = RegDeleteTreeW( parent, name );
+    RegCloseKey( parent );
+    return r;
+}
+
+UINT MSIREG_OpenUninstallKey(const WCHAR *product, enum platform platform, MSIINSTALLCONTEXT context, HKEY *key, BOOL create)
 {
     REGSAM access = KEY_ALL_ACCESS;
     WCHAR keypath[0x200];
@@ -325,15 +377,12 @@ UINT MSIREG_OpenUninstallKey(const WCHAR *product, enum platform platform, HKEY 
         access |= KEY_WOW64_64KEY;
     lstrcpyW(keypath, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\");
     lstrcatW(keypath, product);
-    if (create) return RegCreateKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, NULL, 0, access, NULL, key, NULL);
-    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, key);
+    return open_data_key( in_user_part( context, NULL ), keypath, access, key, create );
 }
 
-UINT MSIREG_DeleteUninstallKey(const WCHAR *product, enum platform platform)
+UINT MSIREG_DeleteUninstallKey(const WCHAR *product, enum platform platform, MSIINSTALLCONTEXT context)
 {
     REGSAM access = KEY_ALL_ACCESS;
-    HKEY parent;
-    LONG r;
 
     TRACE("%s\n", debugstr_w(product));
 
@@ -341,11 +390,7 @@ UINT MSIREG_DeleteUninstallKey(const WCHAR *product, enum platform platform)
         access |= KEY_WOW64_32KEY;
     else
         access |= KEY_WOW64_64KEY;
-    if ((r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\",
-                           0, access, &parent))) return r;
-    r = RegDeleteTreeW(parent, product);
-    RegCloseKey(parent);
-    return r;
+    return delete_data_key( in_user_part( context, NULL ), L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\", access, product );
 }
 
 UINT MSIREG_OpenProductKey(LPCWSTR szProduct, LPCWSTR szUserSid, MSIINSTALLCONTEXT context, HKEY *key, BOOL create)
@@ -474,6 +519,7 @@ UINT MSIREG_OpenUserDataFeaturesKey(LPCWSTR szProduct, LPCWSTR szUserSid, MSIINS
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\%s\\Products\\%s\\Features";
     REGSAM access = KEY_WOW64_64KEY | KEY_ALL_ACCESS;
     WCHAR squashed_pc[SQUASHED_GUID_SIZE], keypath[0x200], *usersid = NULL;
+    BOOL user = in_user_part( context, szUserSid );
 
     if (!squash_guid( szProduct, squashed_pc )) return ERROR_FUNCTION_FAILED;
     TRACE("%s squashed %s\n", debugstr_w(szProduct), debugstr_w(squashed_pc));
@@ -496,8 +542,7 @@ UINT MSIREG_OpenUserDataFeaturesKey(LPCWSTR szProduct, LPCWSTR szUserSid, MSIINS
         swprintf( keypath, ARRAY_SIZE(keypath), fmtW, szUserSid, squashed_pc );
         LocalFree(usersid);
     }
-    if (create) return RegCreateKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, NULL, 0, access, NULL, key, NULL);
-    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, key);
+    return open_data_key( user, keypath, access, key, create );
 }
 
 UINT MSIREG_OpenUserComponentsKey(LPCWSTR szComponent, HKEY *key, BOOL create)
@@ -543,8 +588,7 @@ UINT MSIREG_OpenUserDataComponentKey(LPCWSTR szComponent, LPCWSTR szUserSid, HKE
     }
     else swprintf( keypath, ARRAY_SIZE(keypath), fmtW, szUserSid, squashed_comp );
 
-    if (create) return RegCreateKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, NULL, 0, access, NULL, key, NULL);
-    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, key);
+    return open_data_key( in_user_part( MSIINSTALLCONTEXT_USERUNMANAGED, szUserSid ), keypath, access, key, create );
 }
 
 UINT MSIREG_DeleteUserDataComponentKey(LPCWSTR szComponent, LPCWSTR szUserSid)
@@ -553,7 +597,6 @@ UINT MSIREG_DeleteUserDataComponentKey(LPCWSTR szComponent, LPCWSTR szUserSid)
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\%s\\Components";
     REGSAM access = KEY_WOW64_64KEY | KEY_ALL_ACCESS;
     WCHAR *usersid, squashed_comp[SQUASHED_GUID_SIZE], keypath[0x200];
-    HKEY hkey;
     LONG r;
 
     if (!squash_guid( szComponent, squashed_comp )) return ERROR_FUNCTION_FAILED;
@@ -571,10 +614,8 @@ UINT MSIREG_DeleteUserDataComponentKey(LPCWSTR szComponent, LPCWSTR szUserSid)
     }
     else swprintf(keypath, ARRAY_SIZE(keypath), fmtW, szUserSid);
 
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, &hkey)) return ERROR_SUCCESS;
-    r = RegDeleteTreeW( hkey, squashed_comp );
-    RegCloseKey(hkey);
-    return r;
+    r = delete_data_key( in_user_part( MSIINSTALLCONTEXT_USERUNMANAGED, szUserSid ), keypath, access, squashed_comp );
+    return r == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : r;
 }
 
 UINT MSIREG_OpenUserDataProductKey(LPCWSTR szProduct, MSIINSTALLCONTEXT dwContext, LPCWSTR szUserSid, HKEY *key, BOOL create)
@@ -601,8 +642,7 @@ UINT MSIREG_OpenUserDataProductKey(LPCWSTR szProduct, MSIINSTALLCONTEXT dwContex
         swprintf( keypath, ARRAY_SIZE(keypath), fmtW, usersid, squashed_pc );
         LocalFree(usersid);
     }
-    if (create) return RegCreateKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, NULL, 0, access, NULL, key, NULL);
-    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, key);
+    return open_data_key( in_user_part( dwContext, szUserSid ), keypath, access, key, create );
 }
 
 UINT MSIREG_OpenUserDataPatchKey(LPCWSTR szPatch, MSIINSTALLCONTEXT dwContext, HKEY *key, BOOL create)
@@ -627,8 +667,7 @@ UINT MSIREG_OpenUserDataPatchKey(LPCWSTR szPatch, MSIINSTALLCONTEXT dwContext, H
         swprintf( keypath, ARRAY_SIZE(keypath), fmtW, usersid, squashed_patch );
         LocalFree(usersid);
     }
-    if (create) return RegCreateKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, NULL, 0, access, NULL, key, NULL);
-    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, key);
+    return open_data_key( in_user_part( dwContext, NULL ), keypath, access, key, create );
 }
 
 UINT MSIREG_DeleteUserDataPatchKey(LPCWSTR patch, MSIINSTALLCONTEXT context)
@@ -637,7 +676,6 @@ UINT MSIREG_DeleteUserDataPatchKey(LPCWSTR patch, MSIINSTALLCONTEXT context)
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\%s\\Patches";
     REGSAM access = KEY_WOW64_64KEY | KEY_ALL_ACCESS;
     WCHAR *usersid, squashed_patch[SQUASHED_GUID_SIZE], keypath[0x200];
-    HKEY hkey;
     LONG r;
 
     if (!squash_guid( patch, squashed_patch )) return ERROR_FUNCTION_FAILED;
@@ -655,10 +693,8 @@ UINT MSIREG_DeleteUserDataPatchKey(LPCWSTR patch, MSIINSTALLCONTEXT context)
         swprintf(keypath, ARRAY_SIZE(keypath), fmtW, usersid);
         LocalFree(usersid);
     }
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, &hkey)) return ERROR_SUCCESS;
-    r = RegDeleteTreeW( hkey, squashed_patch );
-    RegCloseKey(hkey);
-    return r;
+    r = delete_data_key( in_user_part( context, NULL ), keypath, access, squashed_patch );
+    return r == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : r;
 }
 
 UINT MSIREG_OpenUserDataProductPatchesKey(LPCWSTR product, MSIINSTALLCONTEXT context, HKEY *key, BOOL create)
@@ -683,8 +719,7 @@ UINT MSIREG_OpenUserDataProductPatchesKey(LPCWSTR product, MSIINSTALLCONTEXT con
         swprintf( keypath, ARRAY_SIZE(keypath), fmtW, usersid, squashed_product );
         LocalFree(usersid);
     }
-    if (create) return RegCreateKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, NULL, 0, access, NULL, key, NULL);
-    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, key);
+    return open_data_key( in_user_part( context, NULL ), keypath, access, key, create );
 }
 
 UINT MSIREG_OpenInstallProps(LPCWSTR szProduct, MSIINSTALLCONTEXT dwContext, LPCWSTR szUserSid, HKEY *key, BOOL create)
@@ -711,8 +746,7 @@ UINT MSIREG_OpenInstallProps(LPCWSTR szProduct, MSIINSTALLCONTEXT dwContext, LPC
         swprintf( keypath, ARRAY_SIZE(keypath), fmtW, usersid, squashed_pc );
         LocalFree(usersid);
     }
-    if (create) return RegCreateKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, NULL, 0, access, NULL, key, NULL);
-    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, key);
+    return open_data_key( in_user_part( dwContext, szUserSid ), keypath, access, key, create );
 }
 
 UINT MSIREG_DeleteUserDataProductKey(LPCWSTR szProduct, MSIINSTALLCONTEXT context)
@@ -721,7 +755,6 @@ UINT MSIREG_DeleteUserDataProductKey(LPCWSTR szProduct, MSIINSTALLCONTEXT contex
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\%s\\Products";
     REGSAM access = KEY_WOW64_64KEY | KEY_ALL_ACCESS;
     WCHAR *usersid, squashed_pc[SQUASHED_GUID_SIZE], keypath[0x200];
-    HKEY hkey;
     LONG r;
 
     if (!squash_guid( szProduct, squashed_pc )) return ERROR_FUNCTION_FAILED;
@@ -740,10 +773,8 @@ UINT MSIREG_DeleteUserDataProductKey(LPCWSTR szProduct, MSIINSTALLCONTEXT contex
         LocalFree(usersid);
     }
 
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, &hkey)) return ERROR_SUCCESS;
-    r = RegDeleteTreeW( hkey, squashed_pc );
-    RegCloseKey(hkey);
-    return r;
+    r = delete_data_key( in_user_part( context, NULL ), keypath, access, squashed_pc );
+    return r == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : r;
 }
 
 UINT MSIREG_DeleteProductKey(LPCWSTR szProduct)
@@ -778,7 +809,7 @@ UINT MSIREG_OpenPatchesKey(LPCWSTR szPatch, HKEY *key, BOOL create)
     return RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, key);
 }
 
-UINT MSIREG_OpenUpgradeCodesKey(LPCWSTR szUpgradeCode, HKEY *key, BOOL create)
+UINT MSIREG_OpenUpgradeCodesKey(LPCWSTR szUpgradeCode, MSIINSTALLCONTEXT context, HKEY *key, BOOL create)
 {
     REGSAM access = KEY_WOW64_64KEY | KEY_ALL_ACCESS;
     WCHAR squashed_uc[SQUASHED_GUID_SIZE], keypath[0x200];
@@ -789,8 +820,7 @@ UINT MSIREG_OpenUpgradeCodesKey(LPCWSTR szUpgradeCode, HKEY *key, BOOL create)
     lstrcpyW( keypath, L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UpgradeCodes\\" );
     lstrcatW( keypath, squashed_uc );
 
-    if (create) return RegCreateKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, NULL, 0, access, NULL, key, NULL);
-    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, keypath, 0, access, key);
+    return open_data_key( in_user_part( context, NULL ), keypath, access, key, create );
 }
 
 UINT MSIREG_OpenUserUpgradeCodesKey(LPCWSTR szUpgradeCode, HKEY* key, BOOL create)
@@ -807,21 +837,30 @@ UINT MSIREG_OpenUserUpgradeCodesKey(LPCWSTR szUpgradeCode, HKEY* key, BOOL creat
     return RegOpenKeyW(HKEY_CURRENT_USER, keypath, key);
 }
 
-UINT MSIREG_DeleteUpgradeCodesKey( const WCHAR *code )
+UINT MSIREG_DeleteUpgradeCodesKey( const WCHAR *code, MSIINSTALLCONTEXT context )
 {
     WCHAR squashed_code[SQUASHED_GUID_SIZE];
-    REGSAM access = KEY_WOW64_64KEY | KEY_ALL_ACCESS;
-    HKEY hkey;
-    LONG ret;
+    LONG r;
 
     if (!squash_guid( code, squashed_code )) return ERROR_FUNCTION_FAILED;
     TRACE( "%s squashed %s\n", debugstr_w(code), debugstr_w(squashed_code) );
 
-    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UpgradeCodes\\",
-                       0, access, &hkey )) return ERROR_SUCCESS;
-    ret = RegDeleteTreeW( hkey, squashed_code );
-    RegCloseKey( hkey );
-    return ret;
+    r = delete_data_key( in_user_part( context, NULL ), L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UpgradeCodes\\",
+                         KEY_WOW64_64KEY | KEY_ALL_ACCESS, squashed_code );
+    return r == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : r;
+}
+
+/* the products of an upgrade code: PART 0 is the user's part, when this program has one, PART 1 the machine's */
+UINT msi_open_upgrade_products( const WCHAR *code, unsigned int part, HKEY *key )
+{
+    WCHAR squashed_uc[SQUASHED_GUID_SIZE], keypath[0x200];
+
+    if (part) return MSIREG_OpenUpgradeCodesKey( code, MSIINSTALLCONTEXT_MACHINE, key, FALSE );
+    if (!msi_has_user_part()) return ERROR_FILE_NOT_FOUND;
+    if (!squash_guid( code, squashed_uc )) return ERROR_FUNCTION_FAILED;
+    lstrcpyW( keypath, L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UpgradeCodes\\" );
+    lstrcatW( keypath, squashed_uc );
+    return RegOpenKeyExW( HKEY_CURRENT_USER, keypath, 0, KEY_WOW64_64KEY | KEY_READ, key );
 }
 
 UINT MSIREG_DeleteUserUpgradeCodesKey(LPCWSTR szUpgradeCode)
@@ -1204,7 +1243,7 @@ found:
     return r;
 }
 
-static UINT fetch_user_component( const WCHAR *usersid, DWORD ctx, DWORD index, DWORD *idx,
+static UINT fetch_user_component( HKEY root, const WCHAR *usersid, DWORD ctx, DWORD index, DWORD *idx,
                                   WCHAR guid[39], MSIINSTALLCONTEXT *installed_ctx, LPWSTR sid,
                                   LPDWORD sid_len )
 {
@@ -1217,7 +1256,7 @@ static UINT fetch_user_component( const WCHAR *usersid, DWORD ctx, DWORD index, 
     if (ctx == MSIINSTALLCONTEXT_USERMANAGED) /* FIXME: where to find these? */
         return ERROR_NO_MORE_ITEMS;
 
-    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData",
+    if (RegOpenKeyExW( root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData",
                        0, access, &key_users )) return ERROR_NO_MORE_ITEMS;
 
     len_user = ARRAY_SIZE( user );
@@ -1287,13 +1326,19 @@ static UINT enum_components( const WCHAR *usersid, DWORD ctx, DWORD index, DWORD
     }
     if (ctx & MSIINSTALLCONTEXT_USERMANAGED)
     {
-        r = fetch_user_component( usersid, MSIINSTALLCONTEXT_USERMANAGED, index, idx, guid,
+        r = fetch_user_component( HKEY_LOCAL_MACHINE, usersid, MSIINSTALLCONTEXT_USERMANAGED, index, idx, guid,
                                   installed_ctx, sid, sid_len );
         if (r != ERROR_NO_MORE_ITEMS) goto done;
     }
     if (ctx & MSIINSTALLCONTEXT_USERUNMANAGED)
     {
-        r = fetch_user_component( usersid, MSIINSTALLCONTEXT_USERUNMANAGED, index, idx, guid,
+        if (msi_has_user_part())
+        {
+            r = fetch_user_component( HKEY_CURRENT_USER, usersid, MSIINSTALLCONTEXT_USERUNMANAGED, index, idx, guid,
+                                      installed_ctx, sid, sid_len );
+            if (r != ERROR_NO_MORE_ITEMS) goto done;
+        }
+        r = fetch_user_component( HKEY_LOCAL_MACHINE, usersid, MSIINSTALLCONTEXT_USERUNMANAGED, index, idx, guid,
                                   installed_ctx, sid, sid_len );
         if (r != ERROR_NO_MORE_ITEMS) goto done;
     }
@@ -1571,7 +1616,8 @@ UINT WINAPI MsiEnumRelatedProductsW( const WCHAR *szUpgradeCode, DWORD dwReserve
     UINT r;
     HKEY hkey;
     WCHAR szKeyName[SQUASHED_GUID_SIZE];
-    DWORD dwSize = ARRAY_SIZE(szKeyName);
+    DWORD dwSize, count;
+    unsigned int part;
 
     TRACE( "%s, %#lx, %lu, %p\n", debugstr_w(szUpgradeCode), dwReserved, iProductIndex, lpProductBuf );
 
@@ -1580,15 +1626,19 @@ UINT WINAPI MsiEnumRelatedProductsW( const WCHAR *szUpgradeCode, DWORD dwReserve
     if (NULL == lpProductBuf)
         return ERROR_INVALID_PARAMETER;
 
-    r = MSIREG_OpenUpgradeCodesKey(szUpgradeCode, &hkey, FALSE);
-    if (r != ERROR_SUCCESS)
-        return ERROR_NO_MORE_ITEMS;
-
-    r = RegEnumValueW(hkey, iProductIndex, szKeyName, &dwSize, NULL, NULL, NULL, NULL);
-    if( r == ERROR_SUCCESS )
-        unsquash_guid(szKeyName, lpProductBuf);
-    RegCloseKey(hkey);
-
+    /* the user's part first, then the machine's */
+    r = ERROR_NO_MORE_ITEMS;
+    for (part = 0; part < 2 && r != ERROR_SUCCESS; part++)
+    {
+        if (msi_open_upgrade_products( szUpgradeCode, part, &hkey )) continue;
+        count = 0;
+        RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
+        dwSize = ARRAY_SIZE(szKeyName);
+        r = RegEnumValueW( hkey, iProductIndex, szKeyName, &dwSize, NULL, NULL, NULL, NULL );
+        if (r == ERROR_SUCCESS) unsquash_guid( szKeyName, lpProductBuf );
+        else if (iProductIndex >= count) iProductIndex -= count;
+        RegCloseKey( hkey );
+    }
     return r;
 }
 

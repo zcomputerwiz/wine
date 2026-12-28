@@ -116,20 +116,16 @@ static void append_productcode( MSIPACKAGE *package, const WCHAR *action_prop, c
     free( newprop );
 }
 
-static UINT ITERATE_FindRelatedProducts(MSIRECORD *rec, LPVOID param)
+/* PART: see msi_open_upgrade_products */
+static UINT find_related_products( MSIPACKAGE *package, MSIRECORD *rec, unsigned int part )
 {
-    MSIPACKAGE *package = param;
     WCHAR product[SQUASHED_GUID_SIZE];
     DWORD index = 0, attributes = 0, sz;
-    LPCWSTR upgrade_code;
     HKEY hkey = 0;
     UINT rc = ERROR_SUCCESS;
     MSIRECORD *uirow;
 
-    upgrade_code = MSI_RecordGetString(rec,1);
-
-    rc = MSIREG_OpenUpgradeCodesKey(upgrade_code, &hkey, FALSE);
-    if (rc != ERROR_SUCCESS)
+    if (msi_open_upgrade_products( MSI_RecordGetString( rec, 1 ), part, &hkey ))
         return ERROR_SUCCESS;
 
     if (!(uirow = MSI_CreateRecord(1)))
@@ -221,6 +217,13 @@ static UINT ITERATE_FindRelatedProducts(MSIRECORD *rec, LPVOID param)
     msiobj_release( &uirow->hdr);
 
     return ERROR_SUCCESS;
+}
+
+static UINT ITERATE_FindRelatedProducts( MSIRECORD *rec, void *param )
+{
+    UINT rc = find_related_products( param, rec, 0 );
+
+    return rc ? rc : find_related_products( param, rec, 1 );
 }
 
 UINT ACTION_FindRelatedProducts(MSIPACKAGE *package)

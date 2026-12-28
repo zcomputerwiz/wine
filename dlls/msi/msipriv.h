@@ -483,6 +483,7 @@ typedef struct tagMSIPACKAGE
     unsigned char need_rollback : 1;
     unsigned char rpc_server_started : 1;
     unsigned char syshost_unavailable : 1;  /* WineExplorer: no session 0 service; SYSTEM actions run as the user */
+    HKEY classes_root;                      /* WineExplorer: for a product in the user's part, HKCU\Software\Classes */
     unsigned char syshost_waited : 1;       /* WineExplorer: the service did not come or answer: the next action does not wait again */
     unsigned char syshost_waited_rollback : 1;  /* the same for the rollback's actions, which get one wait of their own */
 } MSIPACKAGE;
@@ -935,8 +936,8 @@ extern BOOL unsquash_guid(LPCWSTR in, LPWSTR out);
 extern BOOL squash_guid(LPCWSTR in, LPWSTR out);
 extern BOOL encode_base85_guid(GUID *,LPWSTR);
 extern BOOL decode_base85_guid(LPCWSTR,GUID*);
-extern UINT MSIREG_OpenUninstallKey(const WCHAR *, enum platform, HKEY *, BOOL);
-extern UINT MSIREG_DeleteUninstallKey(const WCHAR *, enum platform);
+extern UINT MSIREG_OpenUninstallKey(const WCHAR *, enum platform, MSIINSTALLCONTEXT, HKEY *, BOOL);
+extern UINT MSIREG_DeleteUninstallKey(const WCHAR *, enum platform, MSIINSTALLCONTEXT);
 extern UINT MSIREG_OpenProductKey(LPCWSTR szProduct, LPCWSTR szUserSid,
                                   MSIINSTALLCONTEXT context, HKEY* key, BOOL create);
 extern UINT MSIREG_OpenFeaturesKey(LPCWSTR szProduct, LPCWSTR szUserSid, MSIINSTALLCONTEXT context,
@@ -956,7 +957,8 @@ extern UINT MSIREG_OpenUserDataProductPatchesKey(LPCWSTR product, MSIINSTALLCONT
                                                  HKEY *key, BOOL create);
 extern UINT MSIREG_OpenInstallProps(LPCWSTR szProduct, MSIINSTALLCONTEXT dwContext,
                                     LPCWSTR szUserSid, HKEY *key, BOOL create);
-extern UINT MSIREG_OpenUpgradeCodesKey(LPCWSTR szProduct, HKEY* key, BOOL create);
+extern UINT MSIREG_OpenUpgradeCodesKey(LPCWSTR szProduct, MSIINSTALLCONTEXT context, HKEY* key, BOOL create);
+extern UINT msi_open_upgrade_products(const WCHAR *, unsigned int, HKEY *);
 extern UINT MSIREG_OpenUserUpgradeCodesKey(LPCWSTR szProduct, HKEY* key, BOOL create);
 extern UINT MSIREG_DeleteProductKey(LPCWSTR szProduct);
 extern UINT MSIREG_DeleteUserProductKey(LPCWSTR szProduct);
@@ -965,7 +967,7 @@ extern UINT MSIREG_DeleteUserDataProductKey(LPCWSTR, MSIINSTALLCONTEXT);
 extern UINT MSIREG_DeleteUserFeaturesKey(LPCWSTR szProduct);
 extern UINT MSIREG_DeleteUserDataComponentKey(LPCWSTR szComponent, LPCWSTR szUserSid);
 extern UINT MSIREG_DeleteUserUpgradeCodesKey(LPCWSTR szUpgradeCode);
-extern UINT MSIREG_DeleteUpgradeCodesKey(const WCHAR *);
+extern UINT MSIREG_DeleteUpgradeCodesKey(const WCHAR *, MSIINSTALLCONTEXT);
 extern UINT MSIREG_DeleteClassesUpgradeCodesKey(LPCWSTR szUpgradeCode);
 extern UINT MSIREG_OpenClassesUpgradeCodesKey(LPCWSTR szUpgradeCode, HKEY* key, BOOL create);
 extern UINT MSIREG_DeleteLocalClassesProductKey(LPCWSTR szProductCode);
@@ -1093,6 +1095,7 @@ extern MSIFILE *msi_get_loaded_file(MSIPACKAGE *package, const WCHAR *file);
 extern MSIFOLDER *msi_get_loaded_folder(MSIPACKAGE *package, const WCHAR *dir);
 extern WCHAR *msi_create_temp_file(MSIDATABASE *db) __WINE_DEALLOC(free) __WINE_MALLOC;
 extern BOOL msi_install_is_elevated(void);
+extern BOOL msi_has_user_part(void);
 extern WCHAR *msi_create_program_file(MSIPACKAGE *package) __WINE_DEALLOC(free) __WINE_MALLOC;
 extern void msi_free_action_script(MSIPACKAGE *package, UINT script);
 extern WCHAR *msi_build_icon_path(MSIPACKAGE *, const WCHAR *) __WINE_DEALLOC(free) __WINE_MALLOC;
