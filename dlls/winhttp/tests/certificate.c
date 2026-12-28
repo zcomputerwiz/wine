@@ -622,7 +622,10 @@ static void test_revocation(void)
     CertFreeCertificateContext( cert );
 }
 
-static DWORD get_answer( HINTERNET ses, WORD port, DWORD ignore, BOOL revocation )
+enum client { UNSET, NONE, ANN, BOB };
+static const CERT_CONTEXT *client_certs[BOB + 1];
+
+static DWORD get_answer( HINTERNET ses, WORD port, DWORD ignore, BOOL revocation, enum client client )
 {
     DWORD err = 0, feature = WINHTTP_ENABLE_SSL_REVOCATION, size;
     HINTERNET con, req;
@@ -640,6 +643,13 @@ static DWORD get_answer( HINTERNET ses, WORD port, DWORD ignore, BOOL revocation
         ret = WinHttpSetOption( req, WINHTTP_OPTION_ENABLE_FEATURE, &feature, sizeof(feature) );
         ok( ret, "got %lu\n", GetLastError() );
     }
+    if (client != UNSET)
+    {
+        /* null for none */
+        ret = WinHttpSetOption( req, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, (void *)client_certs[client],
+                                client == NONE ? 0 : sizeof(CERT_CONTEXT) );
+        ok( ret, "got %lu\n", GetLastError() );
+    }
     if (!WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 ) || !WinHttpReceiveResponse( req, NULL )) err = GetLastError();
     /* to the end, so that the connection can be used again */
     else while (WinHttpReadData( req, buf, sizeof(buf), &size ) && size) {}
@@ -655,7 +665,7 @@ static void test_kept_connections(void)
     {
         const char *test;
         BOOL two_sessions;
-        struct { DWORD ignore; BOOL revocation; DWORD protocols; } first, second;
+        struct { DWORD ignore; BOOL revocation; DWORD protocols; enum client client; } first, second;
         DWORD error;
         LONG handshakes; /* 0 when it doesn't matter */
     }
@@ -675,6 +685,18 @@ static void test_kept_connections(void)
         { "revocation", TRUE, { IGNORE_ALL }, { IGNORE_ALL, TRUE }, ERROR_WINHTTP_SECURE_FAILURE },
         { "protocols", TRUE, { IGNORE_ALL, FALSE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 },
           { IGNORE_ALL, FALSE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 }, ERROR_WINHTTP_CANNOT_CONNECT },
+        /* Who has set nothing gets any connection of the session. The server doesn't even have to ask for a certificate. */
+        { "certificate, unset", FALSE, { IGNORE_ALL, FALSE, 0, ANN }, { IGNORE_ALL }, 0, 1 },
+        { "certificate, none", FALSE, { IGNORE_ALL, FALSE, 0, ANN }, { IGNORE_ALL, FALSE, 0, NONE }, 0, 2 },
+        { "certificate, same", FALSE, { IGNORE_ALL, FALSE, 0, ANN }, { IGNORE_ALL, FALSE, 0, ANN }, 0, 1 },
+        { "certificate, another", FALSE, { IGNORE_ALL, FALSE, 0, ANN }, { IGNORE_ALL, FALSE, 0, BOB }, 0, 2 },
+        { "unset, certificate", FALSE, { IGNORE_ALL }, { IGNORE_ALL, FALSE, 0, ANN }, 0, 2 },
+        { "unset, none", FALSE, { IGNORE_ALL }, { IGNORE_ALL, FALSE, 0, NONE }, 0, 1 },
+        { "certificate, unset", TRUE, { IGNORE_ALL, FALSE, 0, ANN }, { IGNORE_ALL }, 0, 2 },
+        { "certificate, none", TRUE, { IGNORE_ALL, FALSE, 0, ANN }, { IGNORE_ALL, FALSE, 0, NONE }, 0, 2 },
+        { "certificate, same", TRUE, { IGNORE_ALL, FALSE, 0, ANN }, { IGNORE_ALL, FALSE, 0, ANN }, 0, 2 },
+        { "unset, certificate", TRUE, { IGNORE_ALL }, { IGNORE_ALL, FALSE, 0, ANN }, 0, 2 },
+        { "unset, none", TRUE, { IGNORE_ALL }, { IGNORE_ALL, FALSE, 0, NONE }, 0, 1 },
     };
     const CERT_CONTEXT *cert, *issued;
     struct server server;
@@ -686,6 +708,8 @@ static void test_kept_connections(void)
 
     if (!(cert = create_certificate( L"localhost", szOID_PKIX_KP_SERVER_AUTH, FALSE, FALSE, 0, FALSE ))) return;
     issued = create_issued_certificate( cert );
+    client_certs[ANN] = create_certificate( L"ann", szOID_PKIX_KP_CLIENT_AUTH, FALSE, FALSE, 0, FALSE );
+    client_certs[BOB] = create_certificate( L"bob", szOID_PKIX_KP_CLIENT_AUTH, FALSE, FALSE, 0, FALSE );
     for (i = 0; i < ARRAY_SIZE(tests); i++)
     {
         /* a new port each time, without connections */
@@ -701,7 +725,7 @@ static void test_kept_connections(void)
             ret = WinHttpSetOption( ses, WINHTTP_OPTION_SECURE_PROTOCOLS, (void *)&tests[i].first.protocols, sizeof(DWORD) );
             ok( ret, "got %lu\n", GetLastError() );
         }
-        err = get_answer( ses, server.port, tests[i].first.ignore, tests[i].first.revocation );
+        err = get_answer( ses, server.port, tests[i].first.ignore, tests[i].first.revocation, tests[i].first.client );
         ok( !err, "got error %lu\n", err );
         if (tests[i].second.protocols)
         {
@@ -709,7 +733,7 @@ static void test_kept_connections(void)
             ok( ret, "got %lu\n", GetLastError() );
         }
         server_may_fail = !!tests[i].second.protocols;
-        err = get_answer( ses2, server.port, tests[i].second.ignore, tests[i].second.revocation );
+        err = get_answer( ses2, server.port, tests[i].second.ignore, tests[i].second.revocation, tests[i].second.client );
         ok( err == tests[i].error, "got error %lu, expected %lu\n", err, tests[i].error );
         if (tests[i].handshakes) ok( server.handshakes == tests[i].handshakes, "got %ld handshakes\n", server.handshakes );
 
@@ -719,6 +743,8 @@ static void test_kept_connections(void)
         server_may_fail = FALSE;
         winetest_pop_context();
     }
+    CertFreeCertificateContext( client_certs[ANN] );
+    CertFreeCertificateContext( client_certs[BOB] );
     CertFreeCertificateContext( issued );
     CertFreeCertificateContext( cert );
 }

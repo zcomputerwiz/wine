@@ -119,10 +119,14 @@ struct netconn
     int socket;
     struct sockaddr_storage sockaddr;
     BOOL secure; /* SSL active on connection? */
-    LONG session_id;         /* who checked the certificate, and how */
+    LONG session_id;         /* who checked the certificate, and how; or who signed in */
     DWORD secure_protocols;
     DWORD security_flags;
     BOOL check_revocation;
+    const CERT_CONTEXT *client_cert;
+    BOOL client_cert_decided; /* by the program, for the request that has the connection */
+    BOOL unanswered;         /* a request has been sent, and its answer hasn't been read */
+    BOOL signed_in;          /* with NTLM or Negotiate, which is good for the whole connection */
     struct hostdata *host;
     ULONGLONG keep_until;
     CtxtHandle ssl_ctx;
@@ -177,6 +181,7 @@ struct authinfo
     char *data;
     unsigned int data_len;
     BOOL finished; /* finished authenticating */
+    BOOL unasked;  /* begun before the server has named what it takes */
 };
 
 struct queue
@@ -250,11 +255,13 @@ struct request
     DWORD optional_len;
     char  *reply;
     WCHAR *raw_headers;
+    WCHAR *cookies; /* the stored ones for the address, not visible to the program */
     struct netconn *netconn;
     DWORD security_flags;
     BOOL check_revocation;
     const CERT_CONTEXT *server_cert;
     const CERT_CONTEXT *client_cert;
+    BOOL no_client_cert; /* set by the program */
     CredHandle cred_handle;
     BOOL cred_handle_initialized;
     int resolve_timeout;
@@ -477,7 +484,7 @@ const void *netconn_get_certificate( struct netconn * );
 int netconn_get_cipher_strength( struct netconn * );
 
 BOOL set_cookies( struct request *, const WCHAR * );
-DWORD add_cookie_headers( struct request * );
+DWORD find_cookies( struct request * );
 DWORD add_request_headers( struct request *, const WCHAR *, DWORD, DWORD );
 void destroy_cookies( struct session * );
 struct connect *create_private_connect( struct connect * );
