@@ -38,6 +38,7 @@ struct request
     LONG    ref;
     HANDLE  wait;
     HRESULT error;
+    DWORD   secure_failure;
     DWORD   read_size;
     char    buf[4096];
 };
@@ -55,6 +56,9 @@ static void release_request(struct request *request)
 #define SAVE_INTERVAL 10000
 
 #define HTTP_STATUS_BAD_RANGE 416
+
+/* a damaged certificate on Windows; WinINet has a name for it, WinHTTP has none */
+#define ERROR_CERTIFICATE_ERRORS 12055
 
 /* what Windows says when a file changes at each attempt; the documentation has no name for it */
 #define E_SOURCE_CHANGED ((HRESULT)0x80200024)
@@ -287,6 +291,7 @@ BOOL is_transient_error(HRESULT code)
     case ERROR_CONNECTION_ABORTED:
     case ERROR_WINHTTP_TIMEOUT:
     case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+    case ERROR_CERTIFICATE_ERRORS:
     case ERROR_WINHTTP_CANNOT_CONNECT:
     case ERROR_WINHTTP_CONNECTION_ERROR:
     case ERROR_WINHTTP_RESEND_REQUEST:
@@ -374,6 +379,18 @@ static HRESULT finish_content(BackgroundCopyFileImpl *file, HANDLE handle)
     return S_OK;
 }
 
+/* The error of the job for the reasons to refuse a certificate, in the order of Windows. */
+static DWORD error_from_secure_failure(DWORD failure)
+{
+    if (failure & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR) return ERROR_WINHTTP_SECURE_CHANNEL_ERROR;
+    if (failure & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT) return ERROR_CERTIFICATE_ERRORS;
+    if (failure & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA) return ERROR_WINHTTP_SECURE_INVALID_CA;
+    if (failure & WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID) return ERROR_WINHTTP_SECURE_CERT_CN_INVALID;
+    if (failure & WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID) return ERROR_WINHTTP_SECURE_CERT_DATE_INVALID;
+    if (failure & WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE) return ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE;
+    return ERROR_WINHTTP_SECURE_FAILURE;
+}
+
 /* This is not called with the job, which may be gone or at another request by then. */
 static void CALLBACK progress_callback_http(HINTERNET handle, DWORD_PTR context, DWORD status,
                                             LPVOID buf, DWORD buflen)
@@ -390,9 +407,18 @@ static void CALLBACK progress_callback_http(HINTERNET handle, DWORD_PTR context,
         request->read_size = buflen;
         break;
 
+    case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
+        request->secure_failure = *(DWORD *)buf;
+        return; /* WINHTTP_CALLBACK_STATUS_REQUEST_ERROR follows */
+
     case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
-        request->error = HRESULT_FROM_WIN32(((WINHTTP_ASYNC_RESULT *)buf)->dwError);
+    {
+        DWORD error = ((WINHTTP_ASYNC_RESULT *)buf)->dwError;
+
+        if (error == ERROR_WINHTTP_SECURE_FAILURE) error = error_from_secure_failure(request->secure_failure);
+        request->error = HRESULT_FROM_WIN32(error);
         break;
+    }
 
     case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
     case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
@@ -548,7 +574,8 @@ static HRESULT send_request(BackgroundCopyFileImpl *file, const WCHAR *verb, str
 
     if (!(conn->ses = WinHttpOpen(NULL, 0, NULL, NULL, WINHTTP_FLAG_ASYNC))) goto failed;
     WinHttpSetStatusCallback(conn->ses, progress_callback_http,
-                             WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0);
+                             WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_SECURE_FAILURE |
+                             WINHTTP_CALLBACK_FLAG_HANDLES, 0);
     if (!(conn->con = WinHttpConnect(conn->ses, uc.lpszHostName, uc.nPort, 0))) goto failed;
     if (!(conn->req = WinHttpOpenRequest(conn->con, verb, uc.lpszUrlPath, NULL, NULL, NULL,
                                          uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0))) goto failed;
