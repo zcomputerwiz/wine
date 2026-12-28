@@ -112,6 +112,7 @@ typedef struct
     BOOL renamed;               /* Complete is done with it */
     DWORD attributes;           /* of a local source, for the target */
     FILETIME modified;          /* of the source, zero when not known */
+    BOOL no_size;               /* the server's answer to HEAD didn't tell it, the one to GET has to */
     struct list entryFromJob;
     BackgroundCopyJobImpl *owner;
 } BackgroundCopyFileImpl;

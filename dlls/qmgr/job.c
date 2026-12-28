@@ -1438,6 +1438,11 @@ BOOL get_retry_time(BackgroundCopyJobImpl *job, DWORD *wait)
     return FALSE;
 }
 
+static BOOL needs_query(const BackgroundCopyFileImpl *file)
+{
+    return file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN && !file->no_size;
+}
+
 static BackgroundCopyFileImpl *next_file(BackgroundCopyJobImpl *job, BOOL unknown_size)
 {
     BackgroundCopyFileImpl *file, *ret = NULL;
@@ -1445,7 +1450,7 @@ static BackgroundCopyFileImpl *next_file(BackgroundCopyJobImpl *job, BOOL unknow
     EnterCriticalSection(&job->cs);
     LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
     {
-        if (file->transferred || (unknown_size && file->fileProgress.BytesTotal != BG_SIZE_UNKNOWN)) continue;
+        if (file->transferred || (unknown_size && !needs_query(file))) continue;
         ret = file;
         break;
     }
@@ -1459,7 +1464,7 @@ static HRESULT process_file(BackgroundCopyJobImpl *job, BackgroundCopyFileImpl *
     HRESULT hr = S_OK;
 
     job->progress = FALSE;
-    if (file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN && (hr = query_file(file)) != S_OK) return hr;
+    if (needs_query(file) && (hr = query_file(file)) != S_OK) return hr;
     hr = transfer_file(file);
     if (job->progress)
     {

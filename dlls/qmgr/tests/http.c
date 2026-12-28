@@ -202,6 +202,48 @@ static void send_credentials_answer( SOCKET s, const char *request, const char *
     send( s, answer, strlen( answer ), 0 );
 }
 
+/* The answer to HEAD does not tell the size of the file, and maybe the one to GET neither. */
+static void send_sizeless_answer( SOCKET s, const char *request, const char *path )
+{
+    static const struct { const char *path, *head; } tests[] =
+    {
+        { "/length ", "200 OK\r\nContent-Length: 22\r\n" },
+        { "/dated ", "200 OK\r\nContent-Length: 22\r\nLast-Modified: Sat, 03 Feb 2001 04:05:06 GMT\r\n" },
+        { "/range ", "206 Partial\r\nContent-Length: 22\r\nContent-Range: bytes 0-21/22\r\n" },
+        { "/part ", "206 Partial\r\nContent-Length: 22\r\nContent-Range: bytes 0-21/40\r\n" },
+        { "/unknown ", "206 Partial\r\nContent-Length: 22\r\nContent-Range: bytes 0-21/*\r\n" },
+        { "/nothing ", "200 OK\r\n" },
+        { "/bad ", "416 Range\r\nContent-Length: 0\r\n" },
+        { "/missing ", "404 Missing\r\nContent-Length: 0\r\n" },
+        { "/huge ", "206 Partial\r\nContent-Length: 2147483647\r\nContent-Range: bytes 0-2147483646/3000000000\r\n" },
+    };
+    char answer[512];
+    unsigned int i;
+
+    if (!strncmp( request, "HEAD ", 5 ))
+    {
+        InterlockedIncrement( &head_count );
+        sprintf( answer, "HTTP/1.1 200 OK\r\nConnection: close\r\n%s\r\n",
+                 !strncmp( path, "/dated ", 7 ) ? "Last-Modified: Sat, 03 Feb 2001 04:05:06 GMT\r\n" : "" );
+        send( s, answer, strlen( answer ), 0 );
+        return;
+    }
+    if (InterlockedIncrement( &get_count ) == 1)
+    {
+        get_header( request, "\r\nRange: ", last_range, sizeof(last_range) );
+        get_header( request, "\r\nIf-Unmodified-Since: ", last_condition, sizeof(last_condition) );
+    }
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        if (strncmp( path, tests[i].path, strlen( tests[i].path ) )) continue;
+        sprintf( answer, "HTTP/1.1 %sConnection: close\r\n\r\n%s", tests[i].head,
+                 strstr( tests[i].head, "Length: 0" ) ? "" : new_content );
+        if (!strncmp( path, "/huge ", 6 ) && !strstr( request, "\r\nRange: " ))
+            sprintf( answer, "HTTP/1.1 200 OK\r\nContent-Length: 3000000000\r\nConnection: close\r\n\r\n%s", new_content );
+        send( s, answer, strlen( answer ), 0 );
+    }
+}
+
 static void send_answer( SOCKET s, const char *request )
 {
     BOOL body = strncmp( request, "HEAD ", 5 ), first = TRUE;
@@ -214,6 +256,11 @@ static void send_answer( SOCKET s, const char *request )
     BOOL cut = !strncmp( path ? path : "", "/whole-", 7 );
 
     if (!path) return;
+    if (!strncmp( path, "/sizeless/", 10 ))
+    {
+        send_sizeless_answer( s, request, path + 9 );
+        return;
+    }
     if (!strncmp( path, "/credentials/", 13 ))
     {
         send_credentials_answer( s, request, path + 12 );
@@ -569,6 +616,21 @@ static void test_partial( const char *path, HRESULT expect, BOOL transient )
     winetest_pop_context();
 }
 
+/* without a size in the answer to HEAD the one to GET has to tell it */
+static void test_sizeless( const char *path, HRESULT expect )
+{
+    winetest_push_context( "%s", path );
+    head_count = get_count = 0;
+    last_range[0] = last_condition[0] = 0;
+    if (expect) test_partial( path, expect, FALSE );
+    else test_success( path );
+    ok( head_count == 1 || broken( head_count > 1 && expect == BG_E_MISSING_FILE_SIZE ), "got %ld HEAD requests\n", head_count );
+    ok( get_count == 1 || broken( get_count > 1 && expect ), "got %ld GET requests\n", get_count );
+    ok( !strcmp( last_range, "bytes=0-2147483646" ), "got range %s\n", last_range );
+    ok( !strcmp( last_condition, strstr( path, "dated" ) ? "Sat, 03 Feb 2001 04:05:06 GMT" : "" ), "got condition %s\n", last_condition );
+    winetest_pop_context();
+}
+
 /* a chunked answer without its end; Windows wants the size of a file, and has an error before that */
 static void test_chunked(void)
 {
@@ -578,6 +640,7 @@ static void test_chunked(void)
     if (!(job = start_job( "/chunked" ))) return;
     state = wait_job( job );
     ok( state == BG_JOB_STATE_ERROR, "got state %d\n", state );
+    check_error( job, BG_E_MISSING_FILE_SIZE );
     IBackgroundCopyJob_Complete( job );
     check_target( old_content );
     IBackgroundCopyJob_Release( job );
@@ -1950,7 +2013,16 @@ START_TEST(http)
     test_partial( "/both-wrong", BG_E_CONNECTION_CLOSED, TRUE );
     test_short( "/short", 1000 );
     test_short( "/huge", 5 * (ULONGLONG)0x40000000 );
+    test_short( "/sizeless/huge", 3000000000 );
     test_chunked();
+    test_sizeless( "/sizeless/length", S_OK );
+    test_sizeless( "/sizeless/dated", S_OK );
+    test_sizeless( "/sizeless/range", S_OK );
+    test_sizeless( "/sizeless/part", BG_E_INVALID_SERVER_RESPONSE );
+    test_sizeless( "/sizeless/unknown", BG_E_INVALID_SERVER_RESPONSE );
+    test_sizeless( "/sizeless/nothing", BG_E_MISSING_FILE_SIZE );
+    test_sizeless( "/sizeless/bad", BG_E_MISSING_FILE_SIZE );
+    test_sizeless( "/sizeless/missing", 0x80190194 );
     test_other_errors();
     test_suspend();
     test_two_files();

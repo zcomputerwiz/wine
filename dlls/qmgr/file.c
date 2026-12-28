@@ -587,12 +587,20 @@ static void close_connection(struct connection *conn)
     if (conn->request) release_request(conn->request);
 }
 
+#define MAX_FIRST_RANGE 0x7fffffff
+
 /* Only when the file has not changed since the server told its size, and only what is not there yet. */
 static BOOL add_conditions(BackgroundCopyFileImpl *file, HINTERNET req)
 {
     WCHAR time[WINHTTP_TIME_FORMAT_BUFSIZE / sizeof(WCHAR)], header[128];
     SYSTEMTIME st;
 
+    /* as on Windows, for the size in the answer */
+    if (file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN)
+    {
+        swprintf(header, ARRAY_SIZE(header), L"Range: bytes=0-%u\r\n", MAX_FIRST_RANGE - 1);
+        if (!WinHttpAddRequestHeaders(req, header, ~0u, WINHTTP_ADDREQ_FLAG_ADD)) return FALSE;
+    }
     if (!file->modified.dwLowDateTime && !file->modified.dwHighDateTime) return TRUE;
     if (!FileTimeToSystemTime(&file->modified, &st) || !WinHttpTimeFromSystemTime(&st, time)) return FALSE;
     swprintf(header, ARRAY_SIZE(header), L"If-Unmodified-Since: %s\r\n", time);
@@ -755,12 +763,11 @@ static HRESULT query_file_http(BackgroundCopyFileImpl *file)
     if ((hr = send_request(file, L"HEAD", &conn, &status)) == S_OK)
     {
         if (status != HTTP_STATUS_OK) hr = set_status_error(file, status);
-        else if (!get_content_length(conn.req, &size))
-            hr = set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, BG_E_INSUFFICIENT_RANGE_SUPPORT);
         else
         {
+            file->no_size = !get_content_length(conn.req, &size);
             get_last_modified(conn.req, &modified);
-            set_file_size(file, size, &modified);
+            set_file_size(file, file->no_size ? BG_SIZE_UNKNOWN : size, &modified);
         }
     }
     close_connection(&conn);
@@ -776,6 +783,14 @@ enum answer
     ANSWER_ERROR,
 };
 
+/* The next attempt begins with HEAD again. */
+static enum answer set_no_size_error(BackgroundCopyFileImpl *file, HRESULT *hr)
+{
+    file->no_size = FALSE;
+    *hr = set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, BG_E_MISSING_FILE_SIZE);
+    return ANSWER_ERROR;
+}
+
 /* A part of a file is good only when it is the one that was asked for, or, when none was, the whole file. */
 static enum answer check_answer(BackgroundCopyFileImpl *file, HINTERNET req, DWORD status, HRESULT *hr)
 {
@@ -790,11 +805,13 @@ static enum answer check_answer(BackgroundCopyFileImpl *file, HINTERNET req, DWO
         set_file_position(file, 0);
         /* the size and the time of now, if they are others */
         if (!get_content_length(req, &total)) total = file->fileProgress.BytesTotal;
+        if (total == BG_SIZE_UNKNOWN) return set_no_size_error(file, hr);
         if (!get_last_modified(req, &time)) time = file->modified;
         set_file_size(file, total, &time);
         return ANSWER_FILE;
     }
     if (status == HTTP_STATUS_BAD_RANGE && pos) return ANSWER_CHANGED;
+    if (status == HTTP_STATUS_BAD_RANGE && file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN) return set_no_size_error(file, hr);
     if (status != HTTP_STATUS_PARTIAL_CONTENT)
     {
         *hr = set_status_error(file, status);
@@ -807,7 +824,14 @@ static enum answer check_answer(BackgroundCopyFileImpl *file, HINTERNET req, DWO
         *hr = set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, BG_E_INSUFFICIENT_RANGE_SUPPORT);
         return ANSWER_ERROR;
     }
-    if (swscanf(range, L"bytes %I64u-%I64u/%I64u", &first, &last, &total) == 3 && first == pos && last + 1 == total)
+    if (swscanf(range, L"bytes %I64u-%I64u/%I64u", &first, &last, &total) != 3) first = last = total = 0;
+    else if (file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN && !first && last + 1 == MAX_FIRST_RANGE && total > MAX_FIRST_RANGE)
+    {
+        /* the file is larger than what was asked for, but now the size is known */
+        set_file_size(file, total, &file->modified);
+        return ANSWER_RESTART;
+    }
+    if (total && first == pos && last + 1 == total)
     {
         /* a server that does not know the condition */
         if (pos && get_last_modified(req, &time) && CompareFileTime(&time, &file->modified)) return ANSWER_CHANGED;
