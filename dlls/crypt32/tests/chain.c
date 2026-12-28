@@ -5823,6 +5823,7 @@ enum server_mode
     SERVER_BODY,        /* stops in the middle of the content */
     SERVER_TRICKLE,     /* sends a byte now and then, without end */
     SERVER_SLOW,        /* sends everything, but not at once */
+    SERVER_REDIRECT,    /* the same after a redirect */
     SERVER_NOT_FOUND,
 };
 
@@ -5835,18 +5836,27 @@ struct server
     WCHAR url[40];
     const BYTE *data;   /* what SERVER_SLOW sends */
     DWORD size;
+    const BYTE *bad_data; /* and what it sends instead to so many requests */
+    DWORD bad_size;
+    LONG bad_count;
+    const char *bad_status;
+    const char *headers;
 };
 
 static DWORD WINAPI server_thread(void *arg)
 {
     struct server *server = arg;
+    const char *status;
+    const BYTE *data;
     char buf[1024];
+    DWORD size;
     SOCKET s;
     int i, len;
 
     while ((s = accept(server->s, NULL, NULL)) != INVALID_SOCKET)
     {
-        len = recv(s, buf, sizeof(buf), 0);
+        len = recv(s, buf, sizeof(buf) - 1, 0);
+        buf[max(len, 0)] = 0;
         if (len > 0) InterlockedIncrement(&server->requests);
         switch (server->mode)
         {
@@ -5864,14 +5874,35 @@ static DWORD WINAPI server_thread(void *arg)
             send(s, "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n", 41, 0);
             while (WaitForSingleObject(server->stop, 200) == WAIT_TIMEOUT && send(s, "0", 1, 0) == 1) ;
             break;
-        case SERVER_SLOW:
-            len = sprintf(buf, "HTTP/1.1 200 OK\r\nContent-Length: %lu\r\n\r\n", server->size);
-            send(s, buf, len, 0);
-            for (i = 0; i < server->size; i += len)
+        case SERVER_REDIRECT:
+            if (!strstr(buf, "/target"))
             {
-                Sleep(50);
-                len = min(200, server->size - i);
-                send(s, (char *)server->data + i, len, 0);
+                char *path = strchr(buf, '/'), location[128];
+
+                len = path ? strcspn(path, " ") : 0;
+                len = sprintf(location, "HTTP/1.1 302 Found\r\nLocation: %.*s/target\r\nContent-Length: 0\r\n\r\n", len, path);
+                send(s, location, len, 0);
+                break;
+            }
+            /* fall through */
+        case SERVER_SLOW:
+            data = server->data;
+            size = server->size;
+            status = "200 OK";
+            if (server->bad_count)
+            {
+                InterlockedDecrement(&server->bad_count);
+                data = server->bad_data;
+                size = server->bad_size;
+                if (server->bad_status) status = server->bad_status;
+            }
+            len = sprintf(buf, "HTTP/1.1 %s\r\n%sContent-Length: %lu\r\n\r\n", status, server->headers ? server->headers : "", size);
+            send(s, buf, len, 0);
+            for (i = 0; i < size; i += len)
+            {
+                Sleep(server->mode == SERVER_REDIRECT ? 10 : 50);
+                len = min(200, size - i);
+                send(s, (char *)data + i, len, 0);
             }
             break;
         case SERVER_NOT_FOUND:
@@ -5891,12 +5922,16 @@ static void start_server(struct server *server, enum server_mode mode)
 
     server->mode = mode;
     server->requests = 0;
+    server->bad_count = 0;
+    server->bad_status = NULL;
+    server->headers = NULL;
     server->s = socket(AF_INET, SOCK_STREAM, 0);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     ok(!bind(server->s, (struct sockaddr *)&addr, sizeof(addr)), "got error %d\n", WSAGetLastError());
     ok(!listen(server->s, 5), "got error %d\n", WSAGetLastError());
     ok(!getsockname(server->s, (struct sockaddr *)&addr, &len), "got error %d\n", WSAGetLastError());
-    swprintf(server->url, ARRAY_SIZE(server->url), L"http://127.0.0.1:%u/", ntohs(addr.sin_port));
+    /* what an earlier test got from the same port may still be in the cache */
+    swprintf(server->url, ARRAY_SIZE(server->url), L"http://127.0.0.1:%u/%lx/", ntohs(addr.sin_port), GetTickCount());
     server->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     server->thread = CreateThread(NULL, 0, server_thread, server, 0, NULL);
 }
@@ -6098,6 +6133,74 @@ static void test_untrusted_revocation(void)
     WSACleanup();
 }
 
+/* A list from so many days ago, for the days from then on, with this certificate or without any. */
+static DWORD create_list(HCRYPTPROV csp, DWORD key, const char *issuer, const CERT_CONTEXT *revoked, unsigned int age,
+                         unsigned int days, BYTE *encoded, DWORD size)
+{
+    BYTE name[128];
+    CRL_INFO info = { CRL_V2 };
+    CRL_ENTRY entry = {{ 0 }};
+    ULARGE_INTEGER time;
+    BOOL ret;
+
+    info.SignatureAlgorithm.pszObjId = (char *)szOID_RSA_SHA1RSA;
+    info.Issuer.cbData = sizeof(name);
+    info.Issuer.pbData = name;
+    ret = CertStrToNameA(X509_ASN_ENCODING, issuer, CERT_X500_NAME_STR, NULL, name, &info.Issuer.cbData, NULL);
+    ok(ret, "got error %#lx\n", GetLastError());
+    GetSystemTimeAsFileTime((FILETIME *)&time);
+    time.QuadPart -= (ULONGLONG)age * 24 * 3600 * 10000000;
+    info.ThisUpdate = entry.RevocationDate = *(FILETIME *)&time;
+    time.QuadPart += (ULONGLONG)days * 24 * 3600 * 10000000;
+    info.NextUpdate = *(FILETIME *)&time;
+    if (revoked)
+    {
+        entry.SerialNumber = revoked->pCertInfo->SerialNumber;
+        info.cCRLEntry = 1;
+        info.rgCRLEntry = &entry;
+    }
+    ret = CryptSignAndEncodeCertificate(csp, key, X509_ASN_ENCODING, X509_CERT_CRL_TO_BE_SIGNED, &info,
+                                        &info.SignatureAlgorithm, NULL, encoded, &size);
+    ok(ret, "got error %#lx\n", GetLastError());
+    return size;
+}
+
+static DWORD get_revocation(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer)
+{
+    CERT_REVOCATION_PARA para = { sizeof(para), issuer };
+    CERT_REVOCATION_STATUS status = { sizeof(status) };
+
+    CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, (void **)&cert, 0, &para, &status);
+    return status.dwError;
+}
+
+static DWORD get_chain_status(const CERT_CONTEXT *cert)
+{
+    CERT_CHAIN_PARA para = { sizeof(para) };
+    const CERT_CHAIN_CONTEXT *chain;
+    DWORD status;
+    BOOL ret;
+
+    ret = CertGetCertificateChain(NULL, cert, NULL, NULL, &para, 0, NULL, &chain);
+    ok(ret, "got error %#lx\n", GetLastError());
+    if (!ret) return ~0u;
+    status = chain->TrustStatus.dwErrorStatus;
+    CertFreeCertificateChain(chain);
+    return status;
+}
+
+static void check_revocation_(int line, const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer, DWORD flags, DWORD error)
+{
+    CERT_REVOCATION_PARA para = { sizeof(para), issuer };
+    CERT_REVOCATION_STATUS status = { sizeof(status) };
+    BOOL ret;
+
+    ret = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, (void **)&cert, flags, &para, &status);
+    ok_(__FILE__, line)(ret == !error, "got %d\n", ret);
+    ok_(__FILE__, line)(status.dwError == error, "got %#lx, expected %#lx\n", status.dwError, error);
+}
+#define check_revocation(cert, issuer, flags, error) check_revocation_(__LINE__, cert, issuer, flags, error)
+
 /* A list of revoked certificates counts only when the issuer of the certificate signed it. */
 static void test_revocation_list(void)
 {
@@ -6119,9 +6222,7 @@ static void test_revocation_list(void)
         { FALSE, AT_SIGNATURE, FALSE, TRUE, CRYPT_E_REVOCATION_OFFLINE },
         { FALSE, AT_SIGNATURE, TRUE, TRUE, CRYPT_E_REVOKED },
     };
-    CERT_REVOCATION_PARA para = { sizeof(para) };
     const CERT_CONTEXT *cert, *issuer;
-    CERT_REVOCATION_STATUS status;
     struct server server;
     HCRYPTPROV csp;
     HCRYPTKEY key, other;
@@ -6138,47 +6239,20 @@ static void test_revocation_list(void)
     ok(ret, "got error %#lx\n", GetLastError());
     for (i = 0; i < ARRAY_SIZE(tests); i++)
     {
-        BYTE name[128], encoded[1024];
+        BYTE encoded[1024];
         char issuer_name[32];
-        CRL_INFO info = { CRL_V2 };
-        CRL_ENTRY entry = {{ 0 }};
-        ULARGE_INTEGER time;
-        DWORD size;
 
         winetest_push_context("%u", i);
         start_server(&server, SERVER_SLOW);
         /* Windows doesn't ask again for an issuer whose list it has */
         sprintf(issuer_name, "CN=test issuer %u", i);
         issuer = create_cert(csp, issuer_name, NULL, 1, NULL, NULL, NULL, 0);
-        para.pIssuerCert = issuer;
         cert = create_cert(csp, "CN=test", issuer_name, -1, NULL, szOID_CRL_DIST_POINTS, server.url, 1);
 
-        info.SignatureAlgorithm.pszObjId = (char *)szOID_RSA_SHA1RSA;
-        info.Issuer.cbData = sizeof(name);
-        info.Issuer.pbData = name;
-        ret = CertStrToNameA(X509_ASN_ENCODING, tests[i].other_name ? "CN=somebody else" : issuer_name, CERT_X500_NAME_STR,
-                             NULL, name, &info.Issuer.cbData, NULL);
-        ok(ret, "got error %#lx\n", GetLastError());
-        GetSystemTimeAsFileTime((FILETIME *)&time);
-        time.QuadPart -= (ULONGLONG)10 * 24 * 3600 * 10000000;
-        info.ThisUpdate = entry.RevocationDate = *(FILETIME *)&time;
-        time.QuadPart += (ULONGLONG)(tests[i].old ? 5 : 20) * 24 * 3600 * 10000000;
-        info.NextUpdate = *(FILETIME *)&time;
-        entry.SerialNumber = cert->pCertInfo->SerialNumber;
-        info.cCRLEntry = tests[i].revoked;
-        info.rgCRLEntry = &entry;
-        size = sizeof(encoded);
-        ret = CryptSignAndEncodeCertificate(csp, tests[i].key, X509_ASN_ENCODING, X509_CERT_CRL_TO_BE_SIGNED, &info,
-                                            &info.SignatureAlgorithm, NULL, encoded, &size);
-        ok(ret, "got error %#lx\n", GetLastError());
         server.data = encoded;
-        server.size = size;
-
-        memset(&status, 0, sizeof(status));
-        status.cbSize = sizeof(status);
-        ret = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, (void **)&cert, 0, &para, &status);
-        ok(ret == !tests[i].error, "got %d\n", ret);
-        ok(status.dwError == tests[i].error, "got %#lx, expected %#lx\n", status.dwError, tests[i].error);
+        server.size = create_list(csp, tests[i].key, tests[i].other_name ? "CN=somebody else" : issuer_name,
+                                  tests[i].revoked ? cert : NULL, 10, tests[i].old ? 5 : 20, encoded, sizeof(encoded));
+        check_revocation(cert, issuer, 0, tests[i].error);
         /* Windows asks twice when it doesn't take the first answer */
         ok(server.requests >= 1, "got %ld requests\n", server.requests);
 
@@ -6194,11 +6268,270 @@ static void test_revocation_list(void)
     WSACleanup();
 }
 
+/* what a server has sent once and can't be used doesn't stay in the way of a good answer from the same address */
+static void test_bad_answers(void)
+{
+    static const char page[] = "<html><body>Who are you?</body></html>";
+    static const struct
+    {
+        BOOL list;          /* of revoked certificates, or an issuer */
+        const char *status;
+        const char *data;   /* or a list or a certificate that is well formed */
+        DWORD key;          /* of the list, AT_SIGNATURE is the one of the issuer */
+        unsigned int days;
+        LONG requests;      /* for each address */
+    }
+    tests[] =
+    {
+        { TRUE, NULL, NULL, AT_KEYEXCHANGE, 3000, 2 },
+        { TRUE, NULL, NULL, AT_SIGNATURE, 5, 2 },
+        { TRUE, NULL, page, 0, 0, 1 },
+        { TRUE, "404 Not Found", page, 0, 0, 1 },
+        { FALSE, NULL, NULL, 0, 0, 1 },
+        { FALSE, NULL, page, 0, 0, 1 },
+        { FALSE, "404 Not Found", page, 0, 0, 1 },
+    };
+    struct
+    {
+        const CERT_CONTEXT *cert, *issuer, *wrong;
+        BYTE good_list[1024], bad_list[1024];
+        struct server server;
+        BOOL revoked, done;
+    }
+    *states;
+    char issuer_name[64];
+    unsigned int i, count = 4 * ARRAY_SIZE(tests), left;
+    HCRYPTKEY key, other;
+    HCRYPTPROV csp;
+    WSADATA data;
+    DWORD start;
+    BOOL ret;
+
+    WSAStartup(MAKEWORD(2, 2), &data);
+    ret = CryptAcquireContextW(&csp, NULL, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
+    ok(ret, "got error %#lx\n", GetLastError());
+    ret = CryptGenKey(csp, AT_SIGNATURE, 2048 << 16, &key);
+    ok(ret, "got error %#lx\n", GetLastError());
+    ret = CryptGenKey(csp, AT_KEYEXCHANGE, 2048 << 16, &other);
+    ok(ret, "got error %#lx\n", GetLastError());
+    states = calloc(count, sizeof(*states));
+
+    for (i = 0; i < count; i++)
+    {
+        const BOOL list = tests[i / 4].list;
+        struct server *server = &states[i].server;
+        unsigned int urls = i % 4 == 3 ? 2 : 1;
+        DWORD error;
+
+        winetest_push_context("%u", i);
+        states[i].revoked = i & 1;
+        start_server(server, SERVER_SLOW);
+        server->headers = i & 2 ? NULL : "Expires: Tue, 01 Jan 2047 00:00:00 GMT\r\n";
+        sprintf(issuer_name, "CN=test issuer %lx-%lx-%u", GetCurrentProcessId(), GetTickCount(), i);
+        states[i].issuer = create_cert(csp, issuer_name, NULL, 1, NULL, NULL, NULL, 0);
+        states[i].wrong = create_cert(csp, "CN=somebody else", NULL, 1, NULL, NULL, NULL, 0);
+        states[i].cert = create_cert(csp, "CN=test", issuer_name, -1, NULL, list ? szOID_CRL_DIST_POINTS : szOID_PKIX_CA_ISSUERS,
+                                     server->url, urls);
+        server->bad_status = tests[i / 4].status;
+        if (tests[i / 4].data)
+        {
+            server->bad_data = (const BYTE *)tests[i / 4].data;
+            server->bad_size = strlen(tests[i / 4].data);
+        }
+        else if (list)
+        {
+            server->bad_data = states[i].bad_list;
+            server->bad_size = create_list(csp, tests[i / 4].key, issuer_name, NULL, 10, tests[i / 4].days,
+                                           states[i].bad_list, sizeof(states[i].bad_list));
+        }
+        else
+        {
+            server->bad_data = states[i].wrong->pbCertEncoded;
+            server->bad_size = states[i].wrong->cbCertEncoded;
+        }
+        if (list)
+        {
+            server->data = states[i].good_list;
+            server->size = create_list(csp, AT_SIGNATURE, issuer_name, states[i].revoked ? states[i].cert : NULL, 1, 20,
+                                       states[i].good_list, sizeof(states[i].good_list));
+        }
+        else
+        {
+            server->data = states[i].issuer->pbCertEncoded;
+            server->size = states[i].issuer->cbCertEncoded;
+        }
+
+        /* the network is a bad one for a while */
+        server->bad_count = 1000;
+        error = list ? get_revocation(states[i].cert, states[i].issuer) : get_chain_status(states[i].cert);
+        ok(error == (list ? CRYPT_E_REVOCATION_OFFLINE : CERT_TRUST_IS_PARTIAL_CHAIN), "got %#lx\n", error);
+        /* Windows doesn't ask the second address if the first one has sent another certificate */
+        ok(server->requests == urls * tests[i / 4].requests ||
+           broken(!list && !tests[i / 4].data && server->requests == 1), "got %ld requests\n", server->requests);
+        if (list) check_revocation(states[i].cert, states[i].issuer, CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION,
+                                   CRYPT_E_REVOCATION_OFFLINE);
+        server->bad_count = 0;
+        server->requests = 0;
+        winetest_pop_context();
+    }
+
+    /* Windows doesn't ask again for some 15 seconds, and we don't where an issuer wasn't found */
+    start = GetTickCount();
+    do
+    {
+        for (i = left = 0; i < count; i++)
+        {
+            const BOOL list = tests[i / 4].list;
+            DWORD error;
+
+            if (states[i].done) continue;
+            error = list ? get_revocation(states[i].cert, states[i].issuer) : get_chain_status(states[i].cert);
+            states[i].done = error == (list ? (states[i].revoked ? CRYPT_E_REVOKED : 0) : CERT_TRUST_IS_UNTRUSTED_ROOT);
+            if (!states[i].done) left++;
+        }
+        if (left) Sleep(1000);
+    }
+    while (left && GetTickCount() - start < 45000);
+
+    for (i = 0; i < count; i++)
+    {
+        winetest_push_context("%u", i);
+        ok(states[i].done, "the good answer isn't used, %ld requests\n", states[i].server.requests);
+        stop_server(&states[i].server);
+        CertFreeCertificateContext(states[i].cert);
+        CertFreeCertificateContext(states[i].issuer);
+        CertFreeCertificateContext(states[i].wrong);
+        winetest_pop_context();
+    }
+
+    free(states);
+    CryptDestroyKey(other);
+    CryptDestroyKey(key);
+    CryptReleaseContext(csp, 0);
+    WSACleanup();
+}
+
+/* as on Windows, a server is asked twice if its list can't be used, and then the next one */
+static void test_second_answer(void)
+{
+    BYTE bad_list[1024], good_list[1024];
+    const CERT_CONTEXT *cert, *issuer;
+    char issuer_name[64];
+    struct server server;
+    HCRYPTPROV csp;
+    HCRYPTKEY key, other;
+    unsigned int i;
+    WSADATA data;
+    BOOL ret;
+
+    WSAStartup(MAKEWORD(2, 2), &data);
+    ret = CryptAcquireContextW(&csp, NULL, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
+    ok(ret, "got error %#lx\n", GetLastError());
+    ret = CryptGenKey(csp, AT_SIGNATURE, 2048 << 16, &key);
+    ok(ret, "got error %#lx\n", GetLastError());
+    ret = CryptGenKey(csp, AT_KEYEXCHANGE, 2048 << 16, &other);
+    ok(ret, "got error %#lx\n", GetLastError());
+
+    for (i = 0; i < 6; i++)
+    {
+        /* the first request gets the bad list, those to the first address, or these and one more */
+        unsigned int bad = i % 3 + 1;
+        BOOL revoked = i >= 3;
+
+        winetest_push_context("%u", i);
+        start_server(&server, SERVER_SLOW);
+        server.headers = "Expires: Tue, 01 Jan 2047 00:00:00 GMT\r\n";
+        sprintf(issuer_name, "CN=test issuer %lx-%lx-%u", GetCurrentProcessId(), GetTickCount(), i);
+        issuer = create_cert(csp, issuer_name, NULL, 1, NULL, NULL, NULL, 0);
+        cert = create_cert(csp, "CN=test", issuer_name, -1, NULL, szOID_CRL_DIST_POINTS, server.url, bad > 1 ? 2 : 1);
+        server.bad_data = bad_list;
+        server.bad_size = create_list(csp, AT_KEYEXCHANGE, issuer_name, NULL, 10, 3000, bad_list, sizeof(bad_list));
+        server.bad_count = bad;
+        server.data = good_list;
+        server.size = create_list(csp, AT_SIGNATURE, issuer_name, revoked ? cert : NULL, 1, 20, good_list, sizeof(good_list));
+        check_revocation(cert, issuer, 0, revoked ? CRYPT_E_REVOKED : 0);
+        ok(server.requests == bad + 1, "got %ld requests\n", server.requests);
+        stop_server(&server);
+        CertFreeCertificateContext(cert);
+        CertFreeCertificateContext(issuer);
+        winetest_pop_context();
+    }
+
+    CryptDestroyKey(other);
+    CryptDestroyKey(key);
+    CryptReleaseContext(csp, 0);
+    WSACleanup();
+}
+
+/* The content comes some time after the redirect. */
+static void test_retrieval_redirect(void)
+{
+    CERT_CHAIN_PARA para = { sizeof(para) };
+    const CERT_CONTEXT *cert, *issuer;
+    const CERT_CHAIN_CONTEXT *chain;
+    char issuer_name[64];
+    struct server server;
+    BYTE list[1024];
+    HCRYPTPROV csp;
+    unsigned int i;
+    WCHAR url[64];
+    HCRYPTKEY key;
+    WSADATA data;
+    BOOL ret;
+
+    WSAStartup(MAKEWORD(2, 2), &data);
+    ret = CryptAcquireContextW(&csp, NULL, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
+    ok(ret, "got error %#lx\n", GetLastError());
+    ret = CryptGenKey(csp, AT_SIGNATURE, 2048 << 16, &key);
+    ok(ret, "got error %#lx\n", GetLastError());
+    start_server(&server, SERVER_REDIRECT);
+
+    for (i = 0; i < 10; i++)
+    {
+        winetest_push_context("%u", i);
+        /* the lists and the certificates are kept, so none is asked for twice */
+        sprintf(issuer_name, "CN=test issuer %lx-%lx-%u", GetCurrentProcessId(), GetTickCount(), i);
+        issuer = create_cert(csp, issuer_name, NULL, 1, NULL, NULL, NULL, 0);
+
+        swprintf(url, ARRAY_SIZE(url), L"%slist%u/", server.url, i);
+        cert = create_cert(csp, "CN=test", issuer_name, -1, NULL, szOID_CRL_DIST_POINTS, url, 1);
+        server.data = list;
+        server.size = create_list(csp, AT_SIGNATURE, issuer_name, NULL, 10, 20, list, sizeof(list));
+        check_revocation(cert, issuer, 0, 0);
+        CertFreeCertificateContext(cert);
+
+        swprintf(url, ARRAY_SIZE(url), L"%sissuer%u/", server.url, i);
+        cert = create_cert(csp, "CN=test", issuer_name, -1, NULL, szOID_PKIX_CA_ISSUERS, url, 1);
+        server.data = issuer->pbCertEncoded;
+        server.size = issuer->cbCertEncoded;
+        chain = NULL;
+        ret = CertGetCertificateChain(NULL, cert, NULL, NULL, &para, 0, NULL, &chain);
+        ok(ret, "got error %#lx\n", GetLastError());
+        if (chain)
+        {
+            ok(chain->TrustStatus.dwErrorStatus == CERT_TRUST_IS_UNTRUSTED_ROOT, "got %#lx\n", chain->TrustStatus.dwErrorStatus);
+            CertFreeCertificateChain(chain);
+        }
+        CertFreeCertificateContext(cert);
+        CertFreeCertificateContext(issuer);
+        winetest_pop_context();
+    }
+    ok(server.requests == 40, "got %ld requests\n", server.requests);
+
+    stop_server(&server);
+    CryptDestroyKey(key);
+    CryptReleaseContext(csp, 0);
+    WSACleanup();
+}
+
 START_TEST(chain)
 {
     test_retrieval_limits(); /* first: later ones keep cryptnet.dll loaded */
     test_untrusted_revocation();
     test_revocation_list();
+    test_bad_answers();
+    test_second_answer();
+    test_retrieval_redirect();
     testCreateCertChainEngine();
     testVerifyCertChainPolicy();
     testGetCertChain();
