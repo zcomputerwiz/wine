@@ -1982,6 +1982,40 @@ static void CRYPT_CheckSimpleChain(CertificateChainEngine *engine,
     CRYPT_CombineTrustStatus(&chain->TrustStatus, &rootElement->TrustStatus);
 }
 
+#define ISSUER_URL_TIMEOUT 15000     /* how long to wait for the certificate of an issuer */
+#define FAILED_URL_LIFETIME 30000    /* and how long not to ask again after that failed */
+
+static struct { WCHAR *url; ULONGLONG until; } failed_urls[16];
+static unsigned int next_failed_url;
+static SRWLOCK failed_urls_lock = SRWLOCK_INIT;
+
+static BOOL is_failed_url(const WCHAR *url)
+{
+    BOOL ret = FALSE;
+    unsigned int i;
+
+    AcquireSRWLockShared(&failed_urls_lock);
+    for (i = 0; i < ARRAY_SIZE(failed_urls) && !ret; i++)
+        ret = failed_urls[i].url && !wcscmp(failed_urls[i].url, url) && GetTickCount64() < failed_urls[i].until;
+    ReleaseSRWLockShared(&failed_urls_lock);
+    if (ret) TRACE("%s failed a short time ago\n", debugstr_w(url));
+    return ret;
+}
+
+static void add_failed_url(const WCHAR *url)
+{
+    WCHAR *copy;
+
+    if (!(copy = CryptMemAlloc((lstrlenW(url) + 1) * sizeof(*copy)))) return;
+    lstrcpyW(copy, url);
+    AcquireSRWLockExclusive(&failed_urls_lock);
+    CryptMemFree(failed_urls[next_failed_url].url);
+    failed_urls[next_failed_url].url = copy;
+    failed_urls[next_failed_url].until = GetTickCount64() + FAILED_URL_LIFETIME;
+    next_failed_url = (next_failed_url + 1) % ARRAY_SIZE(failed_urls);
+    ReleaseSRWLockExclusive(&failed_urls_lock);
+}
+
 static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, const CERT_CONTEXT *cert,
         HCERTSTORE store, DWORD type, void *para, DWORD flags, PCCERT_CONTEXT prev_issuer)
 {
@@ -2028,13 +2062,15 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
         for(i=0; i < urls->cUrl; i++)
         {
             TRACE("Trying URL %s\n", debugstr_w(urls->rgwszUrl[i]));
+            if (is_failed_url(urls->rgwszUrl[i])) continue;
 
             res = CryptRetrieveObjectByUrlW(urls->rgwszUrl[i], CONTEXT_OID_CERTIFICATE,
              (flags & CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL) ? CRYPT_CACHE_ONLY_RETRIEVAL : CRYPT_AIA_RETRIEVAL,
-             0, (void**)&new_cert, NULL, NULL, NULL, NULL);
+             ISSUER_URL_TIMEOUT, (void**)&new_cert, NULL, NULL, NULL, NULL);
             if(!res)
             {
                 TRACE("CryptRetrieveObjectByUrlW failed: %lu\n", GetLastError());
+                if (!(flags & CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL)) add_failed_url(urls->rgwszUrl[i]);
                 continue;
             }
 
