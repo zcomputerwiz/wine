@@ -1891,7 +1891,26 @@ static HRESULT WINAPI NSTCEvents_fnOnItemClick(INameSpaceTreeControlEvents *ifac
                                                NSTCECLICKTYPE nstceClickType)
 {
     ExplorerBrowserImpl *This = impl_from_INameSpaceTreeControlEvents(iface);
+    IShellItemArray *selected;
+    IShellItem *item;
+    LPITEMIDLIST pidl;
+    int order;
+
     TRACE("%p (%p, 0x%lx, 0x%lx)\n", This, psi, nstceHitTest, nstceClickType);
+
+    /* The marked folder is not always the one that is shown (navpane_show_current()). A click on it changes no selection. */
+    if(nstceClickType != NSTCECT_LBUTTON || !(nstceHitTest & (NSTCEHT_ONITEMICON | NSTCEHT_ONITEMLABEL))) return S_OK;
+    if(FAILED(INameSpaceTreeControl2_GetSelectedItems(This->navpane.pnstc2, &selected))) return S_OK;
+    if(SUCCEEDED(IShellItemArray_GetItemAt(selected, 0, &item)))
+    {
+        if(IShellItem_Compare(item, psi, SICHINT_CANONICAL, &order) == S_OK && SUCCEEDED(SHGetIDListFromObject((IUnknown *)psi, &pidl)))
+        {
+            if(!ILIsEqual(pidl, This->current_pidl)) IExplorerBrowser_BrowseToIDList(&This->IExplorerBrowser_iface, pidl, SBSP_DEFBROWSER);
+            ILFree(pidl);
+        }
+        IShellItem_Release(item);
+    }
+    IShellItemArray_Release(selected);
     return S_OK;
 }
 
