@@ -507,7 +507,8 @@ static HRESULT WINAPI BindProtocol_Terminate(IInternetProtocolEx *iface, DWORD d
     if(This->filtered && This->reported_result)
         hres = S_OK;
     if(SUCCEEDED(hres)) {
-        This->terminated = TRUE;
+        /* another thread may give back the last lock now: one of the two has to see what the other did */
+        InterlockedExchange(&This->terminated, TRUE);
         release_finished_filter(This);
     }
     IInternetProtocolEx_Release(&This->IInternetProtocolEx_iface);

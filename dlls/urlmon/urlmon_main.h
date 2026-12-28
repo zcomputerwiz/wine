@@ -188,7 +188,7 @@ typedef struct {
     IInternetProtocolSink *protocol_sink_handler;
     LONG handler_locks;
     BOOL filtered;
-    BOOL terminated;
+    LONG terminated;
 
     LONG priority;
 
