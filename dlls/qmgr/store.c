@@ -40,9 +40,12 @@
 WINE_DEFAULT_DEBUG_CHANNEL(qmgr);
 
 #define STORE_MAGIC     0x534a4257 /* "WBJS" */
+/* In version 1 every job has the identity of the service as its owner, since the service does everything as itself. A version that keeps
+ * the caller's must not run the jobs of version 1: they would get the rights of the service. */
 #define STORE_VERSION   1
 #define MAX_STORE_FILE  0x10000000
 #define MAX_PATH_LEN    32767
+#define MAX_STORE_NAME  50          /* {id}.job */
 
 struct header
 {
@@ -138,9 +141,12 @@ static CRITICAL_SECTION_DEBUG store_cs_debug =
 };
 static CRITICAL_SECTION store_cs = { &store_cs_debug, -1, 0, 0, 0, 0 };
 
-static WCHAR *store_folder;     /* NULL when jobs are not kept */
+/* The common folder, those below it on the way, and that of the jobs. They stay open while the store is used, so that nobody can put
+ * another one in the place of one that has been checked, and everything in the store is opened from the handle of the last. */
+static HANDLE store_folders[5];
+static HANDLE store_folder;     /* NULL when jobs are not kept */
 static HANDLE store_lock;
-static SECURITY_ATTRIBUTES store_sa = { sizeof(store_sa) };
+static void *store_sd;
 static struct buffer own_owner;
 
 static void append(struct buffer *buffer, const void *data, size_t size)
@@ -251,111 +257,178 @@ static BOOL get_own_owner(void)
     return !own_owner.failed;
 }
 
-/* A folder that somebody else has made may have jobs of theirs in it, which would run with the rights of this service. */
-static BOOL is_own_folder(const WCHAR *path)
+static BOOL set_status(NTSTATUS status)
 {
-    char buffer[sizeof(SECURITY_DESCRIPTOR) + 2 * SECURITY_MAX_SID_SIZE];
-    SECURITY_DESCRIPTOR *sd = (SECURITY_DESCRIPTOR *)buffer;
-    BY_HANDLE_FILE_INFORMATION info;
-    BOOL ret, defaulted;
-    HANDLE handle;
-    DWORD size;
-    SID *owner;
+    if (!status) return TRUE;
+    SetLastError(RtlNtStatusToDosError(status));
+    return FALSE;
+}
 
-    handle = CreateFileW(path, READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (handle == INVALID_HANDLE_VALUE) return FALSE;
-    ret = GetFileInformationByHandle(handle, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-          !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-          GetKernelObjectSecurity(handle, OWNER_SECURITY_INFORMATION, sd, sizeof(buffer), &size) &&
-          GetSecurityDescriptorOwner(sd, (PSID *)&owner, &defaulted) && owner &&
-          (EqualSid(owner, own_owner.data + sizeof(struct stored_owner)) || IsWellKnownSid(owner, WinLocalSystemSid) ||
-           IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
+/* A file or a folder in the folder of the handle. Never what a link points to. */
+static HANDLE open_below(HANDLE folder, const WCHAR *name, ACCESS_MASK access, ULONG sharing, ULONG disposition, ULONG options,
+                         void *descriptor)
+{
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING str;
+    IO_STATUS_BLOCK io;
+    HANDLE handle;
+
+    RtlInitUnicodeString(&str, name);
+    InitializeObjectAttributes(&attr, &str, OBJ_CASE_INSENSITIVE, folder, descriptor);
+    if (!set_status(NtCreateFile(&handle, access | SYNCHRONIZE, &attr, &io, NULL, FILE_ATTRIBUTE_NORMAL, sharing, disposition,
+                                 options | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT, NULL, 0))) return NULL;
+    return handle;
+}
+
+static HANDLE open_store_file(const WCHAR *name, ACCESS_MASK access, ULONG sharing, ULONG disposition)
+{
+    return open_below(store_folder, name, access, sharing, disposition, FILE_NON_DIRECTORY_FILE, store_sd);
+}
+
+/* over what has the name already */
+static BOOL rename_store_file(HANDLE handle, const WCHAR *name)
+{
+    ULONGLONG buffer[(offsetof(FILE_RENAME_INFORMATION, FileName) + MAX_STORE_NAME * sizeof(WCHAR)) / sizeof(ULONGLONG) + 1];
+    FILE_RENAME_INFORMATION *rename = (FILE_RENAME_INFORMATION *)buffer;
+    IO_STATUS_BLOCK io;
+
+    memset(buffer, 0, sizeof(buffer));
+    rename->ReplaceIfExists = TRUE;
+    rename->RootDirectory = store_folder;
+    rename->FileNameLength = lstrlenW(name) * sizeof(WCHAR);
+    memcpy(rename->FileName, name, rename->FileNameLength);
+    return set_status(NtSetInformationFile(handle, &io, rename, sizeof(buffer), FileRenameInformation));
+}
+
+static BOOL delete_store_file(const WCHAR *name)
+{
+    FILE_DISPOSITION_INFO info = {TRUE};
+    HANDLE handle;
+    BOOL ret;
+
+    if (!(handle = open_store_file(name, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN))) return FALSE;
+    ret = SetFileInformationByHandle(handle, FileDispositionInfo, &info, sizeof(info));
     CloseHandle(handle);
-    if (!ret) ERR("%s is not a folder of this service or of the system\n", debugstr_w(path));
     return ret;
 }
 
-/* Only the system and the user of this service. Both are named: the Unix permissions come from what is said here about the user.
- * All folders below the common one are checked, since the owner of any of them could put another store there. */
-static BOOL create_store_folder(const WCHAR *path, size_t common_len)
+static BOOL is_trusted_sid(SID *sid)
 {
-    WCHAR sddl[300], *sid, *part, *copy;
-    BOOL ret = TRUE;
+    return EqualSid(sid, own_owner.data + sizeof(struct stored_owner)) || IsWellKnownSid(sid, WinLocalSystemSid) ||
+           IsWellKnownSid(sid, WinBuiltinAdministratorsSid);
+}
+
+/* What somebody else has made may be a job of theirs, or a folder with such jobs. They would run with the rights of this service. */
+static BOOL is_own_object(HANDLE handle)
+{
+    ULONGLONG buffer[(sizeof(SECURITY_DESCRIPTOR) + 2 * SECURITY_MAX_SID_SIZE) / sizeof(ULONGLONG) + 1];
+    BY_HANDLE_FILE_INFORMATION info;
+    BOOL defaulted;
+    DWORD size;
+    SID *owner;
+
+    return GetFileInformationByHandle(handle, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           GetKernelObjectSecurity(handle, OWNER_SECURITY_INFORMATION, buffer, sizeof(buffer), &size) &&
+           GetSecurityDescriptorOwner(buffer, (PSID *)&owner, &defaulted) && owner && is_trusted_sid(owner);
+}
+
+/* An old folder that lets others in gets its rights again. One that does not stays as it is: a new folder is made with the umask, which
+ * takes the right to write from the Unix group, and setting the same descriptor later would give it back. */
+static BOOL set_folder_rights(HANDLE handle)
+{
+    BOOL present, defaulted, open = TRUE;
+    ACCESS_ALLOWED_ACE *ace;
+    ULONGLONG buffer[512];
+    DWORD size, i;
+    ACL *dacl;
+
+    if (GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, buffer, sizeof(buffer), &size) &&
+        GetSecurityDescriptorDacl(buffer, &present, &dacl, &defaulted) && present && dacl)
+    {
+        open = FALSE;
+        for (i = 0; !open && GetAce(dacl, i, (void **)&ace); i++)
+            open = ace->Header.AceType != ACCESS_DENIED_ACE_TYPE &&
+                   (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE || !is_trusted_sid((SID *)&ace->SidStart));
+    }
+    if (!open) return TRUE;
+    WARN("the store was open to others\n");
+    return SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, store_sd);
+}
+
+static void close_folders(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(store_folders); i++)
+    {
+        if (store_folders[i]) CloseHandle(store_folders[i]);
+        store_folders[i] = NULL;
+    }
+    store_folder = NULL;
+}
+
+/* The only place that knows where the store is. When there will be an instance of the service for each session, it needs one of its own.
+ *
+ * The rights of the last folder are only for the system and the user of this service. Both are named: the Unix permissions come from
+ * what is said here about the user. The owner of any folder on the way could put another store there, so
+ * all of them are checked; the common one is everybody's. */
+static BOOL open_store_folder(void)
+{
+    static const WCHAR *names[] = { NULL, L"Microsoft", L"Network", L"Downloader", L"wine-jobs" };
+    static const ACCESS_MASK access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL;
+    WCHAR common[MAX_PATH], sddl[300], *sid;
+    const unsigned int last = ARRAY_SIZE(names) - 1;
+    unsigned int i;
+    DWORD len;
+
+    C_ASSERT(ARRAY_SIZE(names) == ARRAY_SIZE(store_folders));
 
     if (!ConvertSidToStringSidW(own_owner.data + sizeof(struct stored_owner), &sid)) return FALSE;
     swprintf(sddl, ARRAY_SIZE(sddl), L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;%s)", sid);
     LocalFree(sid);
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &store_sa.lpSecurityDescriptor,
-                                                              NULL)) return FALSE;
-
-    if ((copy = wcsdup(path)))
-    {
-        part = copy + common_len;
-        while (ret && (part = wcschr(part + 1, '\\')))
-        {
-            *part = 0;
-            CreateDirectoryW(copy, NULL); /* with what it inherits */
-            ret = is_own_folder(copy);
-            *part = '\\';
-        }
-        if (ret)
-        {
-            CreateDirectoryW(path, &store_sa);
-            ret = is_own_folder(path);
-        }
-        free(copy);
-    }
-    else ret = FALSE;
-    return ret;
-}
-
-/* The only place that knows where the store is. When there will be an instance of the service for each session, it needs one of its own. */
-static WCHAR *get_store_folder(size_t *common_len)
-{
-    static const WCHAR name[] = L"\\Microsoft\\Network\\Downloader\\wine-jobs";
-    WCHAR common[MAX_PATH], *path;
-    DWORD len;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &store_sd, NULL)) return FALSE;
 
     len = GetEnvironmentVariableW(L"ALLUSERSPROFILE", common, ARRAY_SIZE(common));
-    if (!len || len >= ARRAY_SIZE(common) || !(path = malloc(len * sizeof(WCHAR) + sizeof(name)))) return NULL;
-    lstrcpyW(path, common);
-    lstrcatW(path, name);
-    *common_len = len;
-    return path;
+    if (!len || len >= ARRAY_SIZE(common)) return FALSE;
+    store_folders[0] = CreateFileW(common, access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (store_folders[0] == INVALID_HANDLE_VALUE)
+    {
+        store_folders[0] = NULL;
+        return FALSE;
+    }
+    for (i = 1; i <= last; i++)
+    {
+        store_folders[i] = open_below(store_folders[i - 1], names[i], access | (i == last ? WRITE_DAC : 0), FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      FILE_OPEN_IF, FILE_DIRECTORY_FILE, i == last ? store_sd : NULL);
+        if (!store_folders[i]) return FALSE;
+        if (!is_own_object(store_folders[i]))
+        {
+            ERR("%s is not a folder of this service or of the system\n", debugstr_w(names[i]));
+            SetLastError(ERROR_INVALID_OWNER);
+            return FALSE;
+        }
+    }
+    if (!set_folder_rights(store_folders[last])) return FALSE;
+    store_folder = store_folders[last];
+    return TRUE;
 }
 
-static WCHAR *get_path(const WCHAR *name)
+/* name has room for MAX_STORE_NAME characters */
+static const WCHAR *get_job_name(const GUID *id, const WCHAR *extension, WCHAR *name)
 {
-    size_t len = lstrlenW(store_folder) + lstrlenW(name) + 2;
-    WCHAR *path = malloc(len * sizeof(WCHAR));
-
-    if (path) swprintf(path, len, L"%s\\%s", store_folder, name);
-    return path;
-}
-
-static WCHAR *get_job_path(const GUID *id, const WCHAR *extension)
-{
-    WCHAR name[60];
-
-    StringFromGUID2(id, name, ARRAY_SIZE(name));
-    lstrcatW(name, extension);
-    return get_path(name);
+    StringFromGUID2(id, name, MAX_STORE_NAME);
+    return lstrcatW(name, extension);
 }
 
 /* A lock of the range is one of Unix, too, so this also holds between two servers that have the folder in common. The share mode does
  * not. The instance before this one may be about to end. */
 static HANDLE lock_store(void)
 {
-    WCHAR *path = get_path(L"lock");
     OVERLAPPED overlapped = {0};
     HANDLE handle;
     unsigned int i;
 
-    if (!path) return NULL;
-    handle = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &store_sa, OPEN_ALWAYS, 0, NULL);
-    free(path);
-    if (handle == INVALID_HANDLE_VALUE) return NULL;
+    if (!(handle = open_store_file(L"lock", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF))) return NULL;
     for (i = 0; i < 20; i++)
     {
         if (LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped)) return handle;
@@ -463,23 +536,25 @@ static void append_job(struct buffer *buffer, BackgroundCopyJobImpl *job)
 }
 
 /* The old content or the new one is there at any time. */
-static BOOL write_store_file(const WCHAR *path, const WCHAR *new_path, const struct buffer *buffer)
+static BOOL write_store_file(const GUID *id, const struct buffer *buffer)
 {
+    WCHAR name[MAX_STORE_NAME];
     HANDLE handle;
     DWORD written;
     BOOL ret;
 
-    handle = CreateFileW(new_path, GENERIC_WRITE, 0, &store_sa, CREATE_ALWAYS, 0, NULL);
-    if (handle == INVALID_HANDLE_VALUE) return FALSE;
-    ret = WriteFile(handle, buffer->data, buffer->size, &written, NULL) && FlushFileBuffers(handle);
-    CloseHandle(handle);
-    if (ret) ret = MoveFileExW(new_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!(handle = open_store_file(get_job_name(id, L".new", name), GENERIC_WRITE | DELETE, 0, FILE_OVERWRITE_IF))) return FALSE;
+    ret = WriteFile(handle, buffer->data, buffer->size, &written, NULL) && FlushFileBuffers(handle) &&
+          rename_store_file(handle, get_job_name(id, L".job", name));
     if (!ret)
     {
+        FILE_DISPOSITION_INFO info = {TRUE};
         DWORD error = GetLastError();
-        DeleteFileW(new_path);
+
+        SetFileInformationByHandle(handle, FileDispositionInfo, &info, sizeof(info));
         SetLastError(error);
     }
+    CloseHandle(handle);
     return ret;
 }
 
@@ -488,7 +563,6 @@ static BOOL write_store_file(const WCHAR *path, const WCHAR *new_path, const str
 void save_job(BackgroundCopyJobImpl *job)
 {
     struct header header = { STORE_MAGIC, STORE_VERSION };
-    WCHAR *path = NULL, *new_path = NULL;
     struct buffer buffer = {0};
 
     EnterCriticalSection(&job->cs);
@@ -502,34 +576,27 @@ void save_job(BackgroundCopyJobImpl *job)
         header.size = buffer.size - sizeof(header);
         header.checksum = RtlComputeCrc32(0, buffer.data + sizeof(header), header.size);
         memcpy(buffer.data, &header, sizeof(header));
-        path = get_job_path(&job->jobId, L".job");
-        new_path = get_job_path(&job->jobId, L".new");
     }
-    if (!path || !new_path || !write_store_file(path, new_path, &buffer))
+    if (buffer.failed || !write_store_file(&job->jobId, &buffer))
         ERR("job %s is not stored, error %lu\n", debugstr_guid(&job->jobId), GetLastError());
     job->saved_time = GetTickCount64();
 
 done:
     LeaveCriticalSection(&store_cs);
     LeaveCriticalSection(&job->cs);
-    free(path);
-    free(new_path);
     free_buffer(&buffer);
 }
 
 /* The job has nothing left that a restart would have to do. */
 void remove_job(BackgroundCopyJobImpl *job)
 {
-    WCHAR *path;
+    WCHAR name[MAX_STORE_NAME];
 
     EnterCriticalSection(&job->cs);
     EnterCriticalSection(&store_cs);
     job->removed = TRUE;
-    if (store_folder && (path = get_job_path(&job->jobId, L".job")))
-    {
-        if (!DeleteFileW(path) && GetLastError() != ERROR_FILE_NOT_FOUND) ERR("%s: error %lu\n", debugstr_w(path), GetLastError());
-        free(path);
-    }
+    if (store_folder && !delete_store_file(get_job_name(&job->jobId, L".job", name)) && GetLastError() != ERROR_FILE_NOT_FOUND)
+        ERR("%s: error %lu\n", debugstr_w(name), GetLastError());
     LeaveCriticalSection(&store_cs);
     LeaveCriticalSection(&job->cs);
 }
@@ -633,7 +700,7 @@ enum load_result
 {
     LOAD_OK,
     LOAD_DAMAGED,
-    LOAD_NOT_OURS,      /* stays where it is */
+    LOAD_NOT_OURS,      /* stays where it is, as one that cannot be read */
 };
 
 static enum load_result load_records(BackgroundCopyJobImpl *job, struct reader *reader)
@@ -737,34 +804,37 @@ done:
     return ret;
 }
 
-static BYTE *read_store_file(const WCHAR *path, DWORD *size)
+static enum load_result read_store_file(const WCHAR *name, BYTE **data, DWORD *size)
 {
+    enum load_result ret = LOAD_NOT_OURS;
     LARGE_INTEGER file_size;
-    BYTE *data = NULL;
     HANDLE handle;
 
-    handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (handle == INVALID_HANDLE_VALUE) return NULL;
-    if (GetFileSizeEx(handle, &file_size) && file_size.QuadPart >= sizeof(struct header) && file_size.QuadPart <= MAX_STORE_FILE &&
-        (data = malloc(file_size.QuadPart)) && (!ReadFile(handle, data, file_size.QuadPart, size, NULL) || *size != file_size.QuadPart))
+    if (!(handle = open_store_file(name, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN))) return LOAD_NOT_OURS;
+    if (is_own_object(handle) && GetFileSizeEx(handle, &file_size))
     {
-        free(data);
-        data = NULL;
+        if (file_size.QuadPart < sizeof(struct header) || file_size.QuadPart > MAX_STORE_FILE) ret = LOAD_DAMAGED;
+        else if ((*data = malloc(file_size.QuadPart)))
+        {
+            if (ReadFile(handle, *data, file_size.QuadPart, size, NULL) && *size == file_size.QuadPart) ret = LOAD_OK;
+            else free(*data);
+        }
     }
     CloseHandle(handle);
-    return data;
+    return ret;
 }
 
-static enum load_result load_job(const WCHAR *path, const GUID *id, BackgroundCopyJobImpl **ret)
+static enum load_result load_job(const WCHAR *name, const GUID *id, BackgroundCopyJobImpl **ret)
 {
-    enum load_result result = LOAD_DAMAGED;
+    enum load_result result;
     BackgroundCopyJobImpl *job;
     struct header header;
     struct reader reader;
     DWORD size;
     BYTE *data;
 
-    if (!(data = read_store_file(path, &size))) return LOAD_DAMAGED;
+    if ((result = read_store_file(name, &data, &size)) != LOAD_OK) return result;
+    result = LOAD_DAMAGED;
     memcpy(&header, data, sizeof(header));
     if (header.magic == STORE_MAGIC && header.version != STORE_VERSION) result = LOAD_NOT_OURS;
     else if (header.magic == STORE_MAGIC && header.size == size - sizeof(header) &&
@@ -796,67 +866,77 @@ static void add_loaded_job(BackgroundCopyJobImpl *job)
     list_add_before(next, &job->entryFromQmgr);
 }
 
-static void load_jobs(void)
+static void load_store_file(const WCHAR *name)
 {
     BackgroundCopyJobImpl *job = NULL;
-    WIN32_FIND_DATAW find;
-    WCHAR *path, *bad;
+    WCHAR text[MAX_STORE_NAME];
     HANDLE handle;
-    size_t len;
     GUID id;
 
-    if (!(path = get_path(L"*"))) return;
-    handle = FindFirstFileW(path, &find);
-    free(path);
-    if (handle == INVALID_HANDLE_VALUE) return;
-    do
+    if (lstrlenW(name) != 42) return; /* {id}.job */
+    lstrcpynW(text, name, 39);
+    if (FAILED(CLSIDFromString(text, &id))) return;
+    if (!wcsicmp(name + 38, L".new")) delete_store_file(name); /* was never finished */
+    if (wcsicmp(name + 38, L".job")) return;
+
+    switch (load_job(name, &id, &job))
     {
-        if (find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        len = lstrlenW(find.cFileName);
-        if (len != 42 || !(path = get_path(find.cFileName))) continue; /* {id}.job */
-        find.cFileName[38] = 0;
-        if (SUCCEEDED(CLSIDFromString(find.cFileName, &id)))
+    case LOAD_OK:
+        TRACE("job %s, state %d\n", debugstr_guid(&id), job->state);
+        add_loaded_job(job);
+        restore_job(job);
+        break;
+    case LOAD_NOT_OURS:
+        ERR("%s is from another version or another owner, or cannot be read, and stays where it is\n", debugstr_w(name));
+        break;
+    case LOAD_DAMAGED:
+        ERR("%s is damaged and is set aside\n", debugstr_w(name));
+        if (!(handle = open_store_file(name, DELETE, FILE_SHARE_READ, FILE_OPEN))) break;
+        rename_store_file(handle, get_job_name(&id, L".bad", text));
+        CloseHandle(handle);
+        break;
+    }
+}
+
+/* The names first: loading makes and deletes files in the folder. */
+static void load_jobs(void)
+{
+    const FILE_DIRECTORY_INFORMATION *info;
+    struct buffer names = {0};
+    ULONGLONG buffer[1024];
+    IO_STATUS_BLOCK io;
+    const WCHAR *name;
+    BOOLEAN restart = TRUE;
+
+    while (!NtQueryDirectoryFile(store_folder, NULL, NULL, NULL, &io, buffer, sizeof(buffer), FileDirectoryInformation, FALSE, NULL, restart))
+    {
+        restart = FALSE;
+        for (info = (const FILE_DIRECTORY_INFORMATION *)buffer;;
+             info = (const FILE_DIRECTORY_INFORMATION *)((const char *)info + info->NextEntryOffset))
         {
-            if (!wcsicmp(find.cFileName + 39, L"new")) DeleteFileW(path); /* was never finished */
-            else if (!wcsicmp(find.cFileName + 39, L"job"))
+            if (!(info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && info->FileNameLength == 42 * sizeof(WCHAR))
             {
-                switch (load_job(path, &id, &job))
-                {
-                case LOAD_OK:
-                    TRACE("job %s, state %d\n", debugstr_guid(&id), job->state);
-                    add_loaded_job(job);
-                    restore_job(job);
-                    break;
-                case LOAD_NOT_OURS:
-                    ERR("%s is from another version or another owner and stays where it is\n", debugstr_w(path));
-                    break;
-                case LOAD_DAMAGED:
-                    ERR("%s is damaged and is set aside\n", debugstr_w(path));
-                    if ((bad = get_job_path(&id, L".bad")))
-                    {
-                        MoveFileExW(path, bad, MOVEFILE_REPLACE_EXISTING);
-                        free(bad);
-                    }
-                    break;
-                }
+                WCHAR copy[43];
+
+                memcpy(copy, info->FileName, 42 * sizeof(WCHAR));
+                copy[42] = 0;
+                append(&names, copy, sizeof(copy));
             }
+            if (!info->NextEntryOffset) break;
         }
-        free(path);
-    } while (FindNextFileW(handle, &find));
-    FindClose(handle);
+    }
+    if (names.failed) ERR("no memory for all jobs\n");
+    for (name = (const WCHAR *)names.data; (const BYTE *)name < names.data + names.size; name += 43) load_store_file(name);
+    free_buffer(&names);
 }
 
 /* Before anybody can call the service. Without a store the jobs work, and are lost when the service ends. */
 void open_store(void)
 {
-    size_t common_len;
-
-    if (!get_own_owner() || !(store_folder = get_store_folder(&common_len)) || !create_store_folder(store_folder, common_len) ||
-        !(store_lock = lock_store()))
+    if (!get_own_owner() || !open_store_folder() || !(store_lock = lock_store()))
     {
-        ERR("no access to %s, or another instance has it: jobs are not kept, error %lu\n", debugstr_w(store_folder), GetLastError());
-        free(store_folder);
-        store_folder = NULL;
+        ERR("no access to the store, or another instance has it: jobs are not kept, error %lu\n", GetLastError());
+        close_folders();
         return;
     }
     load_jobs();
@@ -879,8 +959,7 @@ void close_store(void)
     if (store_folder)
     {
         CloseHandle(store_lock);
-        free(store_folder);
-        store_folder = NULL;
+        close_folders();
     }
     LeaveCriticalSection(&store_cs);
 }
