@@ -1,15 +1,18 @@
-@ stub ApplyDeltaA
-@ stub ApplyDeltaB
-@ stub ApplyDeltaProvidedB
-@ stub ApplyDeltaW
+@ stdcall ApplyDeltaA(int64 str str str)
+@ stdcall -arch=i386 ApplyDeltaB(int64 ptr long long ptr long long ptr)
+@ stdcall -arch=!i386 ApplyDeltaB(int64 ptr ptr ptr)
+@ stdcall -arch=i386 ApplyDeltaProvidedB(int64 ptr long long ptr long long ptr long)
+@ stdcall -arch=!i386 ApplyDeltaProvidedB(int64 ptr ptr ptr long)
+@ stdcall ApplyDeltaW(int64 wstr wstr wstr)
 @ stub CreateDeltaA
 @ stub CreateDeltaB
 @ stub CreateDeltaW
-@ stub DeltaFree
+@ stdcall DeltaFree(ptr)
 @ stub DeltaNormalizeProvidedB
-@ stub GetDeltaInfoA
-@ stub GetDeltaInfoB
-@ stub GetDeltaInfoW
+@ stdcall GetDeltaInfoA(str ptr)
+@ stdcall -arch=i386 GetDeltaInfoB(ptr long long ptr)
+@ stdcall -arch=!i386 GetDeltaInfoB(ptr ptr)
+@ stdcall GetDeltaInfoW(wstr ptr)
 @ stub GetDeltaSignatureA
 @ stub GetDeltaSignatureB
 @ stub GetDeltaSignatureW
