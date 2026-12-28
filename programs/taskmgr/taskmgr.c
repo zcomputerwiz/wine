@@ -1179,24 +1179,19 @@ TaskManagerWndProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
 static LRESULT CALLBACK MessageFilterProc(int code, WPARAM wParam, LPARAM lParam)
 {
     const MSG *msg = (const MSG *)lParam;
-    HWND focus, page;
+    BOOL on_tabs;
     int count;
 
     if (code != MSGF_DIALOGBOX || msg->message != WM_KEYDOWN || msg->wParam != VK_TAB || GetKeyState(VK_CONTROL) >= 0 ||
         GetAncestor(msg->hwnd, GA_ROOT) != hMainWnd)
         return CallNextHookEx(NULL, code, wParam, lParam);
 
-    focus = GetFocus();
+    on_tabs = GetFocus() == hTabWnd;
     count = SendMessageW(hTabWnd, TCM_GETITEMCOUNT, 0, 0);
     SendMessageW(hTabWnd, TCM_SETCURFOCUS,
                  (TaskManagerSettings.ActiveTabPage + (GetKeyState(VK_SHIFT) < 0 ? count - 1 : 1)) % count, 0);
-    if (focus != hTabWnd)
-    {
-        /* from inside a page into the next one */
-        page = get_page(TaskManagerSettings.ActiveTabPage);
-        focus = GetNextDlgTabItem(page, NULL, FALSE);
-        SetFocus(focus && focus != page ? focus : hTabWnd);
-    }
+    /* a page with a list takes the focus when it is shown; as on Windows XP not from the tabs, once it is there */
+    if (on_tabs) SetFocus(hTabWnd);
     return TRUE;
 }
 
