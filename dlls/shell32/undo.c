@@ -35,12 +35,13 @@
 WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
 /* One operation: the items as (where it was, where it is now) pairs; for a delete, where it is now is the
- * Recycle Bin and only the first is kept.  The process keeps the last operations, the newest on top. */
+ * Recycle Bin and only the first is kept.  Of a folder that was copied or moved, everything in it is an item too, and a folder
+ * that was there before is none.  The process keeps the last operations, the newest on top. */
 struct undo_op
 {
     enum undo_kind kind;
     WCHAR **from, **to;
-    UINT count;
+    UINT count, size;
 };
 
 #define MAX_UNDO 10
@@ -119,22 +120,29 @@ void undo_begin(enum undo_kind kind)
 void undo_add(const WCHAR *from, const WCHAR *to)
 {
     struct undo_thread *thread;
-    WCHAR **new_from, **new_to;
     struct undo_op *op;
+    WCHAR **list;
 
     EnterCriticalSection(&undo_cs);
-    if ((thread = get_thread(FALSE)) && !thread->undoing && thread->level == 1 && (op = &thread->recording)->kind != UNDO_NONE &&
-        (new_from = realloc(op->from, (op->count + 1) * sizeof(WCHAR *))))
+    if ((thread = get_thread(FALSE)) && !thread->undoing && thread->level == 1 && (op = &thread->recording)->kind != UNDO_NONE)
     {
-        op->from = new_from;
-        if ((new_to = realloc(op->to, (op->count + 1) * sizeof(WCHAR *))))
+        /* an item that finds no memory is not undone, and stays where it is */
+        if (op->count == op->size)
         {
-            op->to = new_to;
-            op->from[op->count] = wcsdup(from);
-            op->to[op->count] = to ? wcsdup(to) : NULL;
-            op->count++;
+            UINT size = max(16, op->size * 2);
+
+            if (!(list = realloc(op->from, size * sizeof(*list)))) goto done;
+            op->from = list;
+            if (!(list = realloc(op->to, size * sizeof(*list)))) goto done;
+            op->to = list;
+            op->size = size;
         }
+        if (!(op->from[op->count] = wcsdup(from))) goto done;
+        op->to[op->count] = NULL;
+        if (to && !(op->to[op->count] = wcsdup(to))) free(op->from[op->count]);
+        else op->count++;
     }
+done:
     LeaveCriticalSection(&undo_cs);
 }
 
@@ -191,10 +199,117 @@ static void move_back(const WCHAR *from, const WCHAR *to, HWND hwnd)
     file_operation_on_items(&op);
 }
 
+struct undo_item
+{
+    const WCHAR *from, *to;
+};
+
+/* What undo has to do: whole is what is taken back as one, left are folders of ours that something else is in or is to stay */
+struct undo_work
+{
+    enum undo_kind kind;
+    struct undo_item *made;   /* everything the operation made, sorted by where it is */
+    UINT made_count;
+    struct undo_item *whole;
+    UINT whole_count;
+    struct undo_item *left;
+    UINT left_count;
+};
+
+static int __cdecl compare_items(const void *a, const void *b)
+{
+    return wcscmp(((const struct undo_item *)a)->to, ((const struct undo_item *)b)->to);
+}
+
+static const struct undo_item *find_made(const struct undo_work *work, const WCHAR *path)
+{
+    struct undo_item key = { NULL, path };
+
+    return bsearch(&key, work->made, work->made_count, sizeof(key), compare_items);
+}
+
+/* Something that the operation made. A folder goes as a whole when all in it was made by the operation and is taken back as well;
+ * else its parts go one by one, and what somebody has put there since stays where it is. Returns whether it goes as a whole. */
+static BOOL add_item(struct undo_work *work, const struct undo_item *item)
+{
+    DWORD attributes = GetFileAttributesW(item->to);
+    UINT count = work->whole_count;
+    WCHAR path[MAX_PATH];
+    WIN32_FIND_DATAW data;
+    BOOL whole = TRUE;
+    HANDLE find;
+
+    if (attributes == INVALID_FILE_ATTRIBUTES) return FALSE;
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY)
+    {
+        /* a link to a folder: what is behind it is elsewhere */
+        if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) return FALSE;
+        if (!PathCombineW(path, item->to, L"*")) return FALSE;
+        if ((find = FindFirstFileW(path, &data)) == INVALID_HANDLE_VALUE) return FALSE;
+        do
+        {
+            const struct undo_item *child = NULL;
+
+            if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L"..")) continue;
+            if (PathCombineW(path, item->to, data.cFileName)) child = find_made(work, path);
+            if (!child || !add_item(work, child)) whole = FALSE;
+        } while (FindNextFileW(find, &data));
+        if (GetLastError() != ERROR_NO_MORE_FILES) whole = FALSE;
+        FindClose(find);
+        /* moved back to where there is such a folder again it would go into that one */
+        if (work->kind == UNDO_MOVE && PathFileExistsW(item->from)) whole = FALSE;
+        if (!whole)
+        {
+            work->left[work->left_count++] = *item;
+            return FALSE;
+        }
+        work->whole_count = count;
+    }
+    work->whole[work->whole_count++] = *item;
+    return TRUE;
+}
+
+static BOOL get_work(const struct undo_op *op, struct undo_work *work)
+{
+    WCHAR parent[MAX_PATH];
+    UINT i;
+
+    memset(work, 0, sizeof(*work));
+    work->kind = op->kind;
+    work->made = calloc(op->count, sizeof(*work->made));
+    work->whole = calloc(op->count, sizeof(*work->whole));
+    work->left = calloc(op->count, sizeof(*work->left));
+    if (!work->made || !work->whole || !work->left) return FALSE;
+    for (i = 0; i < op->count; i++)
+    {
+        work->made[i].from = op->from[i];
+        work->made[i].to = op->to[i];
+    }
+    qsort(work->made, op->count, sizeof(*work->made), compare_items);
+    /* the same file can be there twice, when a later one of the operation replaced it: it came from the last then, but one is enough */
+    for (i = 0; i < op->count; i++)
+        if (!i || wcscmp(work->made[i].to, work->made[work->made_count - 1].to)) work->made[work->made_count++] = work->made[i];
+    for (i = 0; i < work->made_count; i++)
+    {
+        lstrcpynW(parent, work->made[i].to, MAX_PATH);
+        PathRemoveFileSpecW(parent);
+        if (!find_made(work, parent)) add_item(work, &work->made[i]);
+    }
+    return TRUE;
+}
+
+static void free_work(struct undo_work *work)
+{
+    free(work->made);
+    free(work->whole);
+    free(work->left);
+}
+
 /* Revert the newest operation.  Windows asks before it deletes the copies of an undone copy. */
 BOOL undo_run(HWND hwnd)
 {
     struct undo_thread *thread;
+    struct undo_work work;
     struct undo_op op;
     WCHAR *list, *p;
     UINT i, len = 1;
@@ -215,19 +330,31 @@ BOOL undo_run(HWND hwnd)
     switch (op.kind)
     {
     case UNDO_RENAME:
-    case UNDO_MOVE:
         for (i = op.count; i-- > 0;) move_back(op.from[i], op.to[i], hwnd);
         break;
-    case UNDO_COPY:
-        for (i = 0; i < op.count; i++) len += wcslen(op.to[i]) + 1;
-        if ((p = list = calloc(len, sizeof(WCHAR))))
+    case UNDO_MOVE:
+        if ((ret = get_work(&op, &work)))
         {
-            SHFILEOPSTRUCTW del = { hwnd, FO_DELETE, list, NULL, 0 };
+            for (i = work.whole_count; i-- > 0;) move_back(work.whole[i].from, work.whole[i].to, hwnd);
+            /* the inner folders come first; one that is not empty stays */
+            for (i = 0; i < work.left_count; i++)
+                if (RemoveDirectoryW(work.left[i].to)) SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, work.left[i].to, NULL);
+        }
+        free_work(&work);
+        break;
+    case UNDO_COPY:
+        ret = get_work(&op, &work);
+        for (i = 0; i < work.whole_count; i++) len += wcslen(work.whole[i].to) + 1;
+        if (ret && work.whole_count && (p = list = calloc(len, sizeof(WCHAR))))
+        {
+            /* to the Recycle Bin: a copy may have been changed since */
+            SHFILEOPSTRUCTW del = { hwnd, FO_DELETE, list, NULL, FOF_ALLOWUNDO };
 
-            for (i = 0; i < op.count; i++) { wcscpy(p, op.to[i]); p += wcslen(p) + 1; }
+            for (i = 0; i < work.whole_count; i++) { wcscpy(p, work.whole[i].to); p += wcslen(p) + 1; }
             ret = !file_operation_on_items(&del) && !del.fAnyOperationsAborted;
             free(list);
         }
+        free_work(&work);
         break;
     case UNDO_DELETE:
         for (i = 0; i < op.count; i++)

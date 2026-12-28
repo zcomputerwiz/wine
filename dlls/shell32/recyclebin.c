@@ -304,6 +304,8 @@ BOOL trash_file( const WCHAR *path )
             CloseHandle( handle );
             if (!ret) DeleteFileW( info );
         }
+        else ret = FALSE;  /* no folder for it, or the name is too long with the ending: the caller asks what to do */
+        free( info );
     }
     else
     {

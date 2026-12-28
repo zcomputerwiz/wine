@@ -83,7 +83,6 @@ typedef struct
     SHFILEOPSTRUCTW *req;
     DWORD dwYesToAllMask;
     BOOL bManyItems;
-    int nested;   /* inside a folder that is copied or moved: its items are not recorded for undo */
     BOOL bCancelled;
 } FILE_OPERATION;
 
@@ -1177,7 +1176,7 @@ static DWORD copy_move_wildcard(FILE_OPERATION *op, const FILE_ENTRY *from, cons
     return ret;
 }
 
-static DWORD copy_move_dir(FILE_OPERATION *op, const WCHAR *dir, const WCHAR *target)
+static DWORD copy_move_dir(FILE_OPERATION *op, const WCHAR *dir, const WCHAR *target, BOOL merge)
 {
     WCHAR buffer[MAX_PATH];
     FILE_ENTRY from_dir, to_dir;
@@ -1190,9 +1189,9 @@ static DWORD copy_move_dir(FILE_OPERATION *op, const WCHAR *dir, const WCHAR *ta
     file_entry_init(&from_dir, buffer, INVALID_FILE_ATTRIBUTES, TRUE);
     file_entry_init(&to_dir, target, GetFileAttributesW(target), FALSE);
 
-    op->nested++;
     ret = do_copy_move(op, &from_dir, &to_dir, TRUE);
-    op->nested--;
+    /* undo takes back what was made, and leaves alone a folder that was there before */
+    if (!merge && PathIsDirectoryW(target)) undo_add(dir, target);
 
     if (op->req->wFunc == FO_MOVE && ret == ERROR_SUCCESS)
         RemoveDirectoryW(dir);
@@ -1229,6 +1228,7 @@ static BOOL get_collision_name(WCHAR *target)
 static DWORD do_copy_move(FILE_OPERATION *op, const FILE_ENTRY *from, const FILE_ENTRY *to, BOOL append_file_name)
 {
     WCHAR target[MAX_PATH], target_dir[MAX_PATH];
+    BOOL merge = FALSE;
     DWORD ret;
 
     TRACE("Copying %s to %s, flags %#x, append_file_name %d.\n",
@@ -1258,6 +1258,7 @@ static DWORD do_copy_move(FILE_OPERATION *op, const FILE_ENTRY *from, const FILE
                 && !SHELL_ConfirmDialogW(op->req->hwnd, target_is_dir ? ASK_OVERWRITE_FOLDER : ASK_OVERWRITE_FILE,
                         PathFindFileNameW(target), op))
             return DE_OPCANCELLED;
+        merge = target_is_dir;
     }
     if (PathIsPrefixW(from->szFullPath, to->szFullPath))
         return DE_DESTSUBTREE;
@@ -1272,14 +1273,14 @@ static DWORD do_copy_move(FILE_OPERATION *op, const FILE_ENTRY *from, const FILE
 
     /* Source is a dir. */
     if (IsAttribDir(from->attributes))
-        ret = copy_move_dir(op, from->szFullPath, target);
+        return copy_move_dir(op, from->szFullPath, target, merge);
     /* Source is a single file. */
-    else if (op->req->wFunc == FO_COPY)
+    if (op->req->wFunc == FO_COPY)
         ret = SHNotifyCopyFileW(from->szFullPath, target, FALSE);
     else
         ret = SHNotifyMoveFileW(from->szFullPath, target);
 
-    if (!ret && !op->nested) undo_add(from->szFullPath, target);
+    if (!ret) undo_add(from->szFullPath, target);
     return ret;
 }
 
