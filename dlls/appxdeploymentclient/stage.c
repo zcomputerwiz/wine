@@ -401,22 +401,30 @@ HRESULT start_install( IUriRuntimeClass *uri, DeploymentOptions options, BOOL st
     return hr;
 }
 
+/* a package's full name or family name goes into a command line: letters, digits, '.', '_' and '-', and not like an option */
+static BOOL is_package_name( const WCHAR *name, UINT32 len, UINT32 max_len )
+{
+    UINT32 i;
+
+    if (!len || len > max_len || name[0] == '-') return FALSE;
+    for (i = 0; i < len; i++)
+        if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'z') || (name[i] >= 'A' && name[i] <= 'Z') ||
+              name[i] == '.' || name[i] == '_' || name[i] == '-'))
+            return FALSE;
+    return TRUE;
+}
+
 /* RegisterPackageByFullNameAsync: a staged package becomes the installed one */
 HRESULT start_register( HSTRING full_name, DeploymentOptions options, async_operation **out )
 {
     struct install_job *job;
     const WCHAR *name;
-    UINT32 len, i;
+    UINT32 len;
     HRESULT hr;
 
     *out = NULL;
     name = WindowsGetStringRawBuffer( full_name, &len );
-    if (!len || len > PACKAGE_FULL_NAME_MAX_LENGTH) return E_INVALIDARG;
-    /* it goes into a command line */
-    for (i = 0; i < len; i++)
-        if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'z') || (name[i] >= 'A' && name[i] <= 'Z') ||
-              name[i] == '.' || name[i] == '_' || (name[i] == '-' && i)))
-            return E_INVALIDARG;
+    if (!is_package_name( name, len, PACKAGE_FULL_NAME_MAX_LENGTH )) return E_INVALIDARG;
     if (!(job = calloc( 1, sizeof(*job) ))) return E_OUTOFMEMORY;
     job->IUnknown_iface.lpVtbl = &job_vtbl;
     job->ref = 1;
@@ -439,7 +447,7 @@ HRESULT start_provision( HSTRING family_name, async_operation **out )
 
     *out = NULL;
     family = WindowsGetStringRawBuffer( family_name, &len );
-    if (!family || !len || len > PACKAGE_FAMILY_NAME_MAX_LENGTH) return E_INVALIDARG;
+    if (!is_package_name( family, len, PACKAGE_FAMILY_NAME_MAX_LENGTH )) return E_INVALIDARG;
     if (!(job = calloc( 1, sizeof(*job) ))) return E_OUTOFMEMORY;
     job->IUnknown_iface.lpVtbl = &job_vtbl;
     job->ref = 1;
