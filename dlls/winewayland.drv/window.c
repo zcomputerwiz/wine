@@ -35,6 +35,7 @@
 #include "wexwayland.h"
 
 #include "wine/debug.h"
+#include "wine/wex_opaque_bars.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
 
@@ -272,7 +273,7 @@ static BOOL misses_work_area(HWND hwnd)
     RECT rect;
 
     if (NtUserGetWindowRect(hwnd, &rect, NtUserCallHwnd(hwnd, NtUserCallHwnd_GetDpiForWindow)) &&
-        NtUserGetMonitorInfo(NtUserMonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi))
+        NtUserGetMonitorInfo(NtUserMonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi))
         ret = rect.left > mi.rcWork.left || rect.top > mi.rcWork.top ||
               rect.right < mi.rcWork.right || rect.bottom < mi.rcWork.bottom;
     NtUserSetThreadDpiAwarenessContext(context);
@@ -708,6 +709,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     BOOL dpi_toplevel = FALSE, was_minimized, reapply = FALSE, expose = FALSE;
     struct wayland_surface *retired = NULL;
     BOOL maximized, own_size;
+    int bars[4] = {0};
     DWORD style;
 
     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
@@ -720,6 +722,9 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
     maximized = (style & WS_MAXIMIZE) && !(style & WS_MINIMIZE);
     own_size = maximized && misses_work_area(hwnd);
+    if (surface && wayland_window_dwm_alpha(hwnd))
+        wex_get_opaque_bars(hwnd, new_rects->client.right - new_rects->client.left,
+                            new_rects->client.bottom - new_rects->client.top, bars);
 
     if (!(data = wayland_win_data_get(hwnd))) return;
     /* Only a change of the window counts: when the work area has changed, the window is about to be maximized again. */
@@ -730,6 +735,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     owner_surface = owner_data ? owner_data->wayland_surface : NULL;
 
     data->rects = *new_rects;
+    memcpy(data->opaque_bars, bars, sizeof(bars));
     data->is_fullscreen = fullscreen;
     data->resizeable = swp_flags & WINE_SWP_RESIZABLE;
     data->managed = managed;
@@ -1510,7 +1516,7 @@ HRGN wayland_window_get_dwm_opaque_region(HWND hwnd, const RECT *surface_rect)
     struct wayland_win_data *data;
     RECT client_rect = {0};
     RECT inner;
-    int margins[4];
+    int margins[4], bars[4] = {0};
     BOOL full_client_glass = FALSE;
     BOOL frame_is_glass = FALSE;
     int i;
@@ -1522,6 +1528,7 @@ HRGN wayland_window_get_dwm_opaque_region(HWND hwnd, const RECT *surface_rect)
         client_rect.top = data->rects.client.top - data->rects.visible.top;
         client_rect.right = client_rect.left + (data->rects.client.right - data->rects.client.left);
         client_rect.bottom = client_rect.top + (data->rects.client.bottom - data->rects.client.top);
+        memcpy(bars, data->opaque_bars, sizeof(bars));
         wayland_win_data_release(data);
     }
     else
@@ -1577,6 +1584,20 @@ HRGN wayland_window_get_dwm_opaque_region(HWND hwnd, const RECT *surface_rect)
             opaque_rgn = NtGdiCreateRectRgn(0, 0, 0, 0);
         else
             opaque_rgn = NtGdiCreateRectRgn(inner.left, inner.top, inner.right, inner.bottom);
+        /* the menu bar and the scroll bars around the client area, also where the application extended the frame */
+        if (bars[0] || bars[1] || bars[2] || bars[3])
+        {
+            RECT outer = {client_rect.left - bars[0], client_rect.top - bars[2], client_rect.right + bars[1], client_rect.bottom + bars[3]};
+            HRGN bars_rgn, client_rgn;
+
+            intersect_rect(&outer, &outer, surface_rect);
+            bars_rgn = NtGdiCreateRectRgn(outer.left, outer.top, outer.right, outer.bottom);
+            client_rgn = NtGdiCreateRectRgn(client_rect.left, client_rect.top, client_rect.right, client_rect.bottom);
+            NtGdiCombineRgn(bars_rgn, bars_rgn, client_rgn, RGN_DIFF);
+            NtGdiCombineRgn(opaque_rgn, opaque_rgn, bars_rgn, RGN_OR);
+            NtGdiDeleteObjectApp(client_rgn);
+            NtGdiDeleteObjectApp(bars_rgn);
+        }
     }
     else
     {
