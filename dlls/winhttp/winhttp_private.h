@@ -124,6 +124,8 @@ struct netconn
     DWORD security_flags;
     BOOL check_revocation;
     const CERT_CONTEXT *client_cert;
+    BOOL client_cert_decided; /* by the program, for the request that has the connection */
+    BOOL unanswered;         /* a request has been sent, and its answer hasn't been read */
     BOOL signed_in;          /* with NTLM or Negotiate, which is good for the whole connection */
     struct hostdata *host;
     ULONGLONG keep_until;

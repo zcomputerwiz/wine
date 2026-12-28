@@ -593,7 +593,10 @@ static DWORD read_ssl_chunk( struct netconn *conn, void *buf, SIZE_T buf_size, S
 
         case SEC_I_RENEGOTIATE:
             TRACE("renegotiate\n");
-            return ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED;
+            if (!conn->client_cert_decided) return ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED;
+            if (conn->client_cert) FIXME("certificate not sent\n");
+            res = SEC_E_OK; /* the server goes on without a certificate, or not */
+            break;
 
         case SEC_I_CONTEXT_EXPIRED:
             TRACE("context expired\n");

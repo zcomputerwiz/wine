@@ -2267,6 +2267,7 @@ static DWORD open_connection( struct request *request )
             request->proxy_server = cands[0].host ? wcsdup( cands[0].host ) : NULL;
             request->proxy_port = cands[0].host ? cands[0].port : 0;
             free_proxy_candidates( cands, cand_count );
+            request->netconn->client_cert_decided = request->client_cert || request->no_client_cert;
             reset_data_stream( request );
             return ERROR_SUCCESS;
         }
@@ -2518,6 +2519,7 @@ static DWORD open_connection( struct request *request )
             ret = ERROR_WINHTTP_SECURE_FAILURE;
             break;
         }
+        netconn->client_cert_decided = request->client_cert || request->no_client_cert;
 
         reset_data_stream( request );
         free( addressW );
@@ -2591,6 +2593,7 @@ static void finished_reading( struct request *request, BOOL keep )
     if (!request->netconn) return;
 
     if (request->netconn->socket == -1 || request->read.size || !end_of_data_stream( request )) close = TRUE;
+    else if (request->netconn->unanswered) close = TRUE; /* the next request would get that answer */
     else if (request->hdr.disable_flags & WINHTTP_DISABLE_KEEP_ALIVE) close = TRUE;
     else if (!query_headers( request, WINHTTP_QUERY_CONNECTION, NULL, connection, &size, NULL ) ||
              !query_headers( request, WINHTTP_QUERY_PROXY_CONNECTION, NULL, connection, &size2, NULL ))
@@ -2965,6 +2968,7 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
         }
     }
 
+    request->netconn->unanswered = TRUE;
     ret = netconn_send( request->netconn, wire_req, len, &bytes_sent, NULL );
     free( wire_req );
     if (ret) goto end;
@@ -3463,6 +3467,7 @@ static DWORD read_reply( struct request *request )
     }
 
     TRACE("raw headers: %s\n", debugstr_w(raw_headers));
+    if (!ret) request->netconn->unanswered = FALSE;
     return ret;
 }
 

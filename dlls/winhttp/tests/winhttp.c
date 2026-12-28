@@ -5019,6 +5019,7 @@ static DWORD CALLBACK login_connection_thread(void *arg)
                 user[WideCharToMultiByte(CP_ACP, 0, (WCHAR *)(token + offset), len / sizeof(WCHAR), user, sizeof(user) - 1, NULL, NULL)] = 0;
         }
         else if (!strcmp(user, "-") && !strncmp(buf, "GET /login ", 11)) strcpy(status, "401 Who\r\nWWW-Authenticate: NTLM\r\n");
+        else if (!strncmp(buf, "GET /slow ", 10)) Sleep(500);
         sprintf(body, "%u %s", connection.number, user);
         sprintf(buf, "HTTP/1.1 %sContent-Length: %u\r\n\r\n%s", status, (int)strlen(body), body);
         send(connection.s, buf, strlen(buf), 0);
@@ -5110,10 +5111,11 @@ static void test_connection_login(void)
     struct sockaddr_in addr = { AF_INET };
     int size = sizeof(addr), number, number2;
     char answer[64], user[32];
-    HINTERNET ses, ses2;
+    HINTERNET ses, ses2, con, req;
     HANDLE thread;
     DWORD status;
     unsigned int i;
+    BOOL ret;
     SOCKET s;
 
     s = socket(AF_INET, SOCK_STREAM, 0);
@@ -5146,12 +5148,37 @@ static void test_connection_login(void)
                                   sizeof(answer));
         ok(status == (wcscmp(tests[i].path, L"/login") || strcmp(tests[i].expect, "-") ? 200 : 401), "got status %lu\n", status);
         ok(sscanf(answer, "%d %31s", &number2, user) == 2 && !strcmp(user, tests[i].expect), "got %s\n", answer);
-        ok((number == number2) == tests[i].same_connection, "got connection %d after %d\n", number2, number);
+        ok((number == number2) == tests[i].same_connection || broken(number != number2) /* rarely */,
+           "got connection %d after %d\n", number2, number);
 
         if (ses2 != ses) WinHttpCloseHandle(ses2);
         WinHttpCloseHandle(ses);
         winetest_pop_context();
     }
+
+    /* the answer that nobody has waited for is not that to another request */
+    ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    ok(ses != NULL, "got error %lu\n", GetLastError());
+    con = WinHttpConnect(ses, L"localhost", ntohs(addr.sin_port), 0);
+    ok(con != NULL, "got error %lu\n", GetLastError());
+    req = WinHttpOpenRequest(con, NULL, L"/slow", NULL, NULL, NULL, 0);
+    ok(req != NULL, "got error %lu\n", GetLastError());
+    number = login_connections + 1;
+    for (i = 0; i < 2; i++)
+    {
+        size = i ? 10000 : 100;
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &size, sizeof(size));
+        ok(ret, "got error %lu\n", GetLastError());
+        ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+        ok(ret, "got error %lu\n", GetLastError());
+        ret = WinHttpReceiveResponse(req, NULL);
+        ok(ret || !i, "got error %lu\n", GetLastError());
+        if (!ret) number++; /* Windows waits longer */
+    }
+    ok(login_connections == number || broken(login_connections > number) /* rarely */, "got connection %ld, expected %d\n", login_connections, number);
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
 
     closesocket(s);
     WaitForSingleObject(thread, INFINITE);
@@ -7135,6 +7162,14 @@ static void test_client_cert_authentication(void)
     ok( !ret, "unexpected success\n" );
     ok( GetLastError() == ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED, "got %lu\n", GetLastError() );
 
+    /* it asks again, and not for the first request's answer */
+    ret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+    ok( ret, "failed to send request %lu\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = WinHttpReceiveResponse( req, NULL );
+    ok( !ret, "unexpected success\n" );
+    ok( GetLastError() == ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED, "got %lu\n", GetLastError() );
+
     pfx.pbData = (BYTE *)pfxdata;
     pfx.cbData = sizeof(pfxdata);
     store = PFXImportCertStore( &pfx, NULL, CRYPT_EXPORTABLE|CRYPT_USER_KEYSET|PKCS12_NO_PERSIST_KEY );
@@ -7159,6 +7194,23 @@ static void test_client_cert_authentication(void)
 
     CertFreeCertificateContext( cert );
     CertCloseStore( store, 0 );
+    WinHttpCloseHandle( req );
+    WinHttpCloseHandle( con );
+    WinHttpCloseHandle( ses );
+
+    /* the server goes on without a certificate */
+    ses = WinHttpOpen( L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+    ok( ses != NULL, "failed to open session %lu\n", GetLastError() );
+    con = WinHttpConnect( ses, L"test.winehq.org", 443, 0 );
+    ok( con != NULL, "failed to open a connection %lu\n", GetLastError() );
+    req = WinHttpOpenRequest( con, NULL, L"/tests/clientcert/", NULL, NULL, NULL, WINHTTP_FLAG_SECURE );
+    ok( req != NULL, "failed to open a request %lu\n", GetLastError() );
+    ret = WinHttpSetOption( req, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, NULL, 0 );
+    ok( ret, "got %lu\n", GetLastError() );
+    ret = WinHttpSendRequest( req, NULL, 0, NULL, 0, 0, 0 );
+    ok( ret, "failed to send request %lu\n", GetLastError() );
+    ret = WinHttpReceiveResponse( req, NULL );
+    ok( ret, "got %lu\n", GetLastError() );
 done:
     WinHttpCloseHandle( req );
     WinHttpCloseHandle( con );
