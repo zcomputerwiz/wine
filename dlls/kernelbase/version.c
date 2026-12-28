@@ -2301,7 +2301,8 @@ static LONG package_record_load( const WCHAR *full_name, struct package_record *
     return package_record_read( CATALOG_MACHINE, full_name, FALSE, rec );
 }
 
-/* Leaves out of names[0..count-1], packages of one family in one catalog, those whose place another one takes: an update
+/* Leaves out of names[0..count-1], packages of one catalog (of one family or of all: a record names what it replaces by the
+ * full name), those whose place another one takes: an update
  * that was cut off before the old version was gone (wex_record_pick has the rule). What does not know of each other stays,
  * as the versions of a framework do. Returns the number that is left. */
 static unsigned int family_drop_replaced( enum catalog catalog, WCHAR (*names)[PACKAGE_FULL_NAME_MAX_LENGTH + 1],
