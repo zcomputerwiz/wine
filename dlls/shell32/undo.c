@@ -195,14 +195,15 @@ void undo_menu_text(WCHAR *text, UINT size)
     LoadStringW(shell32_hInstance, ids[undo_top()], text, size);
 }
 
-static void move_back(const WCHAR *from, const WCHAR *to, HWND hwnd)
+/* Returns FALSE when the user has stopped it */
+static BOOL move_back(const WCHAR *from, const WCHAR *to, HWND hwnd)
 {
     WCHAR src[MAX_PATH + 1] = {0}, dst[MAX_PATH + 1] = {0};
     SHFILEOPSTRUCTW op = { hwnd, FO_MOVE, src, dst, FOF_NOCONFIRMMKDIR | FOF_SILENT };
 
     lstrcpynW(src, to, MAX_PATH);
     lstrcpynW(dst, from, MAX_PATH);
-    file_operation_on_items(&op);
+    return file_operation_on_items(&op) != ERROR_CANCELLED;
 }
 
 struct undo_item
@@ -357,7 +358,7 @@ BOOL undo_run(HWND hwnd)
     case UNDO_MOVE:
         if ((ret = get_work(&op, &work)))
         {
-            for (i = work.whole_count; i-- > 0;) move_back(work.whole[i].from, work.whole[i].to, hwnd);
+            for (i = work.whole_count; ret && i-- > 0;) ret = move_back(work.whole[i].from, work.whole[i].to, hwnd);
             /* the inner folders come first; one that is not empty stays */
             for (i = 0; i < work.left_count; i++)
                 if (RemoveDirectoryW(work.left[i].to)) SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, work.left[i].to, NULL);
