@@ -143,10 +143,11 @@ static BOOL receive_request( SOCKET s, CtxtHandle *ctx, char *buf, DWORD size )
 {
     SecBuffer bufs[4];
     SecBufferDesc desc = { SECBUFFER_VERSION, 4, bufs };
-    DWORD len = 0;
+    DWORD len = 0, end = ctx ? 5 : size - 1;
     int ret;
 
-    while (len < size - 1 && (ret = recv( s, buf + len, size - 1 - len, 0 )) > 0)
+    /* one record and nothing of the next */
+    while (len < end && end < size && (ret = recv( s, buf + len, end - len, 0 )) > 0)
     {
         SECURITY_STATUS status;
 
@@ -157,6 +158,8 @@ static BOOL receive_request( SOCKET s, CtxtHandle *ctx, char *buf, DWORD size )
             if (strstr( buf, "\r\n\r\n" )) return TRUE;
             continue;
         }
+        if (len == 5) end = 5 + MAKEWORD( buf[4], buf[3] );
+        if (len < end) continue;
         memset( bufs, 0, sizeof(bufs) );
         bufs[0].BufferType = SECBUFFER_DATA;
         bufs[0].pvBuffer = buf;
@@ -544,7 +547,8 @@ static void test_redirect_errors( CredHandle *handle )
 static char proxy_log[64];
 
 /* A proxy whose answer to CONNECT is the number that the name of the host begins with, or none at all for "0". After 200 it is
- * the server itself. The log has for each request "C" for CONNECT, "t" for one in the tunnel or "x" for one outside of it,
+ * the server itself, which closes without an answer when the name has "silent" in it, and with "once" from the second
+ * request on. The log has for each request "C" for CONNECT, "t" for one in the tunnel or "x" for one outside of it,
  * then "a" and "p" for the credentials, and "b" for the content of a POST in the tunnel. */
 static DWORD CALLBACK proxy_connection_proc( void *arg )
 {
@@ -553,6 +557,7 @@ static DWORD CALLBACK proxy_connection_proc( void *arg )
     SecPkgContext_StreamSizes sizes = { 0 };
     CtxtHandle ctx, *tls = NULL;
     SECURITY_STATUS ret;
+    BOOL silent = FALSE, once = FALSE;
     unsigned int status;
 
     free( arg );
@@ -566,7 +571,9 @@ static DWORD CALLBACK proxy_connection_proc( void *arg )
         if (!is_connect)
         {
             if (tls && !strncmp( buf, "POST ", 5 ) && receive_request( conn.s, tls, buf, sizeof(buf) ) && !strcmp( buf, "body" ))
-                strcat( proxy_log, "b" );
+                if (strlen( proxy_log ) < sizeof(proxy_log) - 1) strcat( proxy_log, "b" );
+            if (silent) break;
+            silent = once;
             send_response( conn.s, tls, &sizes, tls ? "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nserver" :
                                                       "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain" );
             continue;
@@ -575,7 +582,10 @@ static DWORD CALLBACK proxy_connection_proc( void *arg )
         if (strstr( buf, ".login." )) status = login ? 200 : 407;
         if (status == 200)
         {
-            send_response( conn.s, NULL, &sizes, "HTTP/1.1 200 OK\r\nSet-Cookie: p=1; path=/\r\n\r\n" );
+            silent = strstr( buf, ".silent." ) != NULL;
+            once = strstr( buf, ".once." ) != NULL;
+            send_response( conn.s, NULL, &sizes, strstr( buf, ".chunked." ) ?
+                           "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" : "HTTP/1.1 200 OK\r\nSet-Cookie: p=1; path=/\r\n\r\n" );
             if (!server_handshake( conn.server->cred, conn.s, &ctx )) break;
             tls = &ctx;
             ret = QueryContextAttributesW( &ctx, SECPKG_ATTR_STREAM_SIZES, &sizes );
@@ -603,6 +613,9 @@ static void test_proxy_answers( CredHandle *handle )
     tests[] =
     {
         { "200", 0, 200, "Ct", "Ctt", "Ctb" },
+        { "200.chunked", 0, 200, "Ct", "Ctt", "Ctb" },
+        { "200.silent", ERROR_HTTP_INVALID_SERVER_RESPONSE, 0, "Ct", NULL, "Ctb" },
+        { "200.once", 0, 200, "Ct", "CttCt", "Ctb" },
         { "401", 0, 401, "C", "CC", "C" },
         { "403", 0, 403, "C", "CC", "C" },
         { "502", 0, 502, "C", "CC", "C" },
@@ -624,7 +637,7 @@ static void test_proxy_answers( CredHandle *handle )
     struct server server;
     unsigned int i, j;
     HANDLE thread;
-    BOOL ret;
+    BOOL ret, silent;
 
     thread = start_server( &server, handle );
     server.proc = proxy_connection_proc;
@@ -660,25 +673,25 @@ static void test_proxy_answers( CredHandle *handle )
         if (j) ret = HttpSendRequestExA( req, &buffers, NULL, 0, 0 );
         else ret = HttpSendRequestA( req, NULL, 0, NULL, 0 );
         err = ret ? 0 : GetLastError();
-        ok( err == tests[i].error, "got %lu\n", err );
+        silent = strstr( name, ".silent." ) != NULL;
+        ok( err == (j && silent ? 0 : tests[i].error), "got %lu\n", err );
         if (ret && j)
         {
             SetLastError( 0xdeadbeef );
             size = 0;
             ret = InternetWriteFile( req, "body", 4, &size );
-            if (tests[i].status == 200) ok( ret && size == 4, "got %d, error %lu, %lu bytes\n", ret, GetLastError(), size );
+            if (tests[i].status == 200 || silent) ok( ret && size == 4, "got %d, error %lu, %lu bytes\n", ret, GetLastError(), size );
             else ok( !ret && GetLastError() == ERROR_INTERNET_INCORRECT_HANDLE_STATE, "got %d, error %lu\n", ret, GetLastError() );
+            SetLastError( 0xdeadbeef );
             ret = HttpEndRequestA( req, NULL, 0, 0 );
-            ok( ret, "got %lu\n", GetLastError() );
+            err = ret ? 0 : GetLastError();
+            ok( err == tests[i].error, "got %lu\n", err );
         }
-        if (tests[i].status)
-        {
-            size = sizeof(status);
-            status = 0;
-            ret = HttpQueryInfoA( req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, NULL );
-            ok( ret, "got %lu\n", GetLastError() );
-            ok( status == tests[i].status, "got %lu\n", status );
-        }
+        size = sizeof(status);
+        status = 0;
+        ret = HttpQueryInfoA( req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, NULL );
+        ok( ret || !tests[i].status, "got %lu\n", GetLastError() );
+        ok( status == tests[i].status, "got %lu\n", status );
         if (!err)
         {
             size = 0;
@@ -694,6 +707,16 @@ static void test_proxy_answers( CredHandle *handle )
         ok( !ret, "got a cookie\n" );
         if (ret) InternetSetCookieA( url, "p", "x; path=/; expires=Mon, 01-Jan-2001 00:00:00 GMT" );
 
+        if (j && strstr( name, ".once." ))
+        {
+            ret = HttpSendRequestExA( req, &buffers, NULL, 0, 0 );
+            ok( ret, "got %lu\n", GetLastError() );
+            ret = InternetWriteFile( req, "body", 4, &size );
+            ok( ret, "got %lu\n", GetLastError() );
+            ret = HttpEndRequestA( req, NULL, 0, 0 );
+            ok( !ret && GetLastError() == ERROR_INTERNET_FORCE_RETRY, "got %d, error %lu\n", ret, GetLastError() );
+            ok( !strcmp( proxy_log, "Ctbtb" ), "got %s\n", proxy_log );
+        }
         if (!j && tests[i].log_again)
         {
             /* the second time not without a tunnel either */
@@ -1093,6 +1116,8 @@ START_TEST(certificate)
     test_redirect_login();
     test_cookies();
     swprintf( container, ARRAY_SIZE(container), L"winetest-wininet-%lu", GetCurrentProcessId() );
+    /* one of a run that was cut off */
+    CryptAcquireContextW( &prov, container, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET );
     ret = CryptAcquireContextW( &prov, container, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET );
     if (ret)
     {

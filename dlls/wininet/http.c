@@ -112,6 +112,7 @@ static CRITICAL_SECTION_DEBUG critsect_debug =
 };
 static CRITICAL_SECTION authcache_cs = { &critsect_debug, -1, 0, 0, 0, 0 };
 
+static void HTTP_clear_response_headers( http_request_t *request );
 static DWORD HTTP_GetResponseHeaders(http_request_t *req, INT *len);
 static DWORD HTTP_ProcessHeader(http_request_t *req, LPCWSTR field, LPCWSTR value, DWORD dwModifier);
 static LPWSTR * HTTP_InterpretHttpHeader(LPCWSTR buffer);
@@ -5137,7 +5138,7 @@ static void set_content_length_header( http_request_t *request, DWORD len, DWORD
 static DWORD create_request(http_request_t *request, void *optional, DWORD optlen, DWORD content_length,
                             BOOL end_request)
 {
-    BOOL redirected = FALSE, loop_next;
+    BOOL redirected = FALSE, new_tunnel = FALSE, loop_next;
     WCHAR *request_header = NULL;
     INT responseLen, cnt;
     DWORD res;
@@ -5178,9 +5179,13 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
         if (!(request->hdr.dwFlags & INTERNET_FLAG_NO_COOKIES))
             HTTP_InsertCookies(request);
 
-        res = open_http_connection(request, &reusing_connection);
-        if (res != ERROR_SUCCESS)
+        /* a server that closes a new tunnel is not one whose old connection has run out, it isn't asked again */
+        if (new_tunnel)
+            reusing_connection = new_tunnel = FALSE;
+        else if ((res = open_http_connection(request, &reusing_connection)) != ERROR_SUCCESS)
             break;
+
+        request->reused_netconn = reusing_connection;
 
         if ((request->hdr.dwFlags & INTERNET_FLAG_SECURE) && !request->netconn->secure)
         {
@@ -5277,6 +5282,13 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
             INTERNET_SendCallback(&request->hdr, request->hdr.dwContext,
                                 INTERNET_STATUS_RESPONSE_RECEIVED, &responseLen,
                                 sizeof(DWORD));
+
+            if (!responseLen && !secure_proxy_connect)
+            {
+                http_release_netconn(request, FALSE);
+                res = ERROR_HTTP_INVALID_SERVER_RESPONSE;
+                goto lend;
+            }
 
             http_process_keep_alive(request);
             if (!secure_proxy_connect)
@@ -5412,6 +5424,11 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
             }
             else if (secure_proxy_connect && !loop_next)
             {
+                /* nothing of what the proxy said is left for the server's answer */
+                HTTP_clear_response_headers(request);
+                reset_data_stream(request);
+                request->contentLength = request->netconn_stream.content_length = 0;
+
                 res = NETCON_secure_connect(request->netconn, request->server);
                 if (res != ERROR_SUCCESS)
                 {
@@ -5423,9 +5440,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
                 remove_header(request, L"Proxy-Authorization", TRUE);
                 destroy_authinfo(request->proxyAuthInfo);
                 request->proxyAuthInfo = NULL;
-                request->contentLength = 0;
-                request->netconn_stream.content_length = 0;
-                loop_next = TRUE;
+                loop_next = new_tunnel = TRUE;
             }
         }
         else
@@ -5577,11 +5592,20 @@ static DWORD HTTP_HttpEndRequestW(http_request_t *request, DWORD dwFlags, DWORD_
     INTERNET_SendCallback(&request->hdr, request->hdr.dwContext,
                   INTERNET_STATUS_RECEIVING_RESPONSE, NULL, 0);
 
-    if (HTTP_GetResponseHeaders(request, &responseLen) || !responseLen)
-        res = ERROR_HTTP_HEADER_NOT_FOUND;
+    if (HTTP_GetResponseHeaders(request, &responseLen))
+        res = ERROR_INTERNET_CONNECTION_ABORTED;
+    else if (!responseLen) /* the program has to send its data again when only the old connection has run out */
+        res = request->reused_netconn ? ERROR_INTERNET_FORCE_RETRY : ERROR_HTTP_INVALID_SERVER_RESPONSE;
 
     INTERNET_SendCallback(&request->hdr, request->hdr.dwContext,
                   INTERNET_STATUS_RESPONSE_RECEIVED, &responseLen, sizeof(DWORD));
+
+    if (res != ERROR_SUCCESS)
+    {
+        http_release_netconn(request, FALSE);
+        send_request_complete(request, 0, res);
+        return res;
+    }
 
     /* process cookies here. Is this right? */
     http_process_keep_alive(request);
@@ -6182,6 +6206,9 @@ static void HTTP_clear_response_headers( http_request_t *request )
         HTTP_DeleteCustomHeader( request, i );
         i--;
     }
+    request->status_code = 0;
+    free( request->statusText );
+    request->statusText = NULL;
 
     LeaveCriticalSection( &request->headers_section );
 }
