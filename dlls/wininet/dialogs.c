@@ -99,6 +99,7 @@ static BOOL WININET_GetAuthRealm( HINTERNET hRequest, LPWSTR szBuf, DWORD sz, BO
 /* These two are not defined in the public headers */
 extern DWORD WINAPI WNetCachePassword(LPSTR,WORD,LPSTR,WORD,BYTE,WORD);
 extern DWORD WINAPI WNetGetCachedPassword(LPSTR,WORD,LPSTR,LPWORD,BYTE);
+extern UINT WINAPI WNetRemoveCachedPassword(LPSTR,WORD,BYTE);
 
 /***********************************************************************
  *         WININET_GetSetPassword
@@ -122,6 +123,16 @@ static BOOL WININET_GetSetPassword( HWND hdlg, LPCWSTR szServer,
     if( !(szResource = malloc( len * sizeof(WCHAR) )) )
         return FALSE;
     swprintf( szResource, len, L"%s/%s", szServer, szRealm );
+
+    if( bSet && IsDlgButtonChecked( hdlg, IDC_SAVEPASSWORD ) != BST_CHECKED )
+    {
+        /* one that was saved before is forgotten */
+        r_len = (lstrlenW( szResource ) + 1)*sizeof(WCHAR);
+        r = WNetRemoveCachedPassword( (CHAR*)szResource, r_len, dwMagic );
+        free( szResource );
+
+        return ( r == WN_SUCCESS );
+    }
 
     /*
      * WNetCachePassword is only concerned with the length
@@ -277,10 +288,7 @@ static INT_PTR WINAPI WININET_ProxyPasswordDialog(
             if( hitem )
                 GetWindowTextW( hitem, password, ARRAY_SIZE( password ));
 
-            hitem = GetDlgItem( hdlg, IDC_SAVEPASSWORD );
-            if( hitem &&
-                SendMessageW( hitem, BM_GETCHECK, 0, 0 ) == BST_CHECKED &&
-                WININET_GetAuthRealm( params->req->hdr.hInternet,
+            if( WININET_GetAuthRealm( params->req->hdr.hInternet,
                                       szRealm, ARRAY_SIZE( szRealm ), TRUE) )
                 WININET_GetSetPassword( hdlg, params->req->session->appInfo->proxy, szRealm, TRUE );
             WININET_SetAuthorization( params->req, username, password, TRUE );
@@ -354,10 +362,7 @@ static INT_PTR WINAPI WININET_PasswordDialog(
             if( hitem )
                 GetWindowTextW( hitem, password, ARRAY_SIZE( password ));
 
-            hitem = GetDlgItem( hdlg, IDC_SAVEPASSWORD );
-            if( hitem &&
-                SendMessageW( hitem, BM_GETCHECK, 0, 0 ) == BST_CHECKED &&
-                WININET_GetAuthRealm( params->req->hdr.hInternet,
+            if( WININET_GetAuthRealm( params->req->hdr.hInternet,
                                       szRealm, ARRAY_SIZE( szRealm ), FALSE ))
             {
                 WININET_GetSetPassword( hdlg, params->req->session->hostName, szRealm, TRUE );
