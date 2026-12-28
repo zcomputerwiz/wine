@@ -7381,6 +7381,49 @@ struct set_power_request_reply
 };
 
 
+
+struct set_icon_copy_request
+{
+    struct request_header __header;
+    user_handle_t  handle;
+    int            is_icon;
+    int            hotspot_x;
+    int            hotspot_y;
+    unsigned int   width;
+    unsigned int   height;
+    unsigned int   flags;
+    /* VARARG(data,bytes); */
+};
+struct set_icon_copy_reply
+{
+    struct reply_header __header;
+};
+#define ICON_COPY_COLOR     0x01
+#define ICON_COPY_ALPHA     0x02
+#define ICON_COPY_MAX_SIZE  256
+
+
+
+struct get_icon_copy_request
+{
+    struct request_header __header;
+    user_handle_t  handle;
+};
+struct get_icon_copy_reply
+{
+    struct reply_header __header;
+    int            is_icon;
+    int            hotspot_x;
+    int            hotspot_y;
+    unsigned int   width;
+    unsigned int   height;
+    unsigned int   flags;
+    data_size_t    total;
+    /* VARARG(data,bytes); */
+    char __pad_36[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -7753,6 +7796,8 @@ enum request
     REQ_get_session_execution_state,
     REQ_create_power_request,
     REQ_set_power_request,
+    REQ_set_icon_copy,
+    REQ_get_icon_copy,
     REQ_NB_REQUESTS
 };
 
@@ -8130,6 +8175,8 @@ union generic_request
     struct get_session_execution_state_request get_session_execution_state_request;
     struct create_power_request_request create_power_request_request;
     struct set_power_request_request set_power_request_request;
+    struct set_icon_copy_request set_icon_copy_request;
+    struct get_icon_copy_request get_icon_copy_request;
 };
 union generic_reply
 {
@@ -8505,6 +8552,8 @@ union generic_reply
     struct get_session_execution_state_reply get_session_execution_state_reply;
     struct create_power_request_reply create_power_request_reply;
     struct set_power_request_reply set_power_request_reply;
+    struct set_icon_copy_reply set_icon_copy_reply;
+    struct get_icon_copy_reply get_icon_copy_reply;
 };
 
 #define SERVER_PROTOCOL_VERSION 1024

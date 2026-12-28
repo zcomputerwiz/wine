@@ -4257,6 +4257,35 @@ static void dump_set_power_request_request( const struct set_power_request_reque
     fprintf( stderr, ", set=%d", req->set );
 }
 
+static void dump_set_icon_copy_request( const struct set_icon_copy_request *req )
+{
+    fprintf( stderr, " handle=%08x", req->handle );
+    fprintf( stderr, ", is_icon=%d", req->is_icon );
+    fprintf( stderr, ", hotspot_x=%d", req->hotspot_x );
+    fprintf( stderr, ", hotspot_y=%d", req->hotspot_y );
+    fprintf( stderr, ", width=%08x", req->width );
+    fprintf( stderr, ", height=%08x", req->height );
+    fprintf( stderr, ", flags=%08x", req->flags );
+    dump_varargs_bytes( ", data=", cur_size );
+}
+
+static void dump_get_icon_copy_request( const struct get_icon_copy_request *req )
+{
+    fprintf( stderr, " handle=%08x", req->handle );
+}
+
+static void dump_get_icon_copy_reply( const struct get_icon_copy_reply *req )
+{
+    fprintf( stderr, " is_icon=%d", req->is_icon );
+    fprintf( stderr, ", hotspot_x=%d", req->hotspot_x );
+    fprintf( stderr, ", hotspot_y=%d", req->hotspot_y );
+    fprintf( stderr, ", width=%08x", req->width );
+    fprintf( stderr, ", height=%08x", req->height );
+    fprintf( stderr, ", flags=%08x", req->flags );
+    fprintf( stderr, ", total=%u", req->total );
+    dump_varargs_bytes( ", data=", cur_size );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4631,6 +4660,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_session_execution_state_request,
     (dump_func)dump_create_power_request_request,
     (dump_func)dump_set_power_request_request,
+    (dump_func)dump_set_icon_copy_request,
+    (dump_func)dump_get_icon_copy_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -5005,6 +5036,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_session_execution_state_reply,
     (dump_func)dump_create_power_request_reply,
     NULL,
+    NULL,
+    (dump_func)dump_get_icon_copy_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -5379,6 +5412,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_session_execution_state",
     "create_power_request",
     "set_power_request",
+    "set_icon_copy",
+    "get_icon_copy",
 };
 
 static const struct

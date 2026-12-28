@@ -377,6 +377,8 @@ DECL_HANDLER(set_thread_execution_state);
 DECL_HANDLER(get_session_execution_state);
 DECL_HANDLER(create_power_request);
 DECL_HANDLER(set_power_request);
+DECL_HANDLER(set_icon_copy);
+DECL_HANDLER(get_icon_copy);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -751,6 +753,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_get_session_execution_state,
     (req_handler)req_create_power_request,
     (req_handler)req_set_power_request,
+    (req_handler)req_set_icon_copy,
+    (req_handler)req_get_icon_copy,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2873,3 +2877,21 @@ C_ASSERT( offsetof(struct set_power_request_request, handle) == 12 );
 C_ASSERT( offsetof(struct set_power_request_request, type) == 16 );
 C_ASSERT( offsetof(struct set_power_request_request, set) == 20 );
 C_ASSERT( sizeof(struct set_power_request_request) == 24 );
+C_ASSERT( offsetof(struct set_icon_copy_request, handle) == 12 );
+C_ASSERT( offsetof(struct set_icon_copy_request, is_icon) == 16 );
+C_ASSERT( offsetof(struct set_icon_copy_request, hotspot_x) == 20 );
+C_ASSERT( offsetof(struct set_icon_copy_request, hotspot_y) == 24 );
+C_ASSERT( offsetof(struct set_icon_copy_request, width) == 28 );
+C_ASSERT( offsetof(struct set_icon_copy_request, height) == 32 );
+C_ASSERT( offsetof(struct set_icon_copy_request, flags) == 36 );
+C_ASSERT( sizeof(struct set_icon_copy_request) == 40 );
+C_ASSERT( offsetof(struct get_icon_copy_request, handle) == 12 );
+C_ASSERT( sizeof(struct get_icon_copy_request) == 16 );
+C_ASSERT( offsetof(struct get_icon_copy_reply, is_icon) == 8 );
+C_ASSERT( offsetof(struct get_icon_copy_reply, hotspot_x) == 12 );
+C_ASSERT( offsetof(struct get_icon_copy_reply, hotspot_y) == 16 );
+C_ASSERT( offsetof(struct get_icon_copy_reply, width) == 20 );
+C_ASSERT( offsetof(struct get_icon_copy_reply, height) == 24 );
+C_ASSERT( offsetof(struct get_icon_copy_reply, flags) == 28 );
+C_ASSERT( offsetof(struct get_icon_copy_reply, total) == 32 );
+C_ASSERT( sizeof(struct get_icon_copy_reply) == 40 );

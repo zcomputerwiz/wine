@@ -3349,6 +3349,265 @@ static void test_copy_image(void)
     }
 }
 
+/* a program whose icons another one reads */
+
+enum { ICON_ALPHA, ICON_LARGE, ICON_MONO, ICON_CURSOR, ICON_HUGE, ICON_KINDS };
+
+#define WM_MAKE_ICON     (WM_USER + 10)  /* wparam: kind; makes it the icon of the window, returns it */
+#define WM_DESTROY_ICON  (WM_USER + 11)
+#define WM_CLASS_ICON    (WM_USER + 12)  /* makes another icon the one of the class, returns it */
+#define WM_SHOW_ICON     (WM_USER + 13)  /* lparam: an icon of the sender; can it be read */
+
+static const int icon_sizes[ICON_KINDS] = { 32, 256, 32, 32, 300 };
+
+/* the left half red, half transparent for ICON_ALPHA; the right half transparent; monochrome: black and white halves */
+static HICON make_test_icon( int kind )
+{
+    int size = icon_sizes[kind], stride = (size + 15) / 16 * 2, x, y;
+    BYTE *mask = calloc( stride, size * 2 );
+    DWORD *color = calloc( size * size, 4 );
+    ICONINFO info = { kind != ICON_CURSOR, 3, 5 };
+    HICON icon;
+
+    for (y = 0; y < size; y++)
+        for (x = 0; x < size; x++)
+        {
+            if (x < size / 2) color[y * size + x] = kind == ICON_ALPHA ? 0x80ff0000 : 0xffff0000;
+            else if (kind != ICON_MONO) mask[y * stride + x / 8] |= 0x80 >> (x & 7);
+            else mask[(size + y) * stride + x / 8] |= 0x80 >> (x & 7);
+        }
+    info.hbmMask = CreateBitmap( size, kind == ICON_MONO ? size * 2 : size, 1, 1, mask );
+    if (kind != ICON_MONO) info.hbmColor = CreateBitmap( size, size, 1, 32, color );
+    icon = CreateIconIndirect( &info );
+    DeleteObject( info.hbmMask );
+    if (info.hbmColor) DeleteObject( info.hbmColor );
+    free( mask );
+    free( color );
+    return icon;
+}
+
+static LRESULT CALLBACK icons_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    ICONINFO info;
+    HICON icon;
+
+    switch (msg)
+    {
+    case WM_MAKE_ICON:
+        icon = make_test_icon( wparam );
+        SendMessageA( hwnd, WM_SETICON, ICON_BIG, (LPARAM)icon );
+        return (LRESULT)icon;
+    case WM_DESTROY_ICON:
+        SendMessageA( hwnd, WM_SETICON, ICON_BIG, 0 );
+        return DestroyIcon( (HICON)lparam );
+    case WM_CLASS_ICON:
+        icon = make_test_icon( ICON_MONO );
+        SetClassLongPtrA( hwnd, GCLP_HICON, (LONG_PTR)icon );
+        return (LRESULT)icon;
+    case WM_SHOW_ICON:
+        if (!GetIconInfo( (HICON)lparam, &info )) return FALSE;
+        DeleteObject( info.hbmMask );
+        DeleteObject( info.hbmColor );
+        return TRUE;
+    case WM_DESTROY:
+        PostQuitMessage( 0 );
+        return 0;
+    }
+    return DefWindowProcA( hwnd, msg, wparam, lparam );
+}
+
+static void icons_child(void)
+{
+    WNDCLASSA class = { 0, icons_proc, 0, 0, GetModuleHandleA( NULL ) };
+    HWND hwnd;
+    MSG msg;
+
+    class.hIcon = make_test_icon( ICON_ALPHA );
+    class.lpszClassName = "icons_child";
+    RegisterClassA( &class );
+    hwnd = CreateWindowA( "icons_child", "icons_child", WS_OVERLAPPED, 0, 0, 100, 100, 0, 0, 0, NULL );
+    ok( !!hwnd, "no window\n" );
+    while (GetMessageA( &msg, 0, 0, 0 ) > 0) DispatchMessageA( &msg );
+    /* the icons are left to the end of the process */
+}
+
+/* the colors of the left and the right half of an icon drawn on white */
+static BOOL draw_test_icon( HICON icon, int size, COLORREF *left, COLORREF *right )
+{
+    BITMAPINFO info = { { sizeof(info.bmiHeader), size, -size, 1, 32 } };
+    HDC hdc = CreateCompatibleDC( 0 );
+    HBITMAP bitmap, old;
+    DWORD *bits;
+    BOOL ret;
+
+    bitmap = CreateDIBSection( 0, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0 );
+    memset( bits, 0xff, size * size * 4 );
+    old = SelectObject( hdc, bitmap );
+    ret = DrawIconEx( hdc, 0, 0, icon, size, size, 0, 0, DI_NORMAL );
+    GdiFlush();
+    *left = bits[size + 2] & 0xffffff;
+    *right = bits[2 * size - 3] & 0xffffff;
+    SelectObject( hdc, old );
+    DeleteObject( bitmap );
+    DeleteDC( hdc );
+    return ret;
+}
+
+static void check_foreign_icon( HICON icon, int kind )
+{
+    int size = icon_sizes[kind];
+    COLORREF left = 0, right = 0, expect = kind == ICON_ALPHA ? 0xff7f7f : kind == ICON_MONO ? 0 : 0xff0000;
+    ICONINFOEXW infoex = { sizeof(infoex) };
+    ICONINFO info = { 0 };
+    BITMAP bitmap;
+    DWORD process;
+    HICON copy;
+    BOOL ret;
+
+    winetest_push_context( "icon %d", kind );
+    ok( !!icon, "no icon\n" );
+    ret = GetIconInfo( icon, &info );
+    ok( ret, "GetIconInfo failed, error %lu\n", GetLastError() );
+    ok( info.fIcon == (kind != ICON_CURSOR), "got icon %d\n", info.fIcon );
+    ok( info.xHotspot == (kind == ICON_CURSOR ? 3 : size / 2) && info.yHotspot == (kind == ICON_CURSOR ? 5 : size / 2),
+        "got hotspot %lu,%lu\n", info.xHotspot, info.yHotspot );
+    ok( !info.hbmColor == (kind == ICON_MONO), "got color %p\n", info.hbmColor );
+    memset( &bitmap, 0, sizeof(bitmap) );
+    GetObjectA( info.hbmMask, sizeof(bitmap), &bitmap );
+    ok( bitmap.bmWidth == size && bitmap.bmHeight == (kind == ICON_MONO ? 2 * size : size) && bitmap.bmBitsPixel == 1,
+        "got mask %ldx%ld, %u bits\n", bitmap.bmWidth, bitmap.bmHeight, bitmap.bmBitsPixel );
+    DeleteObject( info.hbmMask );
+    DeleteObject( info.hbmColor );
+
+    ret = GetIconInfoExW( icon, &infoex );
+    ok( ret, "GetIconInfoEx failed, error %lu\n", GetLastError() );
+    ok( !infoex.wResID && !infoex.szModName[0] && !infoex.szResName[0], "got %u, %s, %s\n", infoex.wResID,
+        wine_dbgstr_w( infoex.szModName ), wine_dbgstr_w( infoex.szResName ) );
+    DeleteObject( infoex.hbmMask );
+    DeleteObject( infoex.hbmColor );
+
+    ret = draw_test_icon( icon, size, &left, &right );
+    ok( ret, "DrawIconEx failed, error %lu\n", GetLastError() );
+    ok( left == expect || (kind == ICON_ALPHA && left == 0xff7e7e), "got left %06lx, expected %06lx\n", left, expect );
+    ok( right == 0xffffff, "got right %06lx\n", right );
+
+    copy = CopyIcon( icon );
+    ok( !!copy && copy != icon, "CopyIcon failed, error %lu\n", GetLastError() );
+    left = right = 0;
+    draw_test_icon( copy, size, &left, &right );
+    ok( left == expect || (kind == ICON_ALPHA && left == 0xff7e7e), "copy: got left %06lx, expected %06lx\n", left, expect );
+    ok( right == 0xffffff, "copy: got right %06lx\n", right );
+    ok( DestroyIcon( copy ), "the copy is not ours\n" );
+
+    copy = CopyImage( icon, kind == ICON_CURSOR ? IMAGE_CURSOR : IMAGE_ICON, 16, 16, 0 );
+    ok( !!copy, "CopyImage failed, error %lu\n", GetLastError() );
+    memset( &info, 0, sizeof(info) );
+    GetIconInfo( copy, &info );
+    GetObjectA( info.hbmMask, sizeof(bitmap), &bitmap );
+    ok( bitmap.bmWidth == 16, "got width %ld\n", bitmap.bmWidth );
+    DeleteObject( info.hbmMask );
+    DeleteObject( info.hbmColor );
+    DestroyIcon( copy );
+
+    SetLastError( 0xdeadbeef );
+    ret = DestroyIcon( icon );
+    process = GetLastError();
+    ok( !ret && process == ERROR_DESTROY_OBJECT_OF_OTHER_THREAD, "DestroyIcon returned %d, error %lu\n", ret, process );
+    ret = GetIconInfo( icon, &info );
+    ok( ret, "the icon is gone\n" );
+    DeleteObject( info.hbmMask );
+    DeleteObject( info.hbmColor );
+    winetest_pop_context();
+}
+
+static void check_icon_gone( HICON icon )
+{
+    COLORREF left, right;
+    ICONINFO info;
+
+    SetLastError( 0xdeadbeef );
+    ok( !GetIconInfo( icon, &info ), "GetIconInfo succeeded\n" );
+    ok( GetLastError() == ERROR_INVALID_CURSOR_HANDLE, "got error %lu\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ok( !CopyIcon( icon ), "CopyIcon succeeded\n" );
+    ok( GetLastError() == ERROR_INVALID_CURSOR_HANDLE, "got error %lu\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ok( !draw_test_icon( icon, 32, &left, &right ), "DrawIconEx succeeded\n" );
+    ok( GetLastError() == ERROR_INVALID_CURSOR_HANDLE, "got error %lu\n", GetLastError() );
+}
+
+static void test_icons_of_other_process(void)
+{
+    STARTUPINFOA startup = { sizeof(startup) };
+    PROCESS_INFORMATION info;
+    char cmdline[MAX_PATH + 40];
+    HICON icon, icon2, own;
+    HWND hwnd = 0;
+    LRESULT res;
+    int i, kind;
+
+    sprintf( cmdline, "\"%s\" cursoricon 0 icons", test_argv[0] );
+    if (!CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info ))
+    {
+        ok( 0, "CreateProcess failed, error %lu\n", GetLastError() );
+        return;
+    }
+    for (i = 0; i < 200 && !hwnd; i++)
+    {
+        Sleep( 50 );
+        hwnd = FindWindowA( "icons_child", NULL );
+    }
+    ok( !!hwnd, "no window\n" );
+
+    /* the class's */
+    icon = (HICON)GetClassLongPtrA( hwnd, GCLP_HICON );
+    check_foreign_icon( icon, ICON_ALPHA );
+    icon = (HICON)SendMessageA( hwnd, WM_CLASS_ICON, 0, 0 );
+    ok( (HICON)GetClassLongPtrA( hwnd, GCLP_HICON ) == icon, "not the icon of the class\n" );
+    check_foreign_icon( icon, ICON_MONO );
+
+    /* the window's */
+    for (kind = 0; kind < ICON_KINDS; kind++)
+    {
+        icon = (HICON)SendMessageA( hwnd, WM_MAKE_ICON, kind, 0 );
+        icon2 = (HICON)SendMessageA( hwnd, WM_GETICON, ICON_BIG, 0 );
+        ok( icon == icon2, "%d: got icon %p, expected %p\n", kind, icon2, icon );
+        if (kind == ICON_HUGE)
+        {
+            ICONINFO huge = { 0 };
+            BOOL ret = GetIconInfo( icon, &huge );
+            todo_wine ok( ret, "GetIconInfo failed, error %lu\n", GetLastError() );
+            DeleteObject( huge.hbmMask );
+            DeleteObject( huge.hbmColor );
+        }
+        else check_foreign_icon( icon, kind );
+        SendMessageA( hwnd, WM_DESTROY_ICON, 0, (LPARAM)icon );
+        check_icon_gone( icon );
+    }
+
+    /* one of ours, given to a window of the other process */
+    own = make_test_icon( ICON_ALPHA );
+    SendMessageA( hwnd, WM_SETICON, ICON_BIG, (LPARAM)own );
+    icon = (HICON)SendMessageA( hwnd, WM_GETICON, ICON_BIG, 0 );
+    ok( icon == own, "got icon %p, expected %p\n", icon, own );
+    res = SendMessageA( hwnd, WM_SHOW_ICON, 0, (LPARAM)own );
+    ok( res, "the other process cannot read our icon\n" );
+    SendMessageA( hwnd, WM_SETICON, ICON_BIG, 0 );
+    ok( DestroyIcon( own ), "DestroyIcon failed, error %lu\n", GetLastError() );
+    res = SendMessageA( hwnd, WM_SHOW_ICON, 0, (LPARAM)own );
+    ok( !res, "the other process still reads our icon\n" );
+
+    /* the process ends */
+    icon = (HICON)SendMessageA( hwnd, WM_MAKE_ICON, ICON_ALPHA, 0 );
+    icon2 = (HICON)SendMessageA( hwnd, WM_GETICON, ICON_BIG, 0 );
+    check_foreign_icon( icon2, ICON_ALPHA );
+    PostMessageA( hwnd, WM_CLOSE, 0, 0 );
+    wait_child_process( &info );
+    check_icon_gone( icon );
+    CloseHandle( info.hThread );
+    CloseHandle( info.hProcess );
+}
+
 START_TEST(cursoricon)
 {
     pGetCursorInfo = (void *)GetProcAddress( GetModuleHandleA("user32.dll"), "GetCursorInfo" );
@@ -3357,6 +3616,11 @@ START_TEST(cursoricon)
     pGetCursorFrameInfo = (void *)GetProcAddress( GetModuleHandleA("user32.dll"), "GetCursorFrameInfo" );
     test_argc = winetest_get_mainargs(&test_argv);
 
+    if (test_argc >= 4 && !strcmp( test_argv[3], "icons" ))
+    {
+        icons_child();
+        return;
+    }
     if (test_argc >= 3)
     {
         /* Child process. */
@@ -3389,4 +3653,5 @@ START_TEST(cursoricon)
     test_PrivateExtractIcons();
     test_monochrome_icon();
     test_child_process();
+    test_icons_of_other_process();
 }

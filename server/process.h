@@ -134,6 +134,7 @@ struct process
     struct luid          e1s6_token_id, e1s6_modified_id;
     unsigned int         user_handles;      /* current USER handle count (user.c) */
     unsigned int         user_handles_peak; /* peak USER handle count */
+    data_size_t          icon_copies;       /* size of the pictures of its icons (user.c) */
     client_ptr_t         gdi_handles_addr;  /* address of win32u's { current, peak } GDI handle counts */
 #ifdef WEX_E1S6_TRANSPORT_TEST
     int                  e1s6_control_fd;     /* lab only: retained S6 control socket duplicate */
