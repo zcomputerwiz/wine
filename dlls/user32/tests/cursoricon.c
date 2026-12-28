@@ -3360,7 +3360,8 @@ enum { ICON_ALPHA, ICON_LARGE, ICON_MONO, ICON_CURSOR, ICON_HUGE, ICON_KINDS };
 
 static const int icon_sizes[ICON_KINDS] = { 32, 256, 32, 32, 300 };
 
-/* the left half red, half transparent for ICON_ALPHA; the right half transparent; monochrome: black and white halves */
+/* the left half red, half transparent for ICON_ALPHA; the right half transparent; monochrome: black and white halves.
+ * ICON_LARGE has blue instead of red in its upper half */
 static HICON make_test_icon( int kind )
 {
     int size = icon_sizes[kind], stride = (size + 15) / 16 * 2, x, y;
@@ -3372,7 +3373,7 @@ static HICON make_test_icon( int kind )
     for (y = 0; y < size; y++)
         for (x = 0; x < size; x++)
         {
-            if (x < size / 2) color[y * size + x] = kind == ICON_ALPHA ? 0x80ff0000 : 0xffff0000;
+            if (x < size / 2) color[y * size + x] = kind == ICON_ALPHA ? 0x80ff0000 : kind == ICON_LARGE && y < size / 2 ? 0xff0000ff : 0xffff0000;
             else if (kind != ICON_MONO) mask[y * stride + x / 8] |= 0x80 >> (x & 7);
             else mask[(size + y) * stride + x / 8] |= 0x80 >> (x & 7);
         }
@@ -3431,8 +3432,8 @@ static void icons_child(void)
     /* the icons are left to the end of the process */
 }
 
-/* the colors of the left and the right half of an icon drawn on white */
-static BOOL draw_test_icon( HICON icon, int size, COLORREF *left, COLORREF *right )
+/* the colors of the left and the right half of an icon drawn on white, below; and of the left half above */
+static BOOL draw_test_icon( HICON icon, int size, COLORREF *left, COLORREF *right, COLORREF *top )
 {
     BITMAPINFO info = { { sizeof(info.bmiHeader), size, -size, 1, 32 } };
     HDC hdc = CreateCompatibleDC( 0 );
@@ -3445,8 +3446,9 @@ static BOOL draw_test_icon( HICON icon, int size, COLORREF *left, COLORREF *righ
     old = SelectObject( hdc, bitmap );
     ret = DrawIconEx( hdc, 0, 0, icon, size, size, 0, 0, DI_NORMAL );
     GdiFlush();
-    *left = bits[size + 2] & 0xffffff;
-    *right = bits[2 * size - 3] & 0xffffff;
+    *left = bits[(size - 2) * size + 2] & 0xffffff;
+    *right = bits[(size - 1) * size - 3] & 0xffffff;
+    *top = bits[size + 2] & 0xffffff;
     SelectObject( hdc, old );
     DeleteObject( bitmap );
     DeleteDC( hdc );
@@ -3456,7 +3458,7 @@ static BOOL draw_test_icon( HICON icon, int size, COLORREF *left, COLORREF *righ
 static void check_foreign_icon( HICON icon, int kind )
 {
     int size = icon_sizes[kind];
-    COLORREF left = 0, right = 0, expect = kind == ICON_ALPHA ? 0xff7f7f : kind == ICON_MONO ? 0 : 0xff0000;
+    COLORREF left = 0, right = 0, top = 0, expect = kind == ICON_ALPHA ? 0xff7f7f : kind == ICON_MONO ? 0 : 0xff0000;
     ICONINFOEXW infoex = { sizeof(infoex) };
     ICONINFO info = { 0 };
     BITMAP bitmap;
@@ -3475,7 +3477,7 @@ static void check_foreign_icon( HICON icon, int kind )
     memset( &bitmap, 0, sizeof(bitmap) );
     GetObjectA( info.hbmMask, sizeof(bitmap), &bitmap );
     ok( bitmap.bmWidth == size && bitmap.bmHeight == (kind == ICON_MONO ? 2 * size : size) && bitmap.bmBitsPixel == 1,
-        "got mask %ldx%ld, %u bits\n", bitmap.bmWidth, bitmap.bmHeight, bitmap.bmBitsPixel );
+        "got mask %dx%d, %u bits\n", bitmap.bmWidth, bitmap.bmHeight, bitmap.bmBitsPixel );
     DeleteObject( info.hbmMask );
     DeleteObject( info.hbmColor );
 
@@ -3486,17 +3488,19 @@ static void check_foreign_icon( HICON icon, int kind )
     DeleteObject( infoex.hbmMask );
     DeleteObject( infoex.hbmColor );
 
-    ret = draw_test_icon( icon, size, &left, &right );
+    ret = draw_test_icon( icon, size, &left, &right, &top );
     ok( ret, "DrawIconEx failed, error %lu\n", GetLastError() );
     ok( left == expect || (kind == ICON_ALPHA && left == 0xff7e7e), "got left %06lx, expected %06lx\n", left, expect );
     ok( right == 0xffffff, "got right %06lx\n", right );
+    ok( top == (kind == ICON_LARGE ? 0x0000ff : left), "got top %06lx\n", top );
 
     copy = CopyIcon( icon );
     ok( !!copy && copy != icon, "CopyIcon failed, error %lu\n", GetLastError() );
-    left = right = 0;
-    draw_test_icon( copy, size, &left, &right );
+    left = right = top = 0;
+    draw_test_icon( copy, size, &left, &right, &top );
     ok( left == expect || (kind == ICON_ALPHA && left == 0xff7e7e), "copy: got left %06lx, expected %06lx\n", left, expect );
     ok( right == 0xffffff, "copy: got right %06lx\n", right );
+    ok( top == (kind == ICON_LARGE ? 0x0000ff : left), "copy: got top %06lx\n", top );
     ok( DestroyIcon( copy ), "the copy is not ours\n" );
 
     copy = CopyImage( icon, kind == ICON_CURSOR ? IMAGE_CURSOR : IMAGE_ICON, 16, 16, 0 );
@@ -3504,7 +3508,7 @@ static void check_foreign_icon( HICON icon, int kind )
     memset( &info, 0, sizeof(info) );
     GetIconInfo( copy, &info );
     GetObjectA( info.hbmMask, sizeof(bitmap), &bitmap );
-    ok( bitmap.bmWidth == 16, "got width %ld\n", bitmap.bmWidth );
+    ok( bitmap.bmWidth == 16, "got width %d\n", bitmap.bmWidth );
     DeleteObject( info.hbmMask );
     DeleteObject( info.hbmColor );
     DestroyIcon( copy );
@@ -3522,7 +3526,7 @@ static void check_foreign_icon( HICON icon, int kind )
 
 static void check_icon_gone( HICON icon )
 {
-    COLORREF left, right;
+    COLORREF left, right, top;
     ICONINFO info;
 
     SetLastError( 0xdeadbeef );
@@ -3532,7 +3536,7 @@ static void check_icon_gone( HICON icon )
     ok( !CopyIcon( icon ), "CopyIcon succeeded\n" );
     ok( GetLastError() == ERROR_INVALID_CURSOR_HANDLE, "got error %lu\n", GetLastError() );
     SetLastError( 0xdeadbeef );
-    ok( !draw_test_icon( icon, 32, &left, &right ), "DrawIconEx succeeded\n" );
+    ok( !draw_test_icon( icon, 32, &left, &right, &top ), "DrawIconEx succeeded\n" );
     ok( GetLastError() == ERROR_INVALID_CURSOR_HANDLE, "got error %lu\n", GetLastError() );
 }
 
