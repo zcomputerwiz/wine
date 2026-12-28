@@ -61,6 +61,13 @@ static HRESULT WINAPI BackgroundCopyManager_CreateJob(IBackgroundCopyManager *if
 
     TRACE("(%s %d %p %p)\n", debugstr_w(DisplayName), Type, pJobId, ppJob);
 
+    /* Uploads are not implemented. The same error as for a type that does not exist. */
+    if (Type != BG_JOB_TYPE_DOWNLOAD)
+    {
+        FIXME("type %d is not supported\n", Type);
+        return E_NOTIMPL;
+    }
+
     hres = BackgroundCopyJobConstructor(DisplayName, Type, pJobId, &job);
     if (FAILED(hres))
         return hres;

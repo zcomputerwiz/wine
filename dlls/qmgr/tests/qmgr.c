@@ -100,6 +100,36 @@ static void test_EnumJobs(void)
     IBackgroundCopyManager_Release(manager);
 }
 
+static void test_job_types(void)
+{
+    static const struct { int type; HRESULT hr; BOOL todo; } tests[] =
+    {
+        { BG_JOB_TYPE_DOWNLOAD, S_OK },
+        { BG_JOB_TYPE_UPLOAD, S_OK, TRUE },
+        { BG_JOB_TYPE_UPLOAD_REPLY, S_OK, TRUE },
+        { BG_JOB_TYPE_UPLOAD_REPLY + 1, E_NOTIMPL },
+        { 99, E_NOTIMPL },
+    };
+    IBackgroundCopyManager *manager;
+    IBackgroundCopyJob *job;
+    unsigned int i;
+    HRESULT hr;
+    GUID id;
+
+    hr = CoCreateInstance(&CLSID_BackgroundCopyManager, NULL, CLSCTX_LOCAL_SERVER, &IID_IBackgroundCopyManager, (void **)&manager);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        job = NULL;
+        hr = IBackgroundCopyManager_CreateJob(manager, L"Test", tests[i].type, &id, &job);
+        todo_wine_if(tests[i].todo) ok(hr == tests[i].hr, "type %d: got %#lx\n", tests[i].type, hr);
+        if (hr != S_OK) continue;
+        IBackgroundCopyJob_Cancel(job);
+        IBackgroundCopyJob_Release(job);
+    }
+    IBackgroundCopyManager_Release(manager);
+}
+
 static void run_child(WCHAR *secret)
 {
     WCHAR cmdline[MAX_PATH];
@@ -202,6 +232,7 @@ START_TEST(qmgr)
     else
     {
         test_CreateJob();
+    test_job_types();
         test_EnumJobs();
         test_globalness();
     }
