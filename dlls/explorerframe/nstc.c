@@ -26,6 +26,7 @@
 #include "winbase.h"
 #include "winuser.h"
 #include "shellapi.h"
+#include "shlwapi.h"
 #include "commctrl.h"
 #include "commoncontrols.h"
 
@@ -267,51 +268,77 @@ static nstc_root *root_for_treeitem(NSTC2Impl *This, HTREEITEM hitem)
     return root;
 }
 
-/* Find a shellitem in the tree, starting from the given node. */
+/* Find a shellitem in the tree among the given node, its later siblings and what is below them. pidl is the item's
+ * list from this level on. Only the way to the item is searched: a folder can have thousands of others beside it. */
 static HTREEITEM search_for_shellitem(NSTC2Impl *This, HTREEITEM node,
-                                      IShellItem *psi)
+                                      IShellItem *psi, LPCITEMIDLIST pidl)
 {
+    LPCITEMIDLIST next = pidl->mkid.cb ? ILGetNext(pidl) : pidl;
+    BOOL last = !next->mkid.cb;
+    LPITEMIDLIST id, pidl_node;
+    HTREEITEM result = NULL;
     IShellItem *psi_node;
-    HTREEITEM next, result = NULL;
-    HRESULT hr;
+    BOOL match;
     int cmpo;
+
     TRACE("%p, %p, %p\n", This, node, psi);
 
-    /* Check this node */
-    psi_node = shellitem_from_treeitem(This, node);
-    hr = IShellItem_Compare(psi, psi_node, SICHINT_DISPLAY, &cmpo);
-    if(hr == S_OK)
-        return node;
-
-    /* Any children? */
-    next = (HTREEITEM)SendMessageW(This->hwnd_tv, TVM_GETNEXTITEM,
-                                   TVGN_CHILD, (LPARAM)node);
-    if(next)
+    if(!(id = ILCloneFirst(pidl))) return NULL;
+    for(; node && !result; node = (HTREEITEM)SendMessageW(This->hwnd_tv, TVM_GETNEXTITEM, TVGN_NEXT, (LPARAM)node))
     {
-        result = search_for_shellitem(This, next, psi);
-        if(result) return result;
-    }
+        psi_node = shellitem_from_treeitem(This, node);
+        if(FAILED(SHGetIDListFromObject((IUnknown*)psi_node, &pidl_node))) continue;
+        match = ILIsEqual(ILFindLastID(pidl_node), id);
+        ILFree(pidl_node);
+        if(!match) continue;
 
-    /* Try our next sibling. */
-    next = (HTREEITEM)SendMessageW(This->hwnd_tv, TVM_GETNEXTITEM,
-                                   TVGN_NEXT, (LPARAM)node);
-    if(next)
-        result = search_for_shellitem(This, next, psi);
+        /* the names in the lists are not always complete: ask the items */
+        if(last)
+        {
+            if(IShellItem_Compare(psi, psi_node, SICHINT_DISPLAY, &cmpo) == S_OK) result = node;
+        }
+        else
+        {
+            HTREEITEM child = (HTREEITEM)SendMessageW(This->hwnd_tv, TVM_GETNEXTITEM, TVGN_CHILD, (LPARAM)node);
+            if(child) result = search_for_shellitem(This, child, psi, next);
+        }
+    }
+    ILFree(id);
 
     return result;
 }
 
 static HTREEITEM treeitem_from_shellitem(NSTC2Impl *This, IShellItem *psi)
 {
-    HTREEITEM root;
+    LPITEMIDLIST pidl, pidl_root;
+    HTREEITEM result = NULL;
+    nstc_root *root;
+    int cmpo;
+
     TRACE("%p, %p\n", This, psi);
 
-    root = (HTREEITEM)SendMessageW(This->hwnd_tv, TVM_GETNEXTITEM,
-                                   TVGN_ROOT, 0);
-    if(!root)
-        return NULL;
+    if(FAILED(SHGetIDListFromObject((IUnknown*)psi, &pidl))) return NULL;
+    LIST_FOR_EACH_ENTRY(root, &This->roots, nstc_root, entry)
+    {
+        LPCITEMIDLIST below = pidl, id;
+        HTREEITEM child;
 
-    return search_for_shellitem(This, root, psi);
+        if(IShellItem_Compare(psi, root->psi, SICHINT_DISPLAY, &cmpo) == S_OK) result = root->htreeitem;
+        else if(SUCCEEDED(SHGetIDListFromObject((IUnknown*)root->psi, &pidl_root)))
+        {
+            if(ILIsParent(pidl_root, pidl, FALSE))
+            {
+                for(id = pidl_root; id->mkid.cb; id = ILGetNext(id)) below = ILGetNext(below);
+                child = (HTREEITEM)SendMessageW(This->hwnd_tv, TVM_GETNEXTITEM, TVGN_CHILD, (LPARAM)root->htreeitem);
+                if(child && below->mkid.cb) result = search_for_shellitem(This, child, psi, below);
+            }
+            ILFree(pidl_root);
+        }
+        if(result) break;
+    }
+    ILFree(pidl);
+
+    return result;
 }
 
 static int get_icon(LPCITEMIDLIST lpi, UINT extra_flags)
@@ -326,8 +353,8 @@ static int get_icon(LPCITEMIDLIST lpi, UINT extra_flags)
 }
 
 /* Insert a shellitem into the given place in the tree and return the
-   resulting treeitem. */
-static HTREEITEM insert_shellitem(NSTC2Impl *This, IShellItem *psi,
+   resulting treeitem. Without a name the item is asked for it later. */
+static HTREEITEM insert_shellitem(NSTC2Impl *This, IShellItem *psi, WCHAR *name,
                                   HTREEITEM hParent, HTREEITEM hInsertAfter)
 {
     TVINSERTSTRUCTW tvins;
@@ -338,7 +365,7 @@ static HTREEITEM insert_shellitem(NSTC2Impl *This, IShellItem *psi,
     tvi->mask = TVIF_PARAM | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_TEXT;
     tvi->cChildren = I_CHILDRENCALLBACK;
     tvi->iImage = tvi->iSelectedImage = I_IMAGECALLBACK;
-    tvi->pszText = LPSTR_TEXTCALLBACKW;
+    tvi->pszText = name ? name : LPSTR_TEXTCALLBACKW;
 
     /* Every treeitem contains a pointer to the corresponding ShellItem. */
     tvi->lParam = (LPARAM)psi;
@@ -375,17 +402,25 @@ static UINT fill_sublevel(NSTC2Impl *This, HTREEITEM hitem)
             hr = IShellFolder_EnumObjects(psf, NULL, root->enum_flags, &peidl);
             if(SUCCEEDED(hr))
             {
+                WCHAR text[MAX_PATH], *name;
                 LPITEMIDLIST pidl;
                 IShellItem *psi;
                 ULONG fetched;
+                STRRET str;
 
                 while( S_OK == IEnumIDList_Next(peidl, 1, &pidl, &fetched) )
                 {
+                    /* the tree wants the names of all items for its width, and an item that is asked for its name
+                     * opens its folder from the desktop on */
+                    name = NULL;
+                    if(SUCCEEDED(IShellFolder_GetDisplayNameOf(psf, pidl, SHGDN_NORMAL, &str)) &&
+                       SUCCEEDED(StrRetToBufW(&str, pidl, text, ARRAY_SIZE(text)))) name = text;
+
                     hr = SHCreateShellItem(NULL, psf , pidl, &psi);
                     ILFree(pidl);
                     if(SUCCEEDED(hr))
                     {
-                        if(insert_shellitem(This, psi, hitem, NULL))
+                        if(insert_shellitem(This, psi, name, hitem, NULL))
                         {
                             events_OnItemAdded(This, psi, FALSE);
                             added++;
@@ -512,13 +547,29 @@ static LRESULT create_namespacetree(HWND hWnd, CREATESTRUCTW *crs)
     return TRUE;
 }
 
+static BOOL is_item_in_sight(NSTC2Impl *This, HTREEITEM hitem)
+{
+    RECT rc, client;
+
+    *(HTREEITEM *)&rc = hitem;
+    if(!hitem || !SendMessageW(This->hwnd_tv, TVM_GETITEMRECT, FALSE, (LPARAM)&rc)) return FALSE;
+    GetClientRect(This->hwnd_tv, &client);
+    return rc.top >= 0 && rc.bottom <= client.bottom;
+}
+
 static LRESULT resize_namespacetree(NSTC2Impl *This)
 {
+    HTREEITEM selected = (HTREEITEM)SendMessageW(This->hwnd_tv, TVM_GETNEXTITEM, TVGN_CARET, 0);
+    BOOL in_sight = is_item_in_sight(This, selected);
     RECT rc;
     TRACE("%p\n", This);
 
     GetClientRect(This->hwnd_main, &rc);
     MoveWindow(This->hwnd_tv, 0, 0, rc.right-rc.left, rc.bottom-rc.top, TRUE);
+
+    /* A window is laid out more than once while it opens: the folder that was in sight stays there. */
+    if(in_sight && !is_item_in_sight(This, selected))
+        SendMessageW(This->hwnd_tv, TVM_ENSUREVISIBLE, 0, (LPARAM)selected);
 
     return TRUE;
 }
@@ -1006,7 +1057,7 @@ static HRESULT WINAPI NSTC2_fnInsertRoot(INameSpaceTreeControl2* iface,
     else
         add_after_hitem = LIST_ENTRY(add_after_entry, nstc_root, entry)->htreeitem;
 
-    new_root->htreeitem = insert_shellitem(This, psiRoot, TVI_ROOT, add_after_hitem);
+    new_root->htreeitem = insert_shellitem(This, psiRoot, NULL, TVI_ROOT, add_after_hitem);
     if(!new_root->htreeitem)
     {
         WARN("Failed to add the root.\n");
