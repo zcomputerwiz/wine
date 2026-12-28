@@ -386,7 +386,9 @@ static unsigned int get_window_dpi( struct window *win )
 /* link a window at the right place in the siblings list */
 static int link_window( struct window *win, struct window *previous )
 {
-    bool topmost = is_topmost( win );
+    bool child = !is_desktop_window( win->parent );  /* WineExplorer: as on Windows, its WS_EX_TOPMOST is a bit without effect */
+    bool topmost = !child && is_topmost( win );
+    bool above_owner = previous != WINPTR_NOTOPMOST;  /* WineExplorer: there the owner follows, see swp_owner_popups */
     struct list *old_prev;
 
     if (previous == WINPTR_NOTOPMOST)
@@ -412,13 +414,13 @@ static int link_window( struct window *win, struct window *previous )
     else if (previous == WINPTR_TOP)
     {
         struct list *entry = win->parent->children.next;
-        if (!topmost)  /* put it above the first non-topmost window */
+        if (!topmost && !child)  /* put it above the first non-topmost window */
         {
             while (entry != &win->parent->children)
             {
                 struct window *next = LIST_ENTRY( entry, struct window, entry );
                 if (!is_topmost( next )) break;
-                if (next->handle == win->owner)  /* keep it above owner */
+                if (above_owner && next->handle == win->owner)  /* keep it above owner */
                 {
                     topmost = true;
                     break;
@@ -431,14 +433,10 @@ static int link_window( struct window *win, struct window *previous )
     else
     {
         list_add_after( &previous->entry, &win->entry );
-        if (!is_topmost( previous )) topmost = false;
-        else if (previous->owner == win->handle) topmost = true;  /* WineExplorer: HWND_TOPMOST for the owner, see swp_owner_popups */
-        else
-        {
-            struct window *next = get_next_window( win );
-            if (next && is_topmost( next )) topmost = true;
-        }
+        topmost = is_topmost( previous );  /* WineExplorer: as on Windows, whatever comes after it */
     }
+
+    if (child) topmost = is_topmost( win );  /* unchanged */
 
     SHARED_WRITE_BEGIN( win->shared, window_shm_t )
     {
@@ -2751,7 +2749,7 @@ DECL_HANDLER(get_desktop_window)
             SHARED_WRITE_BEGIN( desktop->top_window->shared, window_shm_t )
             {
                 bool ansi = false;
-                memset( (void *)&shared->info, 0, sizeof(info) );
+                memset( (void *)&shared->info, 0, sizeof(shared->info) );
                 shared->info.style.ws = WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
                 shared->info.wndproc = get_class_wndproc( desktop->top_window->class, &ansi );
                 shared->ansi = ansi;
@@ -2774,7 +2772,7 @@ DECL_HANDLER(get_desktop_window)
             SHARED_WRITE_BEGIN( desktop->msg_window->shared, window_shm_t )
             {
                 bool ansi = false;
-                memset( (void *)&shared->info, 0, sizeof(info) );
+                memset( (void *)&shared->info, 0, sizeof(shared->info) );
                 shared->info.style.ws = WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
                 shared->info.wndproc = get_class_wndproc( desktop->msg_window->class, &ansi );
                 shared->ansi = ansi;

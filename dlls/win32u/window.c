@@ -4330,8 +4330,41 @@ static UINT calc_ncsize( WINDOWPOS *winpos, const struct window_rects *old_rects
     return wvr_flags;
 }
 
+/* WineExplorer: internal flag, a popup that moves together with its owner: the place is final */
+#define SWP_WINE_WITH_OWNER 0x40000000
+
+#define SWP_OWNED_POPUP_FLAGS (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_DEFERERASE | SWP_WINE_WITH_OWNER)
+
+static BOOL is_topmost( HWND hwnd )
+{
+    return !!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_TOPMOST);
+}
+
+/* WineExplorer: the topmost ones among the popups of the window and their popups; the caller frees the list */
+static HWND *list_topmost_popups( HWND hwnd, unsigned int *count )
+{
+    HWND owner, *list = list_window_children( 0 );
+    unsigned int i;
+
+    *count = 0;
+    for (i = 0; list && list[i] && is_topmost( list[i] ); i++)
+    {
+        for (owner = get_window_relative( list[i], GW_OWNER ); owner && owner != hwnd; owner = get_window_relative( owner, GW_OWNER )) {}
+        if (owner) list[(*count)++] = list[i];
+    }
+    return list;
+}
+
+static BOOL has_topmost_popup( HWND hwnd )
+{
+    unsigned int count;
+
+    free( list_topmost_popups( hwnd, &count ));
+    return count > 0;
+}
+
 /* fix redundant flags and values in the WINDOWPOS structure */
-static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int parent_x, int parent_y )
+static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int parent_x, int parent_y, BOOL with_owner )
 {
     HWND parent;
     WND *win = get_win_ptr( winpos->hwnd );
@@ -4405,13 +4438,15 @@ static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int
     }
     else if (winpos->hwndInsertAfter == HWND_NOTOPMOST)
     {
-        if (!(win->dwExStyle & WS_EX_TOPMOST))
+        if (!(win->dwExStyle & WS_EX_TOPMOST) && !has_topmost_popup( winpos->hwnd ))
             winpos->flags |= SWP_NOZORDER;
     }
     else
     {
         if ((winpos->hwnd == winpos->hwndInsertAfter) ||
-            (winpos->hwnd == get_window_relative( winpos->hwndInsertAfter, GW_HWNDNEXT )))
+            (winpos->hwnd == get_window_relative( winpos->hwndInsertAfter, GW_HWNDNEXT ) &&
+             /* a popup that becomes topmost with its owner can be there already */
+             !(with_owner && !(win->dwExStyle & WS_EX_TOPMOST) && is_topmost( winpos->hwndInsertAfter ))))
             winpos->flags |= SWP_NOZORDER;
     }
  done:
@@ -4425,19 +4460,30 @@ static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int
  * fix Z order taking into account owned popups -
  * basically we need to maintain them above the window that owns them
  *
+ * WineExplorer: as on Windows, a window that becomes topmost takes its popups along, and HWND_NOTOPMOST for a window
+ * is for its popups and its owner too.
+ *
  * FIXME: hide/show owned popups when owner visibility changes.
  */
-static HWND swp_owner_popups( HWND hwnd, HWND after )
+static HWND swp_owner_popups( HWND hwnd, HWND after, UINT flags, BOOL with_owner )
 {
+    BOOL lower = after == HWND_NOTOPMOST && !(flags & SWP_NOZORDER);
     HWND owner, *list = NULL;
-    unsigned int i;
+    unsigned int i, count;
 
     TRACE( "(%p) after = %p\n", hwnd, after );
 
     if (get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) return after;
 
-    if ((owner = get_window_relative( hwnd, GW_OWNER )))
+    if (with_owner && after == HWND_NOTOPMOST) return after;  /* the caller looks after its popups */
+
+    if (!with_owner && (owner = get_window_relative( hwnd, GW_OWNER )))
     {
+        /* not waiting for the owner when it is another thread's, which may hang */
+        if (lower && is_topmost( owner ))
+            NtUserSetWindowPos( owner, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                                SWP_NOSENDCHANGING | SWP_DEFERERASE | SWP_ASYNCWINDOWPOS );
+
         /* make sure this popup stays above the owner */
 
         if (after != HWND_TOPMOST)
@@ -4450,8 +4496,14 @@ static HWND swp_owner_popups( HWND hwnd, HWND after )
 
                 if (list[i] == owner)
                 {
-                    if (i > 0) after = list[i-1];
-                    else after = topmost ? HWND_TOPMOST : HWND_TOP;
+                    if (!topmost && (!i || is_topmost( list[i-1] )))
+                    {
+                        /* the first window that is not topmost; behind a topmost one the popup would be topmost too */
+                        if (after != HWND_TOP && is_topmost( hwnd )) after = HWND_NOTOPMOST;
+                        else after = HWND_TOP;
+                    }
+                    else if (i > 0) after = list[i-1];
+                    else after = HWND_TOPMOST;
                     break;
                 }
 
@@ -4465,6 +4517,18 @@ static HWND swp_owner_popups( HWND hwnd, HWND after )
     }
 
     if (after == HWND_BOTTOM) goto done;
+    /* a topmost window that goes behind an ordinary one loses the mark in the server */
+    if (after == HWND_NOTOPMOST || (after != HWND_TOP && after != HWND_TOPMOST && is_topmost( hwnd ) && !is_topmost( after )))
+        lower = !(flags & SWP_NOZORDER);
+    if (lower)
+    {
+        /* the mark goes from all popups first, from back to front, so that their order stays */
+        free( list );
+        list = list_topmost_popups( hwnd, &count );
+        while (list && count--) NtUserSetWindowPos( list[count], HWND_NOTOPMOST, 0, 0, 0, 0, SWP_OWNED_POPUP_FLAGS );
+        free( list );
+        list = NULL;
+    }
     if (!list && !(list = list_window_children( 0 ))) goto done;
 
     i = 0;
@@ -4492,8 +4556,7 @@ static HWND swp_owner_popups( HWND hwnd, HWND after )
         if (list[i] == hwnd) break;
         if (get_window_relative( list[i], GW_OWNER ) != hwnd) continue;
         TRACE( "moving %p owned by %p after %p\n", list[i], hwnd, after );
-        NtUserSetWindowPos( list[i], after, 0, 0, 0, 0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_DEFERERASE );
+        NtUserSetWindowPos( list[i], after, 0, 0, 0, 0, SWP_OWNED_POPUP_FLAGS );
         after = list[i];
     }
 
@@ -4651,8 +4714,9 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
     struct window_surface *surface;
     struct window_rects old_rects, new_rects;
     UINT orig_flags, context, old_dpi = 0;
-    BOOL ret = FALSE, activates;
+    BOOL ret = FALSE, activates, with_owner = !!(winpos->flags & SWP_WINE_WITH_OWNER);
 
+    winpos->flags &= ~SWP_WINE_WITH_OWNER;
     orig_flags = winpos->flags;
 
     /* First, check z-order arguments.  */
@@ -4699,12 +4763,12 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
     if (!calc_winpos( winpos, &old_rects, &new_rects )) goto done;
 
     /* Fix redundant flags */
-    if (!fixup_swp_flags( winpos, &old_rects.window, parent_x, parent_y )) goto done;
+    if (!fixup_swp_flags( winpos, &old_rects.window, parent_x, parent_y, with_owner )) goto done;
 
     if((winpos->flags & (SWP_NOZORDER | SWP_HIDEWINDOW | SWP_SHOWWINDOW)) != SWP_NOZORDER)
     {
         if (NtUserGetAncestor( winpos->hwnd, GA_PARENT ) == get_desktop_window())
-            winpos->hwndInsertAfter = swp_owner_popups( winpos->hwnd, winpos->hwndInsertAfter );
+            winpos->hwndInsertAfter = swp_owner_popups( winpos->hwnd, winpos->hwndInsertAfter, winpos->flags, with_owner );
     }
 
     /* Common operations */

@@ -12435,7 +12435,6 @@ static void reset_window_state(HWND *state, int n)
         if (state[i])
         {
             swp_after(state[i], HWND_NOTOPMOST);
-            todo_wine_if(i == 5) /* FIXME: remove once Wine is fixed */
             ok(!is_topmost(state[i]), "%d: hwnd %p is still topmost\n", i, state[i]);
             swp_after(state[i], HWND_TOP);
         }
@@ -12459,7 +12458,6 @@ static void test_topmost_owner(void)
 
     SetWindowPos(owner, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
-    todo_wine
     ok(!is_topmost(popup), "popup should NOT be topmost\n");
 
     SetWindowPos(popup, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE);
@@ -12470,6 +12468,175 @@ static void test_topmost_owner(void)
     ok(is_topmost(popup), "popup should be topmost\n");
 
     DestroyWindow(owner);
+}
+
+struct topmost_owner
+{
+    HANDLE ready, stop;
+    HWND hwnd;
+};
+
+static DWORD WINAPI topmost_owner_thread(void *arg)
+{
+    struct topmost_owner *owner = arg;
+    MSG msg;
+
+    owner->hwnd = create_tool_window(WS_POPUP | WS_VISIBLE, 0);
+    SetEvent(owner->ready);
+    while (MsgWaitForMultipleObjects(1, &owner->stop, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
+        while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    DestroyWindow(owner->hwnd);
+    return 0;
+}
+
+static void test_topmost_owner_thread(void)
+{
+    struct topmost_owner owner = { CreateEventA(NULL, FALSE, FALSE, NULL), CreateEventA(NULL, FALSE, FALSE, NULL) };
+    HANDLE thread = CreateThread(NULL, 0, topmost_owner_thread, &owner, 0, NULL);
+    HWND popup;
+
+    ok(!WaitForSingleObject(owner.ready, 5000), "the thread has no window\n");
+    popup = create_tool_window(WS_POPUP | WS_VISIBLE, owner.hwnd);
+    SetWindowPos(owner.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    flush_events(TRUE);
+    ok(is_topmost(owner.hwnd), "owner is not topmost\n");
+    ok(is_topmost(popup), "popup is not topmost\n");
+
+    SetWindowPos(popup, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    todo_wine ok(!is_topmost(popup), "popup is still topmost right after the call\n");
+    flush_events(TRUE);  /* both threads look at their messages */
+    ok(!is_topmost(owner.hwnd), "owner is still topmost\n");
+    ok(!is_topmost(popup), "popup is still topmost\n");
+
+    DestroyWindow(popup);
+    SetEvent(owner.stop);
+    ok(!WaitForSingleObject(thread, 5000), "the thread does not end\n");
+    CloseHandle(thread);
+    CloseHandle(owner.ready);
+    CloseHandle(owner.stop);
+}
+
+/* a child keeps WS_EX_TOPMOST from its creation, but it has no effect and does not spread */
+static void test_topmost_children(void)
+{
+    HWND parent = create_tool_window(WS_POPUP, 0), child[3], hwnd;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(child); i++)
+        child[i] = CreateWindowExA(i ? 0 : WS_EX_TOPMOST, "static", "", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, parent, 0, 0, NULL);
+    ok(is_topmost(child[0]), "child 0 has no mark\n");
+
+    SetWindowPos(child[1], child[0], 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    ok(!is_topmost(child[1]), "child 1 got the mark from child 0\n");
+    SetWindowPos(child[2], HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    ok(!is_topmost(child[2]), "child 2 got the mark\n");
+    hwnd = GetWindow(parent, GW_CHILD);
+    ok(hwnd == child[2], "child 2 is not at the top\n");
+    SetWindowPos(child[1], child[0], 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    ok(!is_topmost(child[1]), "child 1 got the mark from child 0\n");
+    SetWindowPos(child[0], HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    ok(is_topmost(child[0]), "child 0 lost the mark\n");
+    hwnd = GetWindow(child[0], GW_HWNDNEXT);
+    ok(!hwnd, "child 0 is not at the bottom\n");
+    DestroyWindow(parent);
+}
+
+/* what a topmost window does to its popups and its owner: O owns P and Q, P owns G; T and U are others. A step names a
+ * window and its place: ^ HWND_TOPMOST, _ HWND_NOTOPMOST, t HWND_TOP, or > and the window to be behind. Then come the topmost ones. */
+static void test_topmost_popups(void)
+{
+    static const char names[] = "GPQOTU";
+    static const struct { const char *steps, *topmost; } tests[] =
+    {
+        { "O^", "GPQO" },
+        { "O^ O_", "" },
+        { "P^", "GP" },
+        { "P^ P_", "" },
+        { "P^ G_", "" },
+        { "P^ O_", "" },
+        { "P^ O^", "GPQO" },
+        { "Q^ O^", "GPQO" },
+        { "Q^ O^ O_", "" },
+        { "P^ Q^ O^ O_", "" },
+        { "O^ P_", "" },
+        { "O^ Q_", "" },
+        { "O^ G_", "" },
+        { "O^ P_ O^ Q_ O^", "GPQO" },
+        { "O^ Ot", "GPQO" },
+        { "O^ Pt", "GPQO" },
+        { "P^ Ot", "GP" },
+        { "G^", "G" },
+        { "G^ P_", "" },
+        { "G^ O_", "" },
+        { "G^ Q_", "G" },
+        { "G^ O^", "GPQO" },
+        { "T^ P>T", "GPT" },
+        { "T^ O>T", "GPQOT" },
+        { "T^ O>T O_", "T" },
+        { "T^ U^ O>U", "GPQOTU" },
+        { "T^ P_", "T" },
+        { "T^ Ot", "T" },
+        { "O^ T^ P>T", "GPQOT" },
+        { "O^ T^ O_", "T" },
+        { "P^ T^ O_", "T" },
+        { "P^ Tt O_", "" },
+        { "O^ Tt G_", "" },
+        { "U^ T>U", "TU" },
+        { "P^ G^ P>U", "" },
+        { "O^ O>U", "" },
+    };
+    static const DWORD show[] = { 0, WS_VISIBLE };
+    HWND windows[ARRAY_SIZE(names) - 1], after;
+    char topmost[ARRAY_SIZE(names)];
+    unsigned int i, j, k, len;
+    const char *step;
+
+    for (i = 0; i < ARRAY_SIZE(tests) * ARRAY_SIZE(show); i++)
+    {
+        const char *steps = tests[i / 2].steps;
+
+        windows[5] = create_tool_window(WS_POPUP | show[i % 2], 0);
+        windows[4] = create_tool_window(WS_POPUP | show[i % 2], 0);
+        windows[3] = create_tool_window(WS_POPUP | show[i % 2], 0);
+        windows[1] = create_tool_window(WS_POPUP | show[i % 2], windows[3]);
+        windows[2] = create_tool_window(WS_POPUP | show[i % 2], windows[3]);
+        windows[0] = create_tool_window(WS_POPUP | show[i % 2], windows[1]);
+
+        for (step = steps; *step; step += strcspn(step, " "), step += strspn(step, " "))
+        {
+            if (step[1] == '^') after = HWND_TOPMOST;
+            else if (step[1] == '_') after = HWND_NOTOPMOST;
+            else if (step[1] == 't') after = HWND_TOP;
+            else after = windows[strchr(names, step[2]) - names];
+            SetWindowPos(windows[strchr(names, step[0]) - names], after, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+        }
+
+        for (j = len = 0; j < ARRAY_SIZE(windows); j++) if (is_topmost(windows[j])) topmost[len++] = names[j];
+        topmost[len] = 0;
+        ok(!strcmp(topmost, tests[i / 2].topmost) ||
+           /* hidden windows on Windows 11, where a popup can be behind its owner, and the place behind a topmost window
+            * makes topmost in some orders only */
+           broken(!(i % 2) && (!strcmp(steps, "P^ G_") || !strcmp(steps, "O^ G_") || !strcmp(steps, "O^ Tt G_") || strchr(steps, '>'))),
+           "%s, %s windows: topmost are \"%s\", expected \"%s\"\n", steps, i % 2 ? "visible" : "hidden", topmost, tests[i / 2].topmost);
+
+        /* a popup is above its owner; Windows does not keep that for hidden ones */
+        for (j = 0; j < 3; j++)
+        {
+            HWND owner = GetWindow(windows[j], GW_OWNER), hwnd;
+            for (hwnd = windows[j]; hwnd && hwnd != owner; hwnd = GetWindow(hwnd, GW_HWNDNEXT)) {}
+            ok(hwnd == owner || broken(!(i % 2)), "%s, %s windows: %c is below its owner\n", steps, i % 2 ? "visible" : "hidden", names[j]);
+        }
+        for (k = 0; k < ARRAY_SIZE(windows); k++) DestroyWindow(windows[k]);
+    }
+
+    /* SWP_NOZORDER: the place does not count, also when the window is shown */
+    windows[0] = create_tool_window(WS_POPUP, 0);
+    windows[1] = create_tool_window(WS_POPUP, windows[0]);
+    SetWindowPos(windows[0], HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    SetWindowPos(windows[1], HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+    ok(is_topmost(windows[0]), "owner is not topmost\n");
+    ok(is_topmost(windows[1]), "popup is not topmost\n");
+    DestroyWindow(windows[0]);
 }
 
 static void test_topmost(void)
@@ -12546,10 +12713,8 @@ static void test_topmost(void)
     ok(!is_topmost(hwnd2), "hwnd2 should NOT be topmost\n");
     check_z_order(hwnd, hwnd2, 0, owner, TRUE);
     swp_after(owner, HWND_TOPMOST);
-    todo_wine
     ok(is_topmost(owner), "owner should be topmost\n");
     ok(is_topmost(hwnd), "hwnd should be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd2), "hwnd2 should be topmost\n");
     swp_after(hwnd, HWND_NOTOPMOST);
     ok(!is_topmost(owner) || broken(is_topmost(owner)) /*win7 64-bit*/, "owner should NOT be topmost\n");
@@ -12627,10 +12792,8 @@ static void test_topmost(void)
 
     swp_after(hwnd, HWND_TOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd), "hwnd should be topmost\n");
     ok(is_topmost(hwnd_child), "child should be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd_child2), "child2 should be topmost\n");
     ok(is_topmost(hwnd_grandchild), "grandchild should be topmost\n");
     if (!is_wine) /* FIXME: remove once Wine is fixed */
@@ -12640,10 +12803,8 @@ static void test_topmost(void)
     swp_after(hwnd, HWND_NOTOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
-    todo_wine
     ok(!is_topmost(hwnd_child), "child should NOT be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
-    todo_wine
     ok(!is_topmost(hwnd_grandchild), "grandchild should NOT be topmost\n");
     if (!is_wine) /* FIXME: remove once Wine is fixed */
     check_z_order(hwnd, hwnd2, 0, owner, FALSE);
@@ -12653,10 +12814,8 @@ static void test_topmost(void)
 
     swp_after(hwnd, HWND_TOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd), "hwnd should be topmost\n");
     ok(is_topmost(hwnd_child), "child should be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd_child2), "child2 should be topmost\n");
     ok(is_topmost(hwnd_grandchild), "grandchild should be topmost\n");
     if (!is_wine) /* FIXME: remove once Wine is fixed */
@@ -12668,7 +12827,6 @@ static void test_topmost(void)
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
     ok(!is_topmost(hwnd_child), "child should NOT be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
-    todo_wine
     ok(!is_topmost(hwnd_grandchild), "grandchild should NOT be topmost\n");
     check_z_order(hwnd, hwnd2, 0, owner, FALSE);
     check_z_order(hwnd_child, hwnd_child2, 0, hwnd, FALSE);
@@ -12676,10 +12834,8 @@ static void test_topmost(void)
 
     swp_after(hwnd, HWND_TOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd), "hwnd should be topmost\n");
     ok(is_topmost(hwnd_child), "child should be topmost\n");
-    todo_wine
     ok(is_topmost(hwnd_child2), "child2 should be topmost\n");
     ok(is_topmost(hwnd_grandchild), "grandchild should be topmost\n");
     if (!is_wine) /* FIXME: remove once Wine is fixed */
@@ -12689,10 +12845,8 @@ static void test_topmost(void)
     swp_after(hwnd_grandchild, HWND_NOTOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
-    todo_wine
     ok(!is_topmost(hwnd_child), "child should NOT be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
-    todo_wine
     ok(!is_topmost(hwnd_grandchild), "grandchild should NOT be topmost\n");
     check_z_order(hwnd, hwnd2, 0, owner, FALSE);
     if (!is_wine) /* FIXME: remove once Wine is fixed */
@@ -12722,10 +12876,8 @@ static void test_topmost(void)
     swp_after(hwnd, HWND_NOTOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
-    todo_wine
     ok(!is_topmost(hwnd_child), "child should NOT be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
-    todo_wine
     ok(!is_topmost(hwnd_grandchild) || broken(is_topmost(hwnd_grandchild))/*win2008 64-bit*/, "grandchild should NOT be topmost\n");
     if (!is_wine) /* FIXME: remove once Wine is fixed */
         check_z_order(hwnd, hwnd2, 0, owner, FALSE);
@@ -12746,10 +12898,8 @@ static void test_topmost(void)
     swp_after(hwnd, HWND_NOTOPMOST);
     ok(!is_topmost(owner), "owner should NOT be topmost\n");
     ok(!is_topmost(hwnd), "hwnd should NOT be topmost\n");
-    todo_wine
     ok(!is_topmost(hwnd_child), "child should NOT be topmost\n");
     ok(!is_topmost(hwnd_child2), "child2 should NOT be topmost\n");
-    todo_wine
     ok(!is_topmost(hwnd_grandchild), "grandchild should NOT be topmost\n");
     if (!is_wine) /* FIXME: remove once Wine is fixed */
         check_z_order(hwnd, hwnd2, 0, owner, FALSE);
@@ -16749,6 +16899,9 @@ START_TEST(win)
      * state of hwndMain and hwndMain2 windows.
      */
     test_topmost_owner();
+    test_topmost_popups();
+    test_topmost_owner_thread();
+    test_topmost_children();
     test_topmost();
 
     test_shell_window();
