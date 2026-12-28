@@ -86,6 +86,7 @@ typedef struct schan_credentials
 {
     ULONG credential_use;
     DWORD enabled_protocols;
+    DWORD flags;
     UINT64 credentials;
 } schan_credentials;
 
@@ -161,9 +162,10 @@ struct handshake_params
     SecBufferDesc *input;
     ULONG input_size;
     SecBufferDesc *output;
-    ULONG *input_offset;
+    ULONG *input_offset;    /* what was used before; not 0 when a handshake goes on after STATUS_PENDING */
     int *output_buffer_idx;
     ULONG *output_offset;
+    BOOL check_cert;        /* return STATUS_PENDING when the certificate of the server is there */
     enum control_token control_token;
     unsigned int alert_type;
     unsigned int alert_number;
