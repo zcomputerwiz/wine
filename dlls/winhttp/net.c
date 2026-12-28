@@ -135,102 +135,64 @@ static int deadline_sock_recv( struct netconn *conn, void *msg, size_t len, int 
     }
 }
 
+/* returns all reasons to refuse the certificate, as WINHTTP_CALLBACK_STATUS_FLAG_* values */
 static DWORD netconn_verify_cert( PCCERT_CONTEXT cert, WCHAR *server, DWORD security_flags, BOOL check_revocation,
                                   PCCERT_CHAIN_CONTEXT *ret_chain )
 {
-    HCERTSTORE store = cert->hCertStore;
-    BOOL ret;
-    CERT_CHAIN_PARA chainPara = { sizeof(chainPara), { 0 } };
-    PCCERT_CHAIN_CONTEXT chain;
+    static const DWORD unknown_ca = CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_PARTIAL_CHAIN;
+    static const DWORD unknown_revocation = CERT_TRUST_IS_OFFLINE_REVOCATION | CERT_TRUST_REVOCATION_STATUS_UNKNOWN;
+    SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl_policy = { .cbSize = sizeof(ssl_policy) };
+    CERT_CHAIN_POLICY_PARA policy = { .cbSize = sizeof(policy) };
+    CERT_CHAIN_POLICY_STATUS policy_status = { .cbSize = sizeof(policy_status) };
+    CERT_CHAIN_PARA chain_para = { .cbSize = sizeof(chain_para) };
     char oid_server_auth[] = szOID_PKIX_KP_SERVER_AUTH;
     char *server_auth[] = { oid_server_auth };
-    DWORD err = ERROR_SUCCESS;
+    PCCERT_CHAIN_CONTEXT chain;
+    CERT_CHAIN_CONTEXT copy;
+    DWORD errors, ret = 0;
 
     TRACE("verifying %s\n", debugstr_w( server ));
     *ret_chain = NULL;
-    chainPara.RequestedUsage.Usage.cUsageIdentifier = 1;
-    chainPara.RequestedUsage.Usage.rgpszUsageIdentifier = server_auth;
-    ret = CertGetCertificateChain( NULL, cert, NULL, store, &chainPara,
-                                   check_revocation ? CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT : 0,
-                                   NULL, &chain );
-    if (ret)
+    chain_para.RequestedUsage.Usage.cUsageIdentifier = 1;
+    chain_para.RequestedUsage.Usage.rgpszUsageIdentifier = server_auth;
+    if (!CertGetCertificateChain( NULL, cert, NULL, cert->hCertStore, &chain_para,
+                                  check_revocation ? CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT : 0,
+                                  NULL, &chain ))
+        return WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR;
+
+    /* a reason that is ignored doesn't hide the others */
+    errors = chain->TrustStatus.dwErrorStatus;
+    if ((errors & CERT_TRUST_IS_NOT_TIME_VALID) && !(security_flags & SECURITY_FLAG_IGNORE_CERT_DATE_INVALID))
+        ret |= WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID;
+    if ((errors & unknown_ca) && !(security_flags & SECURITY_FLAG_IGNORE_UNKNOWN_CA))
+        ret |= WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA;
+    if ((errors & CERT_TRUST_IS_NOT_VALID_FOR_USAGE) && !(security_flags & SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE))
+        ret |= WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE;
+    if (errors & CERT_TRUST_IS_REVOKED)
+        ret |= WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED;
+    if (errors & ~(unknown_ca | unknown_revocation | CERT_TRUST_IS_NOT_TIME_VALID | CERT_TRUST_IS_NOT_VALID_FOR_USAGE |
+                   CERT_TRUST_IS_REVOKED))
+        ret |= WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT;
+    else if ((errors & unknown_revocation) && !(errors & CERT_TRUST_IS_REVOKED))
+        ret |= WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED;
+
+    /* The policy looks at the name only when the chain has no error. */
+    copy = *chain;
+    copy.TrustStatus.dwErrorStatus = 0;
+    ssl_policy.dwAuthType = AUTHTYPE_SERVER;
+    ssl_policy.pwszServerName = server;
+    ssl_policy.fdwChecks = security_flags;
+    policy.pvExtraPolicyPara = &ssl_policy;
+    if (CertVerifyCertificateChainPolicy( CERT_CHAIN_POLICY_SSL, &copy, &policy, &policy_status ) &&
+        policy_status.dwError)
     {
-        if (chain->TrustStatus.dwErrorStatus)
-        {
-            static const DWORD supportedErrors =
-                CERT_TRUST_IS_NOT_TIME_VALID |
-                CERT_TRUST_IS_UNTRUSTED_ROOT |
-                CERT_TRUST_IS_NOT_VALID_FOR_USAGE;
-
-            if (chain->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_TIME_VALID)
-            {
-                if (!(security_flags & SECURITY_FLAG_IGNORE_CERT_DATE_INVALID))
-                    err = ERROR_WINHTTP_SECURE_CERT_DATE_INVALID;
-            }
-            else if ((chain->TrustStatus.dwErrorStatus &
-                      CERT_TRUST_IS_UNTRUSTED_ROOT) ||
-                     (chain->TrustStatus.dwErrorStatus &
-                      CERT_TRUST_IS_PARTIAL_CHAIN))
-            {
-                if (!(security_flags & SECURITY_FLAG_IGNORE_UNKNOWN_CA))
-                    err = ERROR_WINHTTP_SECURE_INVALID_CA;
-            }
-            else if ((chain->TrustStatus.dwErrorStatus &
-                      CERT_TRUST_IS_OFFLINE_REVOCATION) ||
-                     (chain->TrustStatus.dwErrorStatus &
-                      CERT_TRUST_REVOCATION_STATUS_UNKNOWN))
-                err = ERROR_WINHTTP_SECURE_CERT_REV_FAILED;
-            else if (chain->TrustStatus.dwErrorStatus & CERT_TRUST_IS_REVOKED)
-                err = ERROR_WINHTTP_SECURE_CERT_REVOKED;
-            else if (chain->TrustStatus.dwErrorStatus &
-                CERT_TRUST_IS_NOT_VALID_FOR_USAGE)
-            {
-                if (!(security_flags & SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE))
-                    err = ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE;
-            }
-            else if (chain->TrustStatus.dwErrorStatus & ~supportedErrors)
-                err = ERROR_WINHTTP_SECURE_INVALID_CERT;
-        }
-        if (!err)
-        {
-            CERT_CHAIN_POLICY_PARA policyPara;
-            SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslExtraPolicyPara;
-            CERT_CHAIN_POLICY_STATUS policyStatus;
-            CERT_CHAIN_CONTEXT chainCopy;
-
-            /* Clear chain->TrustStatus.dwErrorStatus so
-             * CertVerifyCertificateChainPolicy will verify additional checks
-             * rather than stopping with an existing, ignored error.
-             */
-            memcpy(&chainCopy, chain, sizeof(chainCopy));
-            chainCopy.TrustStatus.dwErrorStatus = 0;
-            sslExtraPolicyPara.cbSize = sizeof(sslExtraPolicyPara);
-            sslExtraPolicyPara.dwAuthType = AUTHTYPE_SERVER;
-            sslExtraPolicyPara.pwszServerName = server;
-            sslExtraPolicyPara.fdwChecks = security_flags;
-            policyPara.cbSize = sizeof(policyPara);
-            policyPara.dwFlags = 0;
-            policyPara.pvExtraPolicyPara = &sslExtraPolicyPara;
-            ret = CertVerifyCertificateChainPolicy( CERT_CHAIN_POLICY_SSL,
-                                                    &chainCopy, &policyPara,
-                                                    &policyStatus );
-            /* Any error in the policy status indicates that the
-             * policy couldn't be verified.
-             */
-            if (ret && policyStatus.dwError)
-            {
-                if (policyStatus.dwError == CERT_E_CN_NO_MATCH)
-                    err = ERROR_WINHTTP_SECURE_CERT_CN_INVALID;
-                else
-                    err = ERROR_WINHTTP_SECURE_INVALID_CERT;
-            }
-        }
-        *ret_chain = chain;
+        if (policy_status.dwError == CERT_E_CN_NO_MATCH) ret |= WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID;
+        else ret |= WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT;
     }
-    else
-        err = ERROR_WINHTTP_SECURE_CHANNEL_ERROR;
-    TRACE( "returning %#lx\n", err );
-    return err;
+
+    *ret_chain = chain;
+    TRACE( "chain errors %#lx, returning %#lx\n", errors, ret );
+    return ret;
 }
 
 static BOOL winsock_loaded;
@@ -363,8 +325,9 @@ void netconn_release( struct netconn *conn )
     free(conn);
 }
 
+/* failure: the reasons for ERROR_WINHTTP_SECURE_FAILURE, WINHTTP_CALLBACK_STATUS_FLAG_* */
 DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD security_flags, CredHandle *cred_handle,
-                              BOOL check_revocation )
+                              BOOL check_revocation, DWORD *failure )
 {
     SecBuffer out_buf = {0, SECBUFFER_TOKEN, NULL}, in_bufs[2] = {{0, SECBUFFER_TOKEN}, {0, SECBUFFER_EMPTY}};
     SecBufferDesc out_desc = {SECBUFFER_VERSION, 1, &out_buf}, in_desc = {SECBUFFER_VERSION, 2, in_bufs};
@@ -380,6 +343,7 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
     const DWORD isc_req_flags = ISC_REQ_ALLOCATE_MEMORY|ISC_REQ_USE_SESSION_KEY|ISC_REQ_CONFIDENTIALITY
         |ISC_REQ_SEQUENCE_DETECT|ISC_REQ_REPLAY_DETECT|ISC_REQ_MANUAL_CRED_VALIDATION;
 
+    *failure = 0;
     if (!(read_buf = malloc( read_buf_size ))) return ERROR_OUTOFMEMORY;
 
     memset( &ctx, 0, sizeof(ctx) );
@@ -397,7 +361,7 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
             size = sock_send(conn->socket, out_buf.pvBuffer, out_buf.cbBuffer, NULL);
             if(size != out_buf.cbBuffer) {
                 ERR("send failed\n");
-                res = ERROR_WINHTTP_SECURE_CHANNEL_ERROR;
+                res = ERROR_WINHTTP_CONNECTION_ERROR;
                 break;
             }
 
@@ -423,7 +387,7 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
 
             new_read_buf = realloc(read_buf, read_buf_size + 1024);
             if(!new_read_buf) {
-                status = E_OUTOFMEMORY;
+                res = ERROR_OUTOFMEMORY;
                 break;
             }
 
@@ -436,8 +400,9 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
             size = deadline_sock_recv( conn, read_buf + in_bufs[0].cbBuffer,
                                        read_buf_size - in_bufs[0].cbBuffer, 0, &recv_err );
             if (size < 1) {
-                if (recv_err == ERROR_WINHTTP_TIMEOUT) { res = ERROR_WINHTTP_TIMEOUT; break; }
-                status = ERROR_WINHTTP_SECURE_CHANNEL_ERROR;
+                if (!size) res = ERROR_WINHTTP_CANNOT_CONNECT;
+                else if (recv_err == ERROR_WINHTTP_TIMEOUT || recv_err == WSAETIMEDOUT) res = ERROR_WINHTTP_TIMEOUT;
+                else res = ERROR_WINHTTP_CONNECTION_ERROR;
                 break;
             }
         }
@@ -462,10 +427,11 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
 
             status = QueryContextAttributesW(&ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT, (void*)&cert);
             if(status == SEC_E_OK) {
-                res = netconn_verify_cert(cert, hostname, security_flags, check_revocation, &conn->chain);
+                *failure = netconn_verify_cert(cert, hostname, security_flags, check_revocation, &conn->chain);
                 CertFreeCertificateContext(cert);
-                if(res != ERROR_SUCCESS) {
-                    WARN( "cert verify failed: %lu\n", res );
+                if(*failure) {
+                    WARN( "cert verify failed: %#lx\n", *failure );
+                    res = ERROR_WINHTTP_SECURE_FAILURE;
                     break;
                 }
             }else {
@@ -494,8 +460,12 @@ DWORD netconn_secure_connect( struct netconn *conn, WCHAR *hostname, DWORD secur
         conn->ssl_read_buf = NULL;
         free(conn->ssl_write_buf);
         conn->ssl_write_buf = NULL;
+        if(conn->chain) CertFreeCertificateChain(conn->chain);
+        conn->chain = NULL;
         DeleteSecurityContext(&ctx);
-        return res == ERROR_WINHTTP_TIMEOUT ? res : ERROR_WINHTTP_SECURE_CHANNEL_ERROR;
+        if(res != ERROR_SUCCESS) return res;
+        *failure = WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR;
+        return ERROR_WINHTTP_SECURE_FAILURE;
     }
 
 
