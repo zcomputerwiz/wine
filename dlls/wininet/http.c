@@ -4489,6 +4489,14 @@ static void HTTP_InsertCookies(http_request_t *request)
 {
     WCHAR *cookies;
     DWORD res;
+    int index;
+
+    /* The cookies are those that are stored for the address, each time anew. As on Windows a header of the program is not sent, unless it
+     * has asked for INTERNET_FLAG_NO_COOKIES. */
+    EnterCriticalSection(&request->headers_section);
+    while((index = HTTP_GetCustomHeaderIndex(request, L"Cookie", 0, TRUE)) != -1)
+        HTTP_DeleteCustomHeader(request, index);
+    LeaveCriticalSection(&request->headers_section);
 
     res = get_cookie_header(request->server->name, request->path, &cookies);
     if(res != ERROR_SUCCESS || !cookies)

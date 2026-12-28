@@ -173,13 +173,15 @@ static BOOL receive_request( SOCKET s, CtxtHandle *ctx, char *buf, DWORD size )
 /* The answer is the number of the connection and its user, or "-". The path "/login" wants an NTLM login, with any password.
  * The answers to its steps have no content. "/basic" wants a Basic login, with any name and password, and the answer has both.
  * Both can be followed by "/to=port/path", which is a redirect to that path. "/proxy" is refused as a proxy does it. */
+static char cookie_log[256];
+
 static DWORD CALLBACK connection_proc( void *arg )
 {
     /* any names, and 0123456789abcdef as the challenge */
     static const char challenge[] = "TlRMTVNTUAACAAAABgAGADgAAAAVgoriASNFZ4mrze8AAAAAAAAAAE4ATgA+AAAACgBhSgAAAA9XAEUAWAACAAYAVwBFAFgAAQAM"
         "AFcARQBYAFMAUgBWAAQAEAB3AGUAeAAuAHQAZQBzAHQAAwAYAHMAcgB2AC4AdwBlAHgALgB0AGUAcwB0AAAAAAA=";
     struct connection conn = *(struct connection *)arg;
-    char buf[4096], response[512], user[32] = "-", basic[32], body[80], *auth, *to;
+    char buf[4096], response[512], user[32] = "-", basic[32], body[80], set_cookie[80], *auth, *to, *cookie;
     SecPkgContext_StreamSizes sizes = { 0 };
     SECURITY_STATUS status;
     CtxtHandle ctx, *tls = NULL;
@@ -206,6 +208,14 @@ static DWORD CALLBACK connection_proc( void *arg )
     while (receive_request( conn.s, tls, buf, sizeof(buf) ))
     {
         InterlockedIncrement( &conn.server->requests );
+        cookie = strstr( buf, "\r\nCookie: " );
+        if (strlen( cookie_log ) < sizeof(cookie_log) - 64)
+            sprintf( cookie_log + strlen( cookie_log ), "[%.*s]", cookie ? min( (int)strcspn( cookie + 10, "\r" ), 60 ) : 0, cookie ? cookie + 10 : "" );
+        /* "/set=a=1" sets this one, "/del=a" deletes it */
+        set_cookie[0] = 0;
+        if ((cookie = strstr( buf, "/set=" ))) sprintf( set_cookie, "Set-Cookie: %.3s; path=/\r\n", cookie + 5 );
+        if ((cookie = strstr( buf, "/del=" )))
+            sprintf( set_cookie, "Set-Cookie: %c=x; path=/; expires=Mon, 01-Jan-2001 00:00:00 GMT\r\n", cookie[5] );
         basic[0] = 0;
         size = sizeof(basic) - 1;
         if ((auth = strstr( buf, "\r\nAuthorization: Basic " )))
@@ -243,7 +253,8 @@ static DWORD CALLBACK connection_proc( void *arg )
         }
         if (!basic[0] && !strncmp( buf, "GET /basic", 10 ))
         {
-            send_response( conn.s, tls, &sizes, "HTTP/1.1 401 Who\r\nWWW-Authenticate: Basic realm=\"winetest\"\r\nContent-Length: 0\r\n\r\n" );
+            sprintf( response, "HTTP/1.1 401 Who\r\n%sWWW-Authenticate: Basic realm=\"winetest\"\r\nContent-Length: 0\r\n\r\n", set_cookie );
+            send_response( conn.s, tls, &sizes, response );
             continue;
         }
         if (!strncmp( buf, "GET /proxy", 10 ) && !strstr( buf, "\r\nProxy-Authorization: " ))
@@ -254,14 +265,14 @@ static DWORD CALLBACK connection_proc( void *arg )
         if ((to = strstr( buf, "/to=" )) && to < strstr( buf, "\r\n" ))
         {
             *strchr( to, ' ' ) = 0;
-            sprintf( response, "HTTP/1.1 302 Go\r\nLocation: http%s://%s127.0.0.1:%s\r\nContent-Length: 0\r\n\r\n",
-                     strstr( buf, "/tls/" ) ? "s" : "", strstr( buf, "/named/" ) ? "bob:any@" : "", to + 4 );
+            sprintf( response, "HTTP/1.1 302 Go\r\n%sLocation: http%s://%s127.0.0.%s:%s\r\nContent-Length: 0\r\n\r\n", set_cookie,
+                     strstr( buf, "/tls/" ) ? "s" : "", strstr( buf, "/named/" ) ? "bob:any@" : "", strstr( buf, "/second/" ) ? "2" : "1", to + 4 );
             send_response( conn.s, tls, &sizes, response );
             continue;
         }
         sprintf( body, "%ld %s", conn.number, basic[0] ? basic : user );
         if (conn.server->both) strcat( body, tls ? " tls" : " plain" );
-        sprintf( response, "HTTP/1.1 200 OK\r\n%sContent-Length: %u\r\n\r\n%s",
+        sprintf( response, "HTTP/1.1 200 OK\r\n%s%sContent-Length: %u\r\n\r\n%s", set_cookie,
                  strstr( buf, "/close" ) ? "Connection: close\r\n" : "", (int)strlen( body ), body );
         send_response( conn.s, tls, &sizes, response );
         if (strstr( buf, "/close" )) break;
@@ -290,7 +301,7 @@ static DWORD CALLBACK server_proc( void *arg )
     return 0;
 }
 
-static HANDLE start_server( struct server *server, CredHandle *cred )
+static HANDLE start_server_at( ULONG address, struct server *server, CredHandle *cred )
 {
     struct sockaddr_in addr = { AF_INET };
     int len = sizeof(addr);
@@ -300,12 +311,17 @@ static HANDLE start_server( struct server *server, CredHandle *cred )
     server->connections = 0;
     server->requests = 0;
     server->s = socket( AF_INET, SOCK_STREAM, 0 );
-    addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    addr.sin_addr.s_addr = htonl( address );
     ok( !bind( server->s, (struct sockaddr *)&addr, sizeof(addr) ), "got %d\n", WSAGetLastError() );
     ok( !listen( server->s, 5 ), "got %d\n", WSAGetLastError() );
     ok( !getsockname( server->s, (struct sockaddr *)&addr, &len ), "got %d\n", WSAGetLastError() );
     server->port = ntohs( addr.sin_port );
     return CreateThread( NULL, 0, server_proc, server, 0, NULL );
+}
+
+static HANDLE start_server( struct server *server, CredHandle *cred )
+{
+    return start_server_at( INADDR_LOOPBACK, server, cred );
 }
 
 static void stop_server( struct server *server, HANDLE thread )
@@ -787,6 +803,88 @@ static void test_redirect_login(void)
     }
 }
 
+static void test_cookies(void)
+{
+    static const char gone[] = "x; path=/; expires=Mon, 01-Jan-2001 00:00:00 GMT";
+    static const struct
+    {
+        const char *test;
+        const char *cookie, *other_cookie; /* what is stored for the two servers */
+        const char *path;                  /* followed by a redirect with "/to=" */
+        BOOL same_server;
+        const char *header;
+        DWORD flags;
+        const char *again;                 /* a request in between, then the same one again */
+        const char *expect;
+    }
+    tests[] =
+    {
+        { "other server", "1", NULL, "/second/to=", FALSE, NULL, 0, NULL, "[a=1][]" },
+        { "other server with one", "1", "2", "/second/to=", FALSE, NULL, 0, NULL, "[a=1][a=2]" },
+        { "same server", "1", NULL, "/to=", TRUE, NULL, 0, NULL, "[a=1][a=1]" },
+        { "same server, changed", "1", NULL, "/set=a=7/to=", TRUE, NULL, 0, NULL, "[a=1][a=7]" },
+        { "same server, deleted", "1", NULL, "/del=a/to=", TRUE, NULL, 0, NULL, "[a=1][]" },
+        { "login, changed", "1", NULL, "/basic/set=a=7", TRUE, NULL, 0, NULL, "[a=1][a=7]" },
+        { "login, deleted", "1", NULL, "/basic/del=a", TRUE, NULL, 0, NULL, "[a=1][]" },
+        { "again, deleted", "1", NULL, "/", TRUE, NULL, 0, "/del=a", "[a=1][a=1][]" },
+        /* one that the program has written is sent only when it does all of it */
+        { "header", NULL, NULL, "/second/to=", FALSE, "Cookie: p=9\r\n", 0, NULL, "[][]" },
+        { "header, stored", "1", "2", "/second/to=", FALSE, "Cookie: p=9\r\n", 0, NULL, "[a=1][a=2]" },
+        { "header, no cookies", "1", "2", "/second/to=", FALSE, "Cookie: p=9\r\n", INTERNET_FLAG_NO_COOKIES, NULL, "[p=9][p=9]" },
+    };
+    HANDLE thread, other_thread;
+    struct server server, other;
+    HINTERNET ses, con, req, req2;
+    unsigned int i;
+    char path[64];
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s", tests[i].test );
+        thread = start_server( &server, NULL );
+        other_thread = start_server_at( INADDR_LOOPBACK + 1, &other, NULL );
+        /* they are for the host, whatever the port, and not written to the disk */
+        ret = InternetSetCookieA( "http://127.0.0.1/", "a", tests[i].cookie ? tests[i].cookie : gone );
+        ok( ret, "got %lu\n", GetLastError() );
+        ret = InternetSetCookieA( "http://127.0.0.2/", "a", tests[i].other_cookie ? tests[i].other_cookie : gone );
+        ok( ret, "got %lu\n", GetLastError() );
+        cookie_log[0] = 0;
+
+        ses = InternetOpenA( "winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0 );
+        ok( ses != NULL, "got %lu\n", GetLastError() );
+        con = InternetConnectA( ses, "127.0.0.1", server.port, "ann", "any", INTERNET_SERVICE_HTTP, 0, 0 );
+        ok( con != NULL, "got %lu\n", GetLastError() );
+        strcpy( path, tests[i].path );
+        if (strstr( path, "/to=" )) sprintf( path + strlen( path ), "%u/", tests[i].same_server ? server.port : other.port );
+        req = HttpOpenRequestA( con, NULL, path, NULL, NULL, NULL, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE |
+                                INTERNET_FLAG_KEEP_CONNECTION | INTERNET_FLAG_NO_UI | tests[i].flags, 0 );
+        ok( req != NULL, "got %lu\n", GetLastError() );
+        ret = HttpSendRequestA( req, tests[i].header, -1, NULL, 0 );
+        ok( ret, "got %lu\n", GetLastError() );
+        if (tests[i].again)
+        {
+            req2 = HttpOpenRequestA( con, NULL, tests[i].again, NULL, NULL, NULL, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE |
+                                     INTERNET_FLAG_NO_UI, 0 );
+            ok( req2 != NULL, "got %lu\n", GetLastError() );
+            ret = HttpSendRequestA( req2, NULL, 0, NULL, 0 );
+            ok( ret, "got %lu\n", GetLastError() );
+            InternetCloseHandle( req2 );
+            ret = HttpSendRequestA( req, NULL, 0, NULL, 0 );
+            ok( ret, "got %lu\n", GetLastError() );
+        }
+        ok( !strcmp( cookie_log, tests[i].expect ), "got %s\n", cookie_log );
+        InternetCloseHandle( req );
+        InternetCloseHandle( con );
+        InternetCloseHandle( ses );
+        InternetSetCookieA( "http://127.0.0.1/", "a", gone );
+        InternetSetCookieA( "http://127.0.0.2/", "a", gone );
+        stop_server( &server, thread );
+        stop_server( &other, other_thread );
+        winetest_pop_context();
+    }
+}
+
 START_TEST(certificate)
 {
     WSADATA data;
@@ -796,6 +894,7 @@ START_TEST(certificate)
     WSAStartup( MAKEWORD(2, 2), &data );
     test_login();
     test_redirect_login();
+    test_cookies();
     swprintf( container, ARRAY_SIZE(container), L"winetest-wininet-%lu", GetCurrentProcessId() );
     ret = CryptAcquireContextW( &prov, container, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET );
     if (ret)
