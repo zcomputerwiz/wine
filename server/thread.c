@@ -2773,7 +2773,8 @@ struct power_request
 
 static struct list power_request_list = LIST_INIT( power_request_list );
 
-/* a request of a service, which runs in session 0, keeps the computer awake for every session */
+/* a request of a service, which runs in session 0, counts for every session of this server. The session 0 of an installed
+ * computer has a server of its own; there the service "Power" (WineExplorer's wexpower) tells logind. */
 static int exec_state_counts_for( unsigned int requester, unsigned int session_id )
 {
     return !requester || requester == session_id;

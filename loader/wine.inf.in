@@ -185,6 +185,7 @@ AddService=wexelevate,0,WexElevateService
 AddService=gpsvc,0,WexPolicyService
 AddService=wexaccounts,0,WexAccountsService
 AddService=wexmsiserver,0,WexMsiServerService
+AddService=Power,0,WexPowerService
 
 [DefaultInstall.ntx86.Services]
 AddService=BITS,0,BITSService
@@ -210,6 +211,7 @@ AddService=wexelevate,0,WexElevateService
 AddService=gpsvc,0,WexPolicyService
 AddService=wexaccounts,0,WexAccountsService
 AddService=wexmsiserver,0,WexMsiServerService
+AddService=Power,0,WexPowerService
 
 [DefaultInstall.ntamd64.Services]
 AddService=BITS,0,BITSService
@@ -235,6 +237,7 @@ AddService=wexelevate,0,WexElevateService
 AddService=gpsvc,0,WexPolicyService
 AddService=wexaccounts,0,WexAccountsService
 AddService=wexmsiserver,0,WexMsiServerService
+AddService=Power,0,WexPowerService
 
 [DefaultInstall.ntarm64.Services]
 AddService=BITS,0,BITSService
@@ -260,6 +263,7 @@ AddService=wexelevate,0,WexElevateService
 AddService=gpsvc,0,WexPolicyService
 AddService=wexaccounts,0,WexAccountsService
 AddService=wexmsiserver,0,WexMsiServerService
+AddService=Power,0,WexPowerService
 
 [Strings]
 MciExtStr="Software\Microsoft\Windows NT\CurrentVersion\MCI Extensions"
@@ -1422,6 +1426,18 @@ ErrorControl=1
 HKLM,"System\CurrentControlSet\Services\wexmsiserver","WexStartInSession0Only",0x10001,1
 HKLM,"System\CurrentControlSet\Services\wexmsiserver","ServiceSidType",0x10001,1
 HKLM,"System\CurrentControlSet\Services\EventLog\System\WexMsiServer","TypesSupported",0x10001,7
+
+[WexPowerService]
+AddReg=WexPowerServiceKeys
+Description="Keeps the computer awake while a service asks for it"
+DisplayName="Power"
+ServiceBinary="%11%\wexpower.exe"
+ServiceType=16
+StartType=2
+ErrorControl=1
+
+[WexPowerServiceKeys]
+HKLM,"System\CurrentControlSet\Services\Power","WexStartInSession0Only",0x10001,1
 
 [WexPolicyService]
 Description="Writes the registry policy of the computer and of the users who log on"
