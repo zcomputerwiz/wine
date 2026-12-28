@@ -763,7 +763,7 @@ static void test_complicated_cookie(void)
 
 static void test_cookie_attrs(void)
 {
-    char buf[100];
+    char buf[100], rest[1000];
     DWORD size, state;
     BOOL ret;
 
@@ -771,6 +771,22 @@ static void test_cookie_attrs(void)
         win_skip("Skipping cookie attributes tests. Too old IE.\n");
         return;
     }
+
+    /* the date is followed by more than any date has */
+    memset(rest, 'x', sizeof(rest) - 1);
+    rest[sizeof(rest) - 1] = 0;
+    memcpy(rest, "A=data; expires=Mon, 01-Jan-2038 00:00:00 GMT; ", 47);
+    state = InternetSetCookieExA("http://cookie.attrs.com/bar", NULL, rest, 0, 0);
+    ok(state == COOKIE_STATE_ACCEPT, "got %lu, error %lu\n", state, GetLastError());
+    size = sizeof(buf);
+    ret = InternetGetCookieA("http://cookie.attrs.com/bar", NULL, buf, &size);
+    ok(ret && !strcmp(buf, "A=data"), "got %d, error %lu\n", ret, GetLastError());
+    memcpy(rest, "A=data; expires=Mon, 01-Jan-2001 00:00:00 GMT; ", 47);
+    state = InternetSetCookieExA("http://cookie.attrs.com/bar", NULL, rest, 0, 0);
+    ok(state == COOKIE_STATE_ACCEPT, "got %lu, error %lu\n", state, GetLastError());
+    size = sizeof(buf);
+    ret = InternetGetCookieA("http://cookie.attrs.com/bar", NULL, buf, &size);
+    ok(!ret && GetLastError() == ERROR_NO_MORE_ITEMS, "got %d, error %lu\n", ret, GetLastError());
 
     ret = InternetSetCookieA("http://cookie.attrs.com/bar", NULL, "A=data; httponly");
     ok(!ret && GetLastError() == ERROR_INVALID_OPERATION, "InternetSetCookie returned: %x (%lu)\n", ret, GetLastError());

@@ -973,10 +973,10 @@ DWORD set_cookie(substr_t domain, substr_t path, substr_t name, substr_t data, D
             substr_skip(&data, len);
 
             if(end_ptr > data.str && (end_ptr - data.str < ARRAY_SIZE(buf) - 1)) {
-                memcpy(buf, data.str, data.len*sizeof(WCHAR));
-                buf[data.len] = 0;
+                memcpy(buf, data.str, (end_ptr - data.str)*sizeof(WCHAR));
+                buf[end_ptr - data.str] = 0;
 
-                if (InternetTimeToSystemTimeW(data.str, &st, 0)) {
+                if (InternetTimeToSystemTimeW(buf, &st, 0)) {
                     SystemTimeToFileTime(&st, &expiry);
 
                     if (CompareFileTime(&create,&expiry) > 0) {
