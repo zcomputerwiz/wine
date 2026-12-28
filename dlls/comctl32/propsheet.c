@@ -3740,8 +3740,18 @@ PROPSHEET_DialogProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     }
   
     case WM_SYSCOLORCHANGE:
+    {
+      PropSheetInfo* psInfo = GetPropW(hwnd, PropSheetInfoStr);
+      int i;
+
       COMCTL32_RefreshSysColors();
+      if (!psInfo) return FALSE;
+      /* only top-level windows get it; a page tells its own controls */
+      for (i = 0; i < psInfo->nPages; i++)
+        if (psInfo->proppage[i].hwndPage) SendMessageW(psInfo->proppage[i].hwndPage, uMsg, wParam, lParam);
+      SendDlgItemMessageW(hwnd, IDC_TABCONTROL, uMsg, wParam, lParam);
       return FALSE;
+    }
 
     case PSM_GETCURRENTPAGEHWND:
     {
