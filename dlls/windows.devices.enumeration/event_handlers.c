@@ -118,17 +118,18 @@ HRESULT typed_event_handlers_notify( struct list *list, IInspectable *sender, II
 HRESULT typed_event_handlers_clear( struct list *list )
 {
     struct typed_event_handler_entry *entry, *entry_cursor2;
+    struct list removed = LIST_INIT(removed);
 
     EnterCriticalSection( &handlers_cs );
+    list_move_tail( &removed, list );
+    LeaveCriticalSection( &handlers_cs );
 
-    LIST_FOR_EACH_ENTRY_SAFE( entry, entry_cursor2, list, struct typed_event_handler_entry, entry )
+    LIST_FOR_EACH_ENTRY_SAFE( entry, entry_cursor2, &removed, struct typed_event_handler_entry, entry )
     {
         list_remove( &entry->entry );
         ITypedEventHandler_IInspectable_IInspectable_Release( entry->handler );
         free( entry );
     }
-
-    LeaveCriticalSection( &handlers_cs );
 
     return S_OK;
 }
