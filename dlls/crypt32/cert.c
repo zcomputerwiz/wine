@@ -526,29 +526,27 @@ static void copy_KeyProvInfoProperty(const CRYPT_KEY_PROV_INFO *from, CRYPT_KEY_
 static BOOL CertContext_GetProperty(cert_t *cert, DWORD dwPropId,
  void *pvData, DWORD *pcbData)
 {
-    BOOL ret;
-    CRYPT_DATA_BLOB blob;
+    BOOL found = FALSE, ret = FALSE;
 
     TRACE("(%p, %ld, %p, %p)\n", cert, dwPropId, pvData, pcbData);
 
-    if (cert->base.properties)
-        ret = ContextPropertyList_CopyProperty(cert->base.properties, dwPropId, &blob);
-    else
-        ret = FALSE;
-    if (ret)
+    if (cert->base.properties && dwPropId == CERT_KEY_CONTEXT_PROP_ID)
     {
-        BYTE *copy = blob.pbData;
+        struct store_CERT_KEY_CONTEXT stored = {0};
+        DWORD size = sizeof(stored);
         CERT_KEY_CONTEXT ctx;
-        if (dwPropId == CERT_KEY_CONTEXT_PROP_ID)
+
+        found = ContextPropertyList_GetProperty(cert->base.properties, dwPropId, &stored, &size, &ret);
+        if (found && ret)
         {
-            CRYPT_ConvertKeyContext((const struct store_CERT_KEY_CONTEXT *)blob.pbData, &ctx);
-            blob.pbData = (BYTE *)&ctx;
-            blob.cbData = ctx.cbSize;
+            CRYPT_ConvertKeyContext(&stored, &ctx);
+            ret = CertContext_CopyParam(pvData, pcbData, &ctx, ctx.cbSize);
         }
-        ret = CertContext_CopyParam(pvData, pcbData, blob.pbData, blob.cbData);
-        CryptMemFree(copy);
     }
-    else
+    else if (cert->base.properties)
+        found = ContextPropertyList_GetProperty(cert->base.properties, dwPropId, pvData, pcbData, &ret);
+
+    if (!found)
     {
         /* Implicit properties */
         switch (dwPropId)

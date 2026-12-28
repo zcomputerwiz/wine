@@ -213,8 +213,19 @@ static BOOL MemStore_addContext(WINE_MEMSTORE *store, struct list *list, context
     return TRUE;
 }
 
+/* Drops a reference of a context, with the lock of its store held. If it was the last one, *last is set, and the caller
+ * has to release the store after leaving the lock. Returns TRUE if the context has left the list and is to be freed then;
+ * otherwise it stays in the store and may be reused later, or be freed by another thread. */
+static BOOL memstore_drop_reference(context_t *context, BOOL *last)
+{
+    if (!(*last = !InterlockedDecrement(&context->ref)) || !context->deleted_from_store) return FALSE;
+    list_remove(&context->u.entry);
+    return TRUE;
+}
+
 static context_t *MemStore_enumContext(WINE_MEMSTORE *store, struct list *list, context_t *prev)
 {
+    BOOL last = FALSE, unused = FALSE;
     struct list *next;
     context_t *ret;
 
@@ -235,10 +246,14 @@ static context_t *MemStore_enumContext(WINE_MEMSTORE *store, struct list *list, 
         ret = NULL;
     else
         Context_AddRef(ret);
+    if (prev)
+        unused = memstore_drop_reference(prev, &last);
     LeaveCriticalSection(&store->cs);
 
-    if (prev)
-        Context_Release(prev);
+    if (unused)
+        Context_Free(prev);
+    if (last)
+        store->hdr.vtbl->release(&store->hdr, 0);
     if (!ret)
         SetLastError(CRYPT_E_NOT_FOUND);
     return ret;
@@ -275,22 +290,14 @@ static void free_contexts(struct list *list)
 static BOOL MemStore_releaseContext(WINECRYPT_CERTSTORE *cert_store, context_t *context)
 {
     WINE_MEMSTORE *store = (WINE_MEMSTORE *)cert_store;
-    BOOL deleted;
+    BOOL last, unused;
 
     EnterCriticalSection(&store->cs);
-    if (InterlockedDecrement(&context->ref))
-    {
-        LeaveCriticalSection(&store->cs);
-        return FALSE;
-    }
-    /* Free the context only if it is deleted from store. Otherwise it may be reused later,
-     * or freed by another thread as soon as we leave the lock. */
-    if ((deleted = context->deleted_from_store))
-        list_remove(&context->u.entry);
+    unused = memstore_drop_reference(context, &last);
     LeaveCriticalSection(&store->cs);
 
-    if (deleted) Context_Free(context);
-    return TRUE;
+    if (unused) Context_Free(context);
+    return last;
 }
 
 static BOOL MemStore_addCert(WINECRYPT_CERTSTORE *store, context_t *cert,
@@ -1282,33 +1289,8 @@ BOOL WINAPI CertGetStoreProperty(HCERTSTORE hCertStore, DWORD dwPropId,
         }
         break;
     default:
-        if (store->properties)
-        {
-            CRYPT_DATA_BLOB blob;
-
-            ret = ContextPropertyList_CopyProperty(store->properties, dwPropId,
-             &blob);
-            if (ret)
-            {
-                if (!pvData)
-                    *pcbData = blob.cbData;
-                else if (*pcbData < blob.cbData)
-                {
-                    SetLastError(ERROR_MORE_DATA);
-                    *pcbData = blob.cbData;
-                    ret = FALSE;
-                }
-                else
-                {
-                    memcpy(pvData, blob.pbData, blob.cbData);
-                    *pcbData = blob.cbData;
-                }
-                CryptMemFree(blob.pbData);
-            }
-            else
-                SetLastError(CRYPT_E_NOT_FOUND);
-        }
-        else
+        if (!store->properties ||
+            !ContextPropertyList_GetProperty(store->properties, dwPropId, pvData, pcbData, &ret))
             SetLastError(CRYPT_E_NOT_FOUND);
     }
     return ret;

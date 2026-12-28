@@ -515,33 +515,12 @@ static BOOL CRLContext_GetHashProp(crl_t *crl, DWORD dwPropId,
 static BOOL CRLContext_GetProperty(crl_t *crl, DWORD dwPropId,
                                    void *pvData, DWORD *pcbData)
 {
-    BOOL ret;
-    CRYPT_DATA_BLOB blob;
+    BOOL ret = FALSE;
 
     TRACE("(%p, %ld, %p, %p)\n", crl, dwPropId, pvData, pcbData);
 
-    if (crl->base.properties)
-        ret = ContextPropertyList_CopyProperty(crl->base.properties, dwPropId, &blob);
-    else
-        ret = FALSE;
-    if (ret)
-    {
-        if (!pvData)
-            *pcbData = blob.cbData;
-        else if (*pcbData < blob.cbData)
-        {
-            SetLastError(ERROR_MORE_DATA);
-            *pcbData = blob.cbData;
-            ret = FALSE;
-        }
-        else
-        {
-            memcpy(pvData, blob.pbData, blob.cbData);
-            *pcbData = blob.cbData;
-        }
-        CryptMemFree(blob.pbData);
-    }
-    else
+    if (!crl->base.properties ||
+        !ContextPropertyList_GetProperty(crl->base.properties, dwPropId, pvData, pcbData, &ret))
     {
         /* Implicit properties */
         switch (dwPropId)
