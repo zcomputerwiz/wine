@@ -303,6 +303,20 @@ static BOOL find_source( const WCHAR *family, WCHAR *path, DWORD len )
     return found && GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES;
 }
 
+/* A provisioning that cannot be done here, though nothing is wrong with the package and nobody has refused it (the file it was
+ * staged from is gone, or there is no elevation): on Windows it works, from the staged package itself. The caller gets the
+ * error; the user at least gets the package that was staged for him. */
+static void register_family( const WCHAR *family, const char *why )
+{
+    DWORD exit_code = 0;
+    WCHAR *text = NULL;
+
+    WARN( "%s is not provisioned for every user (%s); what is staged of it is registered for this user.\n", debugstr_w( family ), why );
+    if (SUCCEEDED(run_wexappx( L"register", family, L"", &exit_code, &text )))
+        TRACE( "wexappx exit code %lu, output %s.\n", exit_code, debugstr_w( text ) );
+    free( text );
+}
+
 static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
 {
     struct install_job *job = impl_from_IUnknown( param );
@@ -319,7 +333,7 @@ static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT
     {
         if (!find_source( job->family, path, ARRAY_SIZE(path) ))
         {
-            FIXME( "no package file is known for family %s.\n", debugstr_w( job->family ) );
+            register_family( job->family, "its package file is not known or gone" );
             hr = HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
             if (SUCCEEDED(result_create( L"the package file this family was installed from is not known (or is gone)", hr,
                                          &deployment )))
@@ -350,6 +364,7 @@ static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT
     TRACE( "wexappx exit code %lu, output %s.\n", exit_code, debugstr_w( text ) );
 
     if (!exit_code && !job->all_users && !job->full_name[0]) remember_source( text, path );
+    if (exit_code == ERROR_ELEVATION_REQUIRED && job->all_users) register_family( job->family, "elevation is not available" );
     /* the errors of a deployment are its exit code (a higher version is there, the package is in use, ...) */
     if (!exit_code) hr = S_OK;
     else if (exit_code == ERROR_INSTALL_PACKAGE_NOT_FOUND && job->full_name[0]) hr = HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );   /* it is not staged */
