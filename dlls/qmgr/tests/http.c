@@ -25,6 +25,7 @@
 
 #include "wine/test.h"
 #include "winhttp.h"
+#include "winsvc.h"
 #include "bits.h"
 #include "bits5_0.h"
 
@@ -59,7 +60,7 @@ static LONG head_count, get_count;
 /* more than either service reads at once */
 #define CONTINUE_SIZE   300000
 #define CONTINUE_FIRST  100000
-static char last_range[64], last_condition[64];
+static char last_range[64], last_condition[64], last_auth[64];
 
 static void get_header( const char *request, const char *name, char *buf, size_t size )
 {
@@ -173,6 +174,17 @@ static void send_answer( SOCKET s, const char *request )
         if (body) status = 206;
         if (!strncmp( path, "/whole", 6 )) extra = "Content-Range: bytes 0-21/22\r\n";
         if (!strncmp( path, "/part ", 6 )) extra = "Content-Range: bytes 0-21/40\r\n";
+    }
+    if (!strncmp( path, "/auth ", 6 ))
+    {
+        get_header( request, "\r\nAuthorization: ", last_auth, sizeof(last_auth) );
+        if (!last_auth[0])
+        {
+            sprintf( head, "HTTP/1.1 401 Who\r\nConnection: close\r\nWWW-Authenticate: Basic realm=\"winetest\"\r\n"
+                     "Content-Length: 0\r\n\r\n" );
+            send( s, head, strlen( head ), 0 );
+            return;
+        }
     }
     if (!strncmp( path, "/chunked ", 9 ))
     {
@@ -1423,6 +1435,270 @@ static void test_two_files(void)
     IBackgroundCopyJob_Release( job );
 }
 
+/* The service ends, properly or not, and starts again for the next call. FALSE where only an administrator may do that. */
+static BOOL restart_service( BOOL kill )
+{
+    SERVICE_STATUS_PROCESS status;
+    SC_HANDLE scm, service;
+    SERVICE_STATUS dummy;
+    HANDLE process;
+    unsigned int i;
+    HRESULT hr;
+    DWORD size;
+    BOOL ret;
+
+    scm = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT );
+    ok( scm != NULL, "got error %lu\n", GetLastError() );
+    service = OpenServiceW( scm, L"BITS", SERVICE_STOP | SERVICE_QUERY_STATUS );
+    CloseServiceHandle( scm );
+    if (!service)
+    {
+        win_skip( "no right to stop the service, error %lu\n", GetLastError() );
+        return FALSE;
+    }
+
+    ret = QueryServiceStatusEx( service, SC_STATUS_PROCESS_INFO, (BYTE *)&status, sizeof(status), &size );
+    ok( ret, "got error %lu\n", GetLastError() );
+    process = OpenProcess( SYNCHRONIZE | (kill ? PROCESS_TERMINATE : 0), FALSE, status.dwProcessId );
+    if (!process && kill)
+    {
+        win_skip( "no right to end the service, error %lu\n", GetLastError() );
+        CloseServiceHandle( service );
+        return FALSE;
+    }
+    IBackgroundCopyManager_Release( manager );
+    manager = NULL;
+    if (kill) ret = TerminateProcess( process, 1 );
+    else ret = ControlService( service, SERVICE_CONTROL_STOP, &dummy );
+    ok( ret, "got error %lu\n", GetLastError() );
+    if (process && !strcmp( winetest_platform, "wine" ))
+        ok( !WaitForSingleObject( process, 30000 ), "the service does not end\n" );
+    CloseHandle( process );
+    for (i = 0; i < 500; i++)
+    {
+        QueryServiceStatusEx( service, SC_STATUS_PROCESS_INFO, (BYTE *)&status, sizeof(status), &size );
+        if (status.dwCurrentState == SERVICE_STOPPED) break;
+        Sleep( 20 );
+    }
+    ok( status.dwCurrentState == SERVICE_STOPPED, "got state %lu\n", status.dwCurrentState );
+    CloseServiceHandle( service );
+
+    hr = CoCreateInstance( &CLSID_BackgroundCopyManager, NULL, CLSCTX_LOCAL_SERVER,
+                           &IID_IBackgroundCopyManager, (void **)&manager );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    return TRUE;
+}
+
+static IBackgroundCopyJob *get_job( const GUID *id )
+{
+    IBackgroundCopyJob *job = NULL;
+    HRESULT hr;
+
+    hr = IBackgroundCopyManager_GetJob( manager, id, &job );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    return job;
+}
+
+/* a transfer goes on after the end of the service; what has arrived since the last time it was written down may come again */
+static void test_restart_transfer( BOOL kill )
+{
+    IBackgroundCopyJob *job;
+    unsigned int from, to;
+    BG_JOB_STATE state;
+    UINT64 first;
+    HRESULT hr;
+    DWORD ret;
+    GUID id;
+
+    winetest_push_context( "kill %d", kill );
+    start_continue( MODE_RANGES, TRUE );
+    if ((job = start_job( "/continue" )))
+    {
+        IBackgroundCopyJob_GetId( job, &id );
+        ret = WaitForSingleObject( slow_started, 30000 );
+        ok( !ret, "the transfer did not start\n" );
+        first = wait_progress( job );
+        if (!restart_service( kill ))
+        {
+            SetEvent( slow_release );
+            IBackgroundCopyJob_Cancel( job );
+            IBackgroundCopyJob_Release( job );
+            winetest_pop_context();
+            return;
+        }
+        IBackgroundCopyJob_Release( job );
+        SetEvent( slow_release );
+        check_target( old_content );
+
+        if ((job = get_job( &id )))
+        {
+            state = wait_job( job );
+            ok( state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
+            check_progress( job, CONTINUE_SIZE, CONTINUE_SIZE, 1 );
+            if (!kill)
+            {
+                ret = sscanf( last_range, "bytes=%u-%u", &from, &to );
+                ok( ret == 2, "got range %s\n", last_range );
+                ok( from == first, "got %u, expected %I64u\n", from, first );
+            }
+            ok( get_count == 2, "got %ld requests\n", get_count );
+            check_target( old_content );
+            hr = IBackgroundCopyJob_Complete( job );
+            ok( hr == S_OK, "got %#lx\n", hr );
+            check_continue_target( CONTINUE_SIZE, FALSE );
+            IBackgroundCopyJob_Release( job );
+        }
+    }
+    ok( temp_size() == -1, "a temporary file is left\n" );
+    winetest_pop_context();
+}
+
+/* what a client can ask for is the same after the service has started again */
+static void test_restart_properties(void)
+{
+    static const BG_JOB_STATE states[] = { BG_JOB_STATE_TRANSFERRED, BG_JOB_STATE_SUSPENDED, BG_JOB_STATE_ERROR };
+    IBackgroundCopyJobHttpOptions *options;
+    IBackgroundCopyJob *jobs[3], *job;
+    IBackgroundCopyJob2 *job2;
+    BG_JOB_TIMES times[3], now;
+    BG_AUTH_CREDENTIALS cred;
+    WCHAR *str;
+    unsigned int i;
+    BG_JOB_STATE state;
+    GUID ids[3], done;
+    HRESULT hr;
+    ULONG value;
+
+    jobs[0] = start_job( "/file" );
+    jobs[1] = create_job( "/auth" );
+    jobs[2] = start_job( "/status/404" );
+    wait_job( jobs[0] );
+    wait_job( jobs[2] );
+    for (i = 0; i < ARRAY_SIZE(jobs); i++)
+    {
+        winetest_push_context( "job %u", i );
+        hr = IBackgroundCopyJob_GetId( jobs[i], &ids[i] );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        hr = IBackgroundCopyJob_SetDescription( jobs[i], L"a description" );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        hr = IBackgroundCopyJob_SetNotifyFlags( jobs[i], BG_NOTIFY_JOB_ERROR );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        hr = IBackgroundCopyJob_SetMinimumRetryDelay( jobs[i], 77 );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        hr = IBackgroundCopyJob_SetNoProgressTimeout( jobs[i], 88 );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        check_state( jobs[i], states[i] );
+        winetest_pop_context();
+    }
+    hr = IBackgroundCopyJob_QueryInterface( jobs[1], &IID_IBackgroundCopyJobHttpOptions, (void **)&options );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    hr = IBackgroundCopyJobHttpOptions_SetCustomHeaders( options, L"X-Winetest: yes" );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    IBackgroundCopyJobHttpOptions_Release( options );
+    hr = IBackgroundCopyJob_QueryInterface( jobs[1], &IID_IBackgroundCopyJob2, (void **)&job2 );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    cred.Target = BG_AUTH_TARGET_SERVER;
+    cred.Scheme = BG_AUTH_SCHEME_BASIC;
+    cred.Credentials.Basic.UserName = (WCHAR *)L"user";
+    cred.Credentials.Basic.Password = (WCHAR *)L"secret";
+    hr = IBackgroundCopyJob2_SetCredentials( job2, &cred );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    IBackgroundCopyJob2_Release( job2 );
+    for (i = 0; i < ARRAY_SIZE(jobs); i++)
+    {
+        hr = IBackgroundCopyJob_GetTimes( jobs[i], &times[i] );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        ok( times[i].CreationTime.dwHighDateTime, "no time\n" );
+        ok( CompareFileTime( &times[i].ModificationTime, &times[i].CreationTime ) >= 0, "changed before it was made\n" );
+        ok( !times[i].TransferCompletionTime.dwHighDateTime == !!i, "job %u: got %#lx\n", i,
+            times[i].TransferCompletionTime.dwHighDateTime );
+    }
+
+    /* jobs that are done do not come back */
+    job = create_job( "/file" );
+    IBackgroundCopyJob_GetId( job, &done );
+    IBackgroundCopyJob_Cancel( job );
+    IBackgroundCopyJob_Release( job );
+
+    if (!restart_service( FALSE ))
+    {
+        for (i = 0; i < ARRAY_SIZE(jobs); i++)
+        {
+            IBackgroundCopyJob_Cancel( jobs[i] );
+            IBackgroundCopyJob_Release( jobs[i] );
+        }
+        return;
+    }
+    hr = IBackgroundCopyManager_GetJob( manager, &done, &job );
+    ok( hr == BG_E_NOT_FOUND, "got %#lx\n", hr );
+
+    for (i = 0; i < ARRAY_SIZE(jobs); i++)
+    {
+        IBackgroundCopyJob_Release( jobs[i] );
+        winetest_push_context( "job %u", i );
+        if ((jobs[i] = get_job( &ids[i] )))
+        {
+            check_state( jobs[i], states[i] );
+            hr = IBackgroundCopyJob_GetDisplayName( jobs[i], &str );
+            ok( hr == S_OK, "got %#lx\n", hr );
+            ok( !lstrcmpW( str, L"winetest http" ), "got %s\n", debugstr_w( str ) );
+            CoTaskMemFree( str );
+            hr = IBackgroundCopyJob_GetDescription( jobs[i], &str );
+            ok( hr == S_OK, "got %#lx\n", hr );
+            ok( !lstrcmpW( str, L"a description" ), "got %s\n", debugstr_w( str ) );
+            CoTaskMemFree( str );
+            IBackgroundCopyJob_GetNotifyFlags( jobs[i], &value );
+            ok( value == BG_NOTIFY_JOB_ERROR, "got %#lx\n", value );
+            IBackgroundCopyJob_GetMinimumRetryDelay( jobs[i], &value );
+            ok( value == 77, "got %lu\n", value );
+            IBackgroundCopyJob_GetNoProgressTimeout( jobs[i], &value );
+            ok( value == 88, "got %lu\n", value );
+            ok( get_error_count( jobs[i] ) == (i == 2), "got %lu errors\n", get_error_count( jobs[i] ) );
+            hr = IBackgroundCopyJob_GetTimes( jobs[i], &now );
+            ok( hr == S_OK, "got %#lx\n", hr );
+            ok( !memcmp( &now, &times[i], sizeof(now) ), "got other times\n" );
+        }
+        winetest_pop_context();
+    }
+    if (!jobs[0] || !jobs[1] || !jobs[2])
+    {
+        for (i = 0; i < ARRAY_SIZE(jobs); i++)
+        {
+            if (!jobs[i]) continue;
+            IBackgroundCopyJob_Cancel( jobs[i] );
+            IBackgroundCopyJob_Release( jobs[i] );
+        }
+        return;
+    }
+    check_progress( jobs[0], strlen( new_content ), strlen( new_content ), 1 );
+    check_progress( jobs[1], 0, BG_SIZE_UNKNOWN, 0 );
+    check_error( jobs[2], BG_E_HTTP_ERROR_404 );
+    hr = IBackgroundCopyJob_QueryInterface( jobs[1], &IID_IBackgroundCopyJobHttpOptions, (void **)&options );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    hr = IBackgroundCopyJobHttpOptions_GetCustomHeaders( options, &str );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( str && !lstrcmpW( str, L"X-Winetest: yes" ), "got %s\n", debugstr_w( str ) );
+    CoTaskMemFree( str );
+    IBackgroundCopyJobHttpOptions_Release( options );
+
+    /* the server asks for the credentials */
+    last_auth[0] = 0;
+    resume_job( jobs[1] );
+    state = wait_job( jobs[1] );
+    ok( state == BG_JOB_STATE_TRANSFERRED, "got state %d\n", state );
+    ok( !strcmp( last_auth, "Basic dXNlcjpzZWNyZXQ=" ), "got %s\n", last_auth );
+
+    hr = IBackgroundCopyJob_Complete( jobs[0] );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    check_target( new_content );
+    for (i = 0; i < ARRAY_SIZE(jobs); i++)
+    {
+        IBackgroundCopyJob_Cancel( jobs[i] );
+        IBackgroundCopyJob_Release( jobs[i] );
+    }
+    ok( temp_size() == -1, "a temporary file is left\n" );
+}
+
 START_TEST(http)
 {
     WCHAR dir[MAX_PATH];
@@ -1481,6 +1757,9 @@ START_TEST(http)
     test_no_transfer( MODE_ALWAYS_CHANGED, BG_ERROR_CONTEXT_LOCAL_FILE, 0x80200024, 6 );
     test_no_transfer( MODE_BROKEN, BG_ERROR_CONTEXT_REMOTE_FILE, 0x801901f4, 4 );
     test_retry();
+    test_restart_transfer( FALSE );
+    test_restart_transfer( TRUE );
+    test_restart_properties();
 
     test_callback( "/status/404", BG_NOTIFY_JOB_ERROR | BG_NOTIFY_JOB_TRANSFERRED, ACTION_NONE, 1, 0 );
     test_callback( "/status/404", BG_NOTIFY_JOB_ERROR, ACTION_CANCEL, 1, 0 );

@@ -71,6 +71,8 @@ static HRESULT WINAPI BackgroundCopyManager_CreateJob(IBackgroundCopyManager *if
     EnterCriticalSection(&globalMgr.cs);
     list_add_head(&globalMgr.jobs, &job->entryFromQmgr);
     LeaveCriticalSection(&globalMgr.cs);
+    save_job(job);
+    SetEvent(globalMgr.jobEvent);
     return S_OK;
 }
 
@@ -145,80 +147,150 @@ HRESULT BackgroundCopyManagerConstructor(LPVOID *ppObj)
     return S_OK;
 }
 
+/* Seconds without a change, after which a job is given up. */
+static DWORD get_inactivity_timeout(void)
+{
+    DWORD timeout, size = sizeof(timeout);
+
+    if (!RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Policies\\Microsoft\\Windows\\BITS", L"JobInactivityTimeout",
+                      RRF_RT_REG_DWORD, NULL, &timeout, &size)) return timeout;
+    return 90 * 24 * 60 * 60;
+}
+
+static BOOL is_inactive(const BackgroundCopyJobImpl *job, DWORD timeout)
+{
+    ULARGE_INTEGER now, modified;
+    FILETIME time;
+
+    GetSystemTimeAsFileTime(&time);
+    now.u.LowPart = time.dwLowDateTime;
+    now.u.HighPart = time.dwHighDateTime;
+    modified.u.LowPart = job->times.ModificationTime.dwLowDateTime;
+    modified.u.HighPart = job->times.ModificationTime.dwHighDateTime;
+    return now.QuadPart > modified.QuadPart && (now.QuadPart - modified.QuadPart) / 10000000 >= timeout;
+}
+
+enum work
+{
+    WORK_NONE,
+    WORK_TRANSFER,
+    WORK_RETRY,
+    WORK_GIVE_UP,
+};
+
+/* What is to do for the job, when nobody else is at it? With the lock of the manager. */
+static enum work get_work(BackgroundCopyJobImpl *job, DWORD timeout, DWORD *wait)
+{
+    if (is_inactive(job, timeout)) return WORK_GIVE_UP;
+    *wait = min(*wait, 60 * 60 * 1000); /* to look for these again */
+
+    switch (job->state)
+    {
+    case BG_JOB_STATE_QUEUED:
+        return WORK_TRANSFER;
+
+    case BG_JOB_STATE_TRANSIENT_ERROR:
+        return get_retry_time(job, wait) ? WORK_RETRY : WORK_NONE;
+
+    case BG_JOB_STATE_CONNECTING:
+    case BG_JOB_STATE_TRANSFERRING:
+        ERR("Invalid state for job %p: %d\n", job, job->state);
+        return WORK_NONE;
+
+    default:
+        return WORK_NONE;
+    }
+}
+
+/* The service ends. Jobs of the store go on when it starts again. The files of others would stay for ever. */
+static void leave_jobs(void)
+{
+    BackgroundCopyJobImpl *job, *next;
+
+    if (is_store_open())
+    {
+        if (list_empty(&globalMgr.jobs)) set_start_type(FALSE);
+        return;
+    }
+    LIST_FOR_EACH_ENTRY_SAFE(job, next, &globalMgr.jobs, BackgroundCopyJobImpl, entryFromQmgr)
+    {
+        IBackgroundCopyJob4_Cancel(&job->IBackgroundCopyJob4_iface);
+        list_remove(&job->entryFromQmgr);
+        IBackgroundCopyJob4_Release(&job->IBackgroundCopyJob4_iface);
+    }
+}
+
+/* Only this thread takes jobs from the list, so the one that it works on stays there. */
 DWORD WINAPI fileTransfer(void *param)
 {
-    BackgroundCopyManagerImpl *qmgr = &globalMgr;
-    DWORD wait = INFINITE;
-    HANDLE events[2];
-
-    events[0] = stop_event;
-    events[1] = qmgr->jobEvent;
+    HANDLE events[2] = {stop_event, globalMgr.jobEvent};
+    DWORD wait = 0, timeout = get_inactivity_timeout(), ret;
+    BOOL starts_with_system = FALSE, first = TRUE, have_jobs;
+    BackgroundCopyJobImpl *job, *next, *current;
+    struct list finished;
+    enum work work;
 
     for (;;)
     {
-        BackgroundCopyJobImpl *job, *jobCur, *next;
-        struct list finished = LIST_INIT(finished);
-        BOOL haveJob = FALSE, retry = FALSE;
-
-        /* Check if it's the stop_event */
-        if (WaitForMultipleObjects(2, events, FALSE, wait) == WAIT_OBJECT_0)
+        if ((ret = WaitForMultipleObjects(2, events, FALSE, wait)) == WAIT_OBJECT_0)
         {
-            LIST_FOR_EACH_ENTRY_SAFE(job, jobCur, &qmgr->jobs, BackgroundCopyJobImpl, entryFromQmgr)
-            {
-                /* jobs are not kept, so nobody could delete their temporary files later */
-                IBackgroundCopyJob4_Cancel(&job->IBackgroundCopyJob4_iface);
-                list_remove(&job->entryFromQmgr);
-                IBackgroundCopyJob4_Release(&job->IBackgroundCopyJob4_iface);
-            }
+            leave_jobs();
             return 0;
         }
 
-        /* Note that other threads may add files to the job list, but only
-           this thread ever deletes them so we don't need to worry about jobs
-           magically disappearing from the list.  */
+        list_init(&finished);
+        current = NULL;
+        work = WORK_NONE;
         wait = INFINITE;
-        EnterCriticalSection(&qmgr->cs);
 
-        LIST_FOR_EACH_ENTRY_SAFE(job, jobCur, &qmgr->jobs, BackgroundCopyJobImpl, entryFromQmgr)
+        EnterCriticalSection(&globalMgr.cs);
+        LIST_FOR_EACH_ENTRY_SAFE(job, next, &globalMgr.jobs, BackgroundCopyJobImpl, entryFromQmgr)
         {
             if (job->state == BG_JOB_STATE_ACKNOWLEDGED || job->state == BG_JOB_STATE_CANCELLED)
             {
                 list_remove(&job->entryFromQmgr);
                 list_add_tail(&finished, &job->entryFromQmgr);
             }
-            else if (job->state == BG_JOB_STATE_QUEUED)
-            {
-                haveJob = TRUE;
-                break;
-            }
-            else if (job->state == BG_JOB_STATE_TRANSIENT_ERROR)
-            {
-                if ((retry = get_retry_time(job, &wait))) break;
-            }
-            else if (job->state == BG_JOB_STATE_CONNECTING
-                     || job->state == BG_JOB_STATE_TRANSFERRING)
-            {
-                ERR("Invalid state for job %p: %d\n", job, job->state);
-            }
+            else if (!current && (work = get_work(job, timeout, &wait)) != WORK_NONE) current = job;
         }
-
-        if (!haveJob && !retry)
-            ResetEvent(qmgr->jobEvent);
-
-        LeaveCriticalSection(&qmgr->cs);
+        have_jobs = !list_empty(&globalMgr.jobs);
+        if (!current) ResetEvent(globalMgr.jobEvent);
+        LeaveCriticalSection(&globalMgr.cs);
 
         /* without the lock: the last reference takes that of the client's callback along, which is a call to the client */
-        LIST_FOR_EACH_ENTRY_SAFE(jobCur, next, &finished, BackgroundCopyJobImpl, entryFromQmgr)
+        LIST_FOR_EACH_ENTRY_SAFE(job, next, &finished, BackgroundCopyJobImpl, entryFromQmgr)
         {
-            list_remove(&jobCur->entryFromQmgr);
-            IBackgroundCopyJob4_Release(&jobCur->IBackgroundCopyJob4_iface);
+            list_remove(&job->entryFromQmgr);
+            IBackgroundCopyJob4_Release(&job->IBackgroundCopyJob4_iface);
         }
 
-        if (haveJob)
-            processJob(job);
-        if (retry)
-            retryJob(job);
-        /* the list has not been looked through to its end, or has changed meanwhile */
-        if (haveJob || retry) SetEvent(qmgr->jobEvent);
+        /* Back only after a minute without jobs, for the programs that make one after the other. */
+        if (have_jobs != starts_with_system || first)
+        {
+            if (have_jobs || first || ret == WAIT_TIMEOUT)
+            {
+                set_start_type(have_jobs);
+                starts_with_system = have_jobs;
+                first = FALSE;
+            }
+            else wait = 60 * 1000;
+        }
+
+        switch (work)
+        {
+        case WORK_TRANSFER:
+            processJob(current);
+            break;
+        case WORK_RETRY:
+            retryJob(current);
+            break;
+        case WORK_GIVE_UP:
+            WARN("job %s had no activity for too long\n", debugstr_guid(&current->jobId));
+            IBackgroundCopyJob4_Cancel(&current->IBackgroundCopyJob4_iface);
+            break;
+        case WORK_NONE:
+            continue;
+        }
+        wait = 0; /* there may be more to do */
     }
 }

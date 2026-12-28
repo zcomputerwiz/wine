@@ -305,6 +305,46 @@ static HRESULT do_open_temp(BackgroundCopyFileImpl *file, HANDLE *handle)
     return hr;
 }
 
+/* After a start of the service: is what the job had transferred still there? */
+static HRESULT do_check_temp(BackgroundCopyFileImpl *file, HANDLE *unused)
+{
+    HANDLE folder, handle;
+    LARGE_INTEGER size;
+    struct file_id id;
+    BOOL good = FALSE;
+    HRESULT hr;
+
+    /* a drive that is not there now may come back */
+    if (FAILED(hr = open_folder(file, &id, &folder))) return hr;
+    /* the folder of this name, from now on; not every file system has the same numbers after a restart */
+    if (!is_same_file(&id, &file->folder_id)) WARN("%s is another folder\n", debugstr_w(file->folder));
+    file->folder_id = id;
+    if (SUCCEEDED(open_temp(file, folder, 0, &handle)))
+    {
+        good = GetFileSizeEx(handle, &size) && size.QuadPart >= file->safe_pos &&
+               (!file->transferred || size.QuadPart == file->fileProgress.BytesTotal);
+        CloseHandle(handle);
+    }
+    else file->temp_name[0] = 0;
+    CloseHandle(folder);
+    return good ? S_OK : S_FALSE;
+}
+
+static HRESULT do_flush(BackgroundCopyFileImpl *file, HANDLE *unused)
+{
+    HANDLE folder, handle;
+    HRESULT hr;
+
+    if (FAILED(hr = open_same_folder(file, &folder))) return hr;
+    if (SUCCEEDED(hr = open_temp(file, folder, GENERIC_WRITE, &handle)))
+    {
+        if (!FlushFileBuffers(handle)) hr = last_error();
+        CloseHandle(handle);
+    }
+    CloseHandle(folder);
+    return hr;
+}
+
 static HRESULT do_open_source(BackgroundCopyFileImpl *file, HANDLE *handle)
 {
     /* whoever is behind the name may see who we are, not act as us */
@@ -314,6 +354,26 @@ static HRESULT do_open_source(BackgroundCopyFileImpl *file, HANDLE *handle)
     if (GetFileType(*handle) == FILE_TYPE_DISK) return S_OK;
     CloseHandle(*handle);
     return E_ACCESSDENIED;
+}
+
+/* After a crash in Complete: the temporary file may have its new name already. */
+static BOOL is_target_ours(const BackgroundCopyFileImpl *file, HANDLE folder)
+{
+    const WCHAR *name = file->target + lstrlenW(file->folder);
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING str;
+    IO_STATUS_BLOCK io;
+    struct file_id id;
+    HANDLE handle;
+    BOOL ret;
+
+    RtlInitUnicodeString(&str, name);
+    InitializeObjectAttributes(&attr, &str, OBJ_CASE_INSENSITIVE, folder, NULL);
+    if (NtOpenFile(&handle, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                   FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)) return FALSE;
+    ret = SUCCEEDED(get_file_id(handle, &id)) && is_same_file(&id, &file->temp_id);
+    CloseHandle(handle);
+    return ret;
 }
 
 /* The target is the old file or the new one at any time, also when this fails. */
@@ -345,6 +405,7 @@ static HRESULT do_rename(BackgroundCopyFileImpl *file, HANDLE *unused)
         else if (file->attributes) set_attributes(handle, FILE_ATTRIBUTE_ARCHIVE | file->attributes);
         CloseHandle(handle);
     }
+    else if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && is_target_ours(file, folder)) hr = S_OK;
     CloseHandle(folder);
     free(rename);
     if (FAILED(hr)) WARN("%s -> %s: %#lx\n", debugstr_w(file->temp_name), debugstr_w(file->target), hr);
@@ -379,11 +440,10 @@ HRESULT check_file_names(const BG_FILE_INFO *info)
     return FAILED(hr) ? hr : check_local_name(info->LocalName);
 }
 
-HRESULT prepare_target(BackgroundCopyFileImpl *file)
+HRESULT set_target_name(BackgroundCopyFileImpl *file)
 {
     WCHAR *name;
     DWORD len;
-    HRESULT hr;
 
     if (!(len = GetFullPathNameW(file->info.LocalName, 0, NULL, NULL))) return last_error();
     if (!(file->target = malloc(len * sizeof(WCHAR)))) return E_OUTOFMEMORY;
@@ -392,6 +452,14 @@ HRESULT prepare_target(BackgroundCopyFileImpl *file)
     if (!name || name == file->target) return E_ACCESSDENIED; /* a folder, by way of ".." */
     if (!(file->folder = wcsdup(file->target))) return E_OUTOFMEMORY;
     file->folder[name - file->target] = 0;
+    return S_OK;
+}
+
+HRESULT prepare_target(BackgroundCopyFileImpl *file)
+{
+    HRESULT hr;
+
+    if (FAILED(hr = set_target_name(file))) return hr;
 
     /* a file that is made and then given up does not stay */
     if (FAILED(hr = as_owner(file, do_prepare, NULL))) as_owner(file, do_delete, NULL);
@@ -406,6 +474,17 @@ HRESULT open_temp_file(BackgroundCopyFileImpl *file, HANDLE *handle)
 HRESULT open_source_file(BackgroundCopyFileImpl *file, HANDLE *handle)
 {
     return as_owner(file, do_open_source, handle);
+}
+
+/* S_FALSE when there is nothing to go on with */
+HRESULT check_temp_file(BackgroundCopyFileImpl *file)
+{
+    return as_owner(file, do_check_temp, NULL);
+}
+
+HRESULT flush_temp_file(BackgroundCopyFileImpl *file)
+{
+    return as_owner(file, do_flush, NULL);
 }
 
 HRESULT rename_temp_file(BackgroundCopyFileImpl *file)

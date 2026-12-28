@@ -51,6 +51,9 @@ static void release_request(struct request *request)
 
 #define LOCAL_BUFFER_SIZE 0x10000
 
+/* so much of the transfer can be lost with the power, in milliseconds */
+#define SAVE_INTERVAL 10000
+
 #define HTTP_STATUS_BAD_RANGE 416
 
 /* what Windows says when a file changes at each attempt; the documentation has no name for it */
@@ -293,12 +296,14 @@ BOOL is_transient_error(HRESULT code)
     return FALSE;
 }
 
-static void set_file_size(BackgroundCopyFileImpl *file, UINT64 size)
+/* Not while there is a position in another file: the store must never have the two together. */
+static void set_file_size(BackgroundCopyFileImpl *file, UINT64 size, const FILETIME *modified)
 {
     BackgroundCopyJobImpl *job = file->owner;
 
     EnterCriticalSection(&job->cs);
     file->fileProgress.BytesTotal = size;
+    file->modified = *modified;
     update_total_size(job);
     LeaveCriticalSection(&job->cs);
 }
@@ -311,6 +316,23 @@ static void set_file_position(BackgroundCopyFileImpl *file, UINT64 pos)
     EnterCriticalSection(&job->cs);
     job->jobProgress.BytesTransferred += pos - file->fileProgress.BytesTransferred;
     file->fileProgress.BytesTransferred = pos;
+    if (file->safe_pos > pos) file->safe_pos = pos;
+    LeaveCriticalSection(&job->cs);
+}
+
+/* What the store says to be there must be on the disk before. */
+static void flush_content(BackgroundCopyFileImpl *file, HANDLE handle)
+{
+    BackgroundCopyJobImpl *job = file->owner;
+
+    if (file->safe_pos == file->fileProgress.BytesTransferred) return;
+    if (!FlushFileBuffers(handle))
+    {
+        WARN("error %lu\n", GetLastError());
+        return;
+    }
+    EnterCriticalSection(&job->cs);
+    file->safe_pos = file->fileProgress.BytesTransferred;
     LeaveCriticalSection(&job->cs);
 }
 
@@ -324,7 +346,19 @@ static HRESULT write_content(BackgroundCopyFileImpl *file, HANDLE handle, const 
     if (!WriteFile(handle, buf, size, &written, NULL)) return set_last_error(file, BG_ERROR_CONTEXT_LOCAL_FILE);
     set_file_position(file, file->fileProgress.BytesTransferred + size);
     file->owner->progress = TRUE;
+    if (GetTickCount64() - file->owner->saved_time > SAVE_INTERVAL)
+    {
+        flush_content(file, handle);
+        save_job(file->owner);
+    }
     return S_OK;
+}
+
+/* At the end of an attempt, however it went. The client that has taken the job away waits: Suspend does it itself, and Cancel needs no
+ * content. */
+static void keep_content(BackgroundCopyFileImpl *file, HANDLE handle)
+{
+    if (file->owner->state != BG_JOB_STATE_SUSPENDED) flush_content(file, handle);
 }
 
 static HRESULT finish_content(BackgroundCopyFileImpl *file, HANDLE handle)
@@ -565,6 +599,7 @@ static BOOL get_last_modified(HINTERNET req, FILETIME *time)
 static HRESULT query_file_http(BackgroundCopyFileImpl *file)
 {
     struct connection conn;
+    FILETIME modified;
     DWORD status;
     UINT64 size;
     HRESULT hr;
@@ -576,8 +611,8 @@ static HRESULT query_file_http(BackgroundCopyFileImpl *file)
             hr = set_error(file, BG_ERROR_CONTEXT_REMOTE_FILE, BG_E_INSUFFICIENT_RANGE_SUPPORT);
         else
         {
-            get_last_modified(conn.req, &file->modified);
-            set_file_size(file, size);
+            get_last_modified(conn.req, &modified);
+            set_file_size(file, size, &modified);
         }
     }
     close_connection(&conn);
@@ -604,10 +639,11 @@ static enum answer check_answer(BackgroundCopyFileImpl *file, HINTERNET req, DWO
     if (status == HTTP_STATUS_PRECOND_FAILED) return ANSWER_CHANGED;
     if (status == HTTP_STATUS_OK)
     {
-        /* the size of now, if it is another one */
-        if (get_content_length(req, &total) && total != file->fileProgress.BytesTotal) set_file_size(file, total);
-        get_last_modified(req, &time);
-        if (time.dwLowDateTime || time.dwHighDateTime) file->modified = time;
+        set_file_position(file, 0);
+        /* the size and the time of now, if they are others */
+        if (!get_content_length(req, &total)) total = file->fileProgress.BytesTotal;
+        if (!get_last_modified(req, &time)) time = file->modified;
+        set_file_size(file, total, &time);
         return ANSWER_FILE;
     }
     if (status == HTTP_STATUS_BAD_RANGE && pos) return ANSWER_CHANGED;
@@ -629,7 +665,7 @@ static enum answer check_answer(BackgroundCopyFileImpl *file, HINTERNET req, DWO
         if (pos && get_last_modified(req, &time) && CompareFileTime(&time, &file->modified)) return ANSWER_CHANGED;
         if (total == file->fileProgress.BytesTotal) return pos ? ANSWER_REST : ANSWER_FILE;
         if (pos) return ANSWER_CHANGED;
-        set_file_size(file, total);
+        set_file_size(file, total, &file->modified);
         return ANSWER_FILE;
     }
     if (pos) return ANSWER_RESTART;
@@ -672,6 +708,7 @@ static HRESULT transfer_file_http(BackgroundCopyFileImpl *file)
         if (file->temp_pos && file->temp_pos == file->fileProgress.BytesTotal)
         {
             hr = finish_content(file, handle);
+            keep_content(file, handle);
             CloseHandle(handle);
             return hr;
         }
@@ -689,6 +726,7 @@ static HRESULT transfer_file_http(BackgroundCopyFileImpl *file)
             }
             if (hr == S_OK) hr = read_content(file, &conn, handle);
             if (hr == S_OK) hr = finish_content(file, handle);
+            keep_content(file, handle);
         }
         close_connection(&conn);
         CloseHandle(handle);
@@ -728,9 +766,8 @@ static HRESULT open_source(BackgroundCopyFileImpl *file, HANDLE *source, BY_HAND
 
 static void set_source_info(BackgroundCopyFileImpl *file, const BY_HANDLE_FILE_INFORMATION *info)
 {
-    file->modified = info->ftLastWriteTime;
     file->attributes = info->dwFileAttributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
-    set_file_size(file, ((UINT64)info->nFileSizeHigh << 32) | info->nFileSizeLow);
+    set_file_size(file, ((UINT64)info->nFileSizeHigh << 32) | info->nFileSizeLow, &info->ftLastWriteTime);
 }
 
 static HRESULT query_file_local(BackgroundCopyFileImpl *file)
@@ -793,6 +830,7 @@ static HRESULT transfer_file_local(BackgroundCopyFileImpl *file)
             set_error(file, BG_ERROR_CONTEXT_LOCAL_FILE, hr);
         if (hr == S_OK) hr = copy_content(file, source, handle);
         if (hr == S_OK) hr = finish_content(file, handle);
+        keep_content(file, handle);
         CloseHandle(handle);
     }
     CloseHandle(source);
