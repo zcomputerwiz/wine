@@ -80,6 +80,9 @@ static int (*pgnutls_privkey_import_rsa_raw)(gnutls_privkey_t, const gnutls_datu
 /* Not present in gnutls version < 3.4.0. */
 static int (*pgnutls_privkey_export_x509)(gnutls_privkey_t, gnutls_x509_privkey_t *);
 
+/* Not present in gnutls version < 3.4.6. */
+static void (*pgnutls_session_set_verify_function)(gnutls_session_t, int (*)(gnutls_session_t));
+
 static void *libgnutls_handle;
 #define MAKE_FUNCPTR(f) static typeof(f) * p##f
 MAKE_FUNCPTR(gnutls_alert_get);
@@ -169,6 +172,8 @@ struct schan_transport
     gnutls_session_t session;
     struct schan_buffers in;
     struct schan_buffers out;
+    BOOL check_cert;
+    BOOL cert_pending;
 };
 
 static int compat_cipher_get_block_size(gnutls_cipher_algorithm_t cipher)
@@ -491,6 +496,16 @@ static NTSTATUS set_priority(schan_credentials *cred, gnutls_session_t session)
     return STATUS_SUCCESS;
 }
 
+/* The certificate is checked on the PE side, so the handshake stops here and is called again after the check. */
+static int verify_adapter(gnutls_session_t session)
+{
+    struct schan_transport *t = (struct schan_transport *)pgnutls_transport_get_ptr(session);
+
+    if (!t->check_cert) return 0;
+    t->cert_pending = TRUE;
+    return GNUTLS_E_AGAIN;
+}
+
 static NTSTATUS schan_create_session( void *args )
 {
     const struct create_session_params *params = args;
@@ -542,6 +557,8 @@ static NTSTATUS schan_create_session( void *args )
     if (flags & GNUTLS_DATAGRAM) pgnutls_transport_set_pull_timeout_function(s, pull_timeout);
     pgnutls_transport_set_push_function(s, push_adapter);
     pgnutls_transport_set_ptr(s, (gnutls_transport_ptr_t)transport);
+    if (!(flags & GNUTLS_SERVER) && pgnutls_session_set_verify_function)
+        pgnutls_session_set_verify_function(s, verify_adapter);
     *params->session = (ULONG_PTR)s;
 
     return STATUS_SUCCESS;
@@ -634,6 +651,11 @@ static NTSTATUS send_alert(gnutls_session_t session, unsigned int type, unsigned
     return SEC_E_OK;
 }
 
+static void skip_buffer(struct schan_buffers *s, SIZE_T count)
+{
+    if (count && get_buffer(s, &count)) s->offset += count;
+}
+
 static NTSTATUS schan_handshake( void *args )
 {
     const struct handshake_params *params = args;
@@ -645,6 +667,10 @@ static NTSTATUS schan_handshake( void *args )
     init_schan_buffers(&t->in, params->input);
     t->in.limit = params->input_size;
     init_schan_buffers(&t->out, params->output);
+    skip_buffer(&t->in, *params->input_offset);
+    skip_buffer(&t->out, *params->output_offset);
+    t->check_cert = params->check_cert;
+    t->cert_pending = FALSE;
 
     if (params->control_token)
     {
@@ -659,6 +685,11 @@ static NTSTATUS schan_handshake( void *args )
         {
             TRACE("Handshake completed\n");
             status = SEC_E_OK;
+        }
+        else if (t->cert_pending)
+        {
+            TRACE("The certificate of the server has to be checked\n");
+            status = STATUS_PENDING;
         }
         else if (err == GNUTLS_E_AGAIN)
         {
@@ -1557,6 +1588,8 @@ static NTSTATUS process_attach( void *args )
         WARN("gnutls_dtls_set_timeouts not found\n");
         pgnutls_dtls_set_timeouts = compat_gnutls_dtls_set_timeouts;
     }
+    if (!(pgnutls_session_set_verify_function = dlsym(libgnutls_handle, "gnutls_session_set_verify_function")))
+        WARN("gnutls_session_set_verify_function not found, certificates are checked at the end of a handshake\n");
     if (!(pgnutls_privkey_export_x509 = dlsym(libgnutls_handle, "gnutls_privkey_export_x509")))
     {
         WARN("gnutls_privkey_export_x509 not found\n");
@@ -1815,6 +1848,7 @@ static NTSTATUS wow64_schan_handshake( void *args )
         PTR32 input_offset;
         PTR32 output_buffer_idx;
         PTR32 output_offset;
+        BOOL check_cert;
         enum control_token control_token;
         unsigned int alert_type;
         unsigned int alert_number;
@@ -1828,6 +1862,7 @@ static NTSTATUS wow64_schan_handshake( void *args )
         ULongToPtr(params32->input_offset),
         ULongToPtr(params32->output_buffer_idx),
         ULongToPtr(params32->output_offset),
+        params32->check_cert,
         params32->control_token,
         params32->alert_type,
         params32->alert_number,

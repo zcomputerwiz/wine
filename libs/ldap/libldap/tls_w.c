@@ -196,6 +196,10 @@ tlsw_session_connect( LDAP *ld, tls_session *session, const char *name_in )
 	SSIZE_T size, max_token, recv_offset = 0, expected = TLS_HEADER_SIZE;
 	SecPkgInfoA *info;
 
+	/* the program checks the certificate */
+	if ( ld->ld_options.ldo_tls_require_cert == LDAP_OPT_X_TLS_NEVER )
+		flags |= ISC_REQ_MANUAL_CRED_VALIDATION;
+
 	status = QuerySecurityPackageInfoA( UNISP_NAME_A, &info );
 	if ( status != SEC_E_OK )
 		return -1;
@@ -241,9 +245,14 @@ tlsw_session_connect( LDAP *ld, tls_session *session, const char *name_in )
 		}
 	}
 
+	/* tell the server why its certificate is refused */
+	if ( out_bufs[1].cbBuffer && out_bufs[1].pvBuffer )
+		tlsw_send( s->sbiod, out_bufs[1].pvBuffer, out_bufs[1].cbBuffer );
+
 done:
 	ber_memfree( in_bufs[0].pvBuffer );
 	FreeContextBuffer( out_bufs[0].pvBuffer );
+	FreeContextBuffer( out_bufs[1].pvBuffer );
 	return status == SEC_E_OK ? 0 : -1;
 }
 

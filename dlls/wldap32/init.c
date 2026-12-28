@@ -253,13 +253,39 @@ exit:
     return ld;
 }
 
+static void set_certificate_check( LDAP *ld )
+{
+    int check = SERVER_CERT_CALLBACK(ld) ? LDAP_OPT_X_TLS_NEVER : LDAP_OPT_X_TLS_DEMAND;
+    ldap_set_option( CTX(ld), LDAP_OPT_X_TLS_REQUIRE_CERT, &check );
+}
+
+static ULONG ask_certificate_callback( LDAP *ld )
+{
+    VERIFYSERVERCERT *server_cert_callback = SERVER_CERT_CALLBACK(ld);
+    CtxtHandle *tls_context;
+    const CERT_CONTEXT *cert;
+    int ret;
+
+    if (!server_cert_callback) return WLDAP32_LDAP_SUCCESS;
+    if ((ret = ldap_get_option( CTX(ld), LDAP_OPT_X_TLS_SSL_CTX, &tls_context ))) return map_error( ret );
+    if (!tls_context) return WLDAP32_LDAP_SUCCESS;
+
+    if (QueryContextAttributesA( tls_context, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert ) == SEC_E_OK &&
+        server_cert_callback( ld, &cert ))
+    {
+        TRACE( "accepted\n" );
+        return WLDAP32_LDAP_SUCCESS;
+    }
+    WARN( "rejected\n" );
+    return WLDAP32_LDAP_SERVER_DOWN;
+}
+
 /***********************************************************************
  *      ldap_connect     (WLDAP32.@)
  */
 ULONG CDECL WLDAP32_ldap_connect( LDAP *ld, struct l_timeval *timeout )
 {
     QUERYCLIENTCERT *client_cert_callback = CLIENT_CERT_CALLBACK(ld);
-    VERIFYSERVERCERT *server_cert_callback = SERVER_CERT_CALLBACK(ld);
     DOMAIN_CONTROLLER_INFOW *dcinfo;
     int ret;
 
@@ -282,29 +308,11 @@ ULONG CDECL WLDAP32_ldap_connect( LDAP *ld, struct l_timeval *timeout )
         NetApiBufferFree( dcinfo );
     }
 
+    /* a callback replaces the check of the server's certificate */
+    set_certificate_check( ld );
     if ((ret = ldap_connect( CTX(ld) ))) return map_error( ret );
 
-    if (server_cert_callback)
-    {
-        CtxtHandle *tls_context;
-        const CERT_CONTEXT *cert;
-
-        if ((ret = ldap_get_option( CTX(ld), LDAP_OPT_X_TLS_SSL_CTX, &tls_context )))
-            return map_error( ret );
-
-        if (QueryContextAttributesA( tls_context, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert ) == SEC_E_OK)
-        {
-            if (server_cert_callback( ld, &cert ))
-            {
-                TRACE( "accepted\n" );
-            }
-            else
-            {
-                WARN( "rejected\n" );
-                return WLDAP32_LDAP_SERVER_DOWN;
-            }
-        }
-    }
+    if ((ret = ask_certificate_callback( ld ))) return ret;
 
     CONNECTED(ld) = TRUE;
     return WLDAP32_LDAP_SUCCESS;
@@ -499,7 +507,11 @@ ULONG CDECL ldap_start_tls_sW( LDAP *ld, ULONG *retval, LDAPMessage **result, LD
     if (serverctrls && !(serverctrlsU = controlarrayWtoU( serverctrls ))) goto exit;
     if (clientctrls && !(clientctrlsU = controlarrayWtoU( clientctrls ))) goto exit;
 
+    set_certificate_check( ld );
     ret = map_error( ldap_start_tls_s( CTX(ld), serverctrlsU, clientctrlsU ) );
+    /* what native returns when the certificate is refused, here or by the callback */
+    if (ret == WLDAP32_LDAP_CONNECT_ERROR || (!ret && ask_certificate_callback( ld ))) ret = WLDAP32_LDAP_LOCAL_ERROR;
+    if (!ret) CONNECTED(ld) = TRUE; /* the callback is asked once */
 
 exit:
     controlarrayfreeU( serverctrlsU );

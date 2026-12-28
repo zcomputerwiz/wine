@@ -396,8 +396,10 @@ ldap_int_tls_connect( LDAP *ld, LDAPConn *conn, const char *host )
 				break;
 			}
 		}
+#ifndef _WIN32	/* Schannel looks for the address in the certificate and doesn't send it */
 		if ( numeric )
 			sni = NULL;
+#endif
 	}
 	err = tls_imp->ti_session_connect( ld, ssl, sni );
 
