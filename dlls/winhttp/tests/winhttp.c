@@ -5144,8 +5144,8 @@ static void test_connection_login(void)
     WCHAR proxy[32];
     HANDLE thread;
     DWORD status;
+    BOOL ret, ntlm = TRUE;
     unsigned int i;
-    BOOL ret;
     SOCKET s;
 
     s = socket(AF_INET, SOCK_STREAM, 0);
@@ -5166,6 +5166,7 @@ static void test_connection_login(void)
         if (!i && status == 401 && strcmp(winetest_platform, "windows"))
         {
             skip("no NTLM\n");
+            ntlm = FALSE;
             if (ses2 != ses) WinHttpCloseHandle(ses2);
             WinHttpCloseHandle(ses);
             winetest_pop_context();
@@ -5189,9 +5190,10 @@ static void test_connection_login(void)
     /* the answer that nobody has waited for is not that to another request */
     ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
     ok(ses != NULL, "got error %lu\n", GetLastError());
-    con = WinHttpConnect(ses, L"localhost", ntohs(addr.sin_port), 0);
-    ok(con != NULL, "got error %lu\n", GetLastError());
-    req = WinHttpOpenRequest(con, NULL, L"/slow", NULL, NULL, NULL, 0);
+    /* a name of its own, or the first request could get a connection that is left from above */
+    con2 = WinHttpConnect(ses, L"127.0.0.1", ntohs(addr.sin_port), 0);
+    ok(con2 != NULL, "got error %lu\n", GetLastError());
+    req = WinHttpOpenRequest(con2, NULL, L"/slow", NULL, NULL, NULL, 0);
     ok(req != NULL, "got error %lu\n", GetLastError());
     number = login_connections + 1;
     for (i = 0; i < 2; i++)
@@ -5207,6 +5209,9 @@ static void test_connection_login(void)
     }
     ok(login_connections == number || broken(login_connections > number) /* rarely */, "got connection %ld, expected %d\n", login_connections, number);
     WinHttpCloseHandle(req);
+    WinHttpCloseHandle(con2);
+
+    if (!ntlm) goto websocket;
 
     /* a login at a proxy that ends in the middle begins again when the request is sent again */
     swprintf(proxy, ARRAY_SIZE(proxy), L"127.0.0.1:%u", ntohs(addr.sin_port));
@@ -5228,7 +5233,10 @@ static void test_connection_login(void)
     WinHttpCloseHandle(con2);
     WinHttpCloseHandle(ses2);
 
+websocket:
     /* the connection of a websocket is nobody else's */
+    con = WinHttpConnect(ses, L"localhost", ntohs(addr.sin_port), 0);
+    ok(con != NULL, "got error %lu\n", GetLastError());
     for (i = 0; pWinHttpWebSocketCompleteUpgrade && i < 2; i++)
     {
         WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
