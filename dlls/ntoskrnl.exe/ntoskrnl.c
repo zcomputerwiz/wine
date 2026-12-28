@@ -1708,18 +1708,44 @@ static NTSTATUS set_device_security( DEVICE_OBJECT *device, SECURITY_INFORMATION
     return status;
 }
 
-/* BXSRV-61: give a device the descriptor its driver names in SDDL. An SDDL string often names no owner, group or
- * label; the server's check needs an owner and a group, so Windows' (Administrators, SYSTEM) are added, and Medium
- * with no write up, the label Windows gives an object without one, when the descriptor has none (an SACL with audit
- * entries only has none either) */
+/* BXSRV-61: the SDDL with Medium no-write-up added to its SACL section (made if there is none) */
+static WCHAR *sddl_with_label( const WCHAR *str )
+{
+    static const WCHAR label[] = L"(ML;;NW;;;ME)";
+    const WCHAR *sacl = wcsstr( str, L"S:" ), *insert;
+    WCHAR *ret;
+    size_t pos;
+
+    if (!(ret = malloc( (wcslen( str ) + ARRAY_SIZE(label) + 2) * sizeof(WCHAR) ))) return NULL;
+    if (!sacl)
+    {
+        wcscpy( ret, str );
+        wcscat( ret, L"S:" );
+        wcscat( ret, label );
+        return ret;
+    }
+    /* before the section's first entry, after its flags; or at its end when it has none */
+    insert = sacl + 2;
+    while (*insert && *insert != '(' && !(insert[0] && insert[1] == ':')) insert++;
+    pos = insert - str;
+    memcpy( ret, str, pos * sizeof(WCHAR) );
+    wcscpy( ret + pos, label );
+    wcscat( ret, str + pos );
+    return ret;
+}
+
+/* BXSRV-61: give a device the descriptor its driver names in SDDL, in one call (label and DACL together). An SDDL
+ * string often names no owner, group or label; the server's check needs an owner and a group, so Windows'
+ * (Administrators, SYSTEM) are added, and Medium with no write up, the label Windows gives an object without one, when
+ * the converted descriptor has none (an SACL with audit entries only has none either) */
 static NTSTATUS set_device_sddl( DEVICE_OBJECT *device, const UNICODE_STRING *sddl )
 {
-    SECURITY_INFORMATION info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-    PSECURITY_DESCRIPTOR sd = NULL, label_sd = NULL;
+    SECURITY_INFORMATION info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                                DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+    PSECURITY_DESCRIPTOR sd = NULL;
     NTSTATUS status;
-    WCHAR *given, *str;
+    WCHAR *given, *str, *labelled;
     size_t len = sddl->Length / sizeof(WCHAR);
-    BOOL labelled;
 
     if (!(given = malloc( (len + 1) * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
     memcpy( given, sddl->Buffer, len * sizeof(WCHAR) );
@@ -1741,19 +1767,29 @@ static NTSTATUS set_device_sddl( DEVICE_OBJECT *device, const UNICODE_STRING *sd
         free( str );
         return STATUS_INVALID_PARAMETER;
     }
+    if (!sd_has_label( sd ))
+    {
+        LocalFree( sd );
+        sd = NULL;
+        if (!(labelled = sddl_with_label( str )))
+        {
+            free( str );
+            return STATUS_NO_MEMORY;
+        }
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW( labelled, SDDL_REVISION_1, &sd, NULL ) ||
+            !sd_has_label( sd ))
+        {
+            WARN( "could not add a label to %s\n", debugstr_w(str) );
+            free( labelled );
+            free( str );
+            if (sd) LocalFree( sd );
+            return STATUS_INVALID_PARAMETER;
+        }
+        free( labelled );
+    }
     free( str );
 
-    if ((labelled = sd_has_label( sd ))) info |= LABEL_SECURITY_INFORMATION;
     status = set_device_security( device, info, sd );
-    if (!status && !labelled)
-    {
-        if (ConvertStringSecurityDescriptorToSecurityDescriptorW( L"S:(ML;;NW;;;ME)", SDDL_REVISION_1, &label_sd, NULL ))
-        {
-            status = set_device_security( device, LABEL_SECURITY_INFORMATION, label_sd );
-            LocalFree( label_sd );
-        }
-        else status = STATUS_NO_MEMORY;
-    }
     if (status) ERR( "failed to set the descriptor of device %p: %#lx\n", device, status );
     LocalFree( sd );
     return status;

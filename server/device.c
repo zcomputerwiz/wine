@@ -410,15 +410,6 @@ static struct object *device_open_file( struct object *obj, unsigned int access,
     list_add_tail( &device->files, &file->entry );
     if (device->unix_path)
     {
-        /* BXSRV-61: judge the open before the Unix device is opened (a refused open of a serial line would still
-         * move its signals); file->device is set, so the device's descriptor decides (device_file_sd) */
-        unsigned int check = map_request_access( &file->obj, access );
-
-        if (check && !check_object_access( NULL, &file->obj, &check ))
-        {
-            release_object( file );
-            return NULL;
-        }
         if ((fullname = default_get_full_name( &device->obj, ~0u, &nt_name.len )))
         {
             mode_t mode = 0666;
@@ -442,28 +433,30 @@ static struct object *device_open_file( struct object *obj, unsigned int access,
     return &file->obj;
 }
 
-/* BXSRV-61: the descriptor Windows' IoCreateDevice gives a device made without one: owner Administrators, group
- * SYSTEM; all access for SYSTEM and Administrators, read, write and execute for Everyone, read and execute for
- * restricted code, nothing for an AppContainer; and Medium with no write up, the label Windows gives an object without
- * one (spelled out here, as the label check only counts a label that is there) */
-static const struct security_descriptor *device_default_sd(void)
+struct device_ace
 {
-    static const struct sid restricted_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_RESTRICTED_CODE_RID } };
-    static const struct sid medium_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY,
-                                           { SECURITY_MANDATORY_MEDIUM_RID } };
-    static union { struct security_descriptor sd; char data[256]; } buffer;
-    static struct security_descriptor *sd;
+    const struct sid *sid;
+    unsigned int      mask;
+};
+
+/* BXSRV-61: build a device descriptor in a static buffer (no allocation that could fail, as NULL would mean open to
+ * all): owner Administrators, group SYSTEM, a mandatory label with no write up at level label_rid, and allowing
+ * entries in the order given */
+static struct security_descriptor *build_device_sd( void *buffer, size_t size, unsigned int label_rid,
+                                                    const struct device_ace *aces, unsigned int count )
+{
+    struct sid label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { label_rid } };
+    struct security_descriptor *sd = buffer;
     size_t owner_len = sid_len( &builtin_admins_sid ), group_len = sid_len( &local_system_sid );
-    size_t sacl_len = sizeof(struct acl) + sizeof(struct ace) + sid_len( &medium_sid );
-    size_t dacl_len = sizeof(struct acl) + 4 * sizeof(struct ace) + sid_len( &local_system_sid ) +
-                      sid_len( &builtin_admins_sid ) + sid_len( &world_sid ) + sid_len( &restricted_sid );
+    size_t sacl_len = sizeof(struct acl) + sizeof(struct ace) + sid_len( &label_sid );
+    size_t dacl_len = sizeof(struct acl);
     struct acl *acl;
     struct ace *ace;
+    unsigned int i;
     char *p;
 
-    if (sd) return sd;
-    assert( sizeof(*sd) + owner_len + group_len + sacl_len + dacl_len <= sizeof(buffer) );
-    sd = &buffer.sd;  /* static: no allocation that could fail, as NULL would mean open to all */
+    for (i = 0; i < count; i++) dacl_len += sizeof(struct ace) + sid_len( aces[i].sid );
+    assert( sizeof(*sd) + owner_len + group_len + sacl_len + dacl_len <= size );
     sd->control   = SE_DACL_PRESENT | SE_SACL_PRESENT;
     sd->owner_len = owner_len;
     sd->group_len = group_len;
@@ -477,18 +470,62 @@ static const struct security_descriptor *device_default_sd(void)
     acl->size     = sacl_len;
     acl->count    = 1;
     acl->pad2     = 0;
-    set_ace( ace_first( acl ), &medium_sid, SYSTEM_MANDATORY_LABEL_ACE_TYPE, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP );
+    set_ace( ace_first( acl ), &label_sid, SYSTEM_MANDATORY_LABEL_ACE_TYPE, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP );
     acl = (struct acl *)(p + sacl_len);
     acl->revision = ACL_REVISION;
     acl->pad1     = 0;
     acl->size     = dacl_len;
-    acl->count    = 4;
+    acl->count    = count;
     acl->pad2     = 0;
-    ace = set_ace( ace_first( acl ), &local_system_sid, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_ALL_ACCESS );
-    ace = set_ace( ace_next( ace ), &builtin_admins_sid, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_ALL_ACCESS );
-    ace = set_ace( ace_next( ace ), &world_sid, ACCESS_ALLOWED_ACE_TYPE, 0,
-                   FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE );
-    set_ace( ace_next( ace ), &restricted_sid, ACCESS_ALLOWED_ACE_TYPE, 0, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE );
+    for (i = 0, ace = ace_first( acl ); i < count; i++, ace = ace_next( ace ))
+        set_ace( ace, aces[i].sid, ACCESS_ALLOWED_ACE_TYPE, 0, aces[i].mask );
+    return sd;
+}
+
+static const struct sid restricted_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_RESTRICTED_CODE_RID } };
+
+/* BXSRV-61: the descriptor Windows' IoCreateDevice gives a device made without one: owner Administrators, group
+ * SYSTEM; all access for SYSTEM and Administrators, read, write and execute for Everyone, read and execute for
+ * restricted code, nothing for an AppContainer; and Medium with no write up, the label Windows gives an object without
+ * one (spelled out here, as the label check only counts a label that is there) */
+static const struct security_descriptor *device_default_sd(void)
+{
+    static union { struct security_descriptor sd; char data[256]; } buffer;
+    static struct security_descriptor *sd;
+    const struct device_ace aces[] =
+    {
+        { &local_system_sid, FILE_ALL_ACCESS },
+        { &builtin_admins_sid, FILE_ALL_ACCESS },
+        { &world_sid, FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE },
+        { &restricted_sid, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE },
+    };
+
+    if (!sd) sd = build_device_sd( &buffer, sizeof(buffer), SECURITY_MANDATORY_MEDIUM_RID, aces, ARRAY_SIZE(aces) );
+    return sd;
+}
+
+/* BXSRV-61: \Device\Null's descriptor, as measured on Windows 11 (both widths): O:BA G:SY
+ * D:(A;;0x1201bf;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;RC)(A;;0x1201bf;;;AC)(A;;0x1201bf;;;S-1-15-2-2)
+ * S:(ML;;NW;;;LW). Low, LowBox, deny-only and restricted tokens read and write NUL there */
+const struct security_descriptor *null_device_sd(void)
+{
+    static const struct sid all_packages_sid = { SID_REVISION, 2, SECURITY_APP_PACKAGE_AUTHORITY,
+                                                 { SECURITY_APP_PACKAGE_BASE_RID, SECURITY_BUILTIN_PACKAGE_ANY_PACKAGE } };
+    static const struct sid restricted_packages_sid = { SID_REVISION, 2, SECURITY_APP_PACKAGE_AUTHORITY,
+                                                        { SECURITY_APP_PACKAGE_BASE_RID, 2 } };
+    static union { struct security_descriptor sd; char data[512]; } buffer;
+    static struct security_descriptor *sd;
+    const struct device_ace aces[] =
+    {
+        { &world_sid, 0x1201bf },
+        { &local_system_sid, FILE_ALL_ACCESS },
+        { &builtin_admins_sid, FILE_ALL_ACCESS },
+        { &restricted_sid, 0x1200a9 },
+        { &all_packages_sid, 0x1201bf },
+        { &restricted_packages_sid, 0x1201bf },
+    };
+
+    if (!sd) sd = build_device_sd( &buffer, sizeof(buffer), SECURITY_MANDATORY_LOW_RID, aces, ARRAY_SIZE(aces) );
     return sd;
 }
 
@@ -497,10 +534,18 @@ static const struct security_descriptor *device_default_sd(void)
  * session 0), as Windows gives an inherited CREATOR OWNER entry to an object's creator: a driver that runs as SYSTEM
  * cannot name that user in its SDDL itself (mountmgr: write for the user, not for Interactive, which a token with its
  * user for deny only still has) */
+static const struct sid creator_owner_sid = { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY,
+                                              { SECURITY_CREATOR_OWNER_RID } };
+
+static int is_creator_owner_ace( const struct ace *ace )
+{
+    /* allowing and denying entries only: in an object entry the SID is not right behind the header */
+    if (ace->type != ACCESS_ALLOWED_ACE_TYPE && ace->type != ACCESS_DENIED_ACE_TYPE) return 0;
+    return equal_sid( (const struct sid *)(ace + 1), &creator_owner_sid );
+}
+
 static int device_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info )
 {
-    static const struct sid creator_owner_sid = { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY,
-                                                  { SECURITY_CREATOR_OWNER_RID } };
     const struct sid *user = security_server_user_sid();
     const struct acl *dacl;
     struct security_descriptor *new_sd;
@@ -515,7 +560,7 @@ static int device_set_sd( struct object *obj, const struct security_descriptor *
     if (!(set_info & DACL_SECURITY_INFORMATION) || !user || !(dacl = sd_get_dacl( sd, &present )) || !present)
         return default_set_sd( obj, sd, set_info );
     for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
-        if (equal_sid( (const struct sid *)(ace + 1), &creator_owner_sid )) count++;
+        if (is_creator_owner_ace( ace )) count++;
     if (!count) return default_set_sd( obj, sd, set_info );
 
     dacl_len = dacl->size + count * (sid_len( user ) - sid_len( &creator_owner_sid ));
@@ -530,7 +575,7 @@ static int device_set_sd( struct object *obj, const struct security_descriptor *
     dst = ace_first( new_dacl );
     for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
     {
-        if (equal_sid( (const struct sid *)(ace + 1), &creator_owner_sid ))
+        if (is_creator_owner_ace( ace ))
             set_ace( dst, user, ace->type, ace->flags, ace->mask );
         else
             memcpy( dst, ace, ace->size );

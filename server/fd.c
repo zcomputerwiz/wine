@@ -2422,6 +2422,16 @@ static int confined_open_prepare( struct confined_open *c, const char *name, uns
             set_error( STATUS_OBJECT_NAME_COLLISION );
             return 0;
         }
+        /* BXSRV-61: the four devices confined_special_file lets through (null, zero, random, urandom) give nothing
+         * away; their device's descriptor decides (NUL: Windows' own, which lets a Low program write), not the mode's
+         * with its Medium no-write-up default for files */
+        if (S_ISCHR( c->st.st_mode ))
+        {
+            if (*access & MAXIMUM_ALLOWED) *access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+            if (disposition == FILE_OPEN_IF || disposition == FILE_OVERWRITE_IF || disposition == FILE_SUPERSEDE)
+                *open_disp = FILE_OPEN;
+            return 1;
+        }
         if (disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF) want |= FILE_WRITE_DATA;
         if (disposition == FILE_SUPERSEDE) want |= FILE_WRITE_DATA | DELETE;
         if (!confined_file_access( c->pin, &c->st, name, want, &granted )) return 0;

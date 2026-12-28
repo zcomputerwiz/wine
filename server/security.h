@@ -206,6 +206,7 @@ extern struct security_descriptor *pipe_client_sd( struct object *obj );
 extern unsigned int pipe_client_request( struct object *obj, unsigned int access, unsigned int *instance );
 extern const struct security_descriptor *device_file_sd( struct object *obj, struct token *token );
 extern int is_device_object( struct object *obj );
+extern const struct security_descriptor *null_device_sd(void);
 extern const struct luid SeAssignPrimaryTokenPrivilege;
 extern const struct luid SeTcbPrivilege;
 extern int token_has_privilege( struct token *token, struct luid priv );
