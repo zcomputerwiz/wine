@@ -2544,6 +2544,9 @@ static int test_cache_gzip;
 static const char *send_buffer;
 static int server_socket;
 
+/* of the first days of 2031 */
+static const char *const weekdays[] = {"Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday"};
+
 static DWORD CALLBACK server_thread(LPVOID param)
 {
     struct server_info *si = param;
@@ -2814,6 +2817,13 @@ static DWORD CALLBACK server_thread(LPVOID param)
             send(c, conn_close_response, sizeof(conn_close_response)-1, 0);
             WaitForSingleObject(conn_close_event, INFINITE);
             trace("closing connection\n");
+        }
+        if (strstr(buffer, "GET /test_expires"))
+        {
+            char expires_response[128];
+            sprintf(expires_response, "HTTP/1.1 200 OK\r\nExpires: %s, 0%c-Jan-2031 00:00:00 GMT\r\n\r\nsome content",
+                    weekdays[atoi(buffer + 17)], '1' + atoi(buffer + 17));
+            send(c, expires_response, strlen(expires_response), 0);
         }
         if (strstr(buffer, "GET /test_cache_control_no_cache"))
         {
@@ -5041,6 +5051,44 @@ static void test_http_status(int port)
     }
 }
 
+static void test_expires(int port)
+{
+    char buf[4096], url[64];
+    INTERNET_CACHE_ENTRY_INFOA *info = (void *)buf;
+    HINTERNET session, request;
+    SYSTEMTIME st;
+    unsigned int i;
+    DWORD size;
+    BOOL ret;
+
+    session = InternetOpenA("winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    ok(session != NULL, "InternetOpen failed\n");
+
+    for (i = 0; i < ARRAY_SIZE(weekdays); i++)
+    {
+        winetest_push_context("%s", weekdays[i]);
+        sprintf(url, "http://localhost:%d/test_expires%u", port, i);
+        request = InternetOpenUrlA(session, url, NULL, 0, INTERNET_FLAG_RELOAD, 0);
+        ok(request != NULL, "InternetOpenUrl failed %lu\n", GetLastError());
+        do ret = InternetReadFile(request, buf, sizeof(buf), &size);
+        while (ret && size);
+        ok(ret, "InternetReadFile failed %lu\n", GetLastError());
+        InternetCloseHandle(request);
+
+        size = sizeof(buf);
+        ret = GetUrlCacheEntryInfoA(url, info, &size);
+        ok(ret, "GetUrlCacheEntryInfo failed %lu\n", GetLastError());
+        if (ret)
+        {
+            FileTimeToSystemTime(&info->ExpireTime, &st);
+            ok(st.wYear == 2031 && st.wMonth == 1 && st.wDay == i + 1, "got %u-%u-%u\n", st.wYear, st.wMonth, st.wDay);
+            DeleteUrlCacheEntryA(url);
+        }
+        winetest_pop_context();
+    }
+    InternetCloseHandle(session);
+}
+
 static void test_cache_control_verb(int port)
 {
     HINTERNET session, connect, request;
@@ -7181,6 +7229,7 @@ static void test_http_connection(void)
     test_premature_disconnect(si.port);
     test_connection_closing(si.port);
     test_cache_control_verb(si.port);
+    test_expires(si.port);
     test_successive_HttpSendRequest(si.port);
     test_head_request(si.port);
     test_request_content_length(si.port);
