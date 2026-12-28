@@ -144,6 +144,7 @@ struct vector_iids
 HRESULT vector_hstring_create( IVector_HSTRING **out );
 HRESULT vector_hstring_create_copy( IIterable_HSTRING *iterable, IVector_HSTRING **out );
 HRESULT vector_inspectable_create( const struct vector_iids *iids, IVector_IInspectable **out );
+HRESULT extension_vector_create( BOOL allow_star, IVector_HSTRING **out );    /* pickers.c */
 
 /* One call of a storage operation: the arguments are kept in it and run() does the work. The operations finish on
  * the calling thread (the asynchronous object is already completed when the caller gets it), except those started with

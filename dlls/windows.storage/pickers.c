@@ -69,7 +69,7 @@ DEFINE_GUID(IID_IFolderView, 0xcde725b0, 0xccc9, 0x4519, 0x91, 0x7e, 0x32, 0x5d,
 
 enum picker_kind { PICK_OPEN, PICK_SAVE, PICK_FOLDER };
 
-/* ".txt", "." or "*" (when allowed): one dot, first */
+/* ".txt", "." or "*" (when allowed): one dot, first, and no wildcard (Windows 11) */
 static BOOL extension_valid( HSTRING value, BOOL allow_star )
 {
     UINT32 len, i;
@@ -78,12 +78,13 @@ static BOOL extension_valid( HSTRING value, BOOL allow_star )
     if (!len) return FALSE;
     if (len == 1 && s[0] == '*') return allow_star;
     if (s[0] != '.') return FALSE;
-    for (i = 1; i < len; i++) if (s[i] == '.' || s[i] == '*') return FALSE;
+    for (i = 1; i < len; i++) if (s[i] == '.' || s[i] == '*' || s[i] == '?') return FALSE;
     return TRUE;
 }
 
 /*
- * FileExtensionVector: a vector of strings (vector.c) whose Append, InsertAt and SetAt check the extension
+ * FileExtensionVector: a vector of strings (vector.c) whose Append, InsertAt and SetAt check the extension; of the pickers and of
+ * the QueryOptions (query.c)
  */
 
 struct extension_vector
@@ -284,7 +285,7 @@ static const struct IIterable_HSTRINGVtbl extensions_iterable_vtbl =
     extensions_iterable_First,
 };
 
-static HRESULT extension_vector_create( BOOL allow_star, IVector_HSTRING **out )
+HRESULT extension_vector_create( BOOL allow_star, IVector_HSTRING **out )
 {
     struct extension_vector *impl;
     HRESULT hr;

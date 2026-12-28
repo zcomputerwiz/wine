@@ -1872,6 +1872,47 @@ static ULONG check_weak_reference( IActivationFactory *factory, void *instance, 
     return ref;
 }
 
+static HRESULT vector_append( IVector_HSTRING *vector, const WCHAR *value )
+{
+    HSTRING str;
+    HRESULT hr;
+
+    WindowsCreateString( value, wcslen( value ), &str );
+    hr = IVector_HSTRING_Append( vector, str );
+    WindowsDeleteString( str );
+    return hr;
+}
+
+/* an empty Windows.Storage.Pickers.FileExtensionVector; the same for the pickers and for QueryOptions (Windows 11) */
+static void check_extension_vector( IVector_HSTRING *filter )
+{
+    static const struct { const WCHAR *value; HRESULT hr; } extensions[] =
+    {
+        { L"txt", E_INVALIDARG }, { L".txt", S_OK }, { L"*", S_OK }, { L"*.txt", E_INVALIDARG }, { L"", E_INVALIDARG },
+        { L".", S_OK }, { L".t xt", S_OK }, { L".TXT", S_OK }, { L".tar.gz", E_INVALIDARG }, { L"..", E_INVALIDARG },
+        { L".*", E_INVALIDARG }, { L".t?t", E_INVALIDARG }, { L"*x", E_INVALIDARG },
+    };
+    UINT32 size, i;
+    HSTRING str;
+    HRESULT hr;
+
+    for (i = 0; i < ARRAY_SIZE(extensions); i++)
+    {
+        hr = vector_append( filter, extensions[i].value );
+        ok( hr == extensions[i].hr, "%s: got hr %#lx\n", debugstr_w( extensions[i].value ), hr );
+    }
+    hr = IVector_HSTRING_get_Size( filter, &size );
+    ok( hr == S_OK && size == 5, "got hr %#lx, size %u\n", hr, size );
+    WindowsCreateString( L"txt", 3, &str );
+    hr = IVector_HSTRING_InsertAt( filter, 0, str );
+    ok( hr == E_INVALIDARG, "InsertAt returned %#lx\n", hr );
+    hr = IVector_HSTRING_SetAt( filter, 0, str );
+    ok( hr == E_INVALIDARG, "SetAt returned %#lx\n", hr );
+    hr = IVector_HSTRING_ReplaceAll( filter, 1, &str );
+    ok( hr == S_OK, "ReplaceAll returned %#lx\n", hr );
+    WindowsDeleteString( str );
+}
+
 static void test_StorageQueries(void)
 {
     IStorageFolderQueryOperations *operations = NULL;
@@ -1959,10 +2000,8 @@ static void test_StorageQueries(void)
     hr = IVector_HSTRING_GetRuntimeClassName( types, &str );
     ok( hr == S_OK && hstring_equals( str, L"Windows.Storage.Pickers.FileExtensionVector" ), "got hr %#lx.\n", hr );
     WindowsDeleteString( str );
-    WindowsCreateString( L"txt", 3, &str );
-    hr = IVector_HSTRING_Append( types, str );
-    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
-    WindowsDeleteString( str );
+    check_extension_vector( types );
+    IVector_HSTRING_Clear( types );
     WindowsCreateString( L".txt", 4, &str );
     hr = IVector_HSTRING_Append( types, str );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -3146,17 +3185,6 @@ static void bind_picker( void *picker )
     IInitializeWithWindow_Release( init );
 }
 
-static HRESULT vector_append( IVector_HSTRING *vector, const WCHAR *value )
-{
-    HSTRING str;
-    HRESULT hr;
-
-    WindowsCreateString( value, wcslen( value ), &str );
-    hr = IVector_HSTRING_Append( vector, str );
-    WindowsDeleteString( str );
-    return hr;
-}
-
 static IVector_HSTRING *string_list( const WCHAR *first, const WCHAR *second )
 {
     IVector_HSTRING *vector = NULL;
@@ -3273,11 +3301,6 @@ static IStorageFile *pick_file( IFileOpenPicker *picker, IFileSavePicker *save, 
 
 static void test_Pickers(void)
 {
-    static const struct { const WCHAR *value; HRESULT hr; } extensions[] =
-    {
-        { L"txt", E_INVALIDARG }, { L".txt", S_OK }, { L"*", S_OK }, { L"*.txt", E_INVALIDARG }, { L"", E_INVALIDARG },
-        { L".", S_OK }, { L".t xt", S_OK }, { L".TXT", S_OK }, { L".tar.gz", E_INVALIDARG },
-    };
     IAsyncOperation_IVectorView_StorageFile *files_operation;
     IAsyncOperation_StorageFolder *folder_operation;
     IAsyncOperation_StorageFile *file_operation;
@@ -3328,21 +3351,7 @@ static void test_Pickers(void)
     hr = IFileOpenPicker_PickMultipleFilesAsync( open, &files_operation );
     ok( hr == E_FAIL, "PickMultipleFilesAsync with no file type returned %#lx\n", hr );
 
-    for (i = 0; i < ARRAY_SIZE(extensions); i++)
-    {
-        hr = vector_append( filter, extensions[i].value );
-        ok( hr == extensions[i].hr, "%s: got hr %#lx\n", debugstr_w( extensions[i].value ), hr );
-    }
-    hr = IVector_HSTRING_get_Size( filter, &size );
-    ok( hr == S_OK && size == 5, "got hr %#lx, size %u\n", hr, size );
-    WindowsCreateString( L"txt", 3, &str );
-    hr = IVector_HSTRING_InsertAt( filter, 0, str );
-    ok( hr == E_INVALIDARG, "InsertAt returned %#lx\n", hr );
-    hr = IVector_HSTRING_SetAt( filter, 0, str );
-    ok( hr == E_INVALIDARG, "SetAt returned %#lx\n", hr );
-    hr = IVector_HSTRING_ReplaceAll( filter, 1, &str );
-    ok( hr == S_OK, "ReplaceAll returned %#lx\n", hr );
-    WindowsDeleteString( str );
+    check_extension_vector( filter );
     IVector_HSTRING_Release( filter );
 
     hr = IFileOpenPicker_put_ViewMode( open, 7 );
