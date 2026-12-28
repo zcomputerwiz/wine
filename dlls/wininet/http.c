@@ -3884,7 +3884,7 @@ static DWORD HTTP_HttpQueryInfoW(http_request_t *request, DWORD dwInfoLevel,
 
             size = swprintf(buf, ARRAY_SIZE(buf), L"%u", request->status_code) * sizeof(WCHAR);
 
-            if(size <= *lpdwBufferLength) {
+            if(size + sizeof(WCHAR) <= *lpdwBufferLength) {
                 memcpy(lpBuffer, buf, size+sizeof(WCHAR));
             }else {
                 size += sizeof(WCHAR);

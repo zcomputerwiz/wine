@@ -265,6 +265,21 @@ static void _test_status_code(unsigned line, HINTERNET req, DWORD excode, BOOL i
                        "[4] HttpQueryInfoA(HTTP_QUERY_STATUS_CODE) failed: %lu\n", GetLastError());
     ok_(__FILE__,line)(size == strlen(exbuf)+1, "unexpected size %ld for \"%s\"\n", size, exbuf);
 
+    /* the digits alone are not enough */
+    memset(bufa, 'x', sizeof(bufa));
+    size = strlen(exbuf);
+    res = HttpQueryInfoA(req, HTTP_QUERY_STATUS_CODE, bufa, &size, NULL);
+    ok_(__FILE__,line)(!res && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+                       "[4a] HttpQueryInfoA(HTTP_QUERY_STATUS_CODE) returned %x(%lu)\n", res, GetLastError());
+    ok_(__FILE__,line)(size == strlen(exbuf)+1, "unexpected size %ld for \"%s\"\n", size, exbuf);
+    ok_(__FILE__,line)(bufa[strlen(exbuf)] == 'x', "written behind the end\n");
+
+    size = strlen(exbuf)+1;
+    res = HttpQueryInfoA(req, HTTP_QUERY_STATUS_CODE, bufa, &size, NULL);
+    ok_(__FILE__,line)(res, "[4b] HttpQueryInfoA(HTTP_QUERY_STATUS_CODE) failed: %lu\n", GetLastError());
+    ok_(__FILE__,line)(size == strlen(exbuf), "unexpected size %ld for \"%s\"\n", size, exbuf);
+    ok_(__FILE__,line)(!bufa[strlen(exbuf)] && bufa[strlen(exbuf)+1] == 'x', "written behind the end\n");
+
     size = sizeof(bufw);
     res = HttpQueryInfoW(req, HTTP_QUERY_STATUS_CODE, bufw, &size, NULL);
     ok_(__FILE__,line)(res, "[5] HttpQueryInfoW(HTTP_QUERY_STATUS_CODE) failed: %lu\n", GetLastError());
@@ -277,6 +292,20 @@ static void _test_status_code(unsigned line, HINTERNET req, DWORD excode, BOOL i
     ok_(__FILE__,line)(!res && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
                        "[6] HttpQueryInfoW(HTTP_QUERY_STATUS_CODE) failed: %lu\n", GetLastError());
     ok_(__FILE__,line)(size == (strlen(exbuf)+1)*sizeof(WCHAR), "unexpected size %ld for \"%s\"\n", size, exbuf);
+
+    memset(bufw, 'x', sizeof(bufw));
+    size = strlen(exbuf)*sizeof(WCHAR);
+    res = HttpQueryInfoW(req, HTTP_QUERY_STATUS_CODE, bufw, &size, NULL);
+    ok_(__FILE__,line)(!res && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+                       "[6a] HttpQueryInfoW(HTTP_QUERY_STATUS_CODE) returned %x(%lu)\n", res, GetLastError());
+    ok_(__FILE__,line)(size == (strlen(exbuf)+1)*sizeof(WCHAR), "unexpected size %ld for \"%s\"\n", size, exbuf);
+    ok_(__FILE__,line)(bufw[strlen(exbuf)] == 0x7878, "written behind the end\n");
+
+    size = (strlen(exbuf)+1)*sizeof(WCHAR);
+    res = HttpQueryInfoW(req, HTTP_QUERY_STATUS_CODE, bufw, &size, NULL);
+    ok_(__FILE__,line)(res, "[6b] HttpQueryInfoW(HTTP_QUERY_STATUS_CODE) failed: %lu\n", GetLastError());
+    ok_(__FILE__,line)(size == strlen(exbuf)*sizeof(WCHAR), "unexpected size %ld for \"%s\"\n", size, exbuf);
+    ok_(__FILE__,line)(!bufw[strlen(exbuf)] && bufw[strlen(exbuf)+1] == 0x7878, "written behind the end\n");
 
     if(0) {
     size = sizeof(bufw);
