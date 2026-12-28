@@ -34,6 +34,7 @@
 #include FT_OUTLINE_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_SIZES_H
+#include FT_MULTIPLE_MASTERS_H
 #endif /* HAVE_FT2BUILD_H */
 
 #include "ntstatus.h"
@@ -85,6 +86,7 @@ MAKE_FUNCPTR(FT_Outline_New);
 MAKE_FUNCPTR(FT_Outline_Transform);
 MAKE_FUNCPTR(FT_Outline_Translate);
 MAKE_FUNCPTR(FT_Set_Pixel_Sizes);
+MAKE_FUNCPTR(FT_Set_Var_Design_Coordinates);
 #undef MAKE_FUNCPTR
 
 #define FaceFromObject(o) ((FT_Face)(ULONG_PTR)(o))
@@ -152,6 +154,8 @@ static NTSTATUS process_attach(void *args)
     LOAD_FUNCPTR(FT_Outline_Translate)
     LOAD_FUNCPTR(FT_Set_Pixel_Sizes)
 #undef LOAD_FUNCPTR
+    /* not in every build of FreeType */
+    pFT_Set_Var_Design_Coordinates = dlsym(ft_handle, "FT_Set_Var_Design_Coordinates");
 
     if (pFT_Init_FreeType(&library) != 0)
     {
@@ -189,6 +193,16 @@ static NTSTATUS create_font_object(void *args)
     {
         WARN("Failed to create a face object, error %d.\n", fterror);
         return STATUS_UNSUCCESSFUL;
+    }
+
+    if (params->axis_count)
+    {
+        FT_Fixed coords[MAX_VAR_AXES];
+        unsigned int i;
+
+        for (i = 0; i < min(params->axis_count, MAX_VAR_AXES); ++i) coords[i] = params->coords[i];
+        if (!pFT_Set_Var_Design_Coordinates || (fterror = pFT_Set_Var_Design_Coordinates(face, i, coords)))
+            WARN("Failed to set the axes of a variable font, error %d.\n", fterror);
     }
 
     *params->object = (ULONG_PTR)face;
@@ -823,6 +837,8 @@ static NTSTATUS wow64_create_font_object(void *args)
         UINT64 size;
         ULONG index;
         PTR32 object;
+        ULONG axis_count;
+        PTR32 coords;
     } const *params32 = args;
     struct create_font_object_params params =
     {
@@ -830,6 +846,8 @@ static NTSTATUS wow64_create_font_object(void *args)
         params32->size,
         params32->index,
         ULongToPtr(params32->object),
+        params32->axis_count,
+        ULongToPtr(params32->coords),
     };
 
     return create_font_object(&params);

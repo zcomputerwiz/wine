@@ -213,55 +213,49 @@ static BOOL is_wow6432node( const UNICODE_STRING *name )
     return (len >= 11 && !wcsnicmp( name->Buffer, L"Wow6432Node\\", min( len, 12 ) ));
 }
 
-static BOOL is_classes_root( const UNICODE_STRING *name )
+/* is the key's full name one of the given ones? */
+static BOOL key_name_in( HKEY key, const WCHAR * const *names, unsigned int count )
 {
-    static const WCHAR classes_root[] = L"\\Registry\\Machine\\Software\\Classes\\";
-    DWORD classes_root_len = ARRAY_SIZE( classes_root ) - 1;
-    DWORD len = name->Length / sizeof(WCHAR);
-    return (len >= classes_root_len - 1 && !wcsnicmp( name->Buffer, classes_root, min( len, classes_root_len ) ));
+    DWORD buffer[(sizeof(KEY_NAME_INFORMATION) + 80 * sizeof(WCHAR)) / sizeof(DWORD)];  /* longer names are none of them */
+    KEY_NAME_INFORMATION *info = (KEY_NAME_INFORMATION *)buffer;
+    DWORD i, len;
+
+    if (NtQueryKey( key, KeyNameInformation, info, sizeof(buffer), &len )) return FALSE;
+    len = info->NameLength / sizeof(WCHAR);
+    for (i = 0; i < count; i++)
+        if (len == wcslen( names[i] ) && !wcsnicmp( info->Name, names[i], len )) return TRUE;
+    return FALSE;
 }
 
 static BOOL is_classes_wow6432node( HKEY key )
 {
-    char buffer[256], *buf_ptr = buffer;
-    KEY_NAME_INFORMATION *info = (KEY_NAME_INFORMATION *)buffer;
-    DWORD len = sizeof(buffer);
-    UNICODE_STRING name;
-    NTSTATUS status;
-    BOOL ret = FALSE;
-
-    /* Obtain the name of the root key */
-    status = NtQueryKey( key, KeyNameInformation, info, len, &len );
-    if (status && status != STATUS_BUFFER_OVERFLOW) return FALSE;
-
-    /* Retry with a dynamically allocated buffer */
-    while (status == STATUS_BUFFER_OVERFLOW)
-    {
-        if (buf_ptr != buffer) HeapFree( GetProcessHeap(), 0, buf_ptr );
-        if (!(buf_ptr = HeapAlloc( GetProcessHeap(), 0, len ))) return FALSE;
-        info = (KEY_NAME_INFORMATION *)buf_ptr;
-        status = NtQueryKey( key, KeyNameInformation, info, len, &len );
-    }
-
-    /* Check if the key ends in Wow6432Node and if the root is the Classes key*/
-    if (!status && info->NameLength / sizeof(WCHAR) >= 11)
-    {
-        name.Buffer = info->Name + info->NameLength / sizeof(WCHAR) - 11;
-        name.Length = 11 * sizeof(WCHAR);
-        if (is_wow6432node( &name ))
-        {
-            name.Buffer = info->Name;
-            name.Length = info->NameLength;
-            ret = is_classes_root( &name );
-        }
-    }
-
-    if (buf_ptr != buffer) HeapFree( GetProcessHeap(), 0, buf_ptr );
-
-    return ret;
+    static const WCHAR * const names[] = { L"\\Registry\\Machine\\Software\\Classes\\Wow6432Node" };
+    return key_name_in( key, names, ARRAY_SIZE(names) );
 }
 
-/* Open the Wow6432Node subkey of the specified key */
+/* Is the key's Wow6432Node the 32-bit view of what is below the key? Only in these places, as the server has it (key_has_wow_view,
+ * BXSRV-56): a key of that name anywhere else is a key like any other. */
+static BOOL has_wow6432node_view( HKEY key )
+{
+    static const WCHAR * const names[] = { L"\\Registry\\Machine\\Software", L"\\Registry\\Machine\\Software\\Classes" };
+    static const WCHAR user[] = L"\\Registry\\User\\", classes[] = L"\\Software\\Classes";
+    DWORD buffer[(sizeof(KEY_NAME_INFORMATION) + 280 * sizeof(WCHAR)) / sizeof(DWORD)];
+    KEY_NAME_INFORMATION *info = (KEY_NAME_INFORMATION *)buffer;
+    DWORD i, len;
+
+    if (key_name_in( key, names, ARRAY_SIZE(names) )) return TRUE;
+    if (NtQueryKey( key, KeyNameInformation, info, sizeof(buffer), &len )) return FALSE;
+    len = info->NameLength / sizeof(WCHAR);
+    if (len < ARRAY_SIZE(user) - 1 || wcsnicmp( info->Name, user, ARRAY_SIZE(user) - 1 )) return FALSE;
+#ifdef WEX_E1S13_HKU_TEST
+    /* the union that a managed profile's HKEY_CLASSES_ROOT is */
+    if (len > 10 && !wcsnicmp( info->Name + len - 10, L"_E1S13View", 10 )) return TRUE;
+#endif
+    for (i = ARRAY_SIZE(user) - 1; i < len; i++) if (info->Name[i] == '\\') break;  /* the user */
+    return len - i == ARRAY_SIZE(classes) - 1 && !wcsnicmp( info->Name + i, classes, ARRAY_SIZE(classes) - 1 );
+}
+
+/* Open the Wow6432Node subkey of the specified key, when that is a view of it */
 static HANDLE open_wow6432node( HANDLE key )
 {
     UNICODE_STRING nameW = RTL_CONSTANT_STRING( L"Wow6432Node" );
@@ -270,7 +264,9 @@ static HANDLE open_wow6432node( HANDLE key )
 
     InitializeObjectAttributes( &attr, &nameW, 0, key, NULL );
     if (NtOpenKeyEx( &ret, MAXIMUM_ALLOWED | KEY_WOW64_64KEY, &attr, 0 )) return key;
-    return ret;
+    if (has_wow6432node_view( key )) return ret;
+    NtClose( ret );
+    return key;
 }
 
 /* Open HKCR, which should already exist because it's used when we're in its Wow6432Node child */

@@ -41,4 +41,18 @@ static inline BOOL wex_uses_session0(void)
     return client;
 }
 
+/* TRUE on a machine with a session 0, in session 0 itself too; FALSE in a plain prefix. For a client of a service that
+ * every such machine has: a missing pipe then means "not started yet", never "there is no such service here" */
+static inline BOOL wex_machine_has_session0(void)
+{
+    BOOL has = TRUE;
+
+    SERVER_START_REQ( get_session0_use )
+    {
+        if (!wine_server_call( req )) has = reply->client || reply->server;
+    }
+    SERVER_END_REQ;
+    return has;
+}
+
 #endif /* __WINE_WINE_WEX_SESSION0_USE_H */

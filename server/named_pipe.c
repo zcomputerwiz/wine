@@ -3413,7 +3413,7 @@ DECL_HANDLER(accounts_forward)
     if ((call = accounts_call_start( req->op, verdict, ((struct pipe_bridge *)client)->peer_uid,
                                      req->length ? server->pipe_end.acc_msg + req->offset : "", req->length )))
     {
-        reply->call = alloc_handle( current->process, call, SYNCHRONIZE, 0 );
+        reply->call = alloc_handle_no_access_check( current->process, call, SYNCHRONIZE, 0 );  /* B430: the server's own wait object */
         release_object( call );
     }
     release_object( server );

@@ -5979,8 +5979,11 @@ TREEVIEW_WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 	return TREEVIEW_HScroll(infoPtr, wParam);
 
     case WM_KEYDOWN:
-    case WM_SYSKEYDOWN:
 	return TREEVIEW_KeyDown(infoPtr, wParam);
+
+    case WM_SYSKEYDOWN:
+	TREEVIEW_KeyDown(infoPtr, wParam);
+	return DefWindowProcW(hwnd, uMsg, wParam, lParam);   /* Alt+F4, F10 */
 
     case WM_KILLFOCUS:
 	return TREEVIEW_KillFocus(infoPtr);

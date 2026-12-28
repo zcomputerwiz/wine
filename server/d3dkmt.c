@@ -760,7 +760,8 @@ DECL_HANDLER(d3dkmt_mutex_acquire)
     else if ((reply->wait_handle = req->wait_handle)) set_error( STATUS_PENDING );
     else if ((wait = keyed_wait_grab( &mutex->waits, req->key_value )))
     {
-        if ((reply->wait_handle = alloc_handle( current->process, wait, SYNCHRONIZE, 0 ))) set_error( STATUS_PENDING );
+        if ((reply->wait_handle = alloc_handle_no_access_check( current->process, wait, SYNCHRONIZE, 0 )))  /* B430 */
+            set_error( STATUS_PENDING );
         release_object( wait );
     }
 
@@ -807,7 +808,8 @@ DECL_HANDLER(d3dkmt_sync_wait)
     else if ((reply->wait_handle = req->wait_handle)) set_error( STATUS_PENDING );
     else if ((wait = keyed_wait_grab( &sync->waits, req->fence_value )))
     {
-        if ((reply->wait_handle = alloc_handle( current->process, wait, SYNCHRONIZE, 0 ))) set_error( STATUS_PENDING );
+        if ((reply->wait_handle = alloc_handle_no_access_check( current->process, wait, SYNCHRONIZE, 0 )))  /* B430 */
+            set_error( STATUS_PENDING );
         release_object( wait );
     }
 

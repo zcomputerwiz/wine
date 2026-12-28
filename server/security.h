@@ -77,6 +77,7 @@ extern int token_user_service_account( const struct token *token );
 extern int token_is_session_service( struct token *token );
 extern int token_is_elevated( struct token *token );
 extern int token_keeps_system_group( struct token *token );
+extern int token_system_group_mode( struct token *token );
 extern int token_protect_elevated( struct token *token );
 /* R7: Windows' descriptor for the token of a system process: a service's (service) or another's */
 extern int token_protect_system( struct token *token, int service );
@@ -183,6 +184,13 @@ extern const struct sid *security_server_user_sid(void);
 extern unsigned int map_request_access( struct object *obj, unsigned int access );
 extern int check_object_access( struct token *token, struct object *obj, unsigned int *access );
 extern unsigned int token_implicit_owner_rights( struct token *token );
+extern int token_is_confined( const struct token *token );
+extern unsigned int token_get_integrity( const struct token *token );
+extern int token_may_label( struct token *token, unsigned int rid );
+extern int sd_get_label( const struct security_descriptor *sd, unsigned int *rid, unsigned int *policy,
+                         unsigned char *flags );
+extern unsigned int label_policy_denied( unsigned int policy, const struct generic_map *label_mapping );
+extern int current_is_confined(void);
 extern struct security_descriptor *make_proxy_sd( unsigned int granted );
 extern struct security_descriptor *make_pipe_default_sd( struct token *token );
 extern int proxy_set_sd( struct object *obj, const struct security_descriptor *sd, unsigned int set_info );
@@ -198,6 +206,7 @@ extern unsigned int pipe_client_request( struct object *obj, unsigned int access
 extern const struct luid SeAssignPrimaryTokenPrivilege;
 extern const struct luid SeTcbPrivilege;
 extern int token_has_privilege( struct token *token, struct luid priv );
+extern int token_system_security_enabled( struct token *token );
 extern int token_holds_privilege( struct token *token, struct luid priv );
 extern int sd_check_owner( struct token *token, const struct security_descriptor *sd );
 extern unsigned int sd_check_new_object( struct token *token, const struct security_descriptor *sd );

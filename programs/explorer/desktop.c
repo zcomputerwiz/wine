@@ -940,6 +940,10 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
             SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
         return 0;
 
+    case WM_THEMECHANGED:
+        start_dwm_broker();   /* the new theme may have desktop effects; from the shell (wexshell) */
+        return 0;
+
     case WM_PARENTNOTIFY:
         handle_parent_notify( (HWND)lp, wp );
         return 0;

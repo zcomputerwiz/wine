@@ -293,6 +293,7 @@ static bool desktop_init( struct object *obj, const void *init_data )
     desktop->cursor_win = 0;
     desktop->press_win = 0;
     desktop->alt_pressed = 0;
+    desktop->altgr_control = 0;
     memset( &desktop->key_repeat, 0, sizeof(desktop->key_repeat) );
     list_init( &desktop->threads );
     list_init( &desktop->hotkeys );
@@ -775,7 +776,12 @@ DECL_HANDLER(create_desktop)
             reply->handle = alloc_handle_no_access_check( current->process, desktop,
                                                           req->access, params.attr );
         }
-        if (!winstation->input_desktop) set_input_desktop( winstation, desktop );
+        /* a desktop that was closed for want of users has lost its name, but handles can keep it for long: it is nobody's
+         * input desktop any more, otherwise the new one would never get any input. The secure desktop gives the input back
+         * by a switch only, and gets it by one. */
+        if (!winstation->input_desktop ||
+            (!winstation->input_desktop->obj.name && !winstation->input_desktop->secure && !desktop->secure))
+            set_input_desktop( winstation, desktop );
         release_object( desktop );
     }
     if (params.root) release_object( params.root );

@@ -131,6 +131,8 @@ typedef struct
     UINT     uNumTools;
     COLORREF   clrBk;
     COLORREF   clrText;
+    BOOL     bOwnBk;    /* the program has set the color itself */
+    BOOL     bOwnText;
     HFONT    hFont;
     HFONT    hStatusFont;
     HFONT    hTitleFont;
@@ -189,13 +191,20 @@ TOOLTIPS_GetTitleIconIndex(HICON hIcon)
     return (UINT_PTR)hIcon;
 }
 
+/* The system's colors, but for those that the program has set. */
+static void
+TOOLTIPS_UpdateColors (TOOLTIPS_INFO *infoPtr)
+{
+    if (!infoPtr->bOwnBk) infoPtr->clrBk = comctl32_color.clrInfoBk;
+    if (!infoPtr->bOwnText) infoPtr->clrText = comctl32_color.clrInfoText;
+}
+
 static void
 TOOLTIPS_InitSystemSettings (TOOLTIPS_INFO *infoPtr)
 {
     NONCLIENTMETRICSW nclm;
 
-    infoPtr->clrBk   = comctl32_color.clrInfoBk;
-    infoPtr->clrText = comctl32_color.clrInfoText;
+    TOOLTIPS_UpdateColors (infoPtr);
 
     DeleteObject (infoPtr->hStatusFont);
     nclm.cbSize = sizeof(nclm);
@@ -1773,6 +1782,7 @@ static inline LRESULT
 TOOLTIPS_SetTipBkColor (TOOLTIPS_INFO *infoPtr, COLORREF clrBk)
 {
     infoPtr->clrBk = clrBk;
+    infoPtr->bOwnBk = TRUE;
 
     return 0;
 }
@@ -1782,6 +1792,7 @@ static inline LRESULT
 TOOLTIPS_SetTipTextColor (TOOLTIPS_INFO *infoPtr, COLORREF clrText)
 {
     infoPtr->clrText = clrText;
+    infoPtr->bOwnText = TRUE;
 
     return 0;
 }
@@ -2447,12 +2458,15 @@ TOOLTIPS_WindowProc (HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 	{
 	    LRESULT ret = COMCTL32_ThemeChanged (hwnd, L"Tooltip", TRUE, TRUE);
 
+	    TOOLTIPS_UpdateColors (infoPtr);
 	    TOOLTIPS_UpdateBorder (infoPtr);
 	    return ret;
 	}
 
 	case WM_SYSCOLORCHANGE:
 	    COMCTL32_RefreshSysColors();
+	    TOOLTIPS_UpdateColors (infoPtr);
+	    InvalidateRect (hwnd, NULL, TRUE);
 	    return 0;
 
 	case WM_TIMER:

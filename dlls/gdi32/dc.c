@@ -181,6 +181,17 @@ static BOOL get_driver_name( const WCHAR *device, WCHAR *driver, DWORD size )
     return TRUE;
 }
 
+/* winspool reads the list of printers, and writes [devices], when it is asked for the first time: a printer that has been
+ * added since then is not known yet to a program that prints without looking at the list before */
+static BOOL find_new_printer( const WCHAR *device )
+{
+    HANDLE printer;
+
+    if (!OpenPrinterW( (WCHAR *)device, &printer, NULL )) return FALSE;
+    ClosePrinter( printer );
+    return TRUE;
+}
+
 static struct graphics_driver *create_driver( HMODULE module )
 {
     struct graphics_driver *driver;
@@ -296,12 +307,17 @@ HDC WINAPI CreateDCW( LPCWSTR driver, LPCWSTR device, LPCWSTR output,
     const WCHAR *display = NULL, *p;
     WCHAR buf[300], *port = NULL;
     struct print *print = NULL;
-    BOOL is_display = FALSE;
+    BOOL is_display = FALSE, found;
     HANDLE hspool = NULL;
     DC_ATTR *dc_attr;
     HDC ret;
 
-    if (!device || !get_driver_name( device, buf, 300 ))
+    found = device && get_driver_name( device, buf, 300 );
+    if (!found && device && !is_display_device( driver ) && (!driver || wcsicmp( driver, L"display" )) &&
+        find_new_printer( device ))
+        found = get_driver_name( device, buf, 300 );
+
+    if (!found)
     {
         if (!driver)
         {

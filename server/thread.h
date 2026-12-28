@@ -102,6 +102,7 @@ struct thread
     WCHAR                 *desc;          /* thread description string */
     struct completion_wait *completion_wait; /* completion port wait object the thread is associated with */
     unsigned int           io_priority;   /* I/O priority hint */
+    unsigned int           exec_state;    /* SetThreadExecutionState continuous flags */
 };
 
 extern struct thread *current;

@@ -31,6 +31,7 @@
 #include "wine/debug.h"
 
 #include "schedsvc_private.h"
+#include "wine/wex_rpc_caller.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(schedsvc);
 
@@ -49,11 +50,55 @@ HRESULT __cdecl SchRpcHighestVersion(DWORD *version)
     return S_OK;
 }
 
+/* a task's or folder's path below system32\\tasks: no "." or ".." part, no drive or stream */
+static BOOL task_path_ok(const WCHAR *path)
+{
+    const WCHAR *p = path;
+
+    if (wcschr(path, ':')) return FALSE;
+    while (*p)
+    {
+        const WCHAR *end = p + wcscspn(p, L"\\/");
+        if ((end - p == 1 && p[0] == '.') || (end - p == 2 && p[0] == '.' && p[1] == '.')) return FALSE;
+        /* nor a part that ends in a dot or a space: Windows has no such names */
+        if (end > p && (end[-1] == '.' || end[-1] == ' ')) return FALSE;
+        p = *end ? end + 1 : end;
+    }
+    return TRUE;
+}
+
+/* whether a part of TARGET from START on, as far as it exists, is a link or junction (a directory link of Linux included) */
+static BOOL task_path_has_link(WCHAR *target, WCHAR *start)
+{
+    WCHAR *p = start, save;
+    DWORD attr;
+
+    for (;;)
+    {
+        p += wcscspn(p, L"\\/");
+        save = *p;
+        *p = 0;
+        attr = GetFileAttributesW(target);
+        *p = save;
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return TRUE;
+        if (!save) return FALSE;
+        p++;
+    }
+}
+
+/* NULL with ERROR_INVALID_NAME for a path that would leave the folder */
 static WCHAR *get_full_name(const WCHAR *path, WCHAR **relative_path)
 {
     static const WCHAR tasksW[] = { '\\','t','a','s','k','s','\\',0 };
-    WCHAR *target;
+    WCHAR *target, *start;
     int len;
+
+    if (!task_path_ok(path))
+    {
+        WARN("refusing %s\n", debugstr_w(path));
+        SetLastError(ERROR_INVALID_NAME);
+        return NULL;
+    }
 
     len = GetSystemDirectoryW(NULL, 0);
     len += lstrlenW(tasksW) + lstrlenW(path);
@@ -66,7 +111,15 @@ static WCHAR *get_full_name(const WCHAR *path, WCHAR **relative_path)
         if (relative_path)
             *relative_path = target + lstrlenW(target) - 1;
         while (*path == '\\') path++;
+        start = target + lstrlenW(target);
         lstrcatW(target, path);
+        if (task_path_has_link(target, start))
+        {
+            WARN("refusing %s: it goes through a link\n", debugstr_w(path));
+            free(target);
+            SetLastError(ERROR_INVALID_NAME);
+            return NULL;
+        }
     }
     return target;
 }
@@ -189,10 +242,15 @@ HRESULT __cdecl SchRpcRegisterTask(const WCHAR *path, const WCHAR *xml, DWORD fl
     /* FIXME: assume that validation is performed on the client side */
     if (flags & TASK_VALIDATE_ONLY) return S_OK;
 
+    /* the service writes with its own rights: administrators only, until a task records whose it is (B413). Every
+     * call of this interface that changes a task or a folder needs this line: SchRpcCreateFolder and SchRpcDelete have
+     * it; SchRpcRun, SchRpcStop, SchRpcRename, SchRpcEnableTask and SchRpcSetSecurity are stubs and get it when filled in */
+    if (!wex_rpc_caller_is_administrator()) return E_ACCESSDENIED;
+
     if (path)
     {
         full_name = get_full_name(path, &relative_path);
-        if (!full_name) return E_OUTOFMEMORY;
+        if (!full_name) return GetLastError() == ERROR_INVALID_NAME ? HRESULT_FROM_WIN32(ERROR_INVALID_NAME) : E_OUTOFMEMORY;
 
         if (wcschr(path, '\\') || wcschr(path, '/'))
         {
@@ -217,7 +275,7 @@ HRESULT __cdecl SchRpcRegisterTask(const WCHAR *path, const WCHAR *xml, DWORD fl
         StringFromGUID2(&iid, uuid_str, 39);
 
         full_name = get_full_name(uuid_str, &relative_path);
-        if (!full_name) return E_OUTOFMEMORY;
+        if (!full_name) return GetLastError() == ERROR_INVALID_NAME ? HRESULT_FROM_WIN32(ERROR_INVALID_NAME) : E_OUTOFMEMORY;
         /* skip leading '\' */
         relative_path++;
     }
@@ -534,7 +592,7 @@ HRESULT __cdecl SchRpcRetrieveTask(const WCHAR *path, const WCHAR *languages, UL
     TRACE("%s,%s,%p,%p\n", debugstr_w(path), debugstr_w(languages), n_languages, xml);
 
     full_name = get_full_name(path, NULL);
-    if (!full_name) return E_OUTOFMEMORY;
+    if (!full_name) return GetLastError() == ERROR_INVALID_NAME ? HRESULT_FROM_WIN32(ERROR_INVALID_NAME) : E_OUTOFMEMORY;
 
     hr = read_xml(full_name, xml);
     if (hr != S_OK) *xml = NULL;
@@ -551,9 +609,10 @@ HRESULT __cdecl SchRpcCreateFolder(const WCHAR *path, const WCHAR *sddl, DWORD f
     TRACE("%s,%s,%#lx\n", debugstr_w(path), debugstr_w(sddl), flags);
 
     if (flags) return E_INVALIDARG;
+    if (!wex_rpc_caller_is_administrator()) return E_ACCESSDENIED;
 
     full_name = get_full_name(path, NULL);
-    if (!full_name) return E_OUTOFMEMORY;
+    if (!full_name) return GetLastError() == ERROR_INVALID_NAME ? HRESULT_FROM_WIN32(ERROR_INVALID_NAME) : E_OUTOFMEMORY;
 
     hr = create_directory(full_name);
 
@@ -624,7 +683,7 @@ HRESULT __cdecl SchRpcEnumFolders(const WCHAR *path, DWORD flags, DWORD *start_i
     if (!n_requested) n_requested = ~0u;
 
     full_name = get_full_name(path, NULL);
-    if (!full_name) return E_OUTOFMEMORY;
+    if (!full_name) return GetLastError() == ERROR_INVALID_NAME ? HRESULT_FROM_WIN32(ERROR_INVALID_NAME) : E_OUTOFMEMORY;
 
     if (lstrlenW(full_name) + 2 > MAX_PATH)
     {
@@ -732,7 +791,7 @@ HRESULT __cdecl SchRpcEnumTasks(const WCHAR *path, DWORD flags, DWORD *start_ind
     if (!n_requested) n_requested = ~0u;
 
     full_name = get_full_name(path, NULL);
-    if (!full_name) return E_OUTOFMEMORY;
+    if (!full_name) return GetLastError() == ERROR_INVALID_NAME ? HRESULT_FROM_WIN32(ERROR_INVALID_NAME) : E_OUTOFMEMORY;
 
     if (lstrlenW(full_name) + 2 > MAX_PATH)
     {
@@ -860,12 +919,13 @@ HRESULT __cdecl SchRpcDelete(const WCHAR *path, DWORD flags)
     TRACE("%s,%#lx\n", debugstr_w(path), flags);
 
     if (flags) return E_INVALIDARG;
+    if (!wex_rpc_caller_is_administrator()) return E_ACCESSDENIED;
 
     while (*path == '\\' || *path == '/') path++;
     if (!*path) return E_ACCESSDENIED;
 
     full_name = get_full_name(path, NULL);
-    if (!full_name) return E_OUTOFMEMORY;
+    if (!full_name) return GetLastError() == ERROR_INVALID_NAME ? HRESULT_FROM_WIN32(ERROR_INVALID_NAME) : E_OUTOFMEMORY;
 
     if (!RemoveDirectoryW(full_name))
     {
@@ -907,7 +967,7 @@ HRESULT __cdecl SchRpcGetTaskInfo(const WCHAR *path, DWORD flags, DWORD *enabled
     FIXME("%s,%#lx,%p,%p: stub\n", debugstr_w(path), flags, enabled, task_state);
 
     full_name = get_full_name(path, NULL);
-    if (!full_name) return E_OUTOFMEMORY;
+    if (!full_name) return GetLastError() == ERROR_INVALID_NAME ? HRESULT_FROM_WIN32(ERROR_INVALID_NAME) : E_OUTOFMEMORY;
 
     hr = read_xml(full_name, &xml);
     free(full_name);

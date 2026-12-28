@@ -1195,7 +1195,7 @@ typedef volatile struct
     obj_handle_t info;           /* new process info handle */
     process_id_t pid;            /* process id */
     obj_handle_t handle;         /* process handle; with STATUS_PENDING (B216 step 2) the launch: x_launch_result */
-    int          keep_group;     /* its token keeps the system group, if the creator has it (token_keeps_system_group) */
+    int          keep_group;     /* what its Unix process keeps of the system group, if the creator has it: 1 all, 2 the saved group, 0 none (token_system_group_mode) */
     VARARG(wex_env,bytes);       /* B216 step 2, WEX_LAUNCH_SESSION_CHILD: the child's Unix environment (VAR=value\0) */
 @END
 
@@ -4328,7 +4328,7 @@ struct handle_info
     unsigned int   integrity_rid; /* token integrity level RID */
     int            is_app_container; /* is token LowBox/AppContainer */
     int            is_restricted; /* has restricted SIDs */
-    int            keep_group;    /* would a process with this token keep the system group (WineExplorer)? */
+    int            keep_group;    /* what a process with this token keeps of the system group: 1 all, 2 the saved group, 0 none (WineExplorer) */
 @END
 
 
@@ -5000,7 +5000,7 @@ struct fd_desc
 /* WineExplorer BXSRV-25: times and attributes of a file that belongs to admins_user, for an elevated program */
 @REQ(set_owned_file_info)
     obj_handle_t handle;          /* handle to a file or directory */
-    unsigned int attributes;      /* FILE_ATTRIBUTE_* flags */
+    unsigned int attributes;      /* FILE_ATTRIBUTE_* flags, 0 to leave them */
     timeout_t    atime;           /* absolute times, 0 to leave one */
     timeout_t    mtime;
     int          force_xattr;     /* store the attributes also when there are none to store */
@@ -5037,4 +5037,59 @@ struct wex_protect_key
     obj_handle_t   wait;          /* the handle get_protect_key returned */
 @REPLY
     VARARG(out,bytes);            /* struct wex_protect_key */
+@END
+
+
+/* WineExplorer B369 step 3 (docs/STORED_FILE_DESCRIPTORS.md): give the folders that Windows labels Low below a profile
+ * folder (AppData\LocalLow, Local\Temp\Low, Local\Microsoft\Windows\INetCache\Low, each package's AC and AC\Temp)
+ * or below one package's folder (AC, AC\Temp) the Low label that what is in them inherits, unless they have their own */
+@REQ(set_low_folders)
+    obj_handle_t handle;          /* the profile folder, or a package's folder (Packages\NAME) */
+    int          package;         /* handle is a package's folder */
+@END
+
+
+/* WineExplorer: query a process's GUI object counts and peaks (GetGuiResources) */
+@REQ(get_gui_resources)
+    obj_handle_t   handle;        /* process handle (PROCESS_QUERY_LIMITED_INFORMATION) */
+    unsigned int   flags;         /* GR_GDIOBJECTS, GR_USEROBJECTS, GR_GDIOBJECTS_PEAK, GR_USEROBJECTS_PEAK */
+@REPLY
+    unsigned int   count;         /* current count or peak */
+@END
+
+
+/* WineExplorer: register the address of the calling process's GDI object count and peak (from win32u) */
+@REQ(set_gdi_handles_addr)
+    client_ptr_t   addr;          /* address of unsigned int[2] { current, peak } on unix side */
+@END
+
+
+/* WineExplorer: thread execution state and session power requests */
+@REQ(set_thread_execution_state)
+    unsigned int   state;
+@REPLY
+    unsigned int   old_state;
+@END
+
+
+@REQ(get_session_execution_state)
+    int            open_event;    /* non-zero: return auto-reset event handle signaled on state change / one-shot */
+@REPLY
+    unsigned int   state;
+    unsigned int   display_seq;
+    unsigned int   system_seq;
+    obj_handle_t   event;
+@END
+
+
+@REQ(create_power_request)
+@REPLY
+    obj_handle_t   handle;
+@END
+
+
+@REQ(set_power_request)
+    obj_handle_t   handle;
+    unsigned int   type;
+    int            set;
 @END

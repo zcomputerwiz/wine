@@ -28,6 +28,7 @@
 #include <pthread.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbregistry.h>
 #include "cursor-shape-v1-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
@@ -128,6 +129,7 @@ struct wayland_pointer
     BOOL pending_warp;
     uint32_t enter_serial;
     uint32_t button_serial;
+    unsigned int buttons_held;
     struct wayland_cursor cursor;
     double accum_x;
     double accum_y;
@@ -370,8 +372,11 @@ struct wayland_surface
      * position, when it is also the newest request, would move nothing and is not sent */
     POINT zone_reported;
     BOOL zone_has_reported;
+    uint32_t zone_output_id;       /* the output the last request placed the window on */
     struct wex_window_v1 *wex_window;
     unsigned int wex_layer, wex_edge, wex_size;
+    unsigned int wex_frame_flags, wex_frame_color;   /* set_frame, as sent last */
+    RECT wex_frame;
     unsigned int wex_notopmost;          /* 1: set_topmost 0 sent for wex_notopmost_output; 0 or ~0u (unknown): topmost */
     uint32_t wex_notopmost_output;       /* the output's global id (0 = the first output) it was sent for */
     unsigned int wex_activation_epoch;
@@ -380,6 +385,7 @@ struct wayland_surface
     BOOL wex_association_pending;
     BOOL wex_minimized;
     BOOL wex_activation_pending;
+    BOOL wex_keys_elsewhere; /* the active window, but the keys went to another desktop */
     unsigned int wex_group, wex_focus, wex_focus_epoch;
     unsigned int wex_capture_epoch;
     unsigned int wex_group_serial;
@@ -409,10 +415,13 @@ struct wayland_surface
  */
 
 BOOL wayland_process_init(void);
+void wayland_secure_exclusive(void);
+BOOL wayland_desktop_has_input(void);
 void wayland_zones_init(void);
 BOOL wayland_get_shell_socket(char *name, unsigned int size);
 void wayland_zones_reposition(void);
 void wayland_zone_create_item(struct wayland_surface *surface);
+void wayland_zone_choose_output(struct wayland_surface *surface);
 void wayland_zone_place(struct wayland_surface *surface);
 void wayland_wex_create(struct wayland_surface *surface);
 BOOL wayland_wex_get_render_parent(HWND hwnd, char handle[33], double *scale);
@@ -532,6 +541,9 @@ struct wayland_win_data
     BOOL resizeable;
     BOOL managed;
     BOOL layered_attribs_set;
+    BOOL maximized;                /* WS_MAXIMIZE and not minimized, at the last change of the window's place */
+    BOOL own_maximized_size;       /* maximized, but not over its monitor's work area: an ordinary window for the compositor */
+    RECT maximized_config_rect;    /* the window rectangle for the maximized size that the compositor asked for last */
     /* size of the window surface win32u last created for the window (WAYLAND_CreateWindowSurface) */
     int surface_width, surface_height;
 };
@@ -554,6 +566,8 @@ HRGN wayland_window_get_dwm_opaque_region(HWND hwnd, const RECT *surface_rect);
 
 void wayland_keyboard_init(struct wl_keyboard *wl_keyboard);
 void wayland_keyboard_deinit(void);
+HKL WAYLAND_GetKeyboardLayout(void);
+UINT WAYLAND_GetKeyboardLayoutList(INT size, HKL *layouts);
 const KBDTABLES *WAYLAND_KbdLayerDescriptor(HKL hkl);
 void WAYLAND_ReleaseKbdTables(const KBDTABLES *);
 void activate_keyboard_hkl(HWND hwnd, BOOL ime);

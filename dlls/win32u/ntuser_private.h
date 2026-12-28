@@ -130,6 +130,7 @@ struct user_thread_info
     HIMC                          default_imc;            /* default input context */
     HKL                           kbd_layout;             /* Current keyboard layout */
     UINT                          kbd_layout_id;          /* Current keyboard layout ID */
+    WCHAR                         dead_char;              /* accent of a dead key that waits for the next character */
     struct raw_mouse              raw_mouse;              /* accumulated hardware raw mouse frames */
     INPUT                         mouse_motion;           /* accumulated hardware mouse motion */
     HWND                          mouse_hwnd;             /* hardware mouse motion target window */
@@ -146,6 +147,7 @@ struct user_thread_info
     struct opengl_thread_data    *opengl_data;            /* OpenGL private thread data */
     struct list                   known_pointers;         /* list of known pointers */
     BOOL                          gui_thread;             /* made a GUI thread by IsGUIThread(TRUE) */
+    UINT                          frame_sizes;            /* a sum of the sizes that the windows were laid out for */
     HANDLE                       core_port;              /* completion port owned by the queue (CoreMessaging) */
     HWND                         *core_windows;           /* windows that get the CoreMessaging completions */
     UINT                          core_window_count;
@@ -229,6 +231,8 @@ HICON alloc_cursoricon_handle( BOOL is_icon );
 /* dce.c */
 extern void free_dce( struct dce *dce, HWND hwnd, struct list *drawables );
 extern void invalidate_dce( WND *win, const RECT *old_rect );
+extern void reset_dwm_composition(void);
+extern UINT get_visual_style_flag(void);
 extern BOOL dwm_backdrop_used;  /* this process has set a __wine_dwm_backdrop property (see get_dwm_backdrop) */
 extern BOOL dwm_alpha_used;     /* and a __wine_dwm_alpha property (see scaled_surface_flush) */
 extern BOOL is_cache_dc( HDC hdc );

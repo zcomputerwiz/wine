@@ -272,12 +272,37 @@ done:
 }
 #endif
 
+/* THE ONE question of the group database for a member: is the account name (primary group gid) in the group target. 1
+ * yes, 0 no, -1 when the database gives no answer (the callers then take the safe side). The list grows as needed */
+int account_in_group( const char *name, gid_t gid, gid_t target )
+{
+    gid_t *gids;
+    int i, ret, count = 32;
+
+    if (gid == target) return 1;
+    for (;;)
+    {
+        int n = count;
+        if (count > 65536 || !(gids = malloc( count * sizeof(*gids) ))) return -1;
+        if (getgrouplist( name, gid, gids, &n ) != -1)
+        {
+            if (n < 0 || n > count) ret = -1;
+            else for (i = 0, ret = 0; i < n; i++) if (gids[i] == target) ret = 1;
+            free( gids );
+            return ret;
+        }
+        free( gids );
+        if (n <= count) return -1;
+        count = n;
+    }
+}
+
 static enum wex_account_status administrator_member( const struct account_native *user,
                                                      const char *group, int *member )
 {
     struct native_group_result gr;
-    gid_t target, *gids;
-    int i, count = 32;
+    gid_t target;
+    int i;
     *member = 0;
     if (!native_group( group, &gr )) return WEX_ACCOUNT_ADMIN_GROUP_MISSING;
     target = gr.gr.gr_gid;
@@ -293,21 +318,9 @@ static enum wex_account_status administrator_member( const struct account_native
     }
 #endif
     free( gr.buffer );
-    for (;;)
-    {
-        int n = count;
-        if (count > 65536 || !(gids = malloc( count * sizeof(*gids) ))) return WEX_ACCOUNT_NSS_ERROR;
-        if (getgrouplist( user->name, user->gid, gids, &n ) != -1)
-        {
-            if (n < 0 || n > count) { free( gids ); return WEX_ACCOUNT_NSS_ERROR; }
-            for (i = 0; i < n; i++) if (gids[i] == target) *member = 1;
-            free( gids );
-            return WEX_ACCOUNT_OK;
-        }
-        free( gids );
-        if (n <= count) return WEX_ACCOUNT_NSS_ERROR;
-        count = n;
-    }
+    if ((i = account_in_group( user->name, user->gid, target )) < 0) return WEX_ACCOUNT_NSS_ERROR;
+    *member = i;
+    return WEX_ACCOUNT_OK;
 }
 
 static int domain_admins_member( int dir, gid_t gid, const struct account_record *r );

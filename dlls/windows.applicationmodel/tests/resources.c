@@ -39,6 +39,8 @@
 /* model.c has the initguid.h of this program, without these two */
 static const GUID iid_manager_statics = { 0x1cc0fdfc, 0x69ee, 0x4e43, { 0x99, 0x01, 0x47, 0xf1, 0x26, 0x87, 0xba, 0xf7 } };
 static const GUID iid_context_statics2 = { 0x41f752ef, 0x12af, 0x41b9, { 0xab, 0x36, 0xb1, 0xeb, 0x4b, 0x51, 0x24, 0x60 } };
+static const GUID iid_mapview_named_resource = { 0x4825d6c4, 0x835a, 0x5da1, { 0x9b, 0xdd, 0x12, 0xe9, 0x7e, 0x16, 0xfb, 0x7a } };
+static const GUID iid_iterable_named_resource = { 0xbf16482e, 0x80ed, 0x51f0, { 0xb9, 0xc9, 0x3a, 0x80, 0x4e, 0x2d, 0x64, 0x03 } };
 
 /* A program without a package reads the resources.pri beside it, once. The test makes such a file, copies itself beside it and
  * runs the copy. Text I of language L is "L:I". */
@@ -402,6 +404,100 @@ static void test_texts( enum variant variant )
                 IResourceCandidate_Release( candidate );
             }
             winetest_pop_context();
+        }
+    }
+
+    {
+        IVectorView_HSTRING *langs = NULL;
+        IIterable_HSTRING *iterable = NULL;
+        IIterator_HSTRING *iterator = NULL;
+        HSTRING items[2] = {0};
+        UINT32 count = 0, got = 0xdeadbeef;
+
+        hr = IResourceContext_get_Languages( context, &langs );
+        ok( hr == S_OK && langs, "get_Languages got hr %#lx.\n", hr );
+        if (SUCCEEDED( hr ) && langs)
+        {
+            hr = IVectorView_HSTRING_get_Size( langs, &count );
+            ok( hr == S_OK && count >= 1, "get_Size got hr %#lx, count %u.\n", hr, count );
+            hr = IVectorView_HSTRING_GetMany( langs, count, 1, items, &got );
+            ok( hr == S_OK && got == 0, "view GetMany at end got hr %#lx, count %u.\n", hr, got );
+            hr = IVectorView_HSTRING_QueryInterface( langs, &IID_IIterable_HSTRING, (void **)&iterable );
+            ok( hr == S_OK && iterable, "got hr %#lx.\n", hr );
+            if (SUCCEEDED( hr ) && iterable)
+            {
+                hr = IIterable_HSTRING_First( iterable, &iterator );
+                ok( hr == S_OK && iterator, "got hr %#lx.\n", hr );
+                if (SUCCEEDED( hr ) && iterator)
+                {
+                    UINT32 step, total = 0;
+
+                    for (step = 0; step <= count + 1; step++)
+                    {
+                        got = 0xdeadbeef;
+                        hr = IIterator_HSTRING_GetMany( iterator, 1, items, &got );
+                        ok( hr == S_OK, "iter GetMany step %u got hr %#lx.\n", step, hr );
+                        if (FAILED( hr ) || !got) break;
+                        total += got;
+                        WindowsDeleteString( items[0] );
+                    }
+                    ok( total == count, "iter GetMany walked %u items, expected %u.\n", total, count );
+                    IIterator_HSTRING_Release( iterator );
+                }
+                IIterable_HSTRING_Release( iterable );
+            }
+            IVectorView_HSTRING_Release( langs );
+        }
+    }
+    {
+        IMapView_HSTRING_NamedResource *view = NULL, *first = NULL, *second = NULL;
+        IIterable_IKeyValuePair_HSTRING_NamedResource *iterable = NULL;
+        IIterator_IKeyValuePair_HSTRING_NamedResource *iterator = NULL;
+        IKeyValuePair_HSTRING_NamedResource *pairs[3] = {0};
+        UINT32 count = 0, got = 0, k;
+
+        hr = IResourceMap_QueryInterface( map, &iid_mapview_named_resource, (void **)&view );
+        ok( hr == S_OK && view, "QI IMapView<HSTRING,NamedResource> got hr %#lx.\n", hr );
+        if (SUCCEEDED( hr ) && view)
+        {
+            hr = IMapView_HSTRING_NamedResource_get_Size( view, &count );
+            ok( hr == S_OK && count == ITEMS, "map get_Size got hr %#lx, count %u.\n", hr, count );
+            hr = IMapView_HSTRING_NamedResource_QueryInterface( view, &iid_iterable_named_resource, (void **)&iterable );
+            ok( hr == S_OK && iterable, "QI IIterable got hr %#lx.\n", hr );
+            if (SUCCEEDED( hr ) && iterable)
+            {
+                hr = IIterable_IKeyValuePair_HSTRING_NamedResource_First( iterable, &iterator );
+                ok( hr == S_OK && iterator, "First got hr %#lx.\n", hr );
+                if (SUCCEEDED( hr ) && iterator)
+                {
+                    hr = IIterator_IKeyValuePair_HSTRING_NamedResource_GetMany( iterator, 3, pairs, &got );
+                    ok( hr == S_OK && got == 3, "map iter GetMany #1 got hr %#lx, count %u.\n", hr, got );
+                    if (SUCCEEDED( hr ))
+                        for (k = 0; k < min( got, 3 ); k++) IKeyValuePair_HSTRING_NamedResource_Release( pairs[k] );
+                    got = 0xdeadbeef;
+                    hr = IIterator_IKeyValuePair_HSTRING_NamedResource_GetMany( iterator, 3, pairs, &got );
+                    ok( hr == S_OK && got == 3, "map iter GetMany #2 got hr %#lx, count %u.\n", hr, got );
+                    if (SUCCEEDED( hr ))
+                        for (k = 0; k < min( got, 3 ); k++) IKeyValuePair_HSTRING_NamedResource_Release( pairs[k] );
+                    got = 0xdeadbeef;
+                    hr = IIterator_IKeyValuePair_HSTRING_NamedResource_GetMany( iterator, 3, pairs, &got );
+                    ok( hr == S_OK && got == 2, "map iter GetMany #3 got hr %#lx, count %u.\n", hr, got );
+                    if (SUCCEEDED( hr ))
+                        for (k = 0; k < min( got, 3 ); k++) IKeyValuePair_HSTRING_NamedResource_Release( pairs[k] );
+                    got = 0xdeadbeef;
+                    hr = IIterator_IKeyValuePair_HSTRING_NamedResource_GetMany( iterator, 3, pairs, &got );
+                    ok( hr == S_OK && got == 0, "map iter GetMany #4 got hr %#lx, count %u.\n", hr, got );
+                    if (SUCCEEDED( hr ))
+                        for (k = 0; k < min( got, 3 ); k++) IKeyValuePair_HSTRING_NamedResource_Release( pairs[k] );
+                    IIterator_IKeyValuePair_HSTRING_NamedResource_Release( iterator );
+                }
+                IIterable_IKeyValuePair_HSTRING_NamedResource_Release( iterable );
+            }
+            hr = IMapView_HSTRING_NamedResource_Split( view, &first, &second );
+            ok( hr == S_OK && !first == !second, "Split got hr %#lx, views %p, %p.\n", hr, first, second );
+            if (first) IMapView_HSTRING_NamedResource_Release( first );
+            if (second) IMapView_HSTRING_NamedResource_Release( second );
+            IMapView_HSTRING_NamedResource_Release( view );
         }
     }
 

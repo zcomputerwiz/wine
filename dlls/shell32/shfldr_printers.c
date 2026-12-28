@@ -60,12 +60,22 @@ typedef struct
 } printer_pidl_t;
 #pragma pack(pop)
 
+typedef struct
+{
+    PRINTER_INFO_2W *info;
+    DWORD count;
+    WCHAR default_name[256];
+    BOOL loaded;
+} printer_cache_t;
+
 typedef struct {
     IShellFolder2 IShellFolder2_iface;
     IPersistFolder2 IPersistFolder2_iface;
     LONG ref;
 
     LPITEMIDLIST pidl;
+    CRITICAL_SECTION cache_cs;
+    printer_cache_t cache;
 } IPrintersFolderImpl;
 
 typedef struct {
@@ -105,7 +115,6 @@ struct winspool_api
     LONG (WINAPI *pDocumentPropertiesW)(HWND, HANDLE, LPWSTR, LPDEVMODEW, LPDEVMODEW, DWORD);
     BOOL (WINAPI *pPrinterProperties)(HWND, HANDLE);
     void (CDECL *pCupsLastError)(int *, WCHAR *, unsigned int);
-    BOOL (CDECL *pCupsGetPrinterStatus)(const WCHAR *, void *);
 };
 
 static INIT_ONCE winspool_once = INIT_ONCE_STATIC_INIT;
@@ -126,7 +135,6 @@ static BOOL CALLBACK load_winspool_cb(INIT_ONCE *once, void *param, void **ctx)
     ws_api.pDocumentPropertiesW = (void *)GetProcAddress(ws_api.mod, "DocumentPropertiesW");
     ws_api.pPrinterProperties = (void *)GetProcAddress(ws_api.mod, "PrinterProperties");
     ws_api.pCupsLastError = (void *)GetProcAddress(ws_api.mod, "__wine_cups_last_error");
-    ws_api.pCupsGetPrinterStatus = (void *)GetProcAddress(ws_api.mod, "__wine_cups_get_printer_status");
     return TRUE;
 }
 
@@ -213,9 +221,110 @@ static const printer_pidl_t *get_printer_pidl(LPCITEMIDLIST pidl)
     return data;
 }
 
+static void refresh_printer_cache(IPrintersFolderImpl *folder)
+{
+    const struct winspool_api *api = get_winspool();
+    PRINTER_INFO_2W *pi = NULL, *old_pi;
+    DWORD needed = 0, returned = 0;
+    WCHAR def[256];
+    DWORD def_len = ARRAY_SIZE(def);
+    BOOL ok = FALSE, def_ok = FALSE;
+    unsigned int attempt;
+
+    if (!folder) return;
+
+    if (api && api->pEnumPrintersW)
+    {
+        for (attempt = 0; attempt < 3; attempt++)
+        {
+            DWORD err;
+            needed = 0;
+            returned = 0;
+            if (api->pEnumPrintersW(PRINTER_ENUM_LOCAL, NULL, 2, NULL, 0, &needed, &returned))
+            {
+                ok = TRUE;
+                break;
+            }
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || !needed)
+                break;
+            pi = malloc(needed);
+            if (!pi) break;
+            if (api->pEnumPrintersW(PRINTER_ENUM_LOCAL, NULL, 2, (LPBYTE)pi, needed, &needed, &returned))
+            {
+                ok = TRUE;
+                break;
+            }
+            err = GetLastError();
+            free(pi);
+            pi = NULL;
+            if (err != ERROR_INSUFFICIENT_BUFFER)
+                break;
+        }
+    }
+
+    def[0] = 0;
+    if (api && api->pGetDefaultPrinterW)
+    {
+        if (api->pGetDefaultPrinterW(def, &def_len))
+            def_ok = TRUE;
+        else
+            def[0] = 0;
+    }
+
+    EnterCriticalSection(&folder->cache_cs);
+    if (ok)
+    {
+        old_pi = folder->cache.info;
+        folder->cache.info = pi;
+        folder->cache.count = returned;
+        pi = NULL;
+    }
+    else
+    {
+        old_pi = NULL;
+    }
+    if (ok || def_ok)
+        lstrcpynW(folder->cache.default_name, def, ARRAY_SIZE(folder->cache.default_name));
+    folder->cache.loaded = TRUE;
+    LeaveCriticalSection(&folder->cache_cs);
+
+    free(old_pi);
+    free(pi);
+}
+
+static void ensure_printer_cache_loaded(IPrintersFolderImpl *folder)
+{
+    BOOL loaded;
+
+    EnterCriticalSection(&folder->cache_cs);
+    loaded = folder->cache.loaded;
+    LeaveCriticalSection(&folder->cache_cs);
+
+    if (!loaded)
+        refresh_printer_cache(folder);
+}
+
+/* Caller must hold folder->cache_cs. */
+static const PRINTER_INFO_2W *find_cached_printer_locked(const IPrintersFolderImpl *folder, const WCHAR *name)
+{
+    DWORD i;
+
+    if (!name || !name[0]) return NULL;
+    for (i = 0; i < folder->cache.count; i++)
+    {
+        const PRINTER_INFO_2W *pi = &folder->cache.info[i];
+        if (pi->pPrinterName && !wcsicmp(pi->pPrinterName, name))
+            return pi;
+    }
+    return NULL;
+}
+
 static void notify_printers_changed(IPrintersFolderImpl *folder)
 {
     LPITEMIDLIST pidl = NULL;
+
+    if (folder)
+        refresh_printer_cache(folder);
 
     if (folder && folder->pidl)
     {
@@ -265,41 +374,8 @@ static void show_printer_error(HWND hwnd, const WCHAR *caption, DWORD winerr)
     MessageBoxW(hwnd, msg, caption, MB_OK | MB_ICONERROR);
 }
 
-static BOOL is_default_printer(const WCHAR *name)
-{
-    const struct winspool_api *api = get_winspool();
-    WCHAR def[256];
-    DWORD len = ARRAY_SIZE(def);
-
-    if (!api || !api->pGetDefaultPrinterW || !name || !name[0]) return FALSE;
-    return api->pGetDefaultPrinterW(def, &len) && !wcsicmp(def, name);
-}
-
-static PRINTER_INFO_2W *query_printer_info2(const WCHAR *name)
-{
-    const struct winspool_api *api = get_winspool();
-    HANDLE hprinter = NULL;
-    DWORD needed = 0;
-    PRINTER_INFO_2W *pi2 = NULL;
-
-    if (!api || !api->pOpenPrinterW || !api->pGetPrinterW || !api->pClosePrinter || !name || !name[0])
-        return NULL;
-    if (!api->pOpenPrinterW((LPWSTR)name, &hprinter, NULL)) return NULL;
-
-    api->pGetPrinterW(hprinter, 2, NULL, 0, &needed);
-    if (needed && (pi2 = malloc(needed)))
-    {
-        if (!api->pGetPrinterW(hprinter, 2, (LPBYTE)pi2, needed, &needed))
-        {
-            free(pi2);
-            pi2 = NULL;
-        }
-    }
-    api->pClosePrinter(hprinter);
-    return pi2;
-}
-
-static void format_status_text(const WCHAR *name, DWORD status, WCHAR *buf, DWORD len)
+static void format_status_text(const WCHAR *name, const WCHAR *default_name,
+                               DWORD status, WCHAR *buf, DWORD len)
 {
     UINT id = IDS_PRINTER_STATUS_READY;
     WCHAR status_str[64];
@@ -311,7 +387,7 @@ static void format_status_text(const WCHAR *name, DWORD status, WCHAR *buf, DWOR
     else if (status & PRINTER_STATUS_PRINTING) id = IDS_PRINTER_STATUS_PRINTING;
 
     LoadStringW(shell32_hInstance, id, status_str, ARRAY_SIZE(status_str));
-    if (is_default_printer(name))
+    if (default_name && default_name[0] && name && !wcsicmp(default_name, name))
     {
         WCHAR fmt[64];
         LoadStringW(shell32_hInstance, IDS_PRINTER_STATUS_DEFAULT, fmt, ARRAY_SIZE(fmt));
@@ -493,10 +569,10 @@ static const IExtractIconAVtbl vtbl_PrinterExtractIconA =
     PrinterExtractIconA_Extract
 };
 
-static HRESULT create_printer_extract_icon(const printer_pidl_t *data, REFIID riid, void **ppv)
+static HRESULT create_printer_extract_icon(IPrintersFolderImpl *folder,
+                                             const printer_pidl_t *data, REFIID riid, void **ppv)
 {
     PrinterExtractIcon *ei;
-    PRINTER_INFO_2W *pi2 = NULL;
     HRESULT hr;
 
     ei = calloc(1, sizeof(*ei));
@@ -506,15 +582,18 @@ static HRESULT create_printer_extract_icon(const printer_pidl_t *data, REFIID ri
     ei->IExtractIconA_iface.lpVtbl = &vtbl_PrinterExtractIconA;
     ei->ref = 1;
     ei->is_add_printer = data->is_add_printer != 0;
-    if (!ei->is_add_printer)
+    if (!ei->is_add_printer && folder)
     {
-        ei->is_default = is_default_printer(data->name);
-        pi2 = query_printer_info2(data->name);
+        const PRINTER_INFO_2W *pi2;
+
+        ensure_printer_cache_loaded(folder);
+        EnterCriticalSection(&folder->cache_cs);
+        ei->is_default = (folder->cache.default_name[0] &&
+                          !wcsicmp(folder->cache.default_name, data->name));
+        pi2 = find_cached_printer_locked(folder, data->name);
         if (pi2)
-        {
             ei->is_remote = !!(pi2->Attributes & PRINTER_ATTRIBUTE_NETWORK);
-            free(pi2);
-        }
+        LeaveCriticalSection(&folder->cache_cs);
     }
 
     hr = IExtractIconW_QueryInterface(&ei->IExtractIconW_iface, riid, ppv);
@@ -571,7 +650,7 @@ static HRESULT WINAPI PrinterCM_QueryContextMenu(IContextMenu *iface, HMENU hmen
 {
     PrinterContextMenu *This = impl_from_IContextMenu(iface);
     UINT pos = indexMenu;
-    PRINTER_INFO_2W *pi2;
+    const PRINTER_INFO_2W *pi2;
 
     if (uFlags & CMF_DEFAULTONLY)
     {
@@ -587,12 +666,18 @@ static HRESULT WINAPI PrinterCM_QueryContextMenu(IContextMenu *iface, HMENU hmen
         return MAKE_HRESULT(SEVERITY_SUCCESS, 0, PRINTER_CMD_OPEN + 1);
     }
 
-    This->is_default = is_default_printer(This->name);
-    pi2 = query_printer_info2(This->name);
-    if (pi2)
+    This->is_default = FALSE;
+    This->is_paused = FALSE;
+    if (This->folder)
     {
-        This->is_paused = !!(pi2->Status & PRINTER_STATUS_PAUSED);
-        free(pi2);
+        ensure_printer_cache_loaded(This->folder);
+        EnterCriticalSection(&This->folder->cache_cs);
+        This->is_default = (This->folder->cache.default_name[0] &&
+                            !wcsicmp(This->folder->cache.default_name, This->name));
+        pi2 = find_cached_printer_locked(This->folder, This->name);
+        if (pi2)
+            This->is_paused = !!(pi2->Status & PRINTER_STATUS_PAUSED);
+        LeaveCriticalSection(&This->folder->cache_cs);
     }
 
     insert_menu_str(hmenu, pos++, idCmdFirst + PRINTER_CMD_OPEN, IDS_PRINTER_MENU_OPEN, 0);
@@ -901,6 +986,8 @@ static ULONG WINAPI IShellFolder_Printers_fnRelease (IShellFolder2 * iface)
     if (!refCount)
     {
         TRACE ("-- destroying IShellFolder(%p)\n", This);
+        free(This->cache.info);
+        DeleteCriticalSection(&This->cache_cs);
         SHFree(This->pidl);
         LocalFree (This);
     }
@@ -914,7 +1001,6 @@ static HRESULT WINAPI IShellFolder_Printers_fnParseDisplayName (IShellFolder2 *i
     IPrintersFolderImpl *This = impl_from_IShellFolder2(iface);
     WCHAR add_name[128];
     LPITEMIDLIST pidl = NULL;
-    PRINTER_INFO_2W *pi2;
 
     TRACE("(%p)->(HWND=%p,%p,%s,%p,%p,%p)\n", This,
           hwndOwner, pbc, debugstr_w(lpszDisplayName), pchEaten, ppidl, pdwAttributes);
@@ -929,12 +1015,13 @@ static HRESULT WINAPI IShellFolder_Printers_fnParseDisplayName (IShellFolder2 *i
     }
     else
     {
-        pi2 = query_printer_info2(lpszDisplayName);
-        if (pi2)
-        {
+        BOOL found;
+        ensure_printer_cache_loaded(This);
+        EnterCriticalSection(&This->cache_cs);
+        found = (find_cached_printer_locked(This, lpszDisplayName) != NULL);
+        LeaveCriticalSection(&This->cache_cs);
+        if (found)
             pidl = create_printer_pidl(FALSE, lpszDisplayName);
-            free(pi2);
-        }
     }
 
     if (!pidl) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
@@ -949,7 +1036,6 @@ static HRESULT WINAPI IShellFolder_Printers_fnEnumObjects (IShellFolder2 *iface,
                HWND hwndOwner, DWORD dwFlags, LPENUMIDLIST *ppEnumIDList)
 {
     IPrintersFolderImpl *This = impl_from_IShellFolder2(iface);
-    const struct winspool_api *api = get_winspool();
     IEnumIDListImpl *list;
 
     TRACE("(%p)->(HWND=%p flags=0x%08lx pplist=%p)\n", This,
@@ -965,32 +1051,24 @@ static HRESULT WINAPI IShellFolder_Printers_fnEnumObjects (IShellFolder2 *iface,
     {
         WCHAR add_name[128];
         LPITEMIDLIST pidl;
+        DWORD i;
 
         LoadStringW(shell32_hInstance, IDS_PRINTER_ADD_NAME, add_name, ARRAY_SIZE(add_name));
         pidl = create_printer_pidl(TRUE, add_name);
         /* the list keeps the item */
         if (pidl && !AddToEnumList(list, pidl)) SHFree(pidl);
 
-        if (api && api->pEnumPrintersW)
-        {
-            DWORD needed = 0, returned = 0, i;
-            PRINTER_INFO_2W *pi = NULL;
+        refresh_printer_cache(This);
 
-            api->pEnumPrintersW(PRINTER_ENUM_LOCAL, NULL, 2, NULL, 0, &needed, &returned);
-            if (needed && (pi = malloc(needed)))
-            {
-                if (api->pEnumPrintersW(PRINTER_ENUM_LOCAL, NULL, 2, (LPBYTE)pi, needed, &needed, &returned))
-                {
-                    for (i = 0; i < returned; i++)
-                    {
-                        if (!pi[i].pPrinterName || !pi[i].pPrinterName[0]) continue;
-                        pidl = create_printer_pidl(FALSE, pi[i].pPrinterName);
-                        if (pidl && !AddToEnumList(list, pidl)) SHFree(pidl);
-                    }
-                }
-                free(pi);
-            }
+        EnterCriticalSection(&This->cache_cs);
+        for (i = 0; i < This->cache.count; i++)
+        {
+            const WCHAR *name = This->cache.info[i].pPrinterName;
+            if (!name || !name[0]) continue;
+            pidl = create_printer_pidl(FALSE, name);
+            if (pidl && !AddToEnumList(list, pidl)) SHFree(pidl);
         }
+        LeaveCriticalSection(&This->cache_cs);
     }
 
     *ppEnumIDList = &list->IEnumIDList_iface;
@@ -1022,6 +1100,7 @@ static HRESULT WINAPI IShellFolder_Printers_fnBindToStorage (IShellFolder2 * ifa
 static HRESULT WINAPI IShellFolder_Printers_fnCompareIDs(IShellFolder2 *iface,
                LPARAM lParam, LPCITEMIDLIST pidl1, LPCITEMIDLIST pidl2)
 {
+    IPrintersFolderImpl *This = impl_from_IShellFolder2(iface);
     const printer_pidl_t *p1 = get_printer_pidl(pidl1);
     const printer_pidl_t *p2 = get_printer_pidl(pidl2);
     int col = LOWORD(lParam);
@@ -1041,24 +1120,61 @@ static HRESULT WINAPI IShellFolder_Printers_fnCompareIDs(IShellFolder2 *iface,
     }
     else
     {
-        SHELLDETAILS sd1, sd2;
-        WCHAR s1[256], s2[256];
+        const PRINTER_INFO_2W *pi1, *pi2;
+        DWORD jobs1 = 0, jobs2 = 0, status1 = 0, status2 = 0;
+        BOOL have1, have2;
+        WCHAR def_name[256];
 
-        s1[0] = s2[0] = 0;
-        if (SUCCEEDED(IShellFolder2_GetDetailsOf(iface, pidl1, col, &sd1)))
-            StrRetToBufW(&sd1.str, pidl1, s1, ARRAY_SIZE(s1));
-        if (SUCCEEDED(IShellFolder2_GetDetailsOf(iface, pidl2, col, &sd2)))
-            StrRetToBufW(&sd2.str, pidl2, s2, ARRAY_SIZE(s2));
+        ensure_printer_cache_loaded(This);
 
-        if (col == 1)
+        if (col == 2)
         {
-            int n1 = wcstol(s1, NULL, 10);
-            int n2 = wcstol(s2, NULL, 10);
-            cmp = n1 - n2;
+            WCHAR s1[256], s2[256];
+
+            EnterCriticalSection(&This->cache_cs);
+            pi1 = find_cached_printer_locked(This, p1->name);
+            pi2 = find_cached_printer_locked(This, p2->name);
+            have1 = (pi1 != NULL);
+            have2 = (pi2 != NULL);
+            if (pi1) status1 = pi1->Status;
+            if (pi2) status2 = pi2->Status;
+            lstrcpynW(def_name, This->cache.default_name, ARRAY_SIZE(def_name));
+            LeaveCriticalSection(&This->cache_cs);
+
+            s1[0] = s2[0] = 0;
+            if (have1) format_status_text(p1->name, def_name, status1, s1, ARRAY_SIZE(s1));
+            if (have2) format_status_text(p2->name, def_name, status2, s2, ARRAY_SIZE(s2));
+            cmp = wcsicmp(s1, s2);
         }
         else
         {
-            cmp = wcsicmp(s1, s2);
+            EnterCriticalSection(&This->cache_cs);
+            pi1 = find_cached_printer_locked(This, p1->name);
+            pi2 = find_cached_printer_locked(This, p2->name);
+            switch (col)
+            {
+            case 1:
+                if (pi1) jobs1 = pi1->cJobs;
+                if (pi2) jobs2 = pi2->cJobs;
+                cmp = (jobs1 < jobs2) ? -1 : (jobs1 > jobs2 ? 1 : 0);
+                break;
+            case 3:
+                cmp = wcsicmp(pi1 && pi1->pComment ? pi1->pComment : L"",
+                              pi2 && pi2->pComment ? pi2->pComment : L"");
+                break;
+            case 4:
+                cmp = wcsicmp(pi1 && pi1->pLocation ? pi1->pLocation : L"",
+                              pi2 && pi2->pLocation ? pi2->pLocation : L"");
+                break;
+            case 5:
+                cmp = wcsicmp(pi1 && pi1->pDriverName ? pi1->pDriverName : L"",
+                              pi2 && pi2->pDriverName ? pi2->pDriverName : L"");
+                break;
+            default:
+                cmp = 0;
+                break;
+            }
+            LeaveCriticalSection(&This->cache_cs);
         }
         if (cmp == 0) cmp = wcsicmp(p1->name, p2->name);
     }
@@ -1139,13 +1255,16 @@ static HRESULT WINAPI IShellFolder_Printers_fnGetAttributesOf (IShellFolder2 * i
             attrs = SFGAO_HASPROPSHEET | SFGAO_CANDELETE | SFGAO_CANLINK;
             if (*rgfInOut & SFGAO_VALIDATE)
             {
-                PRINTER_INFO_2W *pi2 = query_printer_info2(data->name);
-                if (!pi2)
+                BOOL found;
+                ensure_printer_cache_loaded(This);
+                EnterCriticalSection(&This->cache_cs);
+                found = (find_cached_printer_locked(This, data->name) != NULL);
+                LeaveCriticalSection(&This->cache_cs);
+                if (!found)
                 {
                     *rgfInOut = 0;
                     return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
                 }
-                free(pi2);
                 attrs |= SFGAO_VALIDATE;
             }
         }
@@ -1175,7 +1294,7 @@ static HRESULT WINAPI IShellFolder_Printers_fnGetUIObjectOf (IShellFolder2 * ifa
         return create_printer_context_menu(This, apidl[0], data, riid, ppvOut);
 
     if ((IsEqualIID(riid, &IID_IExtractIconW) || IsEqualIID(riid, &IID_IExtractIconA)) && cidl == 1)
-        return create_printer_extract_icon(data, riid, ppvOut);
+        return create_printer_extract_icon(This, data, riid, ppvOut);
 
     if (IsEqualIID(riid, &IID_IDataObject))
     {
@@ -1274,7 +1393,7 @@ static HRESULT WINAPI IShellFolder_Printers_fnGetDetailsOf (IShellFolder2 *iface
 {
     IPrintersFolderImpl *This = impl_from_IShellFolder2(iface);
     const printer_pidl_t *data;
-    PRINTER_INFO_2W *pi2 = NULL;
+    const PRINTER_INFO_2W *pi2;
     WCHAR buf[256];
     HRESULT hr = S_OK;
 
@@ -1307,17 +1426,38 @@ static HRESULT WINAPI IShellFolder_Printers_fnGetDetailsOf (IShellFolder2 *iface
     if (iColumn == 0)
         return set_strret_wstr(&psd->str, data->name);
 
-    pi2 = query_printer_info2(data->name);
-    if (!pi2) return set_strret_wstr(&psd->str, L"");
+    ensure_printer_cache_loaded(This);
+
+    if (iColumn == 2)
+    {
+        DWORD status;
+        BOOL found;
+        WCHAR def_name[256];
+
+        EnterCriticalSection(&This->cache_cs);
+        pi2 = find_cached_printer_locked(This, data->name);
+        found = (pi2 != NULL);
+        status = pi2 ? pi2->Status : 0;
+        lstrcpynW(def_name, This->cache.default_name, ARRAY_SIZE(def_name));
+        LeaveCriticalSection(&This->cache_cs);
+
+        if (!found) return set_strret_wstr(&psd->str, L"");
+        format_status_text(data->name, def_name, status, buf, ARRAY_SIZE(buf));
+        return set_strret_wstr(&psd->str, buf);
+    }
+
+    EnterCriticalSection(&This->cache_cs);
+    pi2 = find_cached_printer_locked(This, data->name);
+    if (!pi2)
+    {
+        LeaveCriticalSection(&This->cache_cs);
+        return set_strret_wstr(&psd->str, L"");
+    }
 
     switch (iColumn)
     {
     case 1:
         swprintf(buf, ARRAY_SIZE(buf), L"%lu", pi2->cJobs);
-        hr = set_strret_wstr(&psd->str, buf);
-        break;
-    case 2:
-        format_status_text(data->name, pi2->Status, buf, ARRAY_SIZE(buf));
         hr = set_strret_wstr(&psd->str, buf);
         break;
     case 3:
@@ -1327,34 +1467,11 @@ static HRESULT WINAPI IShellFolder_Printers_fnGetDetailsOf (IShellFolder2 *iface
         hr = set_strret_wstr(&psd->str, pi2->pLocation);
         break;
     case 5:
-    {
-        const struct winspool_api *api = get_winspool();
-        const WCHAR *model = pi2->pDriverName;
-        struct
-        {
-            int exists;
-            int is_default;
-            int is_paused;
-            int accepting_jobs;
-            int pstate;
-            unsigned int queued_jobs;
-            WCHAR name[256];
-            WCHAR comment[256];
-            WCHAR location[256];
-            WCHAR model[256];
-            WCHAR device_uri[512];
-            WCHAR state_reasons[256];
-        } st;
-
-        if (api && api->pCupsGetPrinterStatus &&
-            api->pCupsGetPrinterStatus(data->name, &st) && st.exists && st.model[0])
-            model = st.model;
-        hr = set_strret_wstr(&psd->str, model);
+        hr = set_strret_wstr(&psd->str, pi2->pDriverName);
         break;
     }
-    }
 
-    free(pi2);
+    LeaveCriticalSection(&This->cache_cs);
     return hr;
 }
 
@@ -1475,12 +1592,13 @@ HRESULT WINAPI Printers_Constructor(IUnknown * pUnkOuter, REFIID riid, LPVOID * 
     if (pUnkOuter)
         return CLASS_E_NOAGGREGATION;
 
-    sf = LocalAlloc(LMEM_FIXED, sizeof(IPrintersFolderImpl));
+    sf = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, sizeof(IPrintersFolderImpl));
     if (!sf)
         return E_OUTOFMEMORY;
 
     sf->ref = 0;
     sf->pidl = NULL;
+    InitializeCriticalSection(&sf->cache_cs);
     sf->IShellFolder2_iface.lpVtbl = &vtbl_ShellFolder2;
     sf->IPersistFolder2_iface.lpVtbl = &vtbl_PersistFolder2;
 

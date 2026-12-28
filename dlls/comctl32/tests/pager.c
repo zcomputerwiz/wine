@@ -1295,6 +1295,41 @@ static void init_functions(void)
 #undef X
 }
 
+static void test_system_colors(void)
+{
+    static const INT index = COLOR_BTNFACE;
+    static const COLORREF first = RGB(0x33, 0x22, 0x11), second = RGB(0x66, 0x55, 0x44);
+    COLORREF old = GetSysColor(COLOR_BTNFACE), color;
+    HWND pager, own;
+
+    pager = CreateWindowA(WC_PAGESCROLLERA, NULL, WS_CHILD, 0, 0, 100, 100, parent_wnd, NULL, NULL, NULL);
+    ok(!!pager, "Failed to create a pager, error %lu.\n", GetLastError());
+    own = CreateWindowA(WC_PAGESCROLLERA, NULL, WS_CHILD, 0, 0, 100, 100, parent_wnd, NULL, NULL, NULL);
+    ok(!!own, "Failed to create a pager, error %lu.\n", GetLastError());
+    color = SendMessageA(own, PGM_SETBKCOLOR, 0, old);
+    ok(color == old, "Got color %#lx, expected %#lx.\n", color, old);
+
+    SetSysColors(1, &index, &first);
+    color = SendMessageA(pager, PGM_GETBKCOLOR, 0, 0);
+    ok(color == old, "Got color %#lx, expected %#lx.\n", color, old);
+    SendMessageA(pager, WM_SYSCOLORCHANGE, 0, 0);
+    color = SendMessageA(pager, PGM_GETBKCOLOR, 0, 0);
+    ok(color == first, "Got color %#lx.\n", color);
+    SetSysColors(1, &index, &second);
+    SendMessageA(pager, WM_SYSCOLORCHANGE, 0, 0);
+    color = SendMessageA(pager, PGM_GETBKCOLOR, 0, 0);
+    ok(color == second, "Got color %#lx.\n", color);
+
+    /* a color of the program stays, the same one as the system's too */
+    SendMessageA(own, WM_SYSCOLORCHANGE, 0, 0);
+    color = SendMessageA(own, PGM_GETBKCOLOR, 0, 0);
+    ok(color == old, "Got color %#lx, expected %#lx.\n", color, old);
+
+    SetSysColors(1, &index, &old);
+    DestroyWindow(pager);
+    DestroyWindow(own);
+}
+
 START_TEST(pager)
 {
     INITCOMMONCONTROLSEX iccex;
@@ -1313,6 +1348,7 @@ START_TEST(pager)
     test_pager();
     test_wm_notifyformat();
     test_wm_notify();
+    test_system_colors();
 
     DestroyWindow(parent_wnd);
 }

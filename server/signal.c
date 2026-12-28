@@ -22,6 +22,9 @@
 
 #include <signal.h>
 #include <stdio.h>
+#ifdef __GLIBC__
+#include <execinfo.h>
+#endif
 #include <sys/time.h>
 #include <poll.h>
 #ifdef HAVE_SYS_RESOURCE_H
@@ -199,10 +202,22 @@ static void do_sigchld( int signum )
     do_signal( handler_sigchld );
 }
 
-/* SIGSEGV handler */
-static void do_sigsegv( int signum )
+/* SIGSEGV handler, and for the other signals of a crash */
+static void do_sigsegv( int signum, siginfo_t *info, void *context )
 {
+#ifdef __GLIBC__
+    void *frames[48];
+    int count;
+#endif
+
     fprintf( stderr, "wineserver crashed, please enable coredumps (ulimit -c unlimited) and restart.\n");
+    /* WineExplorer: and where, for a crash that does not come again (addr2line -e wineserver +0xOFFSET) */
+    fprintf( stderr, "wineserver: signal %d, address %p, thread %04x, request %d\n", signum, info->si_addr,
+             current ? get_thread_id( current ) : 0, current ? (int)current->req.request_header.req : -1 );
+#ifdef __GLIBC__
+    count = backtrace( frames, ARRAY_SIZE(frames) );
+    backtrace_symbols_fd( frames, count, 2 );
+#endif
     abort();
 }
 
@@ -284,8 +299,21 @@ void init_signals(void)
     sigaction( SIGTERM, &action, NULL );
     if (core_dump_disabled())
     {
-        action.sa_handler = do_sigsegv;
+        static char crash_stack[65536];  /* the server's own stack may be what is broken */
+        stack_t stack = { .ss_sp = crash_stack, .ss_size = sizeof(crash_stack) };
+#ifdef __GLIBC__
+        void *frame;
+
+        backtrace( &frame, 1 );  /* loads what it needs now and not in the handler */
+#endif
+        action.sa_sigaction = do_sigsegv;
+        action.sa_flags = SA_SIGINFO | SA_RESETHAND;
+        if (!sigaltstack( &stack, NULL )) action.sa_flags |= SA_ONSTACK;
         sigaction( SIGSEGV, &action, NULL );
+        sigaction( SIGBUS, &action, NULL );
+        sigaction( SIGILL, &action, NULL );  /* the compiler's trap for what cannot be */
+        sigaction( SIGFPE, &action, NULL );
+        action.sa_flags = 0;
     }
     action.sa_handler = SIG_IGN;
     sigaction( SIGXFSZ, &action, NULL );

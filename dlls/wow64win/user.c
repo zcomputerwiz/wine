@@ -2653,6 +2653,14 @@ NTSTATUS WINAPI wow64_NtUserGetGUIThreadInfo( UINT *args )
     return TRUE;
 }
 
+NTSTATUS WINAPI wow64_NtUserGetGuiResources( UINT *args )
+{
+    HANDLE process = get_handle( &args );
+    DWORD flags = get_ulong( &args );
+
+    return NtUserGetGuiResources( process, flags );
+}
+
 NTSTATUS WINAPI wow64_NtUserGetIconInfo( UINT *args )
 {
     HICON icon = get_handle( &args );
@@ -5156,7 +5164,8 @@ NTSTATUS WINAPI wow64_NtUserThunkedMenuItemInfo( UINT *args )
             info.dwItemData = info32->dwItemData;
             info.dwTypeData = UlongToPtr( info32->dwTypeData );
             info.cch = info32->cch;
-            info.hbmpItem = UlongToHandle( info32->hbmpItem );
+            /* HBMMENU_CALLBACK is -1; other handles may have the high bit set too */
+            info.hbmpItem = info32->hbmpItem == ~0u ? HBMMENU_CALLBACK : UlongToHandle( info32->hbmpItem );
             break;
         case NtUserCheckMenuRadioItem:
             info.cch = info32->cch;

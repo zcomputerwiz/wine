@@ -771,6 +771,39 @@ static void test_IApiInformationStatics(void)
     WindowsDeleteString(str2);
     WindowsDeleteString(str);
 
+    /* the case of the names counts */
+    {
+        static const struct { const WCHAR *type, *value; BOOLEAN present; } tests[] =
+        {
+            { L"Windows.ApplicationModel.Store.Preview.StoreSystemFeature", L"ArchitectureX86", TRUE },
+            { L"Windows.ApplicationModel.Store.Preview.StoreSystemFeature", L"Memory20GB", TRUE },
+            { L"Windows.ApplicationModel.Store.Preview.StoreSystemFeature", L"ResolutionWxgaOr720P", TRUE },
+            { L"Windows.ApplicationModel.Store.Preview.StoreSystemFeature", L"memory20gb", FALSE },
+            { L"Windows.ApplicationModel.Store.Preview.StoreSystemFeature", L"Memory20G", FALSE },
+            { L"Windows.ApplicationModel.Store.Preview.StoreConfiguration", L"Memory20GB", FALSE },
+            { L"Windows.No.Such", L"Low", FALSE },
+        };
+        unsigned int i;
+
+        for (i = 0; i < ARRAY_SIZE(tests); ++i)
+        {
+            WindowsCreateString(tests[i].type, wcslen(tests[i].type), &str);
+            WindowsCreateString(tests[i].value, wcslen(tests[i].value), &str2);
+            ret = !tests[i].present;
+            hr = IApiInformationStatics_IsEnumNamedValuePresent(statics, str, str2, &ret);
+            ok(hr == S_OK, "%u: got hr %#lx.\n", i, hr);
+            ok(ret == tests[i].present, "%u: got %d.\n", i, ret);
+            if (!i)
+            {
+                ret = FALSE;
+                hr = IApiInformationStatics_IsTypePresent(statics, str, &ret);
+                ok(hr == S_OK && ret, "got hr %#lx, %d.\n", hr, ret);
+            }
+            WindowsDeleteString(str2);
+            WindowsDeleteString(str);
+        }
+    }
+
     /* IsApiContractPresentByMajor */
     hr = WindowsCreateString(L"Windows.Foundation.FoundationContract",
             wcslen(L"Windows.Foundation.FoundationContract"), &str);
@@ -794,6 +827,28 @@ static void test_IApiInformationStatics(void)
     hr = IApiInformationStatics_IsApiContractPresentByMajor(statics, str, 0, &ret);
     ok(hr == S_OK, "IsApiContractPresentByMajor failed, hr %#lx.\n", hr);
     ok(ret == TRUE, "IsApiContractPresentByMajor returned FALSE.\n");
+
+    ret = TRUE;
+    hr = IApiInformationStatics_IsApiContractPresentByMajor(statics, str, 999, &ret);
+    ok(hr == S_OK, "IsApiContractPresentByMajor failed, hr %#lx.\n", hr);
+    ok(ret == FALSE, "IsApiContractPresentByMajor returned TRUE.\n");
+
+    WindowsDeleteString(str);
+
+    /* applications ask for this one before they use FullTrustProcessLauncher */
+    hr = WindowsCreateString(L"Windows.ApplicationModel.FullTrustAppContract",
+            wcslen(L"Windows.ApplicationModel.FullTrustAppContract"), &str);
+    ok(hr == S_OK, "WindowsCreateString failed, hr %#lx.\n", hr);
+
+    ret = FALSE;
+    hr = IApiInformationStatics_IsApiContractPresentByMajor(statics, str, 1, &ret);
+    ok(hr == S_OK, "IsApiContractPresentByMajor failed, hr %#lx.\n", hr);
+    ok(ret == TRUE, "IsApiContractPresentByMajor returned FALSE.\n");
+
+    ret = FALSE;
+    hr = IApiInformationStatics_IsApiContractPresentByMajorAndMinor(statics, str, 1, 0, &ret);
+    ok(hr == S_OK, "IsApiContractPresentByMajorAndMinor failed, hr %#lx.\n", hr);
+    ok(ret == TRUE, "IsApiContractPresentByMajorAndMinor returned FALSE.\n");
 
     ret = TRUE;
     hr = IApiInformationStatics_IsApiContractPresentByMajor(statics, str, 999, &ret);
@@ -1954,8 +2009,8 @@ static void test_map_iteration(void)
     IActivationFactory *factory;
     IMap_HSTRING_IInspectable *map;
     IInspectable *inspectable, *got;
-    UINT32 count, i, size1 = 0, size2 = 0;
-    boolean replaced, in1, in2;
+    UINT32 count, i;
+    boolean replaced;
     HSTRING name, keys[3];
     HRESULT hr;
 
@@ -2011,24 +2066,11 @@ static void test_map_iteration(void)
 
     hr = IMap_HSTRING_IInspectable_GetView( map, &view );
     ok( hr == S_OK, "got %#lx\n", hr );
-    first = second = NULL;
+    /* Windows 11 splits none of these maps, whatever its size */
+    first = second = (void *)0xdeadbeef;
     hr = IMapView_HSTRING_IInspectable_Split( view, &first, &second );
     ok( hr == S_OK, "got %#lx\n", hr );
-    if (first && second)
-    {
-        IMapView_HSTRING_IInspectable_get_Size( first, &size1 );
-        IMapView_HSTRING_IInspectable_get_Size( second, &size2 );
-        ok( size1 + size2 == 3, "got sizes %u and %u\n", size1, size2 );
-        for (i = 0; i < 3; ++i)
-        {
-            in1 = in2 = FALSE;
-            IMapView_HSTRING_IInspectable_HasKey( first, keys[i], &in1 );
-            IMapView_HSTRING_IInspectable_HasKey( second, keys[i], &in2 );
-            ok( in1 != in2, "key %u: in the first view %d, in the second %d\n", i, in1, in2 );
-        }
-    }
-    if (first) IMapView_HSTRING_IInspectable_Release( first );
-    if (second) IMapView_HSTRING_IInspectable_Release( second );
+    ok( !first && !second, "got views %p and %p\n", first, second );
     IMapView_HSTRING_IInspectable_Release( view );
 
     test_map_reentrant_release( map );

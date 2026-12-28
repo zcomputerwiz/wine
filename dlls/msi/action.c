@@ -7516,37 +7516,20 @@ static UINT ACTION_SetODBCFolders( MSIPACKAGE *package )
     return ERROR_SUCCESS;
 }
 
-static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
+/* The old product is told which one replaces it: packages have actions that end a removal by the user, but not one by an
+ * upgrade (the dependency check of the Visual C++ runtime, for one). */
+static UINT remove_existing_product( MSIPACKAGE *package, const WCHAR *product, const WCHAR *features )
 {
-    MSIPACKAGE *package = param;
-    const WCHAR *property = MSI_RecordGetString( rec, 7 );
-    int attrs = MSI_RecordGetInteger( rec, 5 );
-    UINT len = ARRAY_SIZE( L"msiexec /qn /i %s REMOVE=%s" );
-    WCHAR *product, *features, *cmd;
-    STARTUPINFOW si;
+    static const WCHAR format[] = L"msiexec /qn /i %s REMOVE=%s UPGRADINGPRODUCTCODE=%s";
+    UINT len = ARRAY_SIZE( format ) + lstrlenW( product ) + lstrlenW( features ) + lstrlenW( package->ProductCode );
     PROCESS_INFORMATION info;
+    STARTUPINFOW si;
+    DWORD code = 0;
+    WCHAR *cmd;
     BOOL ret;
 
-    if (attrs & msidbUpgradeAttributesOnlyDetect) return ERROR_SUCCESS;
-    if (!(product = msi_dup_property( package->db, property ))) return ERROR_SUCCESS;
-
-    deformat_string( package, MSI_RecordGetString( rec, 6 ), &features );
-
-    len += lstrlenW( product );
-    if (features)
-        len += lstrlenW( features );
-    else
-        len += ARRAY_SIZE( L"ALL" );
-
-    if (!(cmd = malloc( len * sizeof(WCHAR) )))
-    {
-        free( product );
-        free( features );
-        return ERROR_OUTOFMEMORY;
-    }
-    swprintf( cmd, len, L"msiexec /qn /i %s REMOVE=%s", product, features ? features : L"ALL" );
-    free( product );
-    free( features );
+    if (!(cmd = malloc( len * sizeof(WCHAR) ))) return ERROR_OUTOFMEMORY;
+    swprintf( cmd, len, format, product, features, package->ProductCode );
 
     memset( &si, 0, sizeof(STARTUPINFOW) );
     ret = CreateProcessW( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &info );
@@ -7555,8 +7538,35 @@ static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
     CloseHandle( info.hThread );
 
     WaitForSingleObject( info.hProcess, INFINITE );
+    /* FIXME: without msidbUpgradeAttributesIgnoreRemoveFailure the installation should fail */
+    if (GetExitCodeProcess( info.hProcess, &code ) && code)
+        WARN( "removing %s returned %lu\n", debugstr_w(product), code );
     CloseHandle( info.hProcess );
     return ERROR_SUCCESS;
+}
+
+static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
+{
+    MSIPACKAGE *package = param;
+    const WCHAR *property = MSI_RecordGetString( rec, 7 );
+    int attrs = MSI_RecordGetInteger( rec, 5 );
+    WCHAR *products, *features, *p, *next;
+    UINT r = ERROR_SUCCESS;
+
+    if (attrs & msidbUpgradeAttributesOnlyDetect) return ERROR_SUCCESS;
+    if (!(products = msi_dup_property( package->db, property ))) return ERROR_SUCCESS;
+
+    deformat_string( package, MSI_RecordGetString( rec, 6 ), &features );
+
+    /* FindRelatedProducts separates the products by semicolons */
+    for (p = products; p && r == ERROR_SUCCESS; p = next)
+    {
+        if ((next = wcschr( p, ';' ))) *next++ = 0;
+        if (*p) r = remove_existing_product( package, p, features ? features : L"ALL" );
+    }
+    free( products );
+    free( features );
+    return r;
 }
 
 static UINT ACTION_RemoveExistingProducts( MSIPACKAGE *package )

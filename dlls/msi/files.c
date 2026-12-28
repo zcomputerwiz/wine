@@ -185,11 +185,132 @@ done:
     return buffer;
 }
 
+/* WineExplorer B398: the files of the Visual C++ 14.x runtime (scripts/wex-components.py, RUNTIME_ARTIFACTS, has the
+ * same ones). Wine's own carry versions like Microsoft's, but whoever installs the runtime wants all of Microsoft's: a
+ * mixed set works for nobody. So in the system folders one of Wine's own is older than any other. */
+static const WCHAR * const runtime_dlls[] =
+{
+    L"concrt140.dll", L"msvcp140.dll", L"msvcp140_1.dll", L"msvcp140_2.dll", L"msvcp140_atomic_wait.dll",
+    L"msvcp140_codecvt_ids.dll", L"vcamp140.dll", L"vccorlib140.dll", L"vcomp140.dll", L"vcruntime140.dll",
+    L"vcruntime140_1.dll", L"vcruntime140_threads.dll",
+};
+
+extern BOOL CDECL wine_restore_dll( const WCHAR *path, WORD machine );
+
+/* whether PATH is one of them in a system folder; REAL gets the path without redirection, MACHINE whose DLL it is */
+static BOOL get_runtime_dll( MSIPACKAGE *package, const WCHAR *path, WCHAR real[MAX_PATH], USHORT *machine )
+{
+    const WCHAR *name = wcsrchr( path, '\\' );
+    WCHAR wow64dir[MAX_PATH];
+    USHORT process_machine;
+    SIZE_T len, wow64_len;
+    unsigned int i;
+
+    if (!name || wcslen( path ) >= MAX_PATH) return FALSE;
+    len = name++ - path;
+    for (i = 0; i < ARRAY_SIZE(runtime_dlls); i++) if (!wcsicmp( name, runtime_dlls[i] )) break;
+    if (i == ARRAY_SIZE(runtime_dlls)) return FALSE;
+
+    IsWow64Process2( GetCurrentProcess(), &process_machine, machine );
+    wcscpy( real, path );
+    wow64_len = GetSystemWow64DirectoryW( wow64dir, ARRAY_SIZE(wow64dir) );
+    if (wow64_len && len == wow64_len && !wcsnicmp( path, wow64dir, len ))
+    {
+        *machine = IMAGE_FILE_MACHINE_I386;
+        return TRUE;
+    }
+    if (len != sysdir_len || wcsnicmp( path, sysdir, len )) return FALSE;
+    if (is_wow64 && !is_platform_64bit( package->platform ))
+    {
+        if (!wow64_len || wow64_len + wcslen( name ) + 2 > MAX_PATH) return FALSE;
+        swprintf( real, MAX_PATH, L"%s\\%s", wow64dir, name );
+        *machine = IMAGE_FILE_MACHINE_I386;
+    }
+    return TRUE;
+}
+
+static BOOL is_wine_runtime_dll( MSIPACKAGE *package, const WCHAR *path )
+{
+    static const char builtin[] = "Wine builtin DLL", placeholder[] = "Wine placeholder DLL";
+    BYTE buffer[sizeof(IMAGE_DOS_HEADER) + 32];
+    WCHAR real[MAX_PATH];
+    USHORT machine;
+    HANDLE file;
+    DWORD size;
+    BOOL ret;
+
+    if (!get_runtime_dll( package, path, real, &machine )) return FALSE;
+    file = msi_create_file( package, real, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, 0 );
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    ret = ReadFile( file, buffer, sizeof(buffer), &size, NULL ) && size == sizeof(buffer) &&
+          ((IMAGE_DOS_HEADER *)buffer)->e_magic == IMAGE_DOS_SIGNATURE &&
+          (!memcmp( buffer + sizeof(IMAGE_DOS_HEADER), builtin, sizeof(builtin) ) ||
+           !memcmp( buffer + sizeof(IMAGE_DOS_HEADER), placeholder, sizeof(placeholder) ));
+    CloseHandle( file );
+    return ret;
+}
+
+/* the version in the file itself: GetFileVersionInfo() loads the DLL, and unless the user's settings prefer the native
+ * one, that gives the version of Wine's own */
+static VS_FIXEDFILEINFO *get_runtime_dll_version( MSIPACKAGE *package, const WCHAR *path )
+{
+    HANDLE file, mapping;
+    VS_FIXEDFILEINFO *info, *ret = NULL;
+    HRSRC resource;
+    HMODULE module;
+    void *data;
+    UINT size;
+
+    file = msi_create_file( package, path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING, 0 );
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    mapping = CreateFileMappingW( file, NULL, PAGE_READONLY, 0, 0, NULL );
+    CloseHandle( file );
+    if (!mapping) return NULL;
+    data = MapViewOfFile( mapping, FILE_MAP_READ, 0, 0, 0 );
+    CloseHandle( mapping );
+    if (!data) return NULL;
+
+    module = (HMODULE)((ULONG_PTR)data | 1);  /* a data file */
+    if ((resource = FindResourceW( module, MAKEINTRESOURCEW(VS_VERSION_INFO), (const WCHAR *)RT_VERSION )) &&
+        VerQueryValueW( LockResource( LoadResource( module, resource )), L"\\", (void **)&info, &size ) &&
+        size >= sizeof(*info) && (ret = malloc( sizeof(*ret) )))
+        *ret = *info;
+    UnmapViewOfFile( data );
+    return ret;
+}
+
+/* after the removal of the file at PATH: programs that load it must still start, with Wine's own */
+static void restore_runtime_dll( MSIPACKAGE *package, const WCHAR *path )
+{
+    WCHAR real[MAX_PATH];
+    USHORT machine;
+    BOOL ret;
+
+    if (!get_runtime_dll( package, path, real, &machine )) return;
+    msi_disable_fs_redirection( package );
+    ret = wine_restore_dll( real, machine );
+    msi_revert_fs_redirection( package );
+    if (ret) TRACE( "put Wine's own %s back\n", debugstr_w(real) );
+    else WARN( "no DLL of Wine's own at %s\n", debugstr_w(real) );
+}
+
 VS_FIXEDFILEINFO *msi_get_disk_file_version( MSIPACKAGE *package, const WCHAR *filename )
 {
     VS_FIXEDFILEINFO *ptr, *ret;
+    WCHAR real[MAX_PATH];
+    USHORT machine;
     UINT size;
     void *version;
+
+    if (get_runtime_dll( package, filename, real, &machine ))
+    {
+        if (is_wine_runtime_dll( package, filename ))
+        {
+            TRACE( "%s is Wine's own, older than any other\n", debugstr_w(filename) );
+            return calloc( 1, sizeof(*ret) );
+        }
+        return get_runtime_dll_version( package, real );
+    }
 
     if (!(version = msi_get_file_version_info( package, filename ))) return NULL;
 
@@ -1601,6 +1722,12 @@ UINT ACTION_RemoveFiles( MSIPACKAGE *package )
             continue;
         }
 
+        if (is_wine_runtime_dll( package, file->TargetPath ))
+        {
+            TRACE("%s is Wine's own, not removing file\n", debugstr_w(file->TargetPath));
+            continue;
+        }
+
         if (file->Version)
         {
             ver = msi_get_disk_file_version( package, file->TargetPath );
@@ -1623,6 +1750,7 @@ UINT ACTION_RemoveFiles( MSIPACKAGE *package )
         {
             WARN( "failed to delete %s (%lu)\n",  debugstr_w(file->TargetPath), GetLastError() );
         }
+        else restore_runtime_dll( package, file->TargetPath );
         file->state = msifs_missing;
 
         uirow = MSI_CreateRecord( 9 );

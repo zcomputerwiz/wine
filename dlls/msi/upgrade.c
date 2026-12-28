@@ -120,7 +120,7 @@ static void append_productcode( MSIPACKAGE *package, const WCHAR *action_prop, c
 static UINT find_related_products( MSIPACKAGE *package, MSIRECORD *rec, unsigned int part )
 {
     WCHAR product[SQUASHED_GUID_SIZE];
-    DWORD index = 0, attributes = 0, sz = ARRAY_SIZE(product);
+    DWORD index = 0, attributes = 0, sz;
     HKEY hkey = 0;
     UINT rc = ERROR_SUCCESS;
     MSIRECORD *uirow;
@@ -137,6 +137,7 @@ static UINT find_related_products( MSIPACKAGE *package, MSIRECORD *rec, unsigned
 
     while (rc == ERROR_SUCCESS)
     {
+        sz = ARRAY_SIZE(product);
         rc = RegEnumValueW(hkey, index, product, &sz, NULL, NULL, NULL, NULL);
         if (rc == ERROR_SUCCESS)
         {

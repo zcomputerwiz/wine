@@ -6417,6 +6417,30 @@ static void test_SetFileTime(void)
     ok(!memcmp(&ft1, &ft2, sizeof(ft1)), "Unexpected write time.\n");
 
     CloseHandle(hfile);
+
+    /* the attributes stay */
+    lstrcatW(path, L".att");
+    hfile = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0);
+    ok(hfile != INVALID_HANDLE_VALUE, "CreateFileW error %ld\n", GetLastError());
+    CloseHandle(hfile);
+    ret = SetFileAttributesW(path, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+    ok(ret, "SetFileAttributesW error %ld\n", GetLastError());
+    hfile = CreateFileW(path, FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING, 0, 0);
+    ok(hfile != INVALID_HANDLE_VALUE, "CreateFileW error %ld\n", GetLastError());
+    ret = SetFileTime(hfile, NULL, NULL, &ft2);
+    ok(ret, "SetFileTime error %ld\n", GetLastError());
+    CloseHandle(hfile);
+    ret = GetFileAttributesW(path);
+    ok((ret & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN)) == (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN),
+       "got attributes %#lx\n", ret);
+
+    /* here 0 takes them away */
+    ret = SetFileAttributesW(path, 0);
+    ok(ret, "SetFileAttributesW error %ld\n", GetLastError());
+    ret = GetFileAttributesW(path);
+    ok(!(ret & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN)), "got attributes %#lx\n", ret);
+    ret = DeleteFileW(path);
+    ok(ret, "DeleteFileW error %ld\n", GetLastError());
 }
 
 static void test_hard_link(void)

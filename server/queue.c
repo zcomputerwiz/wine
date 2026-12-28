@@ -2100,6 +2100,9 @@ static bool rawmouse_init( struct rawinput *header, RAWMOUSE *rawmouse, int x, i
     return x || y || rawmouse->usButtonFlags;
 }
 
+/* scan code of the left Ctrl key that goes with AltGr, seen by low-level hooks */
+#define ALTGR_CONTROL_SCAN 0x21d
+
 static void rawkeyboard_init( struct rawinput *rawinput, RAWKEYBOARD *keyboard, unsigned short scan, unsigned short vkey,
                               unsigned int flags, unsigned int message, lparam_t info )
 {
@@ -2124,6 +2127,9 @@ static void rawkeyboard_init( struct rawinput *rawinput, RAWKEYBOARD *keyboard, 
     case VK_LCONTROL:
     case VK_RCONTROL:
         keyboard->VKey = VK_CONTROL;
+        if (scan != ALTGR_CONTROL_SCAN) break;
+        keyboard->MakeCode = 0x38;  /* the key is the right Alt key */
+        keyboard->Flags |= RI_KEY_E0;
         break;
     case VK_LMENU:
     case VK_RMENU:
@@ -2425,8 +2431,10 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
     lparam_t lparam = input->kbd.scan << 16;
     unsigned int flags = 0;
     BOOL unicode = input->kbd.flags & KEYEVENTF_UNICODE;
+    BOOL altgr = desktop->altgr_control;
     int wait;
 
+    desktop->altgr_control = 0;
     if (!(time = input->kbd.time)) time = get_tick_count();
 
     switch (vkey)
@@ -2469,7 +2477,7 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
         else
         {
             /* send WM_SYSKEYDOWN for Alt except with Ctrl */
-            if (desktop_shm->keystate[VK_CONTROL] & 0x80) break;
+            if ((desktop_shm->keystate[VK_CONTROL] & 0x80) || altgr) break;
             message_code = WM_SYSKEYDOWN;
             desktop->alt_pressed = 1;
         }
@@ -2477,9 +2485,11 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
 
     case VK_LCONTROL:
     case VK_RCONTROL:
+        if (vkey == VK_LCONTROL && input->kbd.scan == ALTGR_CONTROL_SCAN && !(input->kbd.flags & KEYEVENTF_KEYUP)) desktop->altgr_control = 1;
         /* send WM_SYSKEYUP on release if Alt still pressed */
         if (!(input->kbd.flags & KEYEVENTF_KEYUP)) break;
         if (!(desktop_shm->keystate[VK_MENU] & 0x80)) break;
+        if (desktop_shm->keystate[vkey == VK_LCONTROL ? VK_RCONTROL : VK_LCONTROL] & 0x80) break;
         message_code = WM_SYSKEYUP;
         desktop->alt_pressed = 0;
         break;
@@ -2571,6 +2581,7 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
 
     msg->wparam = vkey;
     msg->lparam = (flags << 16) | lparam | 1u /* repeat count */;
+    if (vkey == VK_LCONTROL && input->kbd.scan == ALTGR_CONTROL_SCAN) lparam = ALTGR_CONTROL_SCAN << 16;
 
     if (!(wait = send_hook_ll_message( desktop, msg, WH_KEYBOARD_LL, lparam | hook_vkey, sender )))
         queue_hardware_message( desktop, msg, 1 );
@@ -3171,8 +3182,9 @@ DECL_HANDLER(get_msg_queue_handle)
     struct event *event;
 
     reply->handle = 0;
-    if (queue) reply->handle = alloc_handle( process, queue, SYNCHRONIZE, 0 );
-    if ((event = process->idle_event)) reply->idle_event = alloc_handle( process, event, GENERIC_ALL, 0 );
+    /* B430: the thread's own queue and its process's idle event, objects of the server's own, opened by nobody */
+    if (queue) reply->handle = alloc_handle_no_access_check( process, queue, SYNCHRONIZE, 0 );
+    if ((event = process->idle_event)) reply->idle_event = alloc_handle_no_access_check( process, event, GENERIC_ALL, 0 );
 }
 
 

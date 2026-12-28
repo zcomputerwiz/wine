@@ -193,7 +193,7 @@ static BOOL InitListViewImageList(HWND hWndListView)
     INT cx = GetSystemMetrics(SM_CXSMICON);
     INT cy = GetSystemMetrics(SM_CYSMICON);
 
-    himl = ImageList_Create(cx, cy, ILC_MASK, 0, 2);
+    himl = ImageList_Create(cx, cy, ILC_COLOR32 | ILC_MASK, 0, 2);
     if (!himl)
         return FALSE;
 

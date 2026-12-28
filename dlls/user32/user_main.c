@@ -23,7 +23,10 @@
 #include "controls.h"
 #include "imm.h"
 #include "immdev.h"
+#include "winreg.h"
 #include "wine/debug.h"
+#include "wine/wex_hotkey.h"
+#include "wine/compat_layer.h"
 
 
 WINE_DEFAULT_DEBUG_CHANNEL(graphics);
@@ -50,15 +53,14 @@ static NTSTATUS WINAPI User32DrawNonClientButton( void *args, ULONG size )
     return STATUS_SUCCESS;
 }
 
-/* uxtheme draws the frames of high contrast, where no theme is active: then nobody has loaded it for a program that
- * does not do so itself (load_uxtheme), and such a program may also have started before high contrast */
-static void load_high_contrast_frames(void)
+/* A program that starts without a visual style does not keep uxtheme (load_uxtheme). It needs it when a theme with frames
+ * of its own comes while it runs, and for the frames of high contrast, where no visual style is active: win32u says so. */
+static void load_uxtheme_frames( UINT flags )
 {
     static BOOL tried;
-    HIGHCONTRASTW info = { sizeof(info) };
 
-    if (tried || user_api->pNonClientFrameDraw != USER_NonClientFrameDraw) return;
-    if (!NtUserSystemParametersInfo( SPI_GETHIGHCONTRAST, sizeof(info), &info, 0 ) || !(info.dwFlags & HCF_HIGHCONTRASTON)) return;
+    if (tried || user_api->pNonClientFrameDraw != USER_NonClientFrameDraw ||
+        !(flags & (NCFRAME_DWM_FRAME_EFFECTS | NCFRAME_VISUAL_STYLE))) return;
     LoadLibraryW( L"uxtheme.dll" );
     tried = TRUE;  /* after it: another thread that draws its first frame now waits for the loader as well */
 }
@@ -68,7 +70,7 @@ static NTSTATUS WINAPI User32DrawNonClientFrame( void *args, ULONG size )
     const struct draw_non_client_frame_params *params = args;
     BOOL ret;
 
-    load_high_contrast_frames();
+    load_uxtheme_frames( params->flags );
     ret = user_api->pNonClientFrameDraw( params->hwnd, params->hdc, params->rect, params->style,
                                          params->ex_style, params->flags );
     return NtCallbackReturn( &ret, sizeof(ret), STATUS_SUCCESS );
@@ -237,6 +239,17 @@ static BOOL process_attach(void)
 }
 
 
+/* "Run in 640x480 screen resolution" on the Compatibility page of this program: the mode is there before the program asks for the
+ * size of the screen. It is one for this program only (CDS_FULLSCREEN): explorer puts the old one back when the process ends. */
+static void set_compat_display_mode(void)
+{
+    DEVMODEW mode = { .dmSize = sizeof(mode), .dmFields = DM_PELSWIDTH | DM_PELSHEIGHT,
+                      .dmPelsWidth = 640, .dmPelsHeight = 480 };
+
+    if (!wine_has_compat_layer( L"640X480" )) return;
+    if (ChangeDisplaySettingsW( &mode, CDS_FULLSCREEN )) WARN( "no mode of 640x480\n" );
+}
+
 /**********************************************************************
  *           thread_detach
  */
@@ -269,7 +282,10 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
         user32_module = inst;
         ret = process_attach();
         if(ret)
+        {
             imm32_module = LoadLibraryW(L"imm32.dll");
+            set_compat_display_mode();
+        }
         break;
     case DLL_THREAD_DETACH:
         thread_detach();
@@ -323,11 +339,119 @@ BOOL WINAPI ExitWindowsEx( UINT flags, DWORD reason )
 /***********************************************************************
  *		LockWorkStation (USER32.@)
  */
+#define WEX_POWER_NO   0
+#define WEX_POWER_LOCK 6
+
+typedef DWORD (WINAPI *wex_power_can_t)( DWORD action, DWORD *result );
+typedef DWORD (WINAPI *wex_power_do_t)( HWND owner, DWORD action );
+
+struct lock_workstation_ctx
+{
+    HMODULE wexhost;
+    wex_power_do_t power_do;
+};
+
+static BOOL lock_workstation_disabled(void)
+{
+    static const HKEY roots[] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(roots); i++)
+    {
+        DWORD val = 0, type = 0, size = sizeof(val);
+        HKEY key;
+
+        if (!RegOpenKeyExW( roots[i], L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+                            0, KEY_QUERY_VALUE, &key ))
+        {
+            if (!RegQueryValueExW( key, L"DisableLockWorkstation", NULL, &type, (BYTE *)&val, &size ) &&
+                type == REG_DWORD && val)
+            {
+                RegCloseKey( key );
+                return TRUE;
+            }
+            RegCloseKey( key );
+        }
+    }
+    return FALSE;
+}
+
+static DWORD WINAPI lock_workstation_thread( void *arg )
+{
+    struct lock_workstation_ctx *ctx = arg;
+    HMODULE wexhost = ctx->wexhost;
+    DWORD err = ctx->power_do( NULL, WEX_POWER_LOCK );
+
+    if (err) WARN( "WexPowerDo(WEX_POWER_LOCK) failed: %lu\n", err );
+    free( ctx );
+    FreeLibraryAndExitThread( wexhost, 0 );
+}
+
 BOOL WINAPI LockWorkStation(void)
 {
-    TRACE(": stub\n");
-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
-    return FALSE;
+    wex_power_can_t power_can;
+    wex_power_do_t power_do;
+    struct lock_workstation_ctx *ctx;
+    DWORD can = WEX_POWER_NO, err;
+    HMODULE wexhost;
+    HANDLE thread;
+    HWND tray;
+
+    TRACE("()\n");
+
+    if (lock_workstation_disabled())
+    {
+        SetLastError( ERROR_ACCESS_DENIED );
+        return FALSE;
+    }
+
+    /* Prefer handing the lock to the running shell so it finishes even if the caller exits immediately,
+     * and avoid loading wexhost.dll when the shell is present. */
+    if ((tray = FindWindowW( L"Shell_TrayWnd", NULL )))
+    {
+        BOOL posted = PostMessageW( tray, WM_HOTKEY, WEX_IDHK_LOCK, 0 );
+        if (!posted) SetLastError( GetLastError() );
+        return posted;
+    }
+
+    if (!(wexhost = LoadLibraryExW( L"wexhost.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 )))
+    {
+        SetLastError( ERROR_NOT_SUPPORTED );
+        return FALSE;
+    }
+    power_can = (wex_power_can_t)GetProcAddress( wexhost, "WexPowerCan" );
+    power_do = (wex_power_do_t)GetProcAddress( wexhost, "WexPowerDo" );
+    if (!power_can || !power_do)
+    {
+        FreeLibrary( wexhost );
+        SetLastError( ERROR_NOT_SUPPORTED );
+        return FALSE;
+    }
+    if ((err = power_can( WEX_POWER_LOCK, &can )) || can == WEX_POWER_NO)
+    {
+        FreeLibrary( wexhost );
+        SetLastError( err ? err : ERROR_NOT_SUPPORTED );
+        return FALSE;
+    }
+
+    if (!(ctx = malloc( sizeof(*ctx) )))
+    {
+        FreeLibrary( wexhost );
+        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+        return FALSE;
+    }
+    ctx->wexhost = wexhost;
+    ctx->power_do = power_do;
+    if (!(thread = CreateThread( NULL, 0, lock_workstation_thread, ctx, 0, NULL )))
+    {
+        err = GetLastError();
+        free( ctx );
+        FreeLibrary( wexhost );
+        SetLastError( err );
+        return FALSE;
+    }
+    CloseHandle( thread );
+    return TRUE;
 }
 
 /***********************************************************************

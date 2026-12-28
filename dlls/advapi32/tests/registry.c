@@ -2776,6 +2776,57 @@ static void _check_enum_value( int line, const char *name, DWORD flags, DWORD su
 }
 #define check_enum_value(name, flags, subkeys, found) _check_enum_value( __LINE__, name, flags, subkeys, found )
 
+/* a Wow6432Node outside of the known places is a key like any other: no 32-bit view of what is beside it */
+static void test_other_wow6432node(void)
+{
+    static const REGSAM views[] = { 0, KEY_WOW64_32KEY, KEY_WOW64_64KEY };
+    HKEY parent, node, key;
+    DWORD value, size, i, j;
+    LONG err;
+
+    err = RegCreateKeyExA( hkey_main, "OneView", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &parent, NULL );
+    ok( !err, "got %ld\n", err );
+    err = RegCreateKeyExA( parent, "Key", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL );
+    ok( !err, "got %ld\n", err );
+    value = 1;
+    err = RegSetValueExA( key, "value", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
+    ok( !err, "got %ld\n", err );
+    RegCloseKey( key );
+    err = RegCreateKeyExA( parent, "Wow6432Node\\Key", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &node, NULL );
+    ok( !err, "got %ld\n", err );
+    value = 2;
+    err = RegSetValueExA( node, "value", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
+    ok( !err, "got %ld\n", err );
+    RegCloseKey( node );
+    RegCloseKey( parent );
+
+    for (i = 0; i < ARRAY_SIZE(views); i++)
+    {
+        for (j = 0; j < 2; j++)
+        {
+            winetest_push_context( "view %lx %s", views[i], j ? "by parent" : "by name" );
+            if (j)
+            {
+                err = RegOpenKeyExA( hkey_main, "OneView", 0, KEY_READ | views[i], &parent );
+                ok( !err, "got %ld\n", err );
+                err = RegOpenKeyExA( parent, "Key", 0, KEY_READ | views[i], &key );
+                RegCloseKey( parent );
+            }
+            else err = RegOpenKeyExA( hkey_main, "OneView\\Key", 0, KEY_READ | views[i], &key );
+            ok( !err, "got %ld\n", err );
+            value = 0;
+            size = sizeof(value);
+            err = RegQueryValueExA( key, "value", NULL, NULL, (BYTE *)&value, &size );
+            ok( !err, "got %ld\n", err );
+            ok( value == 1, "got %lu\n", value );
+            RegCloseKey( key );
+            winetest_pop_context();
+        }
+    }
+    delete_key( hkey_main );
+    setup_main_key();
+}
+
 static void test_redirection(void)
 {
     DWORD err, type, dw, len;
@@ -5453,6 +5504,7 @@ START_TEST(registry)
     test_string_termination();
     test_multistring_termination();
     test_symlinks();
+    test_other_wow6432node();
     test_redirection();
     test_classesroot();
     test_classesroot_enum();

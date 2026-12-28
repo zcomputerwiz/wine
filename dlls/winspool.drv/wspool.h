@@ -22,13 +22,15 @@
 #include <windef.h>
 #include <winuser.h>
 #include <winternl.h>
+#include <wine/cups_printer.h>
 
 extern HINSTANCE WINSPOOL_hInstance;
 
 extern PRINTPROVIDOR * backend;
 extern BOOL load_backend(void);
 
-extern void WINSPOOL_LoadSystemPrinters(void);
+extern BOOL WINSPOOL_LoadSystemPrinters(void);
+extern void WINSPOOL_EnsurePrintersLoaded(void);
 
 #define IDS_CAPTION       10
 #define IDS_FILE_EXISTS   11
@@ -75,6 +77,7 @@ struct printer_info
     WCHAR *comment;
     WCHAR *location;
     BOOL is_default;
+    BOOL is_remote;
 };
 
 struct enum_printers_params
@@ -159,22 +162,6 @@ struct job_op_params
     int *ipp_status;
     WCHAR *error_msg;
     unsigned int error_msg_len;
-};
-
-struct cups_printer_status_info
-{
-    int exists;
-    int is_default;
-    int is_paused;
-    int accepting_jobs;
-    int pstate;
-    unsigned int queued_jobs;
-    WCHAR name[256];
-    WCHAR comment[256];
-    WCHAR location[256];
-    WCHAR model[256];
-    WCHAR device_uri[512];
-    WCHAR state_reasons[256];
 };
 
 struct get_printer_status_params

@@ -538,10 +538,57 @@ HRESULT WINAPI RegisterApplicationRestart(PCWSTR pwzCommandLine, DWORD dwFlags)
  */
 DWORD WINAPI WTSGetActiveConsoleSessionId(void)
 {
-    static int once;
-    if (!once++) FIXME("stub\n");
-    /* Return current session id. */
-    return NtCurrentTeb()->Peb->SessionId;
+    typedef struct { DWORD SessionId; LPWSTR pWinStationName; DWORD State; } wts_session_info_w;
+    typedef BOOL (WINAPI *enum_sessions_w_t)( HANDLE, DWORD, DWORD, wts_session_info_w **, DWORD * );
+    typedef void (WINAPI *free_memory_t)( void * );
+    static HMODULE wtsapi_module;
+    static enum_sessions_w_t pWTSEnumerateSessionsW;
+    static free_memory_t pWTSFreeMemory;
+    wts_session_info_w *info = NULL;
+    DWORD count = 0, i, ret = 0xffffffff;
+    HMODULE mod;
+
+    TRACE("()\n");
+
+    /* Share WTSEnumerateSessionsW (and its session 0 WexConsoleSession lookup) so both always agree.
+     * Keep wtsapi32.dll loaded after the first load to avoid load/free churn on every call. */
+    mod = InterlockedCompareExchangePointer( (void **)&wtsapi_module, NULL, NULL );
+    if (!mod)
+    {
+        HMODULE loaded = LoadLibraryExW( L"wtsapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 );
+        if (loaded)
+        {
+            enum_sessions_w_t fn_enum = (enum_sessions_w_t)GetProcAddress( loaded, "WTSEnumerateSessionsW" );
+            free_memory_t fn_free = (free_memory_t)GetProcAddress( loaded, "WTSFreeMemory" );
+            if (fn_enum && fn_free)
+            {
+                InterlockedCompareExchangePointer( (void **)&pWTSEnumerateSessionsW, fn_enum, NULL );
+                InterlockedCompareExchangePointer( (void **)&pWTSFreeMemory, fn_free, NULL );
+                if (InterlockedCompareExchangePointer( (void **)&wtsapi_module, loaded, NULL ))
+                    FreeLibrary( loaded );
+                mod = wtsapi_module;
+            }
+            else
+                FreeLibrary( loaded );
+        }
+    }
+    if (mod && pWTSEnumerateSessionsW && pWTSFreeMemory &&
+        pWTSEnumerateSessionsW( NULL, 0, 1, &info, &count ))
+    {
+        for (i = 0; i < count; i++)
+        {
+            if (info[i].State == 0 /* WTSActive */ && info[i].pWinStationName &&
+                !lstrcmpW( info[i].pWinStationName, L"Console" ))
+            {
+                ret = info[i].SessionId;
+                break;
+            }
+        }
+        pWTSFreeMemory( info );
+        return ret;
+    }
+
+    return NtCurrentTeb()->Peb->SessionId ? NtCurrentTeb()->Peb->SessionId : 0xffffffff;
 }
 
 /**********************************************************************

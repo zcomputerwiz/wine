@@ -126,9 +126,35 @@ INT WINAPI UXTHEME_SetWindowRgn(HWND hwnd, HRGN region, BOOL redraw)
     return ret;
 }
 
+/* The frame's region follows the window's size only here, while the frame is painted. When a window has grown and its
+ * client area with it has moved over the old region's edge, the part beyond that edge was not copied, and nothing is
+ * marked for painting there: old is the region before, region the new one (0: the whole window) */
+static void nc_paint_revealed(HWND hwnd, HRGN old, HRGN region)
+{
+    HRGN revealed = CreateRectRgn(0, 0, 0, 0), clip;
+    RECT window, client;
+
+    GetWindowRect(hwnd, &window);
+    GetClientRect(hwnd, &client);
+    MapWindowPoints(hwnd, NULL, (POINT *)&client, 2);
+    OffsetRect(&client, -window.left, -window.top);
+    clip = CreateRectRgnIndirect(&client);
+    if (region) CombineRgn(clip, clip, region, RGN_AND);
+    if (CombineRgn(revealed, clip, old, RGN_DIFF) > NULLREGION)
+    {
+        OffsetRgn(revealed, -client.left, -client.top);
+        if (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_LAYOUTRTL)
+            RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        else
+            RedrawWindow(hwnd, NULL, revealed, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+    DeleteObject(clip);
+    DeleteObject(revealed);
+}
+
 static void nc_update_region(HWND hwnd, HTHEME theme, int part, int state, int width, int height, int caption_height)
 {
-    HRGN region = NULL, current, body;
+    HRGN region = NULL, current, body, copy;
     RECT caption = {0, 0, width, caption_height};
     BOOL owned = !!GetPropW(hwnd, theme_region_owned);
     int current_type;
@@ -137,10 +163,14 @@ static void nc_update_region(HWND hwnd, HTHEME theme, int part, int state, int w
     if (!theme)
     {
         if (!owned) return;
+        current = CreateRectRgn(0, 0, 0, 0);
+        current_type = current ? GetWindowRgn(hwnd, current) : ERROR;
         SetPropW(hwnd, theme_region_updating, (HANDLE)1);
         RemovePropW(hwnd, theme_region_owned);
         user_api.pSetWindowRgn(hwnd, NULL, FALSE);
         RemovePropW(hwnd, theme_region_updating);
+        if (current_type != ERROR) nc_paint_revealed(hwnd, current, NULL);
+        if (current) DeleteObject(current);
         return;
     }
     current = CreateRectRgn(0, 0, 0, 0);
@@ -170,6 +200,8 @@ static void nc_update_region(HWND hwnd, HTHEME theme, int part, int state, int w
     if (EqualRgn(current, region)) DeleteObject(region);
     else
     {
+        copy = CreateRectRgn(0, 0, 0, 0);   /* the region is the system's after the call */
+        CombineRgn(copy, region, NULL, RGN_COPY);
         /* SetWindowRgn can synchronously repaint the non-client area. */
         SetPropW(hwnd, theme_region_updating, (HANDLE)1);
         SetPropW(hwnd, theme_region_owned, (HANDLE)1);
@@ -178,7 +210,9 @@ static void nc_update_region(HWND hwnd, HTHEME theme, int part, int state, int w
             RemovePropW(hwnd, theme_region_owned);
             DeleteObject(region);
         }
+        else if (current_type != ERROR) nc_paint_revealed(hwnd, current, copy);
         RemovePropW(hwnd, theme_region_updating);
+        DeleteObject(copy);
     }
     DeleteObject(current);
 }
@@ -320,8 +354,9 @@ static BOOL get_dwm_frame_effects(void)
     if (dwm_frame_effects == -1)
     {
         HKEY hkey;
-        dwm_frame_effects = 0;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", 0, KEY_READ, &hkey) == ERROR_SUCCESS)
+        dwm_frame_effects = 0;   /* in Safe Mode, as win32u has it */
+        if (!GetSystemMetrics(SM_CLEANBOOT) &&
+            RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", 0, KEY_READ, &hkey) == ERROR_SUCCESS)
         {
             DWORD val = 0, size = sizeof(val), type;
             if (RegQueryValueExW(hkey, L"DwmFrameEffects", NULL, &type, (BYTE *)&val, &size) == ERROR_SUCCESS && type == REG_DWORD)
@@ -553,6 +588,12 @@ static void nc_update_modern_region(HWND hwnd, int width, int height)
             {
                 if (!owned) RemovePropW(hwnd, theme_region_owned);
                 DeleteObject(region);
+            }
+            else if (current_type != ERROR)
+            {
+                HRGN whole = CreateRectRgn(0, 0, width, height);
+                nc_paint_revealed(hwnd, current, whole);
+                DeleteObject(whole);
             }
             RemovePropW(hwnd, theme_region_updating);
         }
@@ -1477,7 +1518,7 @@ BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD styl
          (flags & NCFRAME_DWM_STYLE_MASK) != NCFRAME_DWM_STYLE(get_dwm_frame_style()))) reread_dwm_settings();
     /* The settings as they are now decide, also where win32u has the old ones. A refresh may paint again from within:
      * the generation is written before it, so each window is refreshed once per change. */
-    if (!get_dwm_frame_effects() && GetPropW(hwnd, L"__wine_dwm_frame") &&
+    if (!get_dwm_frame_effects() && (GetPropW(hwnd, L"__wine_dwm_frame") || GetPropW(hwnd, L"__wine_dwm_alpha")) &&
         GetPropW(hwnd, L"__wine_dwm_theme_gen") != ULongToHandle(theme_generation))
     {
         /* the new theme has frames of its own */

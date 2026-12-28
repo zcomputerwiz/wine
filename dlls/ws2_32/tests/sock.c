@@ -14821,6 +14821,119 @@ static void test_valid_handle(void)
     ok(!ret, "closesocket failed unexpectedly: %d\n", ret);
 }
 
+/* B369: tokens like Chromium's renderer (restricted to the null SID) and GPU process (restricted to Everyone) */
+static HANDLE restricted_impersonation( const SID_IDENTIFIER_AUTHORITY *auth, DWORD rid )
+{
+    HANDLE process_token, restricted, ret = NULL;
+    SID_AND_ATTRIBUTES restricting;
+    PSID sid;
+    BOOL res;
+
+    res = OpenProcessToken( GetCurrentProcess(), TOKEN_ALL_ACCESS, &process_token );
+    ok( res, "OpenProcessToken error %lu\n", GetLastError() );
+    AllocateAndInitializeSid( (SID_IDENTIFIER_AUTHORITY *)auth, 1, rid, 0, 0, 0, 0, 0, 0, 0, &sid );
+    restricting.Sid = sid;
+    restricting.Attributes = 0;
+    res = CreateRestrictedToken( process_token, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 1, &restricting, &restricted );
+    ok( res, "CreateRestrictedToken error %lu\n", GetLastError() );
+    res = DuplicateTokenEx( restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &ret );
+    ok( res, "DuplicateTokenEx error %lu\n", GetLastError() );
+    CloseHandle( restricted );
+    FreeSid( sid );
+    CloseHandle( process_token );
+    return ret;
+}
+
+/* a process that has made no socket yet: Windows loads its provider at the first one, under the thread's token, and
+ * a token restricted to the null SID may not read it (WSAEPROVIDERFAILEDINIT, measured on Windows 11). Once it is
+ * loaded, the same token gets sockets: the network device refuses nobody */
+static void restricted_socket_child(void)
+{
+    static const SID_IDENTIFIER_AUTHORITY null_auth = { SECURITY_NULL_SID_AUTHORITY };
+    HANDLE null_imp = restricted_impersonation( &null_auth, SECURITY_NULL_RID );
+    WSADATA data;
+    SOCKET s;
+    BOOL ret;
+
+    ok( !WSAStartup( MAKEWORD(2, 2), &data ), "WSAStartup failed\n" );
+
+    ret = SetThreadToken( NULL, null_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    WSASetLastError( 0xdeadbeef );
+    s = socket( AF_INET, SOCK_STREAM, 0 );
+    ok( s == INVALID_SOCKET, "null SID before the provider: got a socket\n" );
+    ok( WSAGetLastError() == WSAEPROVIDERFAILEDINIT, "null SID before the provider: error %u\n", WSAGetLastError() );
+    if (s != INVALID_SOCKET) closesocket( s );
+    /* a failure is not kept: a second try is refused the same way */
+    s = socket( AF_INET, SOCK_DGRAM, 0 );
+    ok( s == INVALID_SOCKET && WSAGetLastError() == WSAEPROVIDERFAILEDINIT, "second try: got %#Ix error %u\n",
+        s, WSAGetLastError() );
+    if (s != INVALID_SOCKET) closesocket( s );
+
+    ret = SetThreadToken( NULL, NULL );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    s = socket( AF_INET, SOCK_STREAM, 0 );
+    ok( s != INVALID_SOCKET, "own token: socket error %u\n", WSAGetLastError() );
+    if (s != INVALID_SOCKET) closesocket( s );
+
+    ret = SetThreadToken( NULL, null_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    s = socket( AF_INET, SOCK_STREAM, 0 );
+    ok( s != INVALID_SOCKET, "null SID after the provider: socket error %u\n", WSAGetLastError() );
+    if (s != INVALID_SOCKET) closesocket( s );
+
+    SetThreadToken( NULL, NULL );
+    CloseHandle( null_imp );
+    WSACleanup();
+}
+
+static void test_restricted_token_socket(void)
+{
+    static const SID_IDENTIFIER_AUTHORITY null_auth = { SECURITY_NULL_SID_AUTHORITY };
+    static const SID_IDENTIFIER_AUTHORITY world_auth = { SECURITY_WORLD_SID_AUTHORITY };
+    HANDLE null_imp = restricted_impersonation( &null_auth, SECURITY_NULL_RID );
+    HANDLE world_imp = restricted_impersonation( &world_auth, SECURITY_WORLD_RID );
+    struct sockaddr_in addr = { AF_INET };
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si = { sizeof(si) };
+    char cmdline[MAX_PATH + 64], **argv;
+    SOCKET before, s;
+    BOOL ret;
+
+    /* this process has made sockets: the provider is loaded */
+    before = socket( AF_INET, SOCK_DGRAM, 0 );
+    ok( before != INVALID_SOCKET, "socket error %u\n", WSAGetLastError() );
+
+    ret = SetThreadToken( NULL, null_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    s = socket( AF_INET, SOCK_STREAM, 0 );
+    ok( s != INVALID_SOCKET, "null SID: socket error %u\n", WSAGetLastError() );
+    if (s != INVALID_SOCKET) closesocket( s );
+    addr.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    ok( !bind( before, (struct sockaddr *)&addr, sizeof(addr) ), "bind on the earlier socket error %u\n", WSAGetLastError() );
+
+    ret = SetThreadToken( NULL, world_imp );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    s = socket( AF_INET, SOCK_STREAM, 0 );
+    ok( s != INVALID_SOCKET, "Everyone: socket error %u\n", WSAGetLastError() );
+    if (s != INVALID_SOCKET) closesocket( s );
+
+    ret = SetThreadToken( NULL, NULL );
+    ok( ret, "SetThreadToken error %lu\n", GetLastError() );
+    closesocket( before );
+    CloseHandle( world_imp );
+    CloseHandle( null_imp );
+
+    winetest_get_mainargs( &argv );
+    sprintf( cmdline, "\"%s\" sock restricted_socket", argv[0] );
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+    ok( ret, "CreateProcess error %lu\n", GetLastError() );
+    if (!ret) return;
+    wait_child_process( &pi );
+    CloseHandle( pi.hProcess );
+    CloseHandle( pi.hThread );
+}
+
 static void test_afunix_path( const char *path )
 {
     SOCKET listener, client, server = 0;
@@ -15105,6 +15218,14 @@ START_TEST( sock )
 {
     int i;
 
+    char **argv;
+
+    if (winetest_get_mainargs( &argv ) >= 3 && !strcmp( argv[2], "restricted_socket" ))
+    {
+        restricted_socket_child();
+        return;
+    }
+
 /* Leave these tests at the beginning. They depend on WSAStartup not having been
  * called, which is done by Init() below. */
     test_WithoutWSAStartup();
@@ -15190,6 +15311,7 @@ START_TEST( sock )
     test_send_buffering();
     test_valid_handle();
     test_afunix();
+    test_restricted_token_socket();
 
     /* There is apparently an obscure interaction between this test and
      * test_WSAGetOverlappedResult().

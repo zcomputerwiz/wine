@@ -1,0 +1,252 @@
+/*
+ * Copyright 2026 WineExplorer Desktop Environment Project
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#ifdef __WIDL__
+#pragma winrt ns_prefix
+#endif
+
+import "inspectable.idl";
+import "asyncinfo.idl";
+import "eventtoken.idl";
+import "windowscontracts.idl";
+import "windows.foundation.idl";
+
+/* The interfaces of the devices themselves are not here yet: no module makes one, so a device is an IInspectable. */
+namespace Windows.Devices.Sensors
+{
+    interface IAccelerometerStatics;
+    interface IAltimeterStatics;
+    interface IBarometerStatics;
+    interface ICompassStatics;
+    interface IGyrometerStatics;
+    interface IInclinometerStatics;
+    interface ILightSensorStatics;
+    interface IMagnetometerStatics;
+    interface IOrientationSensorStatics;
+    interface ISimpleOrientationSensorStatics;
+    runtimeclass Accelerometer;
+    runtimeclass Altimeter;
+    runtimeclass Barometer;
+    runtimeclass Compass;
+    runtimeclass Gyrometer;
+    runtimeclass Inclinometer;
+    runtimeclass LightSensor;
+    runtimeclass Magnetometer;
+    runtimeclass OrientationSensor;
+    runtimeclass SimpleOrientationSensor;
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Devices.Sensors.Accelerometer),
+        uuid(a5e28b74-5a87-4a2d-becc-0f906ea061dd)
+    ]
+    interface IAccelerometerStatics : IInspectable
+    {
+        HRESULT GetDefault([out, retval] IInspectable **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Devices.Sensors.Altimeter),
+        uuid(9eb4d7c3-e5ac-47ce-8eef-d3718168c01f)
+    ]
+    interface IAltimeterStatics : IInspectable
+    {
+        HRESULT GetDefault([out, retval] IInspectable **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Devices.Sensors.Barometer),
+        uuid(286b270a-02e3-4f86-84fc-fdd892b5940f)
+    ]
+    interface IBarometerStatics : IInspectable
+    {
+        HRESULT GetDefault([out, retval] IInspectable **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Devices.Sensors.Compass),
+        uuid(9abc97df-56ec-4c25-b54d-40a68bb5b269)
+    ]
+    interface ICompassStatics : IInspectable
+    {
+        HRESULT GetDefault([out, retval] IInspectable **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Devices.Sensors.Gyrometer),
+        uuid(83b6e7c9-e49d-4b39-86e6-cd554be4c5c1)
+    ]
+    interface IGyrometerStatics : IInspectable
+    {
+        HRESULT GetDefault([out, retval] IInspectable **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Devices.Sensors.Inclinometer),
+        uuid(f22ec551-9c30-453a-8b49-3c3eeb33cb61)
+    ]
+    interface IInclinometerStatics : IInspectable
+    {
+        HRESULT GetDefault([out, retval] IInspectable **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Devices.Sensors.LightSensor),
+        uuid(45db8c84-c3a8-471e-9a53-6457fad87c0e)
+    ]
+    interface ILightSensorStatics : IInspectable
+    {
+        HRESULT GetDefault([out, retval] IInspectable **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Devices.Sensors.Magnetometer),
+        uuid(853c64cc-0698-4dda-a6df-9cb9cc4ab40a)
+    ]
+    interface IMagnetometerStatics : IInspectable
+    {
+        HRESULT GetDefault([out, retval] IInspectable **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Devices.Sensors.OrientationSensor),
+        uuid(10ef8712-fb4c-428a-898b-2765e409e669)
+    ]
+    interface IOrientationSensorStatics : IInspectable
+    {
+        HRESULT GetDefault([out, retval] IInspectable **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Devices.Sensors.SimpleOrientationSensor),
+        uuid(72ed066f-70aa-40c6-9b1b-3433f7459b4e)
+    ]
+    interface ISimpleOrientationSensorStatics : IInspectable
+    {
+        HRESULT GetDefault([out, retval] IInspectable **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Devices.Sensors.IAccelerometerStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass Accelerometer
+    {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Devices.Sensors.IAltimeterStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass Altimeter
+    {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Devices.Sensors.IBarometerStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass Barometer
+    {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Devices.Sensors.ICompassStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass Compass
+    {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Devices.Sensors.IGyrometerStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass Gyrometer
+    {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Devices.Sensors.IInclinometerStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass Inclinometer
+    {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Devices.Sensors.ILightSensorStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass LightSensor
+    {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Devices.Sensors.IMagnetometerStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass Magnetometer
+    {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Devices.Sensors.IOrientationSensorStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass OrientationSensor
+    {
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Devices.Sensors.ISimpleOrientationSensorStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass SimpleOrientationSensor
+    {
+    }
+}

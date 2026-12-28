@@ -341,7 +341,7 @@ HRESULT RegisteredTask_create(const WCHAR *path, const WCHAR *name, ITaskDefinit
         TASK_XML_ERROR_INFO *error_info = NULL;
         BSTR xml = NULL;
 
-        hr = ITaskDefinition_get_XmlText(definition, &xml);
+        hr = TaskDefinition_get_registration_xml(definition, &xml);
         if (hr != S_OK || (hr = SchRpcRegisterTask(full_name, xml, flags, NULL, logon, 0, NULL, &actual_path, &error_info)) != S_OK)
         {
             free(full_name);
@@ -361,7 +361,7 @@ HRESULT RegisteredTask_create(const WCHAR *path, const WCHAR *name, ITaskDefinit
         WCHAR *xml = NULL;
 
         hr = SchRpcRetrieveTask(full_name, L"", &count, &xml);
-        if (hr != S_OK || (hr = ITaskDefinition_put_XmlText(definition, xml)) != S_OK)
+        if (hr != S_OK || (hr = TaskDefinition_load(definition, xml)) != S_OK)
         {
             free(full_name);
             free(regtask);

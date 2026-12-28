@@ -377,15 +377,19 @@ if (0)
         }
         if (count >= 2)
         {
-            SHORT c12, c21;
-            hr = IShellFolder2_CompareIDs(folder, 0, items[0], items[1]);
-            ok(SUCCEEDED(hr), "CompareIDs(0, 1) got 0x%08lx\n", hr);
-            c12 = (SHORT)HRESULT_CODE(hr);
-            hr = IShellFolder2_CompareIDs(folder, 0, items[1], items[0]);
-            ok(SUCCEEDED(hr), "CompareIDs(1, 0) got 0x%08lx\n", hr);
-            c21 = (SHORT)HRESULT_CODE(hr);
-            ok((c12 < 0 && c21 > 0) || (c12 > 0 && c21 < 0) || (c12 == 0 && c21 == 0),
-               "CompareIDs not antisymmetric: %d vs %d\n", c12, c21);
+            UINT col;
+            for (col = 0; col < 6; col++)
+            {
+                SHORT c12, c21;
+                hr = IShellFolder2_CompareIDs(folder, col, items[0], items[1]);
+                ok(SUCCEEDED(hr), "CompareIDs col %u (0, 1) got 0x%08lx\n", col, hr);
+                c12 = (SHORT)HRESULT_CODE(hr);
+                hr = IShellFolder2_CompareIDs(folder, col, items[1], items[0]);
+                ok(SUCCEEDED(hr), "CompareIDs col %u (1, 0) got 0x%08lx\n", col, hr);
+                c21 = (SHORT)HRESULT_CODE(hr);
+                ok((c12 < 0 && c21 > 0) || (c12 > 0 && c21 < 0) || (c12 == 0 && c21 == 0),
+                   "CompareIDs col %u not antisymmetric: %d vs %d\n", col, c12, c21);
+            }
         }
 
         for (k = 0; k < count; k++)

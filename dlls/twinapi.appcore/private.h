@@ -157,6 +157,7 @@ HRESULT jump_list_item_vector_create( BOOL mutable, IJumpListItem *const *items,
 HRESULT user_create( IUser **out );
 HSTRING user_get_id( IUser *user );
 extern IActivationFactory *user_factory;
+extern IActivationFactory *user_picker_factory;
 extern IActivationFactory *named_policy_factory;
 extern IActivationFactory *memory_manager_factory;
 extern IActivationFactory *launcher_factory;
@@ -277,6 +278,7 @@ HRESULT async_inspectable_completed( IInspectable *value, HRESULT hr, IAsyncOper
 HRESULT async_uri_completed( IUriRuntimeClass *value, HRESULT hr, IAsyncOperation_Uri **out );
 HRESULT async_user_activity_completed( IUserActivity *value, HRESULT hr, IAsyncOperation_UserActivity **out );
 HRESULT async_jump_list_completed( IJumpList *value, HRESULT hr, IAsyncOperation_JumpList **out );
+HRESULT async_user_vector_view_completed( IVectorView_User *value, HRESULT hr, IAsyncOperation_IVectorView_User **out );
 HRESULT async_secondary_tiles_completed( IVectorView_SecondaryTile *value, HRESULT hr, IAsyncOperation_IVectorView_SecondaryTile **out );
 
 /* hstring_vector.c: a vector of strings (IVector<HSTRING>) or a read-only view of one (IVectorView<HSTRING>) */

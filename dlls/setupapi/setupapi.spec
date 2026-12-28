@@ -616,3 +616,6 @@
 @ stdcall pSetupStringTableSetExtraData(ptr long ptr long) StringTableSetExtraData
 @ stub pSetupVerifyCatalogFile
 @ stub pSetupVerifyQueuedCatalogs
+
+# Wine internal extensions
+@ cdecl wine_restore_dll(wstr long)

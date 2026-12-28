@@ -1972,10 +1972,17 @@ HRESULT WINAPI SHCreateStdEnumFmtEtc(
 BOOL WINAPI SHFindFiles( LPCITEMIDLIST pidlFolder, LPCITEMIDLIST pidlSaveFile )
 {
     /* like Windows and ReactOS: open the Search Results folder (CLSID_FindFolder), whose window searches */
-    if (pidlFolder || pidlSaveFile) FIXME("folder %p and saved search %p ignored\n", pidlFolder, pidlSaveFile);
+    static const WCHAR find_folder[] = L"::{E17D4FC0-5564-11D1-83F2-00A0C90DC849}";
+    WCHAR path[MAX_PATH], params[ARRAY_SIZE(find_folder) + MAX_PATH + 3];
+
+    if (pidlSaveFile) FIXME("saved search %p ignored\n", pidlSaveFile);
     if (SHRestricted( REST_NOFIND )) return FALSE;
-    return (INT_PTR)ShellExecuteW( NULL, NULL, L"explorer.exe", L"::{E17D4FC0-5564-11D1-83F2-00A0C90DC849}",
-                                   NULL, SW_SHOWNORMAL ) > 32;
+    /* a folder without a path, such as My Computer, is not passed on */
+    if (pidlFolder && SHGetPathFromIDListW( pidlFolder, path ))
+        swprintf( params, ARRAY_SIZE(params), L"%s,\"%s\"", find_folder, path );
+    else
+        lstrcpyW( params, find_folder );
+    return (INT_PTR)ShellExecuteW( NULL, NULL, L"explorer.exe", params, NULL, SW_SHOWNORMAL ) > 32;
 }
 
 /*************************************************************************

@@ -45,6 +45,10 @@ struct process;
 extern int sysrun_active;
 
 extern void sysrun_init(void);
+#define SYSRUN_FS_PROC  0x9fa0      /* PROC_SUPER_MAGIC */
+#define SYSRUN_FS_SYSFS 0x62656572  /* SYSFS_MAGIC */
+#define SYSRUN_FS_TMPFS 0x01021994  /* TMPFS_MAGIC */
+extern unsigned int sysrun_fs_type( int fd, unsigned long *flags );
 extern const char *sysrun_machine_root(void);
 
 /* One key from the shared protected sysrun.conf reader. */
@@ -56,6 +60,7 @@ enum sysrun_conf
 };
 extern enum sysrun_conf sysrun_conf_get( const char *key, char *value, size_t size );
 extern gid_t sysrun_group(void);
+extern void sysrun_protect_server(void);  /* session 0's server: not dumpable */
 
 /* raise the effective group to the system group; returns 1 if it was raised, to be passed to sysrun_drop() */
 extern int sysrun_raise(void);
@@ -107,6 +112,10 @@ struct stat;
 extern int sysrun_owns_for_current( const struct stat *st );
 /* is this a folder of the machine root: the system group's, and root's, that account's or session 0's? */
 extern int sysrun_is_machine_folder( const struct stat *st );
+/* root, admins_user or session 0's account (and session 0's own uid in its server) */
+extern int sysrun_is_trusted_owner( uid_t uid );
+/* that owner, on a volume of this system: a file the system wrote (stored descriptors, step 3) */
+extern int sysrun_owner_says_system( int fd, const struct stat *st );
 /* the file system uid becomes that account's for a change by its owner; returns 1 for sysrun_owner_drop() */
 extern int sysrun_owner_raise( int fd, const struct stat *st );
 extern void sysrun_owner_drop( int raised );

@@ -4196,6 +4196,67 @@ static void dump_get_protect_key_result_reply( const struct get_protect_key_resu
     dump_varargs_bytes( " out=", cur_size );
 }
 
+static void dump_set_low_folders_request( const struct set_low_folders_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", package=%d", req->package );
+}
+
+static void dump_get_gui_resources_request( const struct get_gui_resources_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", flags=%08x", req->flags );
+}
+
+static void dump_get_gui_resources_reply( const struct get_gui_resources_reply *req )
+{
+    fprintf( stderr, " count=%08x", req->count );
+}
+
+static void dump_set_gdi_handles_addr_request( const struct set_gdi_handles_addr_request *req )
+{
+    dump_uint64( " addr=", &req->addr );
+}
+
+static void dump_set_thread_execution_state_request( const struct set_thread_execution_state_request *req )
+{
+    fprintf( stderr, " state=%08x", req->state );
+}
+
+static void dump_set_thread_execution_state_reply( const struct set_thread_execution_state_reply *req )
+{
+    fprintf( stderr, " old_state=%08x", req->old_state );
+}
+
+static void dump_get_session_execution_state_request( const struct get_session_execution_state_request *req )
+{
+    fprintf( stderr, " open_event=%d", req->open_event );
+}
+
+static void dump_get_session_execution_state_reply( const struct get_session_execution_state_reply *req )
+{
+    fprintf( stderr, " state=%08x", req->state );
+    fprintf( stderr, ", display_seq=%08x", req->display_seq );
+    fprintf( stderr, ", system_seq=%08x", req->system_seq );
+    fprintf( stderr, ", event=%04x", req->event );
+}
+
+static void dump_create_power_request_request( const struct create_power_request_request *req )
+{
+}
+
+static void dump_create_power_request_reply( const struct create_power_request_reply *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_set_power_request_request( const struct set_power_request_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", type=%08x", req->type );
+    fprintf( stderr, ", set=%d", req->set );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4563,6 +4624,13 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_set_owned_file_info_request,
     (dump_func)dump_get_protect_key_request,
     (dump_func)dump_get_protect_key_result_request,
+    (dump_func)dump_set_low_folders_request,
+    (dump_func)dump_get_gui_resources_request,
+    (dump_func)dump_set_gdi_handles_addr_request,
+    (dump_func)dump_set_thread_execution_state_request,
+    (dump_func)dump_get_session_execution_state_request,
+    (dump_func)dump_create_power_request_request,
+    (dump_func)dump_set_power_request_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4930,6 +4998,13 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_get_protect_key_reply,
     (dump_func)dump_get_protect_key_result_reply,
+    NULL,
+    (dump_func)dump_get_gui_resources_reply,
+    NULL,
+    (dump_func)dump_set_thread_execution_state_reply,
+    (dump_func)dump_get_session_execution_state_reply,
+    (dump_func)dump_create_power_request_reply,
+    NULL,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -5297,6 +5372,13 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "set_owned_file_info",
     "get_protect_key",
     "get_protect_key_result",
+    "set_low_folders",
+    "get_gui_resources",
+    "set_gdi_handles_addr",
+    "set_thread_execution_state",
+    "get_session_execution_state",
+    "create_power_request",
+    "set_power_request",
 };
 
 static const struct

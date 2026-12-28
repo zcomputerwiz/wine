@@ -68,6 +68,9 @@ extern void window_surface_set_layered( struct window_surface *surface, COLORREF
 extern BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_style, UINT dpi );
 extern BOOL has_modern_frames(void);
 extern BOOL has_wide_captions(void);
+extern void update_frame_sizes(void);
+extern void init_frame_sizes(void);
+extern void invalidate_menu_font(void);
 extern BOOL is_high_contrast(void);
 extern void invalidate_high_contrast(void);
 extern BOOL is_pre_vista_program(void);
@@ -196,6 +199,7 @@ extern RECT get_primary_monitor_rect( UINT dpi );
 extern DWORD get_process_layout(void);
 extern COLORREF get_sys_color( int index );
 extern void reload_sys_colors(void);
+extern void reload_nonclient_metrics(void);
 extern HBRUSH get_sys_color_brush( unsigned int index );
 extern HPEN get_sys_color_pen( unsigned int index );
 extern UINT get_system_dpi(void);
@@ -314,7 +318,7 @@ extern BOOL shared_object_release_seqlock( const shared_object_t *object, UINT64
  * The data read from the objects may be transient and no logic should be executed based
  * on it, within the loop, or after, unless the function has returned STATUS_SUCCESS.
  */
-extern const session_shm_t *shared_session;
+extern const session_shm_t *get_shared_session(void);
 extern NTSTATUS get_shared_desktop( struct object_lock *lock, const desktop_shm_t **desktop_shm );
 extern NTSTATUS get_shared_queue( struct object_lock *lock, const queue_shm_t **queue_shm );
 extern NTSTATUS get_shared_input( UINT tid, struct object_lock *lock, const input_shm_t **input_shm );
@@ -404,6 +408,8 @@ static inline void release_win_ptr( struct tagWND *ptr )
 
 extern SYSTEM_BASIC_INFORMATION system_info;
 extern void shared_session_init(void);
+extern NTSTATUS revert_to_process_token( HANDLE *token );
+extern void restore_thread_token( HANDLE token );
 extern void gdi_init(void);
 extern void winstation_init(void);
 extern void sysparams_init(void);

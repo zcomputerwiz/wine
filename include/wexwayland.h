@@ -23,6 +23,8 @@
 #define WEX_WAYLAND_ASSOCIATION_UNAVAILABLE 2
 /* Explicit opt-in: caller must exclude the client area from Win32 hit testing. */
 #define WEX_WAYLAND_HOST_PROP u"__wine_wayland_native_host"
+/* Set by the shell while a host is full screen (wexhost.h has it as WEX_FULLSCREEN_HOST_PROP). */
+#define WEX_WAYLAND_FULLSCREEN_HOST_PROP u"__wex_fullscreen"
 /* In-process bridge/uxtheme contract, never sent to the driver or compositor.
  * OUTER is a borrowed HRGN owned by the bridge (absent means rectangular).
  * MASK_UPDATING distinguishes bridge clipping from an application's shape. */

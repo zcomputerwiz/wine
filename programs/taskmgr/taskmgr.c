@@ -534,10 +534,6 @@ static void LoadSettings(void)
     if (!RegQueryValueExW(hKey, L"Preferences", NULL, NULL, NULL, &dwSize) && dwSize == sizeof(TASKMANAGER_SETTINGS))
         RegQueryValueExW(hKey, L"Preferences", NULL, NULL, (LPBYTE)&TaskManagerSettings, &dwSize);
 
-    /* Wine cannot count another process's USER and GDI objects (GetGuiResources): those columns are grayed */
-    TaskManagerSettings.Column_USERObjects = FALSE;
-    TaskManagerSettings.Column_GDIObjects = FALSE;
-
     /* Close the key */
     RegCloseKey(hKey);
 }

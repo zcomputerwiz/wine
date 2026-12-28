@@ -1754,6 +1754,12 @@ static struct test_entry text_tests[] =
     { "<a>text ]]> text</a>", L"", L"", WC_E_CDSECTEND },
     { "<a>\n \r\n \n\n text</a>", L"", L"\n \n \n\n text", S_OK, S_OK },
     { "<a>\r \r\r\n \n\n text</a>", L"", L"\n \n\n \n\n text", S_OK, S_OK },
+    { "<a>p&#x110000;q</a>", L"", L"", WC_E_XMLCHARACTER },
+    { "<a>p&#xd800;q</a>", L"", L"", WC_E_XMLCHARACTER },
+    { "<a>p&#65q</a>", L"", L"", WC_E_SEMICOLON },
+    { "<a>p&#xg;q</a>", L"", L"", WC_E_HEXDIGIT, WC_E_SEMICOLON },
+    { "<a>&foo;</a>", L"", L"", WC_E_UNDECLAREDENTITY },
+    { "<a>  &foo;</a>", L"", L"", WC_E_UNDECLAREDENTITY },
     { NULL }
 };
 
@@ -1781,7 +1787,7 @@ static void test_read_text(void)
             type = XmlNodeType_None;
             hr = IXmlReader_Read(reader, &type);
         }
-        ok(hr == test->hr, "Unexpected hr %#lx, for %s.\n", hr, test->xml);
+        ok(hr == test->hr || broken(test->hr_broken && hr == test->hr_broken), "Unexpected hr %#lx, for %s.\n", hr, test->xml);
         if (hr == S_OK)
         {
             const WCHAR *str;
@@ -1890,7 +1896,16 @@ static struct test_entry attributes_tests[] =
     { "<a attr1=\"x&#9;y&#10;z&#13;w&#xa;\"/>", L"attr1", L"x\ty\nz\rw\n", S_OK },
     { "<a attr1=\"&lt;&gt;&amp;&apos;&quot;\"/>", L"attr1", L"<>&\'\"", S_OK },
     { "<a attr1=\"&entname;\"/>", NULL, NULL, WC_E_UNDECLAREDENTITY },
+    { "<a attr1=\"p&#x1f600;q\"/>", L"attr1", L"p\xd83d\xde00q", S_OK },
+    { "<a attr1=\"p&#128512;q\"/>", L"attr1", L"p\xd83d\xde00q", S_OK },
+    { "<a attr1=\"p&#x10000;&#x0010FFFF;q\"/>", L"attr1", L"p\xd800\xdc00\xdbff\xdfffq", S_OK },
+    { "<a attr1=\"p&#x1ffff;q\"/>", L"attr1", L"p\xd83f\xdfffq", S_OK },
     { "<a attr1=\"val&#xfffe;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
+    { "<a attr1=\"val&#x110000;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
+    { "<a attr1=\"val&#x100000041;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
+    { "<a attr1=\"val&#4294967361;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
+    { "<a attr1=\"val&#xd800;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
+    { "<a attr1=\"val&#xd83d;&#xde00;\"/>", NULL, NULL, WC_E_XMLCHARACTER },
     { "<a attr1=\"val &#a;\"/>", NULL, NULL, WC_E_DIGIT, WC_E_SEMICOLON },
     { "<a attr1=\"val &#12a;\"/>", NULL, NULL, WC_E_SEMICOLON },
     { "<a attr1=\"val &#x12g;\"/>", NULL, NULL, WC_E_SEMICOLON },
@@ -2135,7 +2150,21 @@ static void test_read_charref(void)
 {
     static const char testA[] = "<a b=\"c\">&#x1f3;&#x103;&gt;</a>";
     static const WCHAR chardataW[] = {0x01f3,0x0103,'>',0};
+    static const struct
+    {
+        const char *xml;
+        const WCHAR *text;
+        HRESULT hr;
+    }
+    bad_entities[] =
+    {
+        { "<a>p&amp;q&foo;r</a>", L"p&q", WC_E_UNDECLAREDENTITY },
+        { "<a>a & b</a>", L"a ", WC_E_NAMECHARACTER },
+        { "<a>a &foo b</a>", L"a ", WC_E_SEMICOLON },
+        { "<a>a &1;</a>", L"a ", WC_E_NAMECHARACTER },
+    };
     const WCHAR *value;
+    unsigned int i;
     IXmlReader *reader;
     XmlNodeType type;
     HRESULT hr;
@@ -2179,6 +2208,48 @@ static void test_read_charref(void)
     hr = IXmlReader_GetValue(reader, &value, NULL);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ok(!lstrcmpW(value, L"p\tq\nr\rs"), "Text value : %s\n", wine_dbgstr_w(value));
+
+    /* characters above U+FFFF are two code units */
+    set_input_string(reader, "<a>p&#x1f600;q&#65536;&#x41;</a>");
+
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(type == XmlNodeType_Element, "Unexpected node type %d\n", type);
+
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(type == XmlNodeType_Text, "Unexpected node type %d\n", type);
+
+    hr = IXmlReader_GetValue(reader, &value, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!lstrcmpW(value, L"p\xd83d\xde00q\xd800\xdc00" L"A"), "Text value : %s\n", wine_dbgstr_w(value));
+
+    hr = IXmlReader_Read(reader, &type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(type == XmlNodeType_EndElement, "Unexpected node type %d\n", type);
+
+    /* the text in front of a bad entity comes first, then the error */
+    for (i = 0; i < ARRAY_SIZE(bad_entities); i++)
+    {
+        winetest_push_context("%s", bad_entities[i].xml);
+        set_input_string(reader, bad_entities[i].xml);
+
+        hr = IXmlReader_Read(reader, &type);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(type == XmlNodeType_Element, "Unexpected node type %d\n", type);
+
+        hr = IXmlReader_Read(reader, &type);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(type == XmlNodeType_Text, "Unexpected node type %d\n", type);
+
+        hr = IXmlReader_GetValue(reader, &value, NULL);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(!lstrcmpW(value, bad_entities[i].text), "Text value : %s\n", wine_dbgstr_w(value));
+
+        hr = IXmlReader_Read(reader, &type);
+        ok(hr == bad_entities[i].hr, "Unexpected hr %#lx.\n", hr);
+        winetest_pop_context();
+    }
 
     IXmlReader_Release(reader);
 }

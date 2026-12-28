@@ -6539,8 +6539,9 @@ static UINT_ENTRY( MOUSEKEYS_FLAGS, 62, MOUSEKEYS_KEY, "Flags" );
 static UINT_ENTRY( MOUSEKEYS_MAXSPEED, 80, MOUSEKEYS_KEY, "MaximumSpeed" );
 static UINT_ENTRY( MOUSEKEYS_TIMETOMAX, 3000, MOUSEKEYS_KEY, "TimeToMaximumSpeed" );
 
-/* byte 2 bit 0x04 is SPI_GETDROPSHADOW (menus and tooltips cast a shadow), on in Windows XP; WineExplorer turns it on */
-static BYTE user_prefs[8] = { 0x10, 0x00, 0x04, 0x80, 0x12, 0x00, 0x00, 0x00 };
+/* byte 2 bit 0x04 is SPI_GETDROPSHADOW (menus and tooltips cast a shadow), on in Windows XP; WineExplorer turns it on;
+ * so does it with bit 0x01, SPI_GETMOUSEVANISH (typing in an edit control hides the pointer) */
+static BYTE user_prefs[8] = { 0x10, 0x00, 0x05, 0x80, 0x12, 0x00, 0x00, 0x00 };
 static BINARY_ENTRY( USERPREFERENCESMASK, user_prefs, DESKTOP_KEY, "UserPreferencesMask" );
 
 static FONT_ENTRY( CAPTIONLOGFONT, FW_BOLD, METRICS_KEY, "CaptionFont" );
@@ -6897,6 +6898,11 @@ void invalidate_font_smoothing( UINT action )
     case SPI_SETFONTSMOOTHINGORIENTATION:
         entry_FONTSMOOTHINGORIENTATION.hdr.loaded = FALSE;
         break;
+    /* (one of the many flags there, for programs that ask at each key) */
+    case SPI_SETMOUSESONAR:
+    case SPI_SETMOUSEVANISH:
+        entry_USERPREFERENCESMASK.hdr.loaded = FALSE;
+        break;
     }
 }
 
@@ -7233,6 +7239,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
                   set_entry( &entry_SMCAPTIONLOGFONT, 0, &nm->lfSmCaptionFont, winini ) &&
                   set_entry( &entry_STATUSLOGFONT, 0, &nm->lfStatusFont, winini ) &&
                   set_entry( &entry_MESSAGELOGFONT, 0, &nm->lfMessageFont, winini );
+            invalidate_menu_font();
         }
         break;
     }
@@ -8340,6 +8347,34 @@ void reload_sys_colors(void)
         if (system_colors[i].brush) set_solid_brush_color( system_colors[i].brush, get_sys_color( i ));
         if (system_colors[i].pen) set_pen_color( system_colors[i].pen, get_sys_color( i ));
     }
+}
+
+/* another process has changed the sizes and fonts of windows */
+void reload_nonclient_metrics(void)
+{
+    static union sysparam_all_entry * const entries[] =
+    {
+        (union sysparam_all_entry *)&entry_BORDER,
+        (union sysparam_all_entry *)&entry_CAPTIONHEIGHT,
+        (union sysparam_all_entry *)&entry_CAPTIONLOGFONT,
+        (union sysparam_all_entry *)&entry_CAPTIONWIDTH,
+        (union sysparam_all_entry *)&entry_ICONTITLELOGFONT,
+        (union sysparam_all_entry *)&entry_MENUHEIGHT,
+        (union sysparam_all_entry *)&entry_MENULOGFONT,
+        (union sysparam_all_entry *)&entry_MENUWIDTH,
+        (union sysparam_all_entry *)&entry_MESSAGELOGFONT,
+        (union sysparam_all_entry *)&entry_PADDEDBORDERWIDTH,
+        (union sysparam_all_entry *)&entry_SCROLLHEIGHT,
+        (union sysparam_all_entry *)&entry_SCROLLWIDTH,
+        (union sysparam_all_entry *)&entry_SMCAPTIONHEIGHT,
+        (union sysparam_all_entry *)&entry_SMCAPTIONLOGFONT,
+        (union sysparam_all_entry *)&entry_SMCAPTIONWIDTH,
+        (union sysparam_all_entry *)&entry_STATUSLOGFONT,
+    };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE( entries ); i++) entries[i]->hdr.loaded = FALSE;
+    invalidate_menu_font();
 }
 
 HBRUSH get_sys_color_brush( unsigned int index )

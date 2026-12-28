@@ -1659,6 +1659,11 @@ BOOL SYSCALL_API NtUserGetGUIThreadInfo( DWORD id, GUITHREADINFO *info )
     SYSCALL_FUNC( NtUserGetGUIThreadInfo );
 }
 
+DWORD SYSCALL_API NtUserGetGuiResources( HANDLE process, DWORD flags )
+{
+    SYSCALL_FUNC( NtUserGetGuiResources );
+}
+
 BOOL SYSCALL_API NtUserGetIconInfo( HICON icon, ICONINFO *info, UNICODE_STRING *module,
                                     UNICODE_STRING *res_name, DWORD *bpp, LONG unk )
 {

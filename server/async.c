@@ -700,7 +700,7 @@ restart:
     if (cancel)
     {
         if (!cancel->count) release_object( cancel );
-        else *wait_handle = alloc_handle( process, cancel, SYNCHRONIZE, 0 );
+        else *wait_handle = alloc_handle_no_access_check( process, cancel, SYNCHRONIZE, 0 );  /* B430, as below */
     }
     return count;
 }
@@ -860,7 +860,9 @@ struct async *create_request_async( struct fd *fd, const struct async_data *data
     release_object( iosb );
     if (async)
     {
-        if (!(async->wait_handle = alloc_handle( current->process, async, SYNCHRONIZE, 0 )))
+        /* B430: a wait handle of the server's own object, which the caller does not open: no access check, so a thread
+         * impersonating at Identification level may still do I/O on handles it holds, as on Windows (measured) */
+        if (!(async->wait_handle = alloc_handle_no_access_check( current->process, async, SYNCHRONIZE, 0 )))
         {
             release_object( async );
             return NULL;

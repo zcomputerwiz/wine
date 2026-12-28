@@ -1176,16 +1176,25 @@ static void dump_rdw_flags(UINT flags)
 #undef RDW_FLAGS
 }
 
+static int dwm_composition = -1;
+
+/* the theme turns composition on and off while programs run */
+void reset_dwm_composition(void)
+{
+    dwm_composition = -1;
+}
+
 /* Whether WineExplorer's composition is on: the same rule as dwmapi's DwmIsCompositionEnabled (the Composition and
  * DwmService values of Software\WineExplorer\Shell when both exist, otherwise Windows 8.1 and later). Without it
- * nothing hides a window without a redirection bitmap, so GDI output to it stays visible. */
+ * nothing hides a window without a redirection bitmap, so GDI output to it stays visible. In Safe Mode the values do
+ * not count. */
 static BOOL dwm_composition_enabled(void)
 {
-    static int enabled = -1;
+    int enabled = dwm_composition;
 
     if (enabled == -1)
     {
-        HKEY hkey = reg_open_hkcu_key( "Software\\WineExplorer\\Shell" );
+        HKEY hkey = get_system_metrics( SM_CLEANBOOT ) ? 0 : reg_open_hkcu_key( "Software\\WineExplorer\\Shell" );
         char buf[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
         KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buf;
         BOOL have_service = FALSE, have_comp = FALSE;
@@ -1211,6 +1220,7 @@ static BOOL dwm_composition_enabled(void)
             const PEB *peb = NtCurrentTeb()->Peb;
             enabled = peb->OSMajorVersion > 6 || (peb->OSMajorVersion == 6 && peb->OSMinorVersion >= 3);
         }
+        dwm_composition = enabled;
     }
     return enabled != 0;
 }

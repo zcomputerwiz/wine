@@ -52,6 +52,7 @@
 #include "process.h"
 #include "security.h"
 #include "sysrun.h"
+#include "session0.h"
 #include "e1s_profile.h"
 
 static const WCHAR file_name[] = {'F','i','l','e'};
@@ -235,13 +236,22 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     memcpy( name, nameptr, len );
     name[len] = 0;
 
-    /* WineExplorer stored descriptors (session 0 only): the supplied descriptor, or what a new entry inherits from a
-     * parent with a stored one, is kept for read-back; the new entry's mode is made from it as from a supplied one */
+    /* WineExplorer stored descriptors: the supplied descriptor, or what a new entry inherits from a parent with a stored
+     * one, is kept for read-back. In session 0 the new entry's mode is made from it as from a supplied one; in a user's
+     * server the mode is made as before (step 3: an inherited DACL that does not name the user must not lock the user
+     * out), and only the descriptor is kept */
     stored_root = root ? get_unix_fd( root ) : AT_FDCWD;
     if (stored_root == -1) clear_error();  /* open_fd reports a bad root itself */
     else if (stored_sd_create_wanted( stored_root, name, disposition, sd != NULL ))
     {
-        if ((stored = stored_sd_for_create( stored_root, name, !!(options & FILE_DIRECTORY_FILE), sd ))) sd = stored;
+        if ((stored = stored_sd_for_create( stored_root, name, !!(options & FILE_DIRECTORY_FILE), sd )))
+        {
+            int has_dacl = 0;
+
+            /* a label alone (no DACL) leaves the mode as it is made; the DACL comes from it (stored_sd_store) */
+            sd_get_dacl( stored, &has_dacl );
+            if (session0_server && has_dacl) sd = stored;
+        }
         else if (get_error() == STATUS_BAD_INHERITANCE_ACL)
         {
             free( name );
@@ -485,8 +495,9 @@ static struct security_descriptor *file_get_sd( struct object *obj )
     if (unix_fd == -1 || fstat( unix_fd, &st ) == -1)
         return obj->sd;
 
-    /* WineExplorer stored descriptors: returned to the query (get_security_object) only; obj->sd stays the one made
-     * from the mode, which is what check_object_access uses */
+    /* WineExplorer stored descriptors: returned to the query (get_security_object); obj->sd stays the one made from the
+     * mode, which is what check_object_access uses for everybody but a confined token (B369), which is judged against
+     * what this returns */
     stored = stored_sd_get( unix_fd, &st );
 
     /* mode and uid the same? if so, no need to re-generate security descriptor */
@@ -730,6 +741,7 @@ static int file_set_sd( struct object *obj, const struct security_descriptor *sd
     struct security_descriptor *before;
     struct stat st;
     mode_t final;
+    unsigned int status;
     int unix_fd, ret;
     int managed;
 
@@ -740,6 +752,12 @@ static int file_set_sd( struct object *obj, const struct security_descriptor *sd
     if (managed) { set_error( STATUS_ACCESS_DENIED ); return 0; }
 
     if (unix_fd == -1 || fstat( unix_fd, &st ) == -1) return 1;
+    /* step 3: a label above the caller's own level is refused (ERROR_INVALID_LABEL, as on Windows) */
+    if ((status = stored_sd_check_label_set( sd, set_info )))
+    {
+        set_error( status );
+        return 0;
+    }
 
     /* WineExplorer stored descriptors (session 0): the read-back before the change, merged with it afterwards */
     before = stored_sd_before_set( unix_fd, &st, obj->sd );
@@ -816,7 +834,7 @@ DECL_HANDLER(set_owned_file_info)
     struct fd *fd;
     struct stat st;
     char data[16];
-    mode_t mode;
+    mode_t mode, cur;
 
     if (!(obj = get_handle_obj( current->process, req->handle, 0, NULL ))) return;
     fd = get_obj_fd( obj );
@@ -840,25 +858,35 @@ DECL_HANDLER(set_owned_file_info)
         times[1].tv_nsec = (req->mtime % 10000000) * 100;
     }
     /* as ntdll's fd_set_file_info; the system group, whose members elevated programs are, gets the write bit back too */
-    mode = st.st_mode & 07777 & ~S_ISUID;
-    if (S_ISDIR( st.st_mode )) stored |= req->attributes & FILE_ATTRIBUTE_READONLY;
-    else mode &= ~S_ISGID;
-    if (!S_ISDIR( st.st_mode ) && (req->attributes & FILE_ATTRIBUTE_READONLY)) mode &= ~0222;
-    else mode |= 0600 | ((mode & 040) >> 1);
+    mode = cur = st.st_mode & 07777;
+    if (req->attributes)
+    {
+        mode &= ~S_ISUID;
+        if (S_ISDIR( st.st_mode )) stored |= req->attributes & FILE_ATTRIBUTE_READONLY;
+        else mode &= ~S_ISGID;
+        if (!S_ISDIR( st.st_mode ) && (req->attributes & FILE_ATTRIBUTE_READONLY)) mode &= ~0222;
+        else mode |= 0600 | ((mode & 040) >> 1);
+    }
 
     raised = sysrun_raise_for_fd( unix_fd );
     if ((owner = sysrun_owner_raise( unix_fd, &st )))
     {
-        /* the attribute first: with the write bits gone nobody may set it */
+        /* the attribute first, and with the write bit, also for a file that is and stays read-only: without it nobody may set it */
         len = snprintf( data, sizeof(data), "0x%x", stored );
-        ok = !((mode ^ st.st_mode) & 0200) || (mode & 0200) == 0 || !fchmod( unix_fd, mode );
-        if (ok && ((stored || req->force_xattr || st.st_nlink > 1) ? fsetxattr( unix_fd, name, data, len, 0 )
+        ok = 1;
+        if (req->attributes && !(cur & 0200) && (ok = !fchmod( unix_fd, cur | 0200 ))) cur |= 0200;
+        if (ok && req->attributes &&
+            ((stored || req->force_xattr || st.st_nlink > 1) ? fsetxattr( unix_fd, name, data, len, 0 )
                                                                     : fremovexattr( unix_fd, name )) &&
-            errno != ENODATA && errno != ENOTSUP && errno != EACCES)
+            errno != ENODATA && errno != ENOTSUP)
             ok = 0;
-        if (ok && (mode ^ st.st_mode) & 07777) ok = !fchmod( unix_fd, mode );
+        if (ok && mode != cur) ok = !fchmod( unix_fd, mode );
         if (ok && (req->atime || req->mtime)) ok = !futimens( unix_fd, times );
-        if (!ok) file_set_error();
+        if (!ok)
+        {
+            file_set_error();
+            if (cur != (st.st_mode & 07777)) fchmod( unix_fd, st.st_mode & 07777 );
+        }
         sysrun_owner_drop( owner );
     }
     else set_error( STATUS_ACCESS_DENIED );
@@ -923,6 +951,11 @@ unsigned int file_owner_rights( int unix_fd, struct stat *st )
     clear_error();
     free( made );
     return rights & access;
+}
+
+int is_file_object( struct object *obj )
+{
+    return obj->ops == &file_ops;
 }
 
 /* the rights a file opened for its owner's rights only is limited to; 0 for any other object */
@@ -1056,7 +1089,22 @@ DECL_HANDLER(create_file)
     if ((file = create_file( root_fd, name, name_len, params.name, req->access, req->sharing,
                              req->create, req->options, req->attrs, params.sd )))
     {
-        reply->handle = alloc_handle( current->process, file, req->access, params.attr );
+        struct fd *fd = current_is_confined() ? file->ops->get_fd( file ) : NULL;
+        unsigned int granted = fd ? fd_confined_access( fd ) : 0;
+
+        /* B369: for a confined token open_fd made the decision, against the object's descriptor and with what its folder
+         * adds (DELETE, FILE_READ_ATTRIBUTES), or all that was asked for on an entry this request made, as on Windows.
+         * Duplicates and later opens are judged by check_object_access */
+        if (granted)
+            reply->handle = alloc_handle_no_access_check( current->process, file,
+                                                          map_obj_access( file, granted & ~MAXIMUM_ALLOWED ),
+                                                          params.attr );
+        else
+        {
+            clear_error();  /* get_fd of an object without one */
+            reply->handle = alloc_handle( current->process, file, req->access, params.attr );
+        }
+        if (fd) release_object( fd );
         release_object( file );
     }
     if (root_fd) release_object( root_fd );

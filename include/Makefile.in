@@ -1038,6 +1038,8 @@ SOURCES = \
 	windows.applicationmodel.useractivities.idl \
 	windows.applicationmodel.resources.core.idl \
 	windows.applicationmodel.resources.idl \
+	windows.applicationmodel.store.preview.idl \
+	windows.applicationmodel.store.preview.installcontrol.idl \
 	windows.data.json.idl \
 	windows.data.xml.dom.idl \
 	windows.devices.bluetooth.advertisement.idl \
@@ -1050,6 +1052,7 @@ SOURCES = \
 	windows.devices.input.idl \
 	windows.devices.power.idl \
 	windows.devices.radios.idl \
+	windows.devices.sensors.idl \
 	windows.devices.usb.idl \
 	windows.foundation.collections.idl \
 	windows.foundation.diagnostics.idl \
@@ -1096,6 +1099,7 @@ SOURCES = \
 	windows.media.transcoding.idl \
 	windows.networking.connectivity.idl \
 	windows.networking.idl \
+	windows.networking.proximity.idl \
 	windows.networking.sockets.idl \
 	windows.perception.idl \
 	windows.perception.spatial.idl \
@@ -1154,7 +1158,9 @@ SOURCES = \
 	wine/appservice_valueset.h \
 	wine/asm.h \
 	wine/atsvc.idl \
+	wine/compat_layer.h \
 	wine/condrv.h \
+	wine/cups_printer.h \
 	wine/dcetypes.idl \
 	wine/d3d11_update_rect.h \
 	wine/d3dkmt_desc.h \
@@ -1210,7 +1216,9 @@ SOURCES = \
 	wine/wex_caller.h \
 	wine/wex_eventlog.h \
 	wine/wex_evtlog_write.h \
+	wine/wex_hotkey.h \
 	wine/wex_journal.h \
+	wine/wex_layout_keys.h \
 	wine/wex_msisys.h \
 	wine/wex_session0.h \
 	wine/wex_session0_use.h \
@@ -1229,11 +1237,16 @@ SOURCES = \
 	wine/wex_pipe.h \
 	wine/wex_place.h \
 	wine/wex_protect_file.h \
+	wine/wex_rpc_caller.h \
 	wine/wex_shell_start.h \
 	wine/wex_toast.h \
 	wine/wingdi16.h \
 	wine/winhttp_priv.h \
 	wine/winnet16.h \
+	wine/winrt_async.h \
+	wine/winrt_events.h \
+	wine/winrt_map.h \
+	wine/winrt_vector.h \
 	wine/winuser16.h \
 	winerror.h \
 	winevt.h \

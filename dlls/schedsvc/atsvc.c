@@ -25,6 +25,7 @@
 #include "mstask.h"
 #include "wine/list.h"
 #include "wine/debug.h"
+#include "wine/wex_rpc_caller.h"
 
 #include "schedsvc_private.h"
 
@@ -942,6 +943,13 @@ void check_task_state(void)
 
     EnterCriticalSection(&at_job_list_section);
 
+    if (schedsvc_per_session)
+    {
+        /* the requests to run or end a job stay in the file for session 0's instance */
+        LeaveCriticalSection(&at_job_list_section);
+        return;
+    }
+
     LIST_FOR_EACH_ENTRY(job, &at_job_list, struct job_t, entry)
     {
         if (job->data.flags & 0x08000000)
@@ -980,7 +988,9 @@ void check_task_state(void)
                 si.dwFlags = STARTF_USESHOWWINDOW;
                 si.wShowWindow = SW_SHOWNORMAL;
                 TRACE("executing %s %s at %s\n", debugstr_w(job->info.Command), debugstr_w(job->params), debugstr_w(job->curdir));
-                if (CreateProcessW(job->info.Command, job->params, NULL, NULL, FALSE, 0, NULL, job->curdir, &si, &pi))
+                /* an AT job has no working directory: CreateProcessW fails with an empty one, so take the service's */
+                if (CreateProcessW(job->info.Command, job->params, NULL, NULL, FALSE, 0, NULL,
+                                   job->curdir && *job->curdir ? job->curdir : NULL, &si, &pi))
                 {
                     CloseHandle(pi.hThread);
 
@@ -1013,6 +1023,7 @@ void check_task_state(void)
 
 static void run_job(struct job_t *job)
 {
+    if (schedsvc_per_session) return;
     job->data.flags |= 0x04000000;
     update_job_status(job);
 }
@@ -1088,6 +1099,9 @@ DWORD __cdecl NetrJobAdd(ATSVC_HANDLE server_name, AT_INFO *info, DWORD *jobid)
 
     TRACE("%s,%p,%p\n", debugstr_w(server_name), info, jobid);
 
+    /* as on Windows: the AT service answers administrators only */
+    if (!wex_rpc_caller_is_administrator()) return ERROR_ACCESS_DENIED;
+
     GetWindowsDirectoryW(windir, MAX_PATH);
 
     for (;;)
@@ -1146,6 +1160,8 @@ DWORD __cdecl NetrJobDel(ATSVC_HANDLE server_name, DWORD min_jobid, DWORD max_jo
 
     TRACE("%s,%lu,%lu\n", debugstr_w(server_name), min_jobid, max_jobid);
 
+    if (!wex_rpc_caller_is_administrator()) return ERROR_ACCESS_DENIED;
+
     EnterCriticalSection(&at_job_list_section);
 
     for (jobid = min_jobid; jobid <= max_jobid; jobid++)
@@ -1190,6 +1206,9 @@ DWORD __cdecl NetrJobEnum(ATSVC_HANDLE server_name, AT_ENUM_CONTAINER *container
     struct job_t *job;
 
     TRACE("%s,%p,%lu,%p,%p\n", debugstr_w(server_name), container, max_length, total, resume);
+
+    /* the jobs' command lines are an administrator's, as on Windows */
+    if (!wex_rpc_caller_is_administrator()) return ERROR_ACCESS_DENIED;
 
     *total = 0;
     *resume = 0;
@@ -1242,6 +1261,8 @@ DWORD __cdecl NetrJobGetInfo(ATSVC_HANDLE server_name, DWORD jobid, AT_INFO **in
     DWORD ret = APE_AT_ID_NOT_FOUND;
 
     TRACE("%s,%lu,%p\n", debugstr_w(server_name), jobid, info);
+
+    if (!wex_rpc_caller_is_administrator()) return ERROR_ACCESS_DENIED;
 
     EnterCriticalSection(&at_job_list_section);
 

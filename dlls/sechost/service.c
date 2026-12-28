@@ -82,6 +82,8 @@ struct dispatcher_data
 {
     SC_HANDLE manager;
     HANDLE pipe;
+    service_start_info first;  /* the first message's head */
+    BOOL first_read;           /* ... has been dealt with */
 };
 
 static struct service_data **services;
@@ -1638,6 +1640,9 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetServiceStatus( SERVICE_STATUS_HANDLE service, S
     return TRUE;
 }
 
+/* The name of the pipe to services.exe: from the environment, as several services can be starting; else that of the
+ * latest service (a program that a service's program has started with an environment of its own). The variable is not for
+ * the programs that the service starts later. */
 static WCHAR *service_get_pipe_name(void)
 {
     static const WCHAR format[] = L"\\\\.\\pipe\\net\\NtControlPipe%u";
@@ -1647,6 +1652,13 @@ static WCHAR *service_get_pipe_name(void)
     DWORD service_current;
     LONG ret;
     DWORD type;
+
+    if ((len = GetEnvironmentVariableW( SERVICE_PIPE_VARIABLE, NULL, 0 )))
+    {
+        if ((name = malloc( len * sizeof(WCHAR) ))) GetEnvironmentVariableW( SERVICE_PIPE_VARIABLE, name, len );
+        SetEnvironmentVariableW( SERVICE_PIPE_VARIABLE, NULL );
+        return name;
+    }
 
     ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE,
                          L"SYSTEM\\CurrentControlSet\\Control\\ServiceCurrent",
@@ -1677,8 +1689,9 @@ static HANDLE service_open_pipe(void)
 
     do
     {
-        handle = CreateFileW( pipe_name, GENERIC_READ|GENERIC_WRITE,
-                              0, NULL, OPEN_ALWAYS, 0, NULL );
+        /* the other end may know who we are, and not act as us */
+        handle = CreateFileW( pipe_name, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_ALWAYS,
+                              SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL );
         if (handle != INVALID_HANDLE_VALUE)
             break;
         if (GetLastError() != ERROR_PIPE_BUSY)
@@ -1787,7 +1800,13 @@ static DWORD WINAPI service_control_dispatcher( void *arg )
         BOOL r;
         DWORD data_size = 0, count, result;
 
-        r = ReadFile( disp->pipe, &info, FIELD_OFFSET(service_start_info,data), &count, NULL );
+        if (!disp->first_read)
+        {
+            info = disp->first;
+            count = FIELD_OFFSET(service_start_info,data);
+            disp->first_read = r = TRUE;
+        }
+        else r = ReadFile( disp->pipe, &info, FIELD_OFFSET(service_start_info,data), &count, NULL );
         if (!r)
         {
             if (GetLastError() != ERROR_BROKEN_PIPE)
@@ -1928,10 +1947,10 @@ static void handle_shutdown_msg(DWORD msg, DWORD accept)
 
 static BOOL service_run_main_thread(void)
 {
-    DWORD i, n, ret;
+    DWORD i, n, ret, count;
     HANDLE wait_handles[MAXIMUM_WAIT_OBJECTS];
     UINT wait_services[MAXIMUM_WAIT_OBJECTS];
-    struct dispatcher_data *disp = malloc( sizeof(*disp) );
+    struct dispatcher_data *disp = calloc( 1, sizeof(*disp) );
 
     disp->manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT );
     if (!disp->manager)
@@ -1945,6 +1964,17 @@ static BOOL service_run_main_thread(void)
     if (disp->pipe == INVALID_HANDLE_VALUE)
     {
         WARN("failed to create control pipe error %lu\n", GetLastError());
+        CloseServiceHandle( disp->manager );
+        free( disp );
+        SetLastError( ERROR_FAILED_SERVICE_CONTROLLER_CONNECT );
+        return FALSE;
+    }
+    /* services.exe sends the first message right away, or it hangs up: this process is not the service's */
+    if (!ReadFile( disp->pipe, &disp->first, FIELD_OFFSET(service_start_info,data), &count, NULL ) ||
+        count != FIELD_OFFSET(service_start_info,data))
+    {
+        WARN("services.exe has refused this process, error %lu\n", GetLastError());
+        CloseHandle( disp->pipe );
         CloseServiceHandle( disp->manager );
         free( disp );
         SetLastError( ERROR_FAILED_SERVICE_CONTROLLER_CONNECT );

@@ -3023,11 +3023,16 @@ static void LISTVIEW_ArrangeGroups(LISTVIEW_INFO *infoPtr)
     }
 }
 
-/* Windows XP's group header: the name in blue over a line that fades out */
+/* Windows XP's group header: the name in blue over a line that fades out; on a dark window (high contrast, or a program's own colors)
+ * in the list's text color */
 static void LISTVIEW_DrawGroupHeaders(const LISTVIEW_INFO *infoPtr, HDC hdc)
 {
     INT g, count = DPA_GetPtrCount(infoPtr->hdpaGroups), width = infoPtr->rcList.right - infoPtr->rcList.left;
-    COLORREF old_color = SetTextColor(hdc, RGB(0x0e, 0x3d, 0xb6));
+    COLORREF back = infoPtr->clrBk == CLR_NONE ? comctl32_color.clrWindow : infoPtr->clrBk;
+    BOOL dark = GetRValue(back) * 299 + GetGValue(back) * 587 + GetBValue(back) * 114 < 128 * 1000;
+    COLORREF text = infoPtr->clrText == CLR_DEFAULT ? comctl32_color.clrWindowText : infoPtr->clrText;
+    COLORREF rule = dark ? text : RGB(0x8e, 0xac, 0xde);
+    COLORREF old_color = SetTextColor(hdc, dark ? text : RGB(0x0e, 0x3d, 0xb6));
     HFONT font = infoPtr->hFont ? infoPtr->hFont : infoPtr->hDefaultFont, bold, old_font;
     LOGFONTW lf;
     POINT origin;
@@ -3049,10 +3054,11 @@ static void LISTVIEW_DrawGroupHeaders(const LISTVIEW_INFO *infoPtr, HDC hdc)
         len = min(width - 8, 400);
         for (x = 0; x < len; x += 4)
         {
-            /* from the header's blue to the window */
+            /* from the header's color to the window */
             INT a = 255 * x / len;
-            HBRUSH brush = CreateSolidBrush(RGB((0x8e * (255 - a) + 255 * a) / 255, (0xac * (255 - a) + 255 * a) / 255,
-                                                (0xde * (255 - a) + 255 * a) / 255));
+            HBRUSH brush = CreateSolidBrush(RGB((GetRValue(rule) * (255 - a) + GetRValue(back) * a) / 255,
+                                                (GetGValue(rule) * (255 - a) + GetGValue(back) * a) / 255,
+                                                (GetBValue(rule) * (255 - a) + GetBValue(back) * a) / 255));
             SetRect(&line, rc.left + x, rc.bottom + 2, rc.left + min(x + 4, len), rc.bottom + 3);
             FillRect(hdc, &line, brush);
             DeleteObject(brush);

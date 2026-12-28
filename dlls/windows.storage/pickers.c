@@ -63,6 +63,9 @@ DEFINE_GUID(IID_IFileOpenDialog, 0xd57c7288, 0xd4ad, 0x4768, 0xbe, 0x02, 0x9d, 0
 DEFINE_GUID(IID_IFileSaveDialog, 0x84bccd23, 0x5fde, 0x4cdb, 0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78, 0xab);
 DEFINE_GUID(IID_IShellItem, 0x43826d1e, 0xe718, 0x42ee, 0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe);
 DEFINE_GUID(IID_IInitializeWithWindow, 0x3e68d4bd, 0x7135, 0x4d10, 0x80, 0x18, 0x9f, 0xb6, 0xd9, 0xf3, 0x3f, 0xa1);
+DEFINE_GUID(IID_IFileDialogEvents, 0x973510db, 0x7d7f, 0x452b, 0x89, 0x75, 0x74, 0xa8, 0x58, 0x28, 0xd3, 0x54);
+DEFINE_GUID(IID_IServiceProvider, 0x6d5140c1, 0x7436, 0x11ce, 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa);
+DEFINE_GUID(IID_IFolderView, 0xcde725b0, 0xccc9, 0x4519, 0x91, 0x7e, 0x32, 0x5d, 0x72, 0xfa, 0xb4, 0xce);
 
 enum picker_kind { PICK_OPEN, PICK_SAVE, PICK_FOLDER };
 
@@ -592,6 +595,8 @@ struct pick_params
     BOOL multiple;
     HWND owner;
     PickerLocationId start;
+    PickerViewMode view_mode;
+    WCHAR *settings;
     WCHAR *commit;
     WCHAR *file_name;
     WCHAR *save_path;
@@ -607,6 +612,7 @@ static void pick_params_destroy( struct pick_params *params )
 {
     UINT32 i, j;
 
+    free( params->settings );
     free( params->commit );
     free( params->file_name );
     free( params->save_path );
@@ -729,15 +735,193 @@ static HRESULT save_path_fixup( struct pick_params *params, IFileDialog *dialog 
     return S_OK;
 }
 
+/* Per-app + SettingsIdentifier last-folder memory (HKCU\Software\Wine\Windows.Storage\Pickers\<app>_<hash>\<id>).
+ * Per Windows documentation, a remembered folder for SettingsIdentifier takes precedence over SuggestedStartLocation. */
+static BOOL picker_settings_key( const WCHAR *ident, WCHAR *out, DWORD out_len )
+{
+    WCHAR exe[MAX_PATH], clean_id[128];
+    const WCHAR *base;
+    unsigned __int64 hash = 14695981039346656037ull;
+    DWORD len, i, j = 0;
+
+    if (!ident || !ident[0]) return FALSE;
+    len = GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) );
+    if (!len || len >= ARRAY_SIZE(exe)) return FALSE;
+    for (i = 0; i < len; i++)
+    {
+        WCHAR ch = exe[i];
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        hash ^= ch;
+        hash *= 1099511628211ull;
+    }
+    base = wcsrchr( exe, '\\' );
+    base = base ? base + 1 : exe;
+
+    for (i = 0; ident[i] && j + 1 < ARRAY_SIZE(clean_id); i++)
+    {
+        WCHAR ch = ident[i];
+        if (ch == '\\' || ch == '/' || ch == ':') ch = '_';
+        clean_id[j++] = ch;
+    }
+    clean_id[j] = 0;
+    swprintf( out, out_len, L"Software\\Wine\\Windows.Storage\\Pickers\\%s_%016I64x\\%s", base, hash, clean_id );
+    return TRUE;
+}
+
+static BOOL picker_load_folder( const WCHAR *ident, WCHAR *out, DWORD out_len )
+{
+    WCHAR subkey[MAX_PATH + 192];
+    DWORD type = 0, bytes = out_len * sizeof(WCHAR), attr;
+    HKEY key;
+    LONG err;
+
+    if (!picker_settings_key( ident, subkey, ARRAY_SIZE(subkey) )) return FALSE;
+    if (RegOpenKeyExW( HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE, &key )) return FALSE;
+    err = RegQueryValueExW( key, L"LastFolder", NULL, &type, (BYTE *)out, &bytes );
+    RegCloseKey( key );
+    if (err || type != REG_SZ || !out[0]) return FALSE;
+    attr = GetFileAttributesW( out );
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static void picker_save_folder( const WCHAR *ident, const WCHAR *path, BOOL is_folder )
+{
+    WCHAR subkey[MAX_PATH + 192], dir[MAX_PATH];
+    DWORD bytes;
+    HKEY key;
+
+    if (!path || !path[0] || !picker_settings_key( ident, subkey, ARRAY_SIZE(subkey) )) return;
+    lstrcpynW( dir, path, ARRAY_SIZE(dir) );
+    if (!is_folder)
+    {
+        WCHAR *slash = wcsrchr( dir, '\\' );
+        if (!slash) return;
+        if (slash > dir && slash[-1] == ':') slash[1] = 0;
+        else *slash = 0;
+    }
+    if (!dir[0]) return;
+    if (!RegCreateKeyExW( HKEY_CURRENT_USER, subkey, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL ))
+    {
+        bytes = (wcslen( dir ) + 1) * sizeof(WCHAR);
+        RegSetValueExW( key, L"LastFolder", 0, REG_SZ, (const BYTE *)dir, bytes );
+        RegCloseKey( key );
+    }
+}
+
+struct picker_dialog_events
+{
+    IFileDialogEvents IFileDialogEvents_iface;
+    LONG ref;
+    PickerViewMode view_mode;
+    BOOL applied;
+};
+
+static inline struct picker_dialog_events *impl_from_IFileDialogEvents( IFileDialogEvents *iface )
+{
+    return CONTAINING_RECORD( iface, struct picker_dialog_events, IFileDialogEvents_iface );
+}
+
+static HRESULT WINAPI dlg_events_QueryInterface( IFileDialogEvents *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IFileDialogEvents ))
+    {
+        *out = iface;
+        IFileDialogEvents_AddRef( iface );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI dlg_events_AddRef( IFileDialogEvents *iface )
+{
+    return InterlockedIncrement( &impl_from_IFileDialogEvents( iface )->ref );
+}
+
+static ULONG WINAPI dlg_events_Release( IFileDialogEvents *iface )
+{
+    return InterlockedDecrement( &impl_from_IFileDialogEvents( iface )->ref );
+}
+
+static HRESULT WINAPI dlg_events_OnFileOk( IFileDialogEvents *iface, IFileDialog *pfd )
+{
+    return S_OK;
+}
+
+static HRESULT WINAPI dlg_events_OnFolderChanging( IFileDialogEvents *iface, IFileDialog *pfd, IShellItem *folder )
+{
+    return S_OK;
+}
+
+static HRESULT WINAPI dlg_events_OnFolderChange( IFileDialogEvents *iface, IFileDialog *pfd )
+{
+    struct picker_dialog_events *impl = impl_from_IFileDialogEvents( iface );
+    IServiceProvider *sp;
+    IFolderView *fv;
+
+    if (impl->applied) return S_OK;
+    impl->applied = TRUE;
+    if (SUCCEEDED(IFileDialog_QueryInterface( pfd, &IID_IServiceProvider, (void **)&sp )))
+    {
+        if (SUCCEEDED(IServiceProvider_QueryService( sp, &IID_IFolderView, &IID_IFolderView, (void **)&fv )))
+        {
+            IFolderView_SetCurrentViewMode( fv, impl->view_mode == PickerViewMode_Thumbnail ? FVM_THUMBNAIL : FVM_LIST );
+            IFolderView_Release( fv );
+        }
+        IServiceProvider_Release( sp );
+    }
+    return S_OK;
+}
+
+static HRESULT WINAPI dlg_events_OnSelectionChange( IFileDialogEvents *iface, IFileDialog *pfd )
+{
+    return S_OK;
+}
+
+static HRESULT WINAPI dlg_events_OnShareViolation( IFileDialogEvents *iface, IFileDialog *pfd, IShellItem *item,
+                                                   FDE_SHAREVIOLATION_RESPONSE *response )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI dlg_events_OnTypeChange( IFileDialogEvents *iface, IFileDialog *pfd )
+{
+    return S_OK;
+}
+
+static HRESULT WINAPI dlg_events_OnOverwrite( IFileDialogEvents *iface, IFileDialog *pfd, IShellItem *item,
+                                              FDE_OVERWRITE_RESPONSE *response )
+{
+    return E_NOTIMPL;
+}
+
+static const IFileDialogEventsVtbl dlg_events_vtbl =
+{
+    dlg_events_QueryInterface,
+    dlg_events_AddRef,
+    dlg_events_Release,
+    dlg_events_OnFileOk,
+    dlg_events_OnFolderChanging,
+    dlg_events_OnFolderChange,
+    dlg_events_OnSelectionChange,
+    dlg_events_OnShareViolation,
+    dlg_events_OnTypeChange,
+    dlg_events_OnOverwrite,
+};
+
 static HRESULT run_dialog( struct pick_params *params )
 {
+    struct picker_dialog_events events = { { &dlg_events_vtbl }, 1, params->view_mode, FALSE };
     COMDLG_FILTERSPEC *specs = NULL;
     IFileOpenDialog *open = NULL;
     IFileSaveDialog *save = NULL;
     IFileDialog *dialog;
     FILEOPENDIALOGOPTIONS options;
+    WCHAR remembered[MAX_PATH];
     IShellItem *item;
     const GUID *folder;
+    DWORD cookie = 0;
+    BOOL advised = FALSE;
     HRESULT hr;
     UINT32 i;
 
@@ -775,8 +959,14 @@ static HRESULT run_dialog( struct pick_params *params )
         }
     }
     if (params->commit) IFileDialog_SetOkButtonLabel( dialog, params->commit );
-    if ((folder = start_folder( params->start )) &&
-        SUCCEEDED(SHCreateItemInKnownFolder( folder, 0, NULL, &IID_IShellItem, (void **)&item )))
+    if (params->settings && picker_load_folder( params->settings, remembered, ARRAY_SIZE(remembered) ) &&
+        SUCCEEDED(SHCreateItemFromParsingName( remembered, NULL, &IID_IShellItem, (void **)&item )))
+    {
+        IFileDialog_SetFolder( dialog, item );
+        IShellItem_Release( item );
+    }
+    else if ((folder = start_folder( params->start )) &&
+             SUCCEEDED(SHCreateItemInKnownFolder( folder, 0, NULL, &IID_IShellItem, (void **)&item )))
     {
         IFileDialog_SetDefaultFolder( dialog, item );
         IShellItem_Release( item );
@@ -787,8 +977,11 @@ static HRESULT run_dialog( struct pick_params *params )
         IShellItem_Release( item );
     }
     if (params->file_name) IFileDialog_SetFileName( dialog, params->file_name );
+    if (params->kind != PICK_SAVE && SUCCEEDED(IFileDialog_Advise( dialog, &events.IFileDialogEvents_iface, &cookie )))
+        advised = TRUE;
 
     if (SUCCEEDED(hr)) hr = IFileDialog_Show( dialog, params->owner );
+    if (advised) IFileDialog_Unadvise( dialog, cookie );
     if (hr == HRESULT_FROM_WIN32( ERROR_CANCELLED )) hr = S_OK;
     else if (SUCCEEDED(hr) && open && params->multiple)
     {
@@ -813,6 +1006,9 @@ static HRESULT run_dialog( struct pick_params *params )
         IShellItem_Release( item );
         if (SUCCEEDED(hr) && save) hr = save_path_fixup( params, dialog );
     }
+
+    if (SUCCEEDED(hr) && params->path_count && params->settings)
+        picker_save_folder( params->settings, params->paths[0], params->kind == PICK_FOLDER );
 
     free( specs );
     IFileDialog_Release( dialog );
@@ -1077,6 +1273,8 @@ static HRESULT pick_start( struct picker *impl, BOOL multiple, struct pick_param
 
     EnterCriticalSection( &impl->cs );
     params->start = impl->start;
+    params->view_mode = impl->view_mode;
+    params->settings = hstring_dup( impl->settings );
     params->commit = hstring_dup( impl->commit );
     params->file_name = hstring_dup( impl->file_name );
     if (impl->save_file) storage_item_get_path( impl->save_file, &params->save_path );

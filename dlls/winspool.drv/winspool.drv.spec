@@ -191,3 +191,5 @@
 @ cdecl __wine_cups_discover_printers(long ptr ptr ptr ptr ptr ptr long)
 @ cdecl __wine_cups_get_printer_status(wstr ptr)
 @ cdecl __wine_cups_last_error(ptr ptr long)
+@ cdecl __wine_cups_printer_exists(wstr)
+@ cdecl __wine_cups_sync_printers()

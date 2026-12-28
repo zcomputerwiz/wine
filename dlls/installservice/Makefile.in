@@ -1,0 +1,9 @@
+MODULE  = installservice.dll
+IMPORTS = combase
+
+SOURCES = \
+	appinstallmanager.c \
+	appinstalloptions.c \
+	async.c \
+	classes.idl \
+	main.c

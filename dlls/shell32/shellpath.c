@@ -2620,6 +2620,31 @@ static HRESULT _SHGetProfilesValue(HKEY profilesKey, LPCWSTR szValueName,
     return hr;
 }
 
+/* WineExplorer: the profile folder that the machine has recorded for an account, ProfileList\\<SID>\\ProfileImagePath. It keeps its name when the account is
+ * renamed, as on Windows. Not for the one SID that every account has where there is no map of the accounts: a prefix that was copied names another
+ * account's folder there. */
+static BOOL get_recorded_profile( PSID sid, WCHAR path[MAX_PATH] )
+{
+    WCHAR name[MAX_PATH] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\", *sid_str;
+    DWORD type, size = (MAX_PATH - 1) * sizeof(WCHAR);
+    BOOL ret = FALSE;
+    HKEY key;
+
+    if (*GetSidSubAuthorityCount( sid ) == 5 && *GetSidSubAuthority( sid, 0 ) == SECURITY_NT_NON_UNIQUE && !*GetSidSubAuthority( sid, 1 ) &&
+        !*GetSidSubAuthority( sid, 2 ) && !*GetSidSubAuthority( sid, 3 )) return FALSE;
+    if (!ConvertSidToStringSidW( sid, &sid_str )) return FALSE;
+    lstrcatW( name, sid_str );
+    LocalFree( sid_str );
+    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, name, 0, KEY_READ | KEY_WOW64_64KEY, &key )) return FALSE;
+    if (!RegQueryValueExW( key, L"ProfileImagePath", NULL, &type, (BYTE *)path, &size ) && (type == REG_SZ || type == REG_EXPAND_SZ))
+    {
+        path[size / sizeof(WCHAR)] = 0;
+        ret = path[0] != 0;
+    }
+    RegCloseKey( key );
+    return ret;
+}
+
 /* Attempts to expand environment variables from szSrc into szDest, which is
  * assumed to be MAX_PATH characters in length.  Before referring to the
  * environment, handles a few variables directly, because the environment
@@ -2779,6 +2804,7 @@ static HRESULT _SHExpandEnvironmentStrings(HANDLE hToken, LPCWSTR szSrc, LPWSTR 
                     }
                     if (!have_profile)
 #endif
+                    if (!get_recorded_profile( token_user->User.Sid, szDest ))
                     {
                         lstrcpyW(szDest, szProfilesPrefix);
                         if (!LookupAccountSidW(NULL, token_user->User.Sid, user_name, &user_length,

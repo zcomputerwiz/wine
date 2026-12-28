@@ -180,6 +180,9 @@ extern unsigned int file_owner_rights( int unix_fd, struct stat *st );
 extern unsigned int fd_owner_limit( struct fd *fd );
 extern unsigned int file_owner_limit( struct object *obj );
 extern unsigned int dir_owner_limit( struct object *obj );
+extern int is_file_object( struct object *obj );
+extern int object_is_disk_file( struct object *obj );
+extern unsigned int fd_confined_access( struct fd *fd );
 
 /* the xattr helpers of fd.c (user.DOSATTRIB, user.WINEREPARSE), shared with stored_sd.c */
 extern int xattr_fset( int filedes, const char *name, const void *value, size_t size );
@@ -187,7 +190,8 @@ extern int xattr_get( const char *path, const char *name, void *value, size_t si
 extern int xattr_fget( int filedes, const char *name, void *value, size_t size );
 extern int xattr_fremove( int filedes, const char *name );
 
-/* WineExplorer stored descriptors (stored_sd.c, docs/STORED_FILE_DESCRIPTORS.md): read-back only */
+/* WineExplorer stored descriptors (stored_sd.c, docs/STORED_FILE_DESCRIPTORS.md): read-back, and for confined tokens
+ * the check (step 3) */
 extern const struct security_descriptor *stored_sd_get( int unix_fd, struct stat *st );
 extern int stored_sd_store( int unix_fd, const struct security_descriptor *sd, const mode_t *final );
 extern struct security_descriptor *stored_sd_before_set( int unix_fd, struct stat *st,
@@ -198,6 +202,14 @@ extern int stored_sd_after_set( int unix_fd, const struct security_descriptor *c
 extern int stored_sd_create_wanted( int dir_fd, const char *name, unsigned int disposition, int have_sd );
 extern struct security_descriptor *stored_sd_for_create( int dir_fd, const char *name, int is_dir,
                                                          const struct security_descriptor *sd );
+extern const struct security_descriptor *stored_sd_inherited( int unix_fd, const struct stat *st );
+extern const struct security_descriptor *stored_sd_object_inherited( struct object *obj );
+extern unsigned int stored_sd_label_denied( const struct security_descriptor *sd, unsigned int integrity );
+extern unsigned int stored_sd_check_label_set( const struct security_descriptor *sd, unsigned int set_info );
+extern int stored_sd_is_key( const struct stat *st );
+extern int stored_sd_is_key_name( int dir_fd, const char *leaf );
+extern void stored_sd_before_move( int unix_fd, const char *name );
+extern void stored_sd_low_folders( int dir, int package );
 extern int is_file_executable( const char *name );
 
 /* file mapping functions */

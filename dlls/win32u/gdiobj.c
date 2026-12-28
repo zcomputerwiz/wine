@@ -38,6 +38,7 @@
 
 #include "ntgdi_private.h"
 #include "wine/debug.h"
+#include "wine/server.h"
 #include "wine/unixlib.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(gdi);
@@ -48,6 +49,31 @@ static GDI_SHARED_MEMORY *gdi_shared;
 static GDI_HANDLE_ENTRY *next_free;
 static GDI_HANDLE_ENTRY *next_unused;
 static LONG debug_count;
+static unsigned int gdi_res_counts[2]; /* [0] = current, [1] = peak */
+
+/***********************************************************************
+ *           NtUserGetGuiResources  (win32u.@)
+ */
+DWORD WINAPI NtUserGetGuiResources( HANDLE process, DWORD flags )
+{
+    DWORD count = 0;
+    unsigned int status;
+
+    SERVER_START_REQ( get_gui_resources )
+    {
+        req->handle = wine_server_obj_handle( process );
+        req->flags = flags;
+        status = wine_server_call( req );
+        count = reply->count;
+    }
+    SERVER_END_REQ;
+    if (status)
+    {
+        RtlSetLastWin32Error( RtlNtStatusToDosError( status ) );
+        return 0;
+    }
+    return count;
+}
 
 static inline HGDIOBJ entry_to_handle( GDI_HANDLE_ENTRY *entry )
 {
@@ -570,6 +596,13 @@ static void init_gdi_shared(void)
         return;
     next_unused = gdi_shared->Handles + FIRST_GDI_HANDLE;
 
+    SERVER_START_REQ( set_gdi_handles_addr )
+    {
+        req->addr = wine_server_client_ptr( gdi_res_counts );
+        wine_server_call( req );
+    }
+    SERVER_END_REQ;
+
 #ifndef _WIN64
     if (NtCurrentTeb()->GdiBatchCount)
     {
@@ -744,6 +777,12 @@ HGDIOBJ alloc_gdi_handle( struct gdi_obj_header *obj, DWORD type, const struct g
     entry->Type    = entry->ExtType & 0x1f;
     if (++entry->Generation == 0x80) entry->Generation = 1;
     ret = entry_to_handle( entry );
+    {
+        unsigned int c = __atomic_load_n( &gdi_res_counts[0], __ATOMIC_RELAXED ) + 1;
+        __atomic_store_n( &gdi_res_counts[0], c, __ATOMIC_RELAXED );
+        if (c > __atomic_load_n( &gdi_res_counts[1], __ATOMIC_RELAXED ))
+            __atomic_store_n( &gdi_res_counts[1], c, __ATOMIC_RELAXED );
+    }
     pthread_mutex_unlock( &gdi_lock );
     TRACE( "allocated %s %p %u/%u\n", gdi_obj_type(type), ret,
            InterlockedIncrement( &debug_count ), GDI_MAX_HANDLE_COUNT );
@@ -764,12 +803,15 @@ void *free_gdi_handle( HGDIOBJ handle )
     pthread_mutex_lock( &gdi_lock );
     if ((entry = handle_entry( handle )))
     {
+        unsigned int c;
         TRACE( "freed %s %p %u/%u\n", gdi_obj_type( entry->ExtType << NTGDI_HANDLE_TYPE_SHIFT ),
                handle, InterlockedDecrement( &debug_count ) + 1, GDI_MAX_HANDLE_COUNT );
         object = entry_obj( entry );
         entry->Type = 0;
         entry->Object = (UINT_PTR)next_free;
         next_free = entry;
+        c = __atomic_load_n( &gdi_res_counts[0], __ATOMIC_RELAXED );
+        if (c) __atomic_store_n( &gdi_res_counts[0], c - 1, __ATOMIC_RELAXED );
     }
     pthread_mutex_unlock( &gdi_lock );
     return object;
