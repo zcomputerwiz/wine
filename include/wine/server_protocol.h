@@ -7167,7 +7167,7 @@ struct get_elevation_policy_reply
 {
     struct reply_header __header;
     int          enforced;
-    char __pad_12[4];
+    int          boot_mode;
 };
 
 

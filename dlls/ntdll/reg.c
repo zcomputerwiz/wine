@@ -114,6 +114,24 @@ BOOL CDECL __wine_elevation_enforced(void)
 }
 
 /******************************************************************************
+ *  __wine_boot_mode [NTDLL.@]
+ *
+ *  WEX_BOOT_* (wine/wex_bootmode.h), as the server has read it. A failed request is a normal start: then nothing is approved
+ *  without a prompt.
+ */
+int CDECL __wine_boot_mode(void)
+{
+    int mode = 0;
+
+    SERVER_START_REQ( get_elevation_policy )
+    {
+        if (!wine_server_call( req )) mode = reply->boot_mode;
+    }
+    SERVER_END_REQ;
+    return mode;
+}
+
+/******************************************************************************
  *  RtlpNtCreateKey [NTDLL.@]
  *
  *  See NtCreateKey.

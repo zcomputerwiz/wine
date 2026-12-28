@@ -40,6 +40,7 @@
 #include "lmerr.h"
 #include "wine/debug.h"
 #include "wine/wex_accounts_wire.h"
+#include "wine/wex_pipe.h"
 #include "wine/wex_session0_use.h"
 #include "wexaccounts.h"
 
@@ -55,6 +56,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(netapi32);
 
 #define TYPE_STANDARD  0
 #define TYPE_ADMIN     1
+
+/* for the whole call: the helper has 15 s for a request, the service waits about 10 for the accounts map to show a change */
+#define CALL_TIMEOUT_MS 60000
 
 static const WCHAR default_pipe[] = L"\\\\.\\pipe\\WexSession0\\accounts";
 
@@ -204,9 +208,10 @@ static DWORD wexa_call( WORD op, const struct frame *body, BYTE *reply, DWORD *r
     struct wexa_reply rep;
     WCHAR pipe_name[MAX_PATH];
     BYTE *in = NULL;
-    DWORD mode = PIPE_READMODE_MESSAGE, wrote, got = 0, err = 0, open_err = 0, i, blen = body ? body->len : 0;
-    HANDLE pipe = INVALID_HANDLE_VALUE;
+    DWORD got = 0, err = 0, open_err = 0, i, blen = body ? body->len : 0;
+    HANDLE pipe = INVALID_HANDLE_VALUE, event;
     BYTE *frame;
+    BOOL sent = FALSE;
 
     *status = WEXA_UNAVAILABLE;
     *reply_len = 0;
@@ -219,16 +224,13 @@ static DWORD wexa_call( WORD op, const struct frame *body, BYTE *reply, DWORD *r
     memcpy( frame, &req, sizeof(req) );
     if (blen) memcpy( frame + sizeof(req), body->data, blen );
 
+    /* about three seconds for a service that is just starting (wex_pipe_connect waits only for one that is busy) */
     for (i = 0; i < 10; i++)
     {
-        /* identification only: whoever serves the pipe learns who calls, and cannot act as the caller */
-        pipe = CreateFileW( pipe_name, GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING,
-                            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL );
-        if (pipe != INVALID_HANDLE_VALUE) break;
+        if ((pipe = wex_pipe_connect( pipe_name, 1000 )) != INVALID_HANDLE_VALUE) break;
         open_err = GetLastError();
         if (open_err == ERROR_ACCESS_DENIED) break;   /* retrying does not change the answer */
-        if (open_err == ERROR_PIPE_BUSY) WaitNamedPipeW( pipe_name, 1000 );
-        else Sleep( 300 );
+        if (open_err != ERROR_PIPE_BUSY) Sleep( 300 );
     }
     if (pipe == INVALID_HANDLE_VALUE)
     {
@@ -238,13 +240,17 @@ static DWORD wexa_call( WORD op, const struct frame *body, BYTE *reply, DWORD *r
         return open_err == ERROR_ACCESS_DENIED ? ERROR_ACCESS_DENIED : RPC_S_SERVER_UNAVAILABLE;
     }
 
-    SetNamedPipeHandleState( pipe, &mode, NULL, NULL );
     in = HeapAlloc( GetProcessHeap(), 0, sizeof(rep) + WEXA_MAX_FRAME );
-    if (!in) err = ERROR_NOT_ENOUGH_MEMORY;
-    else if (!WriteFile( pipe, frame, sizeof(req) + blen, &wrote, NULL ))
-        err = RPC_S_SERVER_UNAVAILABLE;
-    else if (!ReadFile( pipe, in, sizeof(rep) + WEXA_MAX_FRAME, &got, NULL ) || got < sizeof(rep))
-        err = RPC_S_SERVER_UNAVAILABLE;
+    event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    if (!in || !event) err = ERROR_NOT_ENOUGH_MEMORY;
+    else if ((err = wex_pipe_transact_deadline( pipe, frame, sizeof(req) + blen, in, sizeof(rep) + WEXA_MAX_FRAME, &got,
+                                                event, CALL_TIMEOUT_MS, &sent )) || got < sizeof(rep))
+    {
+        /* RPC's two codes: nobody was there; or the call broke off, and the change may have been made */
+        WARN( "the accounts service: error %lu, request %s\n", err, sent ? "sent" : "not sent" );
+        err = sent ? RPC_S_CALL_FAILED : RPC_S_SERVER_UNAVAILABLE;
+    }
+    if (event) CloseHandle( event );
     CloseHandle( pipe );
     SecureZeroMemory( frame, sizeof(req) + blen );   /* a new password's hash is in it */
     HeapFree( GetProcessHeap(), 0, frame );

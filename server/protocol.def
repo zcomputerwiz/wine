@@ -4966,6 +4966,7 @@ struct fd_desc
 @REQ(get_elevation_policy)
 @REPLY
     int          enforced;     /* elevation is enforced */
+    int          boot_mode;    /* WEX_BOOT_* (wine/wex_bootmode.h): with a Safe Mode start nobody is asked */
 @END
 
 /* WineExplorer B244: the user shared data's static fields, set once by the first process (clients cannot write it) */

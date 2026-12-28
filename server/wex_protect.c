@@ -64,6 +64,7 @@
 #include "session0.h"
 #include "e1s_token.h"
 #include "wex_secret.h"
+#include "wine/wex_protect_file.h"
 #include "accounts.h"
 #include "file.h"
 #include "handle.h"
@@ -73,23 +74,12 @@
 #define PREFIX_PROTECT_DIR  "wex/protect"
 #define HOME_PROTECT_DIR    ".local/share/wineexplorer/protect"
 #define MACHINE_FILE        "machine"
-#define SECRET_SIZE         32
+#define SECRET_SIZE         WEXPROT_SECRET_SIZE
 #define PLAIN_FILE_SIZE     (WEX_PROTECT_ID_SIZE + SECRET_SIZE)
-#define WEXPROT_MAX         65536
-#define WEXPROT_VERSION     1
-#define KCV_SIZE            16
-
-/* protector types and states of the WEXPROT file (4.8.2); others are skipped */
-#define PROTECTOR_PASSWORD      1
-#define PROTECTOR_FILE          2
-#define PROTECTOR_DOMAIN_BACKUP 3
-#define PROTECTOR_ACTIVE        0
-#define PROTECTOR_PENDING       1
-#define PROTECTOR_KEPT          2  /* a "file" protector that stays beside a password on purpose (4.8.5) */
+#define KCV_SIZE            WEXPROT_KCV_SIZE
 
 static const char derive_label[] = "WineDPAPI1";
 static const char kcv_label[] = "wex-kcv";
-static const char wexprot_magic[8] = { 'W','E','X','P','R','O','T',0 };
 
 /* "S-1-5-21-..." */
 static int sid_to_ascii( const struct sid *sid, char *buf, size_t size )
@@ -157,93 +147,52 @@ static unsigned int plain_secret( int dir_fd, const char *name, int make, unsign
     return STATUS_SUCCESS;
 }
 
-/* WEXPROT (4.8.2), all integers little endian:
- *   "WEXPROT\0", u16 version, u16 SID length, SID, u32 record count,
- *   per record: id (16), u64 creation time, kcv (16), u32 protector count,
- *     per protector: u16 type, u16 state, u32 payload length, payload.
- * A "file" protector's payload is the secret itself (32 bytes). */
-struct reader
-{
-    const unsigned char *p;
-    size_t left;
-};
-
-static const void *take( struct reader *r, size_t size )
-{
-    const unsigned char *ret = r->p;
-
-    if (r->left < size) return NULL;
-    r->p += size;
-    r->left -= size;
-    return ret;
-}
-
-static int take_u16( struct reader *r, unsigned int *val )
-{
-    const unsigned char *p = take( r, 2 );
-
-    if (!p) return 0;
-    *val = p[0] | p[1] << 8;
-    return 1;
-}
-
-static int take_u32( struct reader *r, unsigned int *val )
-{
-    const unsigned char *p = take( r, 4 );
-
-    if (!p) return 0;
-    *val = p[0] | p[1] << 8 | p[2] << 16 | (unsigned int)p[3] << 24;
-    return 1;
-}
-
-struct wexprot_record
+struct found_record
 {
     const unsigned char *id;
     const unsigned char *kcv;
-    const unsigned char *file_secret;  /* a "file" protector's secret, or NULL */
+    const unsigned char *file_secret;  /* of the first "file" protector whose check value is right, or NULL */
+    int                  wrong;        /* there are "file" protectors, and none is right */
 };
 
-/* the record WANT_ID names (the current one, the first, when NULL); 0 when the file is malformed or not SID's */
+/* the record WANT_ID names (the current one, the first, when NULL); 0 when the file is malformed or not SID's. The whole file is read, so
+ * that a malformed one is refused whichever record is asked for */
 static int wexprot_find( const unsigned char *data, size_t size, const struct sid *sid,
-                         const unsigned char *want_id, struct wexprot_record *rec, int *found )
+                         const unsigned char *want_id, struct found_record *found_rec, int *found )
 {
-    struct reader r = { data, size };
-    const unsigned char *magic, *file_sid;
-    unsigned int version, sid_size, count, i, j, nprot, type, state, len;
+    struct wexprot_protector_head prot;
+    struct wexprot_record_head rec;
+    struct wexprot_reader r;
+    unsigned char check[KCV_SIZE];
+    const uint8_t *file_sid;
+    size_t file_sid_len;
+    int ret, wanted;
 
     *found = 0;
-    if (!(magic = take( &r, sizeof(wexprot_magic) )) || memcmp( magic, wexprot_magic, sizeof(wexprot_magic) ) ||
-        !take_u16( &r, &version ) || version != WEXPROT_VERSION || !take_u16( &r, &sid_size ) ||
-        !(file_sid = take( &r, sid_size )) || sid_size != sid_len( sid ) || memcmp( file_sid, sid, sid_size ) ||
-        !take_u32( &r, &count ))
+    memset( found_rec, 0, sizeof(*found_rec) );
+    if (!wexprot_open( &r, data, size, &file_sid, &file_sid_len ) || file_sid_len != sid_len( sid ) ||
+        memcmp( file_sid, sid, file_sid_len ))
         return 0;
-    for (i = 0; i < count; i++)
+    while ((ret = wexprot_next_record( &r, &rec )) == 1)
     {
-        struct wexprot_record cur = { NULL, NULL, NULL };
-
-        if (!(cur.id = take( &r, WEX_PROTECT_ID_SIZE )) || !take( &r, 8 ) || !(cur.kcv = take( &r, KCV_SIZE )) ||
-            !take_u32( &r, &nprot ))
-            return 0;
-        for (j = 0; j < nprot; j++)
+        wanted = !*found && (!want_id || !memcmp( rec.id, want_id, WEX_PROTECT_ID_SIZE ));
+        if (wanted)
         {
-            const unsigned char *payload;
-
-            if (!take_u16( &r, &type ) || !take_u16( &r, &state ) || !take_u32( &r, &len ) ||
-                !(payload = take( &r, len )))
-                return 0;
-            if (type == PROTECTOR_FILE && state <= PROTECTOR_KEPT &&
-                len == SECRET_SIZE && !cur.file_secret)
-                cur.file_secret = payload;
-            /* PROTECTOR_PASSWORD and PROTECTOR_DOMAIN_BACKUP are opened by the logon step, not here; unknown types
-             * and states are skipped */
-        }
-        if (!*found && (want_id ? !memcmp( cur.id, want_id, WEX_PROTECT_ID_SIZE ) : i == 0))
-        {
-            *rec = cur;
+            found_rec->id = rec.id;
+            found_rec->kcv = rec.kcv;
             *found = 1;
         }
+        while ((ret = wexprot_next_protector( &r, &prot )) == 1)
+        {
+            /* a password and a domain controller's copy are opened by the logon step, not here */
+            if (!wanted || found_rec->file_secret || !wexprot_is_file_secret( &prot )) continue;
+            make_kcv( prot.payload, check );
+            if (wex_secret_equal( check, rec.kcv, KCV_SIZE )) found_rec->file_secret = prot.payload;
+            else found_rec->wrong = 1;
+        }
+        if (ret) return 0;
     }
-    return !r.left;  /* nothing after the last record (a versioned format) */
+    return !ret && wexprot_at_end( &r );
 }
 
 static size_t put_u16( unsigned char *p, unsigned int val ) { p[0] = val; p[1] = val >> 8; return 2; }
@@ -273,8 +222,8 @@ static size_t wexprot_new( unsigned char *buf, size_t size, const struct sid *si
     make_kcv( secret, kcv );
     memcpy( p, kcv, KCV_SIZE ); p += KCV_SIZE;
     p += put_u32( p, 1 );
-    p += put_u16( p, PROTECTOR_FILE );
-    p += put_u16( p, PROTECTOR_ACTIVE );
+    p += put_u16( p, WEXPROT_FILE );
+    p += put_u16( p, WEXPROT_ACTIVE );
     p += put_u32( p, SECRET_SIZE );
     memcpy( p, secret, SECRET_SIZE ); p += SECRET_SIZE;
     return p - buf;
@@ -324,7 +273,7 @@ static unsigned int own_secret( const struct sid *sid, int make, const unsigned 
 {
     static unsigned char data[WEXPROT_MAX];
     struct passwd *pw = getpwuid( getuid() );
-    struct wexprot_record rec;
+    struct found_record rec;
     char sid_str[160];
     unsigned char kcv[KCV_SIZE];
     unsigned int status;
@@ -377,19 +326,13 @@ static unsigned int own_secret( const struct sid *sid, int make, const unsigned 
         if (keyring_secret( sid_str, id, kcv, secret )) status = STATUS_SUCCESS;
         else if (rec.file_secret)
         {
-            unsigned char check[KCV_SIZE];
-
-            make_kcv( rec.file_secret, check );
-            if (wex_secret_equal( check, kcv, KCV_SIZE ))
-            {
-                memcpy( secret, rec.file_secret, SECRET_SIZE );
-                status = STATUS_SUCCESS;
-            }
-            else
-            {
-                fprintf( stderr, "wineserver: protect: a file protector of %s does not match its record\n", sid_str );
-                status = STATUS_NO_SUCH_LOGON_SESSION;
-            }
+            memcpy( secret, rec.file_secret, SECRET_SIZE );
+            status = STATUS_SUCCESS;
+        }
+        else if (rec.wrong)
+        {
+            fprintf( stderr, "wineserver: protect: no file protector of %s matches its record\n", sid_str );
+            status = STATUS_NO_SUCH_LOGON_SESSION;
         }
         else status = STATUS_NO_SUCH_LOGON_SESSION;  /* a password-bound record, not open in this session */
     }

@@ -1235,6 +1235,20 @@ static BOOL close_process_token( HANDLE process )
     return FALSE;
 }
 
+/* a connection to the broker without wex_pipe_connect, whose quality of service keeps the identity of the open: here who writes last counts */
+static HANDLE broker_connect_dynamic(void)
+{
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    WCHAR name[256];
+    HANDLE pipe;
+
+    broker_pipe_name( name, ARRAY_SIZE(name) );
+    WaitNamedPipeW( name, 5000 );
+    pipe = CreateFileW( name, GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL );
+    SetNamedPipeHandleState( pipe, &mode, NULL, NULL );
+    return pipe;
+}
+
 struct closed_child
 {
     BOOL  closed;       /* the child could close its token */
@@ -1247,18 +1261,13 @@ struct closed_child
 static void broker_child_closed( HANDLE mapping, HANDLE ready, HANDLE done )
 {
     struct closed_child *shared = MapViewOfFile( mapping, FILE_MAP_WRITE, 0, 0, 0 );
-    DWORD mode = PIPE_READMODE_MESSAGE;
     WCHAR name[256];
     HANDLE pipe;
 
     if (!shared) ExitProcess( 1 );
     broker_pipe_name( name, ARRAY_SIZE(name) );
     pipe = wex_pipe_connect( name, 5000 );
-    /* not with wex_pipe_connect, whose quality of service keeps the identity of the open: here who writes last counts */
-    WaitNamedPipeW( name, 5000 );
-    shared->lent = HandleToULong( CreateFileW( name, GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, 0, NULL,
-                                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL ) );
-    SetNamedPipeHandleState( ULongToHandle( shared->lent ), &mode, NULL, NULL );
+    shared->lent = HandleToULong( broker_connect_dynamic() );
     shared->closed = close_process_token( GetCurrentProcess() );
     shared->own_err = broker_raw( pipe, &shared->own_code );
     SetEvent( ready );
@@ -1332,6 +1341,29 @@ static void test_broker_closed( HANDLE token, BOOL restricted )
     winetest_pop_context();
 }
 
+/* the broker asks who writes for each request, not once for the connection: a restricted thread gets nothing out of a connection that has been
+ * served, and the program itself is served again after it */
+static void test_broker_second_writer( HANDLE restricted )
+{
+    HANDLE pipe = broker_connect_dynamic(), token;
+    DWORD err, code;
+    BOOL ret;
+
+    ok( pipe != INVALID_HANDLE_VALUE, "no connection, error %lu.\n", GetLastError() );
+    err = broker_raw( pipe, &code );
+    ok( !err && code != E_ACCESSDENIED, "the first request: got error %lu, code %#lx.\n", err, code );
+    ret = DuplicateTokenEx( restricted, TOKEN_QUERY | TOKEN_IMPERSONATE, NULL, SecurityImpersonation, TokenImpersonation, &token );
+    ok( ret, "DuplicateTokenEx failed: %lu.\n", GetLastError() );
+    ok( SetThreadToken( NULL, token ), "SetThreadToken failed: %lu.\n", GetLastError() );
+    err = broker_raw( pipe, &code );
+    RevertToSelf();
+    ok( !err && code == E_ACCESSDENIED, "a restricted thread's request: got error %lu, code %#lx.\n", err, code );
+    err = broker_raw( pipe, &code );
+    ok( !err && code != E_ACCESSDENIED, "the third request: got error %lu, code %#lx.\n", err, code );
+    CloseHandle( token );
+    CloseHandle( pipe );
+}
+
 /* sandboxed callers get no token, even of an account the user has: a restricted token, a low integrity token */
 static void test_broker_sandboxed(void)
 {
@@ -1351,6 +1383,7 @@ static void test_broker_sandboxed(void)
         code = run_child( restricted );
         ok( code == ((WebTokenRequestStatus_ProviderError << 16) | 0x0005), "restricted caller: got %#lx.\n", code );
         test_broker_closed( restricted, TRUE );
+        test_broker_second_writer( restricted );
         CloseHandle( restricted );
     }
     else ok( 0, "CreateRestrictedToken failed: %lu.\n", GetLastError() );

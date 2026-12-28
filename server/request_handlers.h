@@ -2819,6 +2819,7 @@ C_ASSERT( offsetof(struct set_thread_io_priority_request, io_priority) == 16 );
 C_ASSERT( sizeof(struct set_thread_io_priority_request) == 24 );
 C_ASSERT( sizeof(struct get_elevation_policy_request) == 16 );
 C_ASSERT( offsetof(struct get_elevation_policy_reply, enforced) == 8 );
+C_ASSERT( offsetof(struct get_elevation_policy_reply, boot_mode) == 12 );
 C_ASSERT( sizeof(struct get_elevation_policy_reply) == 16 );
 C_ASSERT( sizeof(struct set_user_shared_data_request) == 16 );
 C_ASSERT( offsetof(struct set_user_shared_data_version_request, build) == 12 );

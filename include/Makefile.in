@@ -1212,6 +1212,7 @@ SOURCES = \
 	wine/wex_accounts_status.h \
 	wine/wex_accounts_wire.h \
 	wine/wex_appx_record.h \
+	wine/wex_bootmode.h \
 	wine/wex_caller.h \
 	wine/wex_eventlog.h \
 	wine/wex_evtlog_write.h \
@@ -1235,6 +1236,7 @@ SOURCES = \
 	wine/wex_media_frames.h \
 	wine/wex_pipe.h \
 	wine/wex_place.h \
+	wine/wex_protect_file.h \
 	wine/wex_rpc_caller.h \
 	wine/wex_shell_start.h \
 	wine/wex_toast.h \
