@@ -23,6 +23,7 @@
 #define CONST_VTABLE
 
 #include "shlobj.h"
+#include "sddl.h"
 #include "wine/test.h"
 
 #define IDT_CHANGEFILETYPE 500
@@ -138,6 +139,7 @@ typedef struct {
     LONG OnOverwrite;
     LPCWSTR set_filename;
     BOOL set_filename_tried;
+    LPCWSTR change_folder, changing_folder;     /* for SetFolder in these events */
     FileDialogEventsTest events_test;
 } IFileDialogEventsImpl;
 
@@ -177,12 +179,26 @@ static HRESULT WINAPI IFileDialogEvents_fnOnFileOk(IFileDialogEvents *iface, IFi
     return S_OK;
 }
 
+static void set_folder_path(IFileDialog *pfd, const WCHAR *path)
+{
+    IShellItem *psi;
+    HRESULT hr;
+
+    hr = pSHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void**)&psi);
+    ok(hr == S_OK, "got 0x%08lx.\n", hr);
+    hr = IFileDialog_SetFolder(pfd, psi);
+    ok(hr == S_OK, "got 0x%08lx.\n", hr);
+    IShellItem_Release(psi);
+}
+
 static HRESULT WINAPI IFileDialogEvents_fnOnFolderChanging(IFileDialogEvents *iface,
                                                            IFileDialog *pfd,
                                                            IShellItem *psiFolder)
 {
     IFileDialogEventsImpl *This = impl_from_IFileDialogEvents(iface);
     This->OnFolderChanging++;
+    if(This->changing_folder && This->OnFolderChanging == 1)
+        set_folder_path(pfd, This->changing_folder);
     return S_OK;
 }
 
@@ -233,6 +249,10 @@ static HRESULT WINAPI IFileDialogEvents_fnOnFolderChange(IFileDialogEvents *ifac
     BOOL br;
     This->OnFolderChange++;
 
+    /* on Windows each call raises the event again */
+    if(This->change_folder && This->OnFolderChange < 5)
+        set_folder_path(pfd, This->change_folder);
+
     if(This->set_filename)
     {
         dlg_hwnd = get_hwnd_from_ifiledialog(pfd);
@@ -249,7 +269,8 @@ static HRESULT WINAPI IFileDialogEvents_fnOnFolderChange(IFileDialogEvents *ifac
         }
     }
 
-    if(This->events_test)
+    /* once: the window procedure would call itself */
+    if(This->events_test && This->OnFolderChange == 1)
     {
         WNDPROC oldwndproc;
 
@@ -954,13 +975,10 @@ static void test_basics(void)
     ok(hr == S_OK, "got 0x%08lx\n", hr);
 
     /* SetSaveAsItem */
-    todo_wine
-    {
     hr = IFileSaveDialog_SetSaveAsItem(pfsd, NULL);
     ok(hr == S_OK, "got 0x%08lx\n", hr);
     hr = IFileSaveDialog_SetSaveAsItem(pfsd, psidesktop);
     ok(hr == MK_E_NOOBJECT, "got 0x%08lx\n", hr);
-    }
 
     /** IFileDialog2 **/
 
@@ -2546,9 +2564,13 @@ static void test_customize_remove_from_empty_combobox(void)
 
 /* A dialog in which OK is pressed at once; the path of the result is written to path. In a save dialog a name without a
  * path tells in which folder it was; an empty name in a folder dialog takes the folder itself. */
+static const WCHAR *change_folder, *changing_folder, *save_as;
+static LONG folder_changes;
+
 static void run_dialog(const CLSID *clsid, FILEOPENDIALOGOPTIONS options, const GUID *client, const WCHAR *set_folder,
                        const WCHAR *default_folder, const WCHAR *name, WCHAR *path)
 {
+    IFileSaveDialog *sd;
     IFileDialogEvents *pfde;
     IFileDialog *fd;
     IShellItem *psi;
@@ -2579,7 +2601,27 @@ static void run_dialog(const CLSID *clsid, FILEOPENDIALOGOPTIONS options, const 
         ok(hr == S_OK, "got 0x%08lx.\n", hr);
         IShellItem_Release(psi);
     }
+    if(save_as)
+    {
+        hr = IFileDialog_QueryInterface(fd, &IID_IFileSaveDialog, (void**)&sd);
+        ok(hr == S_OK, "got 0x%08lx.\n", hr);
+        hr = pSHCreateItemFromParsingName(save_as, NULL, &IID_IShellItem, (void**)&psi);
+        ok(hr == S_OK, "got 0x%08lx.\n", hr);
+        hr = IFileSaveDialog_SetSaveAsItem(sd, psi);
+        ok(hr == S_OK, "got 0x%08lx.\n", hr);
+        IShellItem_Release(psi);
+        IFileSaveDialog_Release(sd);
+        hr = IFileDialog_GetFileName(fd, &str);
+        ok(hr == S_OK, "got 0x%08lx.\n", hr);
+        if(hr == S_OK)
+        {
+            ok(!lstrcmpW(str, wcsrchr(save_as, '\\') + 1), "got name %s.\n", wine_dbgstr_w(str));
+            CoTaskMemFree(str);
+        }
+    }
     pfde = IFileDialogEvents_Constructor();
+    impl_from_IFileDialogEvents(pfde)->change_folder = change_folder;
+    impl_from_IFileDialogEvents(pfde)->changing_folder = changing_folder;
     impl_from_IFileDialogEvents(pfde)->set_filename = name;
     /* without a result the dialog is closed, not left open */
     impl_from_IFileDialogEvents(pfde)->events_test = IFDEVENT_TEST2;
@@ -2587,6 +2629,7 @@ static void run_dialog(const CLSID *clsid, FILEOPENDIALOGOPTIONS options, const 
     ok(hr == S_OK, "got 0x%08lx.\n", hr);
     hr = IFileDialog_Show(fd, NULL);
     ok(hr == S_OK, "got 0x%08lx.\n", hr);
+    folder_changes = impl_from_IFileDialogEvents(pfde)->OnFolderChange;
     if(hr == S_OK && SUCCEEDED(IFileDialog_GetResult(fd, &psi)))
     {
         if(SUCCEEDED(IShellItem_GetDisplayName(psi, SIGDN_FILESYSPATH, &str)))
@@ -2599,6 +2642,18 @@ static void run_dialog(const CLSID *clsid, FILEOPENDIALOGOPTIONS options, const 
     IFileDialog_Unadvise(fd, cookie);
     IFileDialogEvents_Release(pfde);
     IFileDialog_Release(fd);
+}
+
+static BOOL set_folder_dacl(const WCHAR *path, const WCHAR *sddl)
+{
+    SECURITY_DESCRIPTOR *sd;
+    BOOL ret;
+
+    if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, (void**)&sd, NULL))
+        return FALSE;
+    ret = SetFileSecurityW(path, DACL_SECURITY_INFORMATION, sd);
+    LocalFree(sd);
+    return ret;
 }
 
 /* where a dialog starts (Windows 10 19045) */
@@ -2668,8 +2723,57 @@ static void test_last_folder(void)
         winetest_pop_context();
     }
 
+    /* SetFolder in the folder events */
+    change_folder = dirs[0];
+    run_dialog(&CLSID_FileSaveDialog, 0, &client1, dirs[0], NULL, L"new.tst", path);
+    swprintf(expect, MAX_PATH, L"%s\\new.tst", dirs[0]);
+    ok(!wcsicmp(path, expect), "got %s, expected %s.\n", wine_dbgstr_w(path), wine_dbgstr_w(expect));
+    ok(folder_changes == 1 || broken(folder_changes > 1) /* without end but for the test */, "got %ld changes.\n", folder_changes);
+    change_folder = dirs[1];
+    run_dialog(&CLSID_FileSaveDialog, 0, &client1, dirs[0], NULL, L"new.tst", path);
+    swprintf(expect, MAX_PATH, L"%s\\new.tst", dirs[1]);
+    ok(!wcsicmp(path, expect), "got %s, expected %s.\n", wine_dbgstr_w(path), wine_dbgstr_w(expect));
+    change_folder = NULL;
+    changing_folder = dirs[1];
+    run_dialog(&CLSID_FileSaveDialog, 0, &client1, dirs[0], NULL, L"new.tst", path);
+    swprintf(expect, MAX_PATH, L"%s\\new.tst", dirs[0]);
+    ok(!wcsicmp(path, expect), "got %s, expected %s.\n", wine_dbgstr_w(path), wine_dbgstr_w(expect));
+    changing_folder = NULL;
+
+    /* the document of a Save As */
+    swprintf(tmp, MAX_PATH, L"%s\\doc.tst", dirs[1]);
+    CloseHandle(CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+    save_as = tmp;
+    run_dialog(&CLSID_FileSaveDialog, 0, &client1, NULL, NULL, L"new.tst", path);
+    swprintf(expect, MAX_PATH, L"%s\\new.tst", dirs[1]);
+    ok(!wcsicmp(path, expect), "got %s, expected %s.\n", wine_dbgstr_w(path), wine_dbgstr_w(expect));
+    save_as = NULL;
+    DeleteFileW(tmp);
+
+    /* the last folder, which may not be listed any more */
+    if(set_folder_dacl(dirs[1], L"D:P(D;;FR;;;WD)(A;OICI;FA;;;WD)"))
+    {
+        WIN32_FIND_DATAW data;
+        HANDLE find;
+
+        swprintf(tmp, MAX_PATH, L"%s\\*", dirs[1]);
+        if((find = FindFirstFileW(tmp, &data)) != INVALID_HANDLE_VALUE)
+        {
+            FindClose(find);
+            skip("this user may list every folder.\n");
+        }
+        else
+        {
+            run_dialog(&CLSID_FileSaveDialog, 0, &client1, NULL, dirs[0], L"new.tst", path);
+            swprintf(expect, MAX_PATH, L"%s\\new.tst", dirs[0]);
+            ok(!wcsicmp(path, expect), "got %s, expected %s.\n", wine_dbgstr_w(path), wine_dbgstr_w(expect));
+        }
+        set_folder_dacl(dirs[1], L"D:P(A;OICI;FA;;;WD)");
+        run_dialog(&CLSID_FileSaveDialog, 0, &client1, dirs[1], NULL, L"new.tst", path);
+    }
+
     /* a folder that is gone does not count */
-    RemoveDirectoryW(dirs[1]);
+    ok(RemoveDirectoryW(dirs[1]), "error %lu.\n", GetLastError());
     run_dialog(&CLSID_FileSaveDialog, 0, &client1, NULL, dirs[0], L"new.tst", path);
     swprintf(expect, MAX_PATH, L"%s\\new.tst", dirs[0]);
     ok(!wcsicmp(path, expect), "got %s, expected %s.\n", wine_dbgstr_w(path), wine_dbgstr_w(expect));

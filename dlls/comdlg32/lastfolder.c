@@ -38,6 +38,10 @@
  * client GUID, which all programs share (measured on Windows 10 19045). GetOpenFileName belongs to them, except for a dialog
  * with a hook or a template, which has a memory of its own (filedlg.c). Both keys have a list like the one of the file history:
  * a value has the name with its end and then the data, the most recent is the first in MRUListEx.
+ *
+ * The data of a folder is its item id list and, for one of the file system, the path with its end behind it. The path is what
+ * counts then: every program of the user can write here, and an id list can name any class, which an elevated program must not
+ * make an object of.
  */
 #define DIALOG_MRU_MAX 50
 #define DIALOG_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ComDlg32\\"
@@ -120,43 +124,69 @@ static void save_data(const WCHAR *path, const GUID *client, const void *data, D
     free(value);
 }
 
-static BOOL id_list_is_valid(const BYTE *data, DWORD size)
+/* the size of the item id list at the start of the data, 0 when there is none */
+static DWORD get_id_list_size(const BYTE *data, DWORD size)
 {
+    DWORD pos = 0;
     USHORT len;
 
-    while (size >= sizeof(len))
+    while (size - pos >= sizeof(len))
     {
-        memcpy(&len, data, sizeof(len));
-        if (!len) return TRUE;
-        if (len < sizeof(len) || len > size) return FALSE;
-        data += len;
-        size -= len;
+        memcpy(&len, data + pos, sizeof(len));
+        if (!len) return pos + sizeof(len);
+        if (len < sizeof(len) || len > size - pos) return 0;
+        pos += len;
     }
-    return FALSE;
+    return 0;
+}
+
+static BOOL is_elevated(void)
+{
+    TOKEN_ELEVATION elevation;
+    DWORD size;
+    HANDLE token;
+    BOOL ret;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return TRUE;
+    ret = !GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) || elevation.TokenIsElevated;
+    CloseHandle(token);
+    return ret;
+}
+
+/* C:\folder or \\server\share, no ::{class} and no shell:name */
+static BOOL is_file_system_path(const WCHAR *path)
+{
+    if (path[0] == '\\' && path[1] == '\\') return TRUE;
+    return ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':' && path[2] == '\\';
 }
 
 /* the folder for the next dialog, or NULL: one that is not there any more does not count */
 IShellItem *last_folder_load(const GUID *client)
 {
     IShellItem *item = NULL;
-    WCHAR *path;
-    DWORD size;
+    WCHAR path[MAX_PATH];
+    DWORD size, id_size;
     BYTE *data;
 
     if (!(data = load_data(last_folder_key, client, &size))) return NULL;
-    if (!id_list_is_valid(data, size) ||
-        FAILED(SHCreateItemFromIDList((const ITEMIDLIST *)data, &IID_IShellItem, (void **)&item)))
-        item = NULL;
-    free(data);
-    if (item && SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path)))
+    if ((id_size = get_id_list_size(data, size)))
     {
-        if (!PathIsDirectoryW(path))
+        size -= id_size;
+        if (size)
         {
-            IShellItem_Release(item);
-            item = NULL;
+            if (size <= sizeof(path) && !(size % sizeof(WCHAR)))
+            {
+                memcpy(path, data + id_size, size);
+                if (!path[size / sizeof(WCHAR) - 1] && is_file_system_path(path) && PathIsDirectoryW(path) &&
+                    FAILED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item)))
+                    item = NULL;
+            }
         }
-        CoTaskMemFree(path);
+        /* a folder without a path, like My Computer */
+        else if (!is_elevated() && FAILED(SHCreateItemFromIDList((const ITEMIDLIST *)data, &IID_IShellItem, (void **)&item)))
+            item = NULL;
     }
+    free(data);
     return item;
 }
 
@@ -178,20 +208,35 @@ static BOOL is_temporary(const WCHAR *path)
 /* a folder in the one for temporary files is not remembered, the last one stays (Windows 10 19045) */
 void last_folder_save(const GUID *client, IShellItem *folder)
 {
+    DWORD id_size, path_size = 0;
     ITEMIDLIST *pidl = NULL;
-    BOOL skip = FALSE;
     WCHAR *path;
+    BYTE *data;
 
     /* by the path when there is one: the result of a dialog can be a simple item, which says that it is a file */
     if (SUCCEEDED(IShellItem_GetDisplayName(folder, SIGDN_FILESYSPATH, &path)))
     {
-        skip = is_temporary(path);
-        if (skip || FAILED(SHParseDisplayName(path, NULL, &pidl, 0, NULL))) pidl = NULL;
-        CoTaskMemFree(path);
+        if (is_temporary(path) || FAILED(SHParseDisplayName(path, NULL, &pidl, 0, NULL)))
+        {
+            CoTaskMemFree(path);
+            return;
+        }
+        path_size = (lstrlenW(path) + 1) * sizeof(WCHAR);
     }
-    if (skip) return;
-    if (!pidl && FAILED(SHGetIDListFromObject((IUnknown *)folder, &pidl))) return;
-    save_data(last_folder_key, client, pidl, ILGetSize(pidl));
+    else
+    {
+        path = NULL;
+        if (FAILED(SHGetIDListFromObject((IUnknown *)folder, &pidl))) return;
+    }
+    id_size = ILGetSize(pidl);
+    if ((data = malloc(id_size + path_size)))
+    {
+        memcpy(data, pidl, id_size);
+        if (path_size) memcpy(data + id_size, path, path_size);
+        save_data(last_folder_key, client, data, id_size + path_size);
+        free(data);
+    }
+    CoTaskMemFree(path);
     ILFree(pidl);
 }
 
@@ -249,6 +294,11 @@ void last_folder_save_path(const WCHAR *filename)
     IShellItem_Release(item);
 }
 
+static BOOL in_window_range(LONG value)
+{
+    return value >= -32768 && value <= 32767;
+}
+
 /* Gives a new dialog the size of the last one, and without an owner also its place; one with an owner stays where the owner is.
  * It is moved to where a monitor is now. */
 void last_rect_apply(const GUID *client, HWND hwnd)
@@ -262,7 +312,8 @@ void last_rect_apply(const GUID *client, HWND hwnd)
     if (!(data = load_data(last_rect_key, client, &size))) return;
     if (size == sizeof(*rect)) memcpy(rect, data, sizeof(*rect));
     free(data);
-    if (size != sizeof(*rect) || rect->right <= rect->left || rect->bottom <= rect->top) return;
+    if (size != sizeof(*rect) || !in_window_range(rect->left) || !in_window_range(rect->top) || !in_window_range(rect->right) ||
+        !in_window_range(rect->bottom) || rect->right <= rect->left || rect->bottom <= rect->top) return;
     if (GetWindow(hwnd, GW_OWNER) && GetWindowRect(hwnd, &place))
         OffsetRect(rect, place.left - rect->left, place.top - rect->top);
     if (!GetMonitorInfoW(MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST), &info)) return;
