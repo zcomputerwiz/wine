@@ -100,7 +100,8 @@ static void Graph_DrawCpuUsageGraph(HDC hDC, HWND hWnd)
     nBarsFree = nBars - nBarsUsed;
     if (TaskManagerSettings.ShowKernelTimes)
     {
-        nBarsUsedKernel = ((nBars * 2) * CpuKernelUsage) / 100;
+        /* in half bars, never more than are used */
+        nBarsUsedKernel = min(((nBars * 2) * CpuKernelUsage) / 100, nBarsUsed * 2);
         nBarsUsed -= (nBarsUsedKernel / 2);
     }
     else
@@ -124,8 +125,8 @@ static void Graph_DrawCpuUsageGraph(HDC hDC, HWND hWnd)
     if (nBarsFree < 0)     nBarsFree = 0;
     if (nBarsFree > nBars) nBarsFree = nBars;
 
-    if (nBarsUsedKernel < 0)     nBarsUsedKernel = 0;
-    if (nBarsUsedKernel > nBars) nBarsUsedKernel = nBars;
+    if (nBarsUsedKernel < 0)         nBarsUsedKernel = 0;
+    if (nBarsUsedKernel > nBars * 2) nBarsUsedKernel = nBars * 2;
 
     /*
      * Draw the "free" bars

@@ -184,7 +184,7 @@ static void set_status_parts(void)
 }
 
 /* A saved position whose size is from a session with a smaller DPI: made large enough for the pages, and moved
- * so that the window does not reach out of the monitor's work area where it did not before */
+ * so that the window does not reach out of the monitor's work area where it did not before; the title bar stays in it */
 static void enlarge_saved_rect(RECT *rect)
 {
     int dx = nMinimumWidth - (rect->right - rect->left), dy = nMinimumHeight - (rect->bottom - rect->top);
@@ -195,12 +195,12 @@ static void enlarge_saved_rect(RECT *rect)
     if (dx > 0)
     {
         rect->right += dx;
-        OffsetRect(rect, -max(0, min(dx, rect->right - mi.rcWork.right)), 0);
+        OffsetRect(rect, -max(0, min(min(dx, rect->right - mi.rcWork.right), rect->left - mi.rcWork.left)), 0);
     }
     if (dy > 0)
     {
         rect->bottom += dy;
-        OffsetRect(rect, 0, -max(0, min(dy, rect->bottom - mi.rcWork.bottom)));
+        OffsetRect(rect, 0, -max(0, min(min(dy, rect->bottom - mi.rcWork.bottom), rect->top - mi.rcWork.top)));
     }
 }
 
