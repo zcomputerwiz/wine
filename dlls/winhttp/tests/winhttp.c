@@ -4984,7 +4984,7 @@ struct login_connection
     SOCKET s;
     unsigned int number;
 };
-static LONG login_connections;
+static LONG login_connections, proxy_stopped;
 
 /* The answer is the number of the connection and its user, or "-". The path "/login" wants one. */
 static DWORD CALLBACK login_connection_thread(void *arg)
@@ -4995,6 +4995,7 @@ static DWORD CALLBACK login_connection_thread(void *arg)
     struct login_connection connection = *(struct login_connection *)arg;
     char buf[4096], auth[2048], user[32] = "-", body[64], status[512];
     BYTE token[1536];
+    BOOL proxy;
     DWORD size;
 
     free(arg);
@@ -5002,11 +5003,28 @@ static DWORD CALLBACK login_connection_thread(void *arg)
     {
         server_receive_request(connection.s, buf, sizeof(buf));
         if (!strchr(buf, ' ')) break;
-        find_header(buf, "Authorization: NTLM ", auth, sizeof(auth));
+        if (!strncmp(buf, "GET /websocket ", 15))
+        {
+            find_header(buf, "Sec-WebSocket-Key: ", auth, sizeof(auth));
+            create_websocket_accept(auth, status, sizeof(status));
+            sprintf(buf, "HTTP/1.1 101 Go on\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", status);
+            send(connection.s, buf, strlen(buf), 0);
+            /* any frame is answered with "hello" */
+            if (recv(connection.s, buf, sizeof(buf), 0) > 0) send(connection.s, "\x81\x05hello", 7, 0);
+            continue;
+        }
+        proxy = !strncmp(buf, "GET http://", 11);
+        find_header(buf, proxy ? "Proxy-Authorization: NTLM " : "Authorization: NTLM ", auth, sizeof(auth));
         size = sizeof(token);
         if (!CryptStringToBinaryA(auth, 0, CRYPT_STRING_BASE64, token, &size, NULL, NULL) || size < 12) token[8] = 0;
         strcpy(status, "200 OK\r\n");
-        if (token[8] == 1)
+        if (proxy && token[8] == 1)
+        {
+            if (!proxy_stopped++) break; /* the first login ends in the middle */
+            sprintf(status, "407 Go on\r\nProxy-Authenticate: NTLM %s\r\n", challenge);
+        }
+        else if (proxy && token[8] != 3) strcpy(status, "407 Who\r\nProxy-Authenticate: NTLM\r\n");
+        else if (token[8] == 1)
         {
             strcpy(user, "-");
             sprintf(status, "401 Go on\r\nWWW-Authenticate: NTLM %s\r\n", challenge);
@@ -5111,7 +5129,8 @@ static void test_connection_login(void)
     struct sockaddr_in addr = { AF_INET };
     int size = sizeof(addr), number, number2;
     char answer[64], user[32];
-    HINTERNET ses, ses2, con, req;
+    HINTERNET ses, ses2, con, con2, req;
+    WCHAR proxy[32];
     HANDLE thread;
     DWORD status;
     unsigned int i;
@@ -5177,6 +5196,69 @@ static void test_connection_login(void)
     }
     ok(login_connections == number || broken(login_connections > number) /* rarely */, "got connection %ld, expected %d\n", login_connections, number);
     WinHttpCloseHandle(req);
+
+    /* a login at a proxy that ends in the middle begins again when the request is sent again */
+    swprintf(proxy, ARRAY_SIZE(proxy), L"127.0.0.1:%u", ntohs(addr.sin_port));
+    ses2 = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy, NULL, 0);
+    ok(ses2 != NULL, "got error %lu\n", GetLastError());
+    con2 = WinHttpConnect(ses2, L"winetest.test", 80, 0);
+    ok(con2 != NULL, "got error %lu\n", GetLastError());
+    req = WinHttpOpenRequest(con2, NULL, L"/", NULL, NULL, NULL, 0);
+    ok(req != NULL, "got error %lu\n", GetLastError());
+    ret = WinHttpSetCredentials(req, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_NTLM, L"ann", L"any", NULL);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL);
+    ok(!ret, "unexpected success\n");
+    ok(GetLastError() == ERROR_WINHTTP_INVALID_SERVER_RESPONSE, "got error %lu\n", GetLastError());
+    status = send_and_receive(req);
+    ok(status == 200, "got status %lu\n", status);
+    ok(proxy_stopped == 2, "got %ld\n", proxy_stopped);
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(con2);
+    WinHttpCloseHandle(ses2);
+
+    /* the connection of a websocket is nobody else's */
+    for (i = 0; pWinHttpWebSocketCompleteUpgrade && i < 2; i++)
+    {
+        WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
+        HINTERNET socket;
+        DWORD len;
+
+        winetest_push_context("%s", i ? "sent again" : "read");
+        req = WinHttpOpenRequest(con, NULL, L"/websocket", NULL, NULL, NULL, 0);
+        ok(req != NULL, "got error %lu\n", GetLastError());
+        ret = WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
+        ok(ret, "got error %lu\n", GetLastError());
+        status = send_and_receive(req);
+        ok(status == 101, "got status %lu\n", status);
+        number = login_connections;
+        socket = pWinHttpWebSocketCompleteUpgrade(req, 0);
+        ok(socket != NULL, "got error %lu\n", GetLastError());
+        if (!i)
+        {
+            len = 0xdeadbeef;
+            ret = WinHttpReadData(req, answer, sizeof(answer), &len);
+            todo_wine ok(!ret && GetLastError() == ERROR_WINHTTP_OPERATION_CANCELLED, "got %d, error %lu\n", ret, GetLastError());
+        }
+        else
+        {
+            ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+            ok(ret, "got error %lu\n", GetLastError());
+            ok(login_connections > number, "got the connection of the websocket\n");
+        }
+        status = get_login_answer(ses, ntohs(addr.sin_port), L"/", NULL, FALSE, answer, sizeof(answer));
+        ok(status == 200, "got status %lu\n", status);
+        ok(atoi(answer) != number, "got the connection of the websocket\n");
+        status = pWinHttpWebSocketSend(socket, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (void *)"hi", 2);
+        ok(!status, "got error %lu\n", status);
+        len = 0;
+        status = pWinHttpWebSocketReceive(socket, answer, sizeof(answer), &len, &type);
+        ok(!status, "got error %lu\n", status);
+        ok(len == 5 && !memcmp(answer, "hello", 5), "got %lu bytes\n", len);
+        WinHttpCloseHandle(socket);
+        WinHttpCloseHandle(req);
+        winetest_pop_context();
+    }
     WinHttpCloseHandle(con);
     WinHttpCloseHandle(ses);
 

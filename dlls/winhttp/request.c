@@ -1984,6 +1984,17 @@ static WCHAR *build_proxy_connect_string( struct request *request )
     return ret;
 }
 
+/* a login that has been left in the middle can't go on with another connection */
+static void clear_proxy_login( struct request *request )
+{
+    int index;
+
+    if (!request->proxy_authinfo || request->proxy_authinfo->finished) return;
+    destroy_authinfo( request->proxy_authinfo );
+    request->proxy_authinfo = NULL;
+    if ((index = get_header_index( request, L"Proxy-Authorization", 0, TRUE )) >= 0) delete_header( request, index );
+}
+
 static DWORD read_reply( struct request *request );
 static void clear_response_headers( struct request *request );
 
@@ -2842,7 +2853,11 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
     TRACE( "request state %d.\n", request->state );
 
     /* nobody else gets the connection between the steps of a login */
-    if (!recursive) clear_authorization( request );
+    if (!recursive)
+    {
+        clear_authorization( request );
+        clear_proxy_login( request );
+    }
     else keep = is_connection_login( request->authinfo ) || is_connection_login( request->proxy_authinfo );
     request->reply_len = 0;
     request->proxy_connect_reply = FALSE;
@@ -3467,7 +3482,8 @@ static DWORD read_reply( struct request *request )
     }
 
     TRACE("raw headers: %s\n", debugstr_w(raw_headers));
-    if (!ret) request->netconn->unanswered = FALSE;
+    /* after 101 the connection belongs to the websocket, and after another 1xx the answer is still to come */
+    if (!ret && status_code[0] != '1') request->netconn->unanswered = FALSE;
     return ret;
 }
 
