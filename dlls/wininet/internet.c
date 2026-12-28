@@ -3786,8 +3786,8 @@ BOOL WINAPI InternetSetOptionA(HINTERNET hInternet, DWORD dwOption,
         prby = &prox[proxlen+1];
         MultiByteToWideChar( CP_ACP, 0, pi->lpszProxy, -1, prox, proxlen);
         MultiByteToWideChar( CP_ACP, 0, pi->lpszProxyBypass, -1, prby, prbylen);
-        piw->lpszProxy = prox;
-        piw->lpszProxyBypass = prby;
+        piw->lpszProxy = pi->lpszProxy ? prox : NULL;
+        piw->lpszProxyBypass = pi->lpszProxyBypass ? prby : NULL;
         }
         break;
     case INTERNET_OPTION_USER_AGENT:

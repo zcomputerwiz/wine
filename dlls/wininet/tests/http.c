@@ -3697,6 +3697,30 @@ static void test_proxy_settings_child(int port)
         InternetCloseHandle(session);
         winetest_pop_context();
     }
+
+    if (winetest_platform_is_wine)
+    {
+        INTERNET_PROXY_INFOA set = { INTERNET_OPEN_TYPE_PROXY, "https=localhost:1;localhost:2", NULL };
+
+        ret = InternetSetOptionA(NULL, INTERNET_OPTION_PROXY, &set, sizeof(set));
+        ok(ret, "got error %lu\n", GetLastError());
+        size = sizeof(buf);
+        ret = InternetQueryOptionA(NULL, INTERNET_OPTION_PROXY, buf, &size);
+        ok(ret, "got error %lu\n", GetLastError());
+        ok(info->dwAccessType == INTERNET_OPEN_TYPE_PROXY, "got type %lu\n", info->dwAccessType);
+        ok(!lstrcmpA(info->lpszProxy, set.lpszProxy), "got %s\n", debugstr_a(info->lpszProxy));
+        ok(!info->lpszProxyBypass, "got %s\n", debugstr_a(info->lpszProxyBypass));
+
+        set.lpszProxy = NULL;
+        ret = InternetSetOptionA(NULL, INTERNET_OPTION_PROXY, &set, sizeof(set));
+        ok(ret, "got error %lu\n", GetLastError());
+        size = sizeof(buf);
+        ret = InternetQueryOptionA(NULL, INTERNET_OPTION_PROXY, buf, &size);
+        ok(ret, "got error %lu\n", GetLastError());
+        ok(info->dwAccessType == INTERNET_OPEN_TYPE_DIRECT, "got type %lu\n", info->dwAccessType);
+        ok(!info->lpszProxy, "got %s\n", debugstr_a(info->lpszProxy));
+        ok(!info->lpszProxyBypass, "got %s\n", debugstr_a(info->lpszProxyBypass));
+    }
 }
 
 static void test_proxy_settings(int port)
