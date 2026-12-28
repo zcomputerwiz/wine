@@ -1,5 +1,5 @@
 MODULE    = qmgr.dll
-IMPORTS   = uuid winhttp ole32 advapi32
+IMPORTS   = uuid winhttp ole32 advapi32 crypt32 ntdll
 
 EXTRADLLFLAGS = -Wb,--prefer-native
 
@@ -9,7 +9,9 @@ SOURCES = \
 	factory.c \
 	file.c \
 	job.c \
+	local.c \
 	qmgr.c \
 	qmgr_local.idl \
 	rsrc.rc \
-	service.c
+	service.c \
+	store.c

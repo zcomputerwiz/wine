@@ -698,6 +698,99 @@ static void test_Cancel(void)
     ok(hr == BG_E_INVALID_STATE, "got 0x%08lx\n", hr);
 }
 
+/* Cancel removes what the job made, and nothing else */
+static void test_CancelKeepsTarget(void)
+{
+    HRESULT hr;
+
+    makeFile(test_remotePathA, "This is a WINE test file for BITS\n");
+    makeFile(test_remotePathB, "This was here before the job\n");
+    makeFile(test_localPathA, "This was here before the job\n");
+
+    hr = IBackgroundCopyJob_AddFile(test_job, test_remotePathA, test_localPathA);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    hr = IBackgroundCopyJob_Cancel(test_job);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    ok(GetFileAttributesW(test_localPathA) != INVALID_FILE_ATTRIBUTES, "the target is gone\n");
+    if (GetFileAttributesW(test_localPathA) != INVALID_FILE_ATTRIBUTES)
+        compareFiles(test_remotePathB, test_localPathA);
+
+    DeleteFileW(test_remotePathA);
+    DeleteFileW(test_remotePathB);
+    DeleteFileW(test_localPathA);
+}
+
+/* A cancelled job without a target of its own is cancelled without a complaint */
+static void test_CancelNoTarget(void)
+{
+    HRESULT hr;
+
+    makeFile(test_remotePathA, "This is a WINE test file for BITS\n");
+    DeleteFileW(test_localPathA);
+
+    hr = IBackgroundCopyJob_AddFile(test_job, test_remotePathA, test_localPathA);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    hr = IBackgroundCopyJob_Cancel(test_job);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    ok(GetFileAttributesW(test_localPathA) == INVALID_FILE_ATTRIBUTES, "there is a target\n");
+
+    DeleteFileW(test_remotePathA);
+}
+
+static void test_CompleteCancelled(void)
+{
+    BG_JOB_STATE state;
+    HRESULT hr;
+
+    hr = IBackgroundCopyJob_Cancel(test_job);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    hr = IBackgroundCopyJob_Complete(test_job);
+    ok(hr == BG_E_INVALID_STATE, "got 0x%08lx\n", hr);
+    state = BG_JOB_STATE_ERROR;
+    hr = IBackgroundCopyJob_GetState(test_job, &state);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    ok(state == BG_JOB_STATE_CANCELLED, "got %u\n", state);
+}
+
+/* The files keep the order in which they were added */
+static void test_FileOrder(void)
+{
+    BG_FILE_INFO files[2] =
+    {
+        {test_remotePathB, test_localPathB},
+        {test_remotePathA, test_remotePathB}
+    };
+    const WCHAR *expect[3];
+    IEnumBackgroundCopyFiles *enum_files;
+    IBackgroundCopyFile *file;
+    unsigned int i;
+    WCHAR *name;
+    HRESULT hr;
+
+    expect[0] = test_localPathA;
+    expect[1] = test_localPathB;
+    expect[2] = test_remotePathB;
+
+    hr = IBackgroundCopyJob_AddFile(test_job, test_remotePathA, test_localPathA);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    hr = IBackgroundCopyJob_AddFileSet(test_job, 2, files);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    hr = IBackgroundCopyJob_EnumFiles(test_job, &enum_files);
+    ok(hr == S_OK, "got 0x%08lx\n", hr);
+    for (i = 0; i < ARRAY_SIZE(expect); i++)
+    {
+        hr = IEnumBackgroundCopyFiles_Next(enum_files, 1, &file, NULL);
+        ok(hr == S_OK, "%u: got 0x%08lx\n", i, hr);
+        if (hr != S_OK) break;
+        hr = IBackgroundCopyFile_GetLocalName(file, &name);
+        ok(hr == S_OK, "%u: got 0x%08lx\n", i, hr);
+        ok(!lstrcmpiW(name, expect[i]), "%u: got %s, expected %s\n", i, wine_dbgstr_w(name), wine_dbgstr_w(expect[i]));
+        CoTaskMemFree(name);
+        IBackgroundCopyFile_Release(file);
+    }
+    IEnumBackgroundCopyFiles_Release(enum_files);
+}
+
 static void test_HttpOptions(void)
 {
     static const WCHAR winetestW[] = L"Wine: test\r\n";
@@ -870,6 +963,10 @@ START_TEST(job)
         test_EnumFiles,
         test_CompleteLocal,
         test_CompleteLocalURL,
+        test_CancelKeepsTarget,
+        test_CancelNoTarget,
+        test_CompleteCancelled,
+        test_FileOrder,
         test_Cancel, /* must be last */
         0
     };

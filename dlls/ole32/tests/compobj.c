@@ -4830,9 +4830,124 @@ static void test_CoRegisterActivationFilter(void)
     CoUninitialize();
 }
 
+static const CLSID CLSID_DeadServer = {0x3d5e9a71,0x5b0c,0x4c0e,{0x9f,0x26,0x71,0x0d,0x5f,0x8e,0x42,0xb6}};
+
+static void dead_server_child(BOOL own_class)
+{
+    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, "winetest_dead_server");
+    CLSID clsid = CLSID_DeadServer;
+    DWORD cookie;
+    HRESULT hr;
+
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (own_class) CoCreateGuid(&clsid);
+    hr = CoRegisterClassObject(&clsid, (IUnknown *)&Test_ClassFactory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &cookie);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    SetEvent(ready);
+    Sleep(30000);
+}
+
+/* the class object of a process that has ended is not registered any more */
+static void test_dead_server(void)
+{
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    char cmdline[MAX_PATH + 40];
+    IUnknown *unk;
+    HANDLE ready;
+    char **argv;
+    HRESULT hr;
+    DWORD ret;
+
+    winetest_get_mainargs(&argv);
+    ready = CreateEventA(NULL, FALSE, FALSE, "winetest_dead_server");
+    sprintf(cmdline, "\"%s\" compobj dead_server", argv[0]);
+    ret = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    ok(ret, "got error %lu\n", GetLastError());
+    ret = WaitForSingleObject(ready, 30000);
+    ok(!ret, "the child is not ready\n");
+
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    hr = CoGetClassObject(&CLSID_DeadServer, CLSCTX_LOCAL_SERVER, NULL, &IID_IUnknown, (void **)&unk);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    if (hr == S_OK) IUnknown_Release(unk);
+
+    TerminateProcess(pi.hProcess, 0);
+    ret = WaitForSingleObject(pi.hProcess, 30000);
+    ok(!ret, "the child does not end\n");
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(ready);
+
+    hr = CoGetClassObject(&CLSID_DeadServer, CLSCTX_LOCAL_SERVER, NULL, &IID_IUnknown, (void **)&unk);
+    ok(hr == REGDB_E_CLASSNOTREG, "got %#lx\n", hr);
+    CoUninitialize();
+}
+
+/* Nor is anything kept of servers whose classes nobody asks for again: a process can be opened as long as somebody has a handle. */
+static void test_dead_server_handles(void)
+{
+    static const CLSID clsid = {0x3d5e9a71,0x5b0c,0x4c0e,{0x9f,0x26,0x71,0x0d,0x5f,0x8e,0x42,0xb7}};
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    char cmdline[MAX_PATH + 40];
+    unsigned int i, j, left = 0;
+    HANDLE ready, process;
+    DWORD pids[5], ret, cookie;
+    char **argv;
+    HRESULT hr;
+
+    winetest_get_mainargs(&argv);
+    ready = CreateEventA(NULL, FALSE, FALSE, "winetest_dead_server");
+    sprintf(cmdline, "\"%s\" compobj dead_server own", argv[0]);
+    for (i = 0; i < ARRAY_SIZE(pids); i++)
+    {
+        ret = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        ok(ret, "got error %lu\n", GetLastError());
+        ret = WaitForSingleObject(ready, 30000);
+        ok(!ret, "the child is not ready\n");
+        TerminateProcess(pi.hProcess, 0);
+        ret = WaitForSingleObject(pi.hProcess, 30000);
+        ok(!ret, "the child does not end\n");
+        pids[i] = pi.dwProcessId;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(ready);
+
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    hr = CoRegisterClassObject(&clsid, (IUnknown *)&Test_ClassFactory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &cookie);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    /* others may look at a process that ends, for a moment */
+    for (j = 0; j < 20; j++)
+    {
+        for (i = left = 0; i < ARRAY_SIZE(pids); i++)
+        {
+            if (!(process = OpenProcess(SYNCHRONIZE, FALSE, pids[i]))) continue;
+            CloseHandle(process);
+            left++;
+        }
+        if (!left) break;
+        Sleep(100);
+    }
+    ok(!left, "%u processes are kept\n", left);
+    hr = CoRevokeClassObject(cookie);
+    ok(hr == S_OK, "got %#lx\n", hr);
+    CoUninitialize();
+}
+
 START_TEST(compobj)
 {
+    char **argv;
+    int argc;
+
     init_funcs();
+
+    if ((argc = winetest_get_mainargs(&argv)) >= 3 && !strcmp(argv[2], "dead_server"))
+    {
+        dead_server_child(argc > 3);
+        return;
+    }
 
     GetTempPathA(ARRAY_SIZE(testlib), testlib);
     SetCurrentDirectoryA(testlib);
@@ -4848,6 +4963,8 @@ START_TEST(compobj)
     test_CoCreateInstance();
     test_ole_menu();
     test_CoGetClassObject();
+    test_dead_server();
+    test_dead_server_handles();
     test_CoCreateInstanceEx();
     test_CoRegisterMessageFilter();
     test_CoRegisterPSClsid();
