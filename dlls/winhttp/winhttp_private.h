@@ -76,6 +76,7 @@ struct proxy_candidate
 struct session
 {
     struct object_header hdr;
+    LONG id;
     CRITICAL_SECTION cs;
     WCHAR *agent;
     DWORD access;
@@ -104,12 +105,11 @@ struct connect
     struct session *session;
     WCHAR *hostname;    /* final destination of the request */
     WCHAR *servername;  /* name of the server we directly connect to */
-    WCHAR *username;
-    WCHAR *password;
     INTERNET_PORT hostport;
     INTERNET_PORT serverport;
     struct sockaddr_storage sockaddr;
     BOOL resolved;
+    struct connect *parent; /* the program's, when this one is only for a request that was redirected */
 };
 
 struct netconn
@@ -119,6 +119,10 @@ struct netconn
     int socket;
     struct sockaddr_storage sockaddr;
     BOOL secure; /* SSL active on connection? */
+    LONG session_id;         /* who checked the certificate, and how */
+    DWORD secure_protocols;
+    DWORD security_flags;
+    BOOL check_revocation;
     struct hostdata *host;
     ULONGLONG keep_until;
     CtxtHandle ssl_ctx;
@@ -140,6 +144,7 @@ struct header
     WCHAR *field;
     WCHAR *value;
     BOOL is_request; /* part of request headers? */
+    BOOL is_credentials; /* made from the credentials, and not from the program */
 };
 
 enum auth_target
@@ -277,6 +282,8 @@ struct request
         WCHAR *username;
         WCHAR *password;
     } creds[TARGET_MAX][SCHEME_MAX];
+    WCHAR *username; /* for the server, set as options */
+    WCHAR *password;
     unsigned int websocket_receive_buffer_size;
     unsigned int websocket_send_buffer_size, websocket_set_send_buffer_size;
     int reply_len;
@@ -473,6 +480,7 @@ BOOL set_cookies( struct request *, const WCHAR * );
 DWORD add_cookie_headers( struct request * );
 DWORD add_request_headers( struct request *, const WCHAR *, DWORD, DWORD );
 void destroy_cookies( struct session * );
+struct connect *create_private_connect( struct connect * );
 BOOL set_server_for_hostname( struct connect *, const WCHAR *, INTERNET_PORT );
 DWORD resolve_request_proxies( struct request *, BOOL, struct proxy_candidate **, unsigned int * );
 void free_proxy_candidates( struct proxy_candidate *, unsigned int );

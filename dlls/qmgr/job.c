@@ -1268,12 +1268,24 @@ static HRESULT WINAPI http_options_SetSecurityFlags(
     ULONG Flags)
 {
     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJobHttpOptions(iface);
+    HRESULT hr = S_OK;
 
     TRACE("(%p)->(0x%08lx)\n", iface, Flags);
 
-    job->http_options.flags = Flags;
-    save_change(job);
-    return S_OK;
+    /* there are three policies, of which only one can be meant */
+    if ((Flags & ~VALID_SECURITY_FLAGS) ||
+        (Flags & BG_HTTP_REDIRECT_POLICY_MASK) == (BG_HTTP_REDIRECT_POLICY_ALLOW_REPORT | BG_HTTP_REDIRECT_POLICY_DISALLOW))
+        return E_NOTIMPL;
+
+    EnterCriticalSection(&job->cs);
+    if (is_job_done(job)) hr = BG_E_INVALID_STATE;
+    else
+    {
+        job->http_options.flags = Flags;
+        save_change(job);
+    }
+    LeaveCriticalSection(&job->cs);
+    return hr;
 }
 
 static HRESULT WINAPI http_options_GetSecurityFlags(
@@ -1426,6 +1438,11 @@ BOOL get_retry_time(BackgroundCopyJobImpl *job, DWORD *wait)
     return FALSE;
 }
 
+static BOOL needs_query(const BackgroundCopyFileImpl *file)
+{
+    return file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN && !file->no_size;
+}
+
 static BackgroundCopyFileImpl *next_file(BackgroundCopyJobImpl *job, BOOL unknown_size)
 {
     BackgroundCopyFileImpl *file, *ret = NULL;
@@ -1433,7 +1450,7 @@ static BackgroundCopyFileImpl *next_file(BackgroundCopyJobImpl *job, BOOL unknow
     EnterCriticalSection(&job->cs);
     LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
     {
-        if (file->transferred || (unknown_size && file->fileProgress.BytesTotal != BG_SIZE_UNKNOWN)) continue;
+        if (file->transferred || (unknown_size && !needs_query(file))) continue;
         ret = file;
         break;
     }
@@ -1447,7 +1464,7 @@ static HRESULT process_file(BackgroundCopyJobImpl *job, BackgroundCopyFileImpl *
     HRESULT hr = S_OK;
 
     job->progress = FALSE;
-    if (file->fileProgress.BytesTotal == BG_SIZE_UNKNOWN && (hr = query_file(file)) != S_OK) return hr;
+    if (needs_query(file) && (hr = query_file(file)) != S_OK) return hr;
     hr = transfer_file(file);
     if (job->progress)
     {
@@ -1468,7 +1485,7 @@ static HRESULT process_file(BackgroundCopyJobImpl *job, BackgroundCopyFileImpl *
     }
     /* A short trouble does not cost the whole delay. As on Windows only for a transfer that did not begin, and not again after the
      * delay. */
-    if (FAILED(hr) && is_transient_error(hr) && !job->progress && ++job->attempts < 4) return S_OK;
+    if (FAILED(hr) && is_transient_error(job, hr) && !job->progress && ++job->attempts < 4) return S_OK;
     return hr;
 }
 
@@ -1495,7 +1512,7 @@ void processJob(BackgroundCopyJobImpl *job)
     /* the sizes of all files first: when one can never be had, the others are not transferred for nothing */
     first = next_file(job, FALSE);
     while (hr == S_OK && (file = next_file(job, TRUE))) hr = query_file(file);
-    if (FAILED(hr) && file != first && is_transient_error(hr)) hr = S_OK;
+    if (FAILED(hr) && file != first && is_transient_error(job, hr)) hr = S_OK;
 
     for (;;)
     {
@@ -1511,7 +1528,7 @@ void processJob(BackgroundCopyJobImpl *job)
     now = GetTickCount64();
     if (FAILED(hr))
     {
-        state = is_transient_error(hr) && now - job->progress_time < (ULONGLONG)job->no_progress_timeout * 1000 ?
+        state = is_transient_error(job, hr) && now - job->progress_time < (ULONGLONG)job->no_progress_timeout * 1000 ?
                 BG_JOB_STATE_TRANSIENT_ERROR : BG_JOB_STATE_ERROR;
         job->failed_time = now;
         job->attempts = 4;

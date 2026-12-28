@@ -905,6 +905,28 @@ static void remove_header( struct request *request, const WCHAR *header, BOOL re
     if (index != -1) delete_header( request, index );
 }
 
+static void delete_credentials_header( struct request *request )
+{
+    unsigned int i;
+
+    for (i = 0; i < request->num_headers; i++)
+    {
+        if (!request->headers[i].is_credentials) continue;
+        delete_header( request, i );
+        break;
+    }
+}
+
+/* The program's own header stays, but isn't sent as long as there is one made from credentials. */
+static BOOL is_replaced_header( struct request *request, DWORD index )
+{
+    unsigned int i;
+
+    if (request->headers[index].is_credentials || wcsicmp( request->headers[index].field, L"Authorization" )) return FALSE;
+    for (i = 0; i < request->num_headers; i++) if (request->headers[i].is_credentials) return TRUE;
+    return FALSE;
+}
+
 DWORD process_header( struct request *request, const WCHAR *field, const WCHAR *value, DWORD flags, BOOL request_only )
 {
     int index;
@@ -912,10 +934,11 @@ DWORD process_header( struct request *request, const WCHAR *field, const WCHAR *
 
     TRACE( "%s: %s %#lx\n", debugstr_w(field), debugstr_w(value), flags );
 
-    if ((index = get_header_index( request, field, 0, request_only )) >= 0)
-    {
-        if (flags & WINHTTP_ADDREQ_FLAG_ADD_IF_NEW) return ERROR_WINHTTP_HEADER_ALREADY_EXISTS;
-    }
+    /* for the program there is no header that was made from its credentials */
+    index = get_header_index( request, field, 0, request_only );
+    if (index >= 0 && request->headers[index].is_credentials) index = get_header_index( request, field, 1, request_only );
+
+    if (index >= 0 && (flags & WINHTTP_ADDREQ_FLAG_ADD_IF_NEW)) return ERROR_WINHTTP_HEADER_ALREADY_EXISTS;
 
     if (flags & WINHTTP_ADDREQ_FLAG_REPLACE)
     {
@@ -1075,7 +1098,7 @@ static WCHAR *build_request_string( struct request *request )
 
     for (i = 0; i < request->num_headers; i++)
     {
-        if (request->headers[i].is_request)
+        if (request->headers[i].is_request && !is_replaced_header( request, i ))
             len += lstrlenW( request->headers[i].field ) + lstrlenW( request->headers[i].value ) + 4; /* '\r\n: ' */
     }
     len += 4; /* '\r\n\r\n' */
@@ -1090,7 +1113,7 @@ static WCHAR *build_request_string( struct request *request )
 
         for (i = 0; i < request->num_headers; i++)
         {
-            if (request->headers[i].is_request)
+            if (request->headers[i].is_request && !is_replaced_header( request, i ))
             {
                 lstrcatW( ret, L"\r\n" );
                 lstrcatW( ret, request->headers[i].field );
@@ -1649,8 +1672,8 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
         else
         {
             if (!has_auth_value) return FALSE;
-            username = request->connect->username;
-            password = request->connect->password;
+            username = request->username;
+            password = request->password;
         }
         break;
 
@@ -1849,10 +1872,44 @@ static BOOL do_authorization( struct request *request, DWORD target, DWORD schem
     auth_reply[len_scheme] = ' ';
     encode_base64( authinfo->data, authinfo->data_len, auth_reply + len_scheme + 1 );
 
-    flags = WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE;
-    ret = !process_header( request, auth_target, auth_reply, flags, TRUE );
+    if (target == WINHTTP_AUTH_TARGET_SERVER)
+    {
+        struct header hdr = { (WCHAR *)auth_target, auth_reply, TRUE };
+
+        delete_credentials_header( request );
+        if ((ret = !insert_header( request, &hdr ))) request->headers[request->num_headers - 1].is_credentials = TRUE;
+    }
+    else
+    {
+        flags = WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE;
+        ret = !process_header( request, auth_target, auth_reply, flags, TRUE );
+    }
     free( auth_reply );
     return ret;
+}
+
+/* what was made of the server's credentials for the last request */
+static void clear_authorization( struct request *request )
+{
+    delete_credentials_header( request );
+    destroy_authinfo( request->authinfo );
+    request->authinfo = NULL;
+}
+
+/* As on Windows, the server's credentials are good for one WinHttpSendRequest(), and not after a redirect. The proxy's stay. */
+static void clear_server_credentials( struct request *request )
+{
+    unsigned int i;
+
+    for (i = 0; i < SCHEME_MAX; i++)
+    {
+        free( request->creds[TARGET_SERVER][i].username );
+        free( request->creds[TARGET_SERVER][i].password );
+        request->creds[TARGET_SERVER][i].username = request->creds[TARGET_SERVER][i].password = NULL;
+    }
+    free( request->username );
+    free( request->password );
+    request->username = request->password = NULL;
 }
 
 static BOOL is_connect_header( const WCHAR *field )
@@ -2144,6 +2201,18 @@ static BOOL host_matches_target( const struct hostdata *iter, const WCHAR *targe
     return TRUE;
 }
 
+/* A request must not get a connection that it wouldn't have made itself. As on Windows, a session trusts the server of a
+ * connection that it has made, also when it wants to know more now; another one has to ask for the same checks. */
+static BOOL is_usable_connection( const struct netconn *netconn, const struct request *request )
+{
+    const struct session *session = request->connect->session;
+
+    if (!netconn->secure) return TRUE;
+    if (netconn->secure_protocols != session->secure_protocols) return FALSE;
+    return netconn->session_id == session->id || (netconn->security_flags == request->security_flags &&
+                                                  !netconn->check_revocation == !request->check_revocation);
+}
+
 static DWORD open_connection( struct request *request )
 {
     BOOL is_secure = request->hdr.flags & WINHTTP_FLAG_SECURE;
@@ -2276,11 +2345,15 @@ static DWORD open_connection( struct request *request )
 
         for (;;)
         {
+            struct netconn *cached;
+
             EnterCriticalSection( &connection_pool_cs );
-            if (!list_empty( &host->connections ))
+            LIST_FOR_EACH_ENTRY( cached, &host->connections, struct netconn, entry )
             {
-                netconn = LIST_ENTRY( list_head( &host->connections ), struct netconn, entry );
+                if (!is_usable_connection( cached, request )) continue;
+                netconn = cached;
                 list_remove( &netconn->entry );
+                break;
             }
             LeaveCriticalSection( &connection_pool_cs );
             if (!netconn) break;
@@ -2384,9 +2457,13 @@ static DWORD open_connection( struct request *request )
                 CertFreeCertificateContext( request->server_cert );
                 request->server_cert = NULL;
 
+                netconn->session_id = connect->session->id;
+                netconn->secure_protocols = connect->session->secure_protocols;
+                netconn->security_flags = request->security_flags;
+                netconn->check_revocation = request->check_revocation;
                 if ((ret = ensure_cred_handle( request )) ||
-                    (ret = netconn_secure_connect( netconn, connect->hostname, request->security_flags,
-                                                   &request->cred_handle, request->check_revocation, &failure )))
+                    (ret = netconn_secure_connect( netconn, connect->hostname, netconn->security_flags,
+                                                   &request->cred_handle, netconn->check_revocation, &failure )))
                 {
                     request->netconn = NULL;
                     free( addressW );
@@ -2661,7 +2738,7 @@ static char *build_wire_request( struct request *request, DWORD *len )
 
     for (i = 0; i < request->num_headers; i++)
     {
-        if (request->headers[i].is_request &&
+        if (request->headers[i].is_request && !is_replaced_header( request, i ) &&
             (plain_proxy || !is_proxy_only_header( request->headers[i].field )))
         {
             *len += str_to_wire( request->headers[i].field, -1, NULL, 0 ) + 2; /* ': ' */
@@ -2681,7 +2758,7 @@ static char *build_wire_request( struct request *request, DWORD *len )
 
         for (i = 0; i < request->num_headers; i++)
         {
-            if (request->headers[i].is_request &&
+            if (request->headers[i].is_request && !is_replaced_header( request, i ) &&
                 (plain_proxy || !is_proxy_only_header( request->headers[i].field )))
             {
                 *ptr++ = '\r';
@@ -2731,6 +2808,7 @@ static DWORD send_request( struct request *request, const WCHAR *headers, DWORD 
 
     TRACE( "request state %d.\n", request->state );
 
+    if (request->state != REQUEST_STATE_RECURSIVE_REQUEST) clear_authorization( request );
     request->reply_len = 0;
     request->proxy_connect_reply = FALSE;
     request->proxy_refused = FALSE;
@@ -3387,6 +3465,10 @@ static DWORD handle_redirect( struct request *request, DWORD status )
 
     if ((ret = get_redirect_url( request, &location, &len_loc ))) return ret;
 
+    /* they were for the address before, and headers of the program go along */
+    clear_authorization( request );
+    clear_server_credentials( request );
+
     memset( &uc, 0, sizeof(uc) );
     uc.dwStructSize = sizeof(uc);
     uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUrlPathLength = uc.dwExtraInfoLength = ~0u;
@@ -3454,6 +3536,17 @@ static DWORD handle_redirect( struct request *request, DWORD status )
         port = uc.nPort ? uc.nPort : (uc.nScheme == INTERNET_SCHEME_HTTPS ? 443 : 80);
         if (scheme_changed || wcsicmp( connect->hostname, hostname ) || connect->hostport != port)
         {
+            if (!connect->parent)
+            {
+                if (!(connect = create_private_connect( request->connect )))
+                {
+                    free( hostname );
+                    ret = ERROR_OUTOFMEMORY;
+                    goto end;
+                }
+                release_object( &request->connect->hdr );
+                request->connect = connect;
+            }
             free( connect->hostname );
             connect->hostname = hostname;
             connect->hostport = port;
@@ -3680,6 +3773,7 @@ done:
     if (!ret)
     {
         request->state = REQUEST_STATE_RESPONSE_RECEIVED;
+        clear_server_credentials( request );
         if (request->netconn) netconn_set_timeout( request->netconn, FALSE, request->receive_timeout );
     }
     if (async)
