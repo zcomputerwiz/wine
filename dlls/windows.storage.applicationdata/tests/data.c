@@ -379,6 +379,130 @@ static void check_known_folder( const char *name, HSTRING value, REFKNOWNFOLDERI
     CoTaskMemFree( path );
 }
 
+/* an object of the program in a composite value, which waits for another thread using the value when its last reference goes */
+struct waiting_value
+{
+    IInspectable IInspectable_iface;
+    LONG ref;
+    IMap_HSTRING_IInspectable *map;
+    DWORD wait_result;
+};
+
+static HRESULT WINAPI waiting_value_QueryInterface( IInspectable *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
+    {
+        IInspectable_AddRef( iface );
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI waiting_value_AddRef( IInspectable *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct waiting_value, IInspectable_iface )->ref );
+}
+
+static DWORD WINAPI map_size_thread( void *arg )
+{
+    UINT32 size;
+
+    IMap_HSTRING_IInspectable_get_Size( (IMap_HSTRING_IInspectable *)arg, &size );
+    return 0;
+}
+
+static ULONG WINAPI waiting_value_Release( IInspectable *iface )
+{
+    struct waiting_value *impl = CONTAINING_RECORD( iface, struct waiting_value, IInspectable_iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        HANDLE thread = CreateThread( NULL, 0, map_size_thread, impl->map, 0, NULL );
+
+        impl->wait_result = WaitForSingleObject( thread, 2000 );
+        CloseHandle( thread );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI waiting_value_GetIids( IInspectable *iface, ULONG *count, IID **iids )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI waiting_value_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI waiting_value_GetTrustLevel( IInspectable *iface, TrustLevel *level )
+{
+    return E_NOTIMPL;
+}
+
+static const IInspectableVtbl waiting_value_vtbl =
+{
+    waiting_value_QueryInterface, waiting_value_AddRef, waiting_value_Release,
+    waiting_value_GetIids, waiting_value_GetRuntimeClassName, waiting_value_GetTrustLevel,
+};
+
+static void test_composite_released_values(void)
+{
+    static const WCHAR *class_name = L"Windows.Storage.ApplicationDataCompositeValue";
+    static const char *names[] = { "Remove", "Clear", "Insert" };
+    IMap_HSTRING_IInspectable *map;
+    IInspectable *object;
+    HSTRING str, key;
+    boolean replaced;
+    unsigned int i;
+    HRESULT hr;
+
+    WindowsCreateString( class_name, wcslen( class_name ), &str );
+    hr = RoActivateInstance( str, &object );
+    WindowsDeleteString( str );
+    if (FAILED(hr))
+    {
+        win_skip( "%s is not available, hr %#lx.\n", wine_dbgstr_w( class_name ), hr );
+        return;
+    }
+    hr = IInspectable_QueryInterface( object, &IID_IMap_HSTRING_IInspectable, (void **)&map );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    WindowsCreateString( L"key", 3, &key );
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        /* static: with the fault the other thread can be there after the wait */
+        static struct waiting_value values[ARRAY_SIZE(names)];
+        struct waiting_value *value = &values[i];
+
+        value->IInspectable_iface.lpVtbl = &waiting_value_vtbl;
+        value->ref = 1;
+        value->map = map;
+        value->wait_result = 0xdeadbeef;
+        hr = IMap_HSTRING_IInspectable_Insert( map, key, &value->IInspectable_iface, &replaced );
+        if (FAILED(hr))
+        {
+            /* only what can be stored in the settings, perhaps */
+            win_skip( "an object of ours is not taken, hr %#lx.\n", hr );
+            break;
+        }
+        IInspectable_Release( &value->IInspectable_iface );
+        ok( value->ref == 1, "%s: got ref %ld.\n", names[i], value->ref );
+        if (i == 0) hr = IMap_HSTRING_IInspectable_Remove( map, key );
+        else if (i == 1) hr = IMap_HSTRING_IInspectable_Clear( map );
+        else hr = IMap_HSTRING_IInspectable_Insert( map, key, object, &replaced );
+        ok( hr == S_OK, "%s: got hr %#lx.\n", names[i], hr );
+        ok( !value->ref, "%s: got ref %ld.\n", names[i], value->ref );
+        ok( value->wait_result == WAIT_OBJECT_0, "%s: the other thread could not use the value, wait %lu.\n", names[i], value->wait_result );
+    }
+    IMap_HSTRING_IInspectable_Clear( map );
+    WindowsDeleteString( key );
+    IMap_HSTRING_IInspectable_Release( map );
+    IInspectable_Release( object );
+}
+
 static void test_AppDataPaths(void)
 {
     static const WCHAR *name = L"Windows.Storage.AppDataPaths";
@@ -524,6 +648,7 @@ START_TEST(data)
     test_UserDataPaths();
     test_ApplicationDataCompositeValue();
     test_composite_MapChanged();
+    test_composite_released_values();
 
     RoUninitialize();
 }

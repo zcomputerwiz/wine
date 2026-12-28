@@ -113,24 +113,29 @@ static ULONG WINAPI property_set_AddRef( IPropertySet *iface )
     return weak_reference_strong_add_ref( &impl_from_IPropertySet( iface )->weak_reference_source );
 }
 
-static void entries_clear( struct store *store )
+static void entry_free( struct entry *e )
+{
+    WindowsDeleteString( e->key );
+    if (e->value) IInspectable_Release( e->value );
+    free( e );
+}
+
+/* the values are the program's objects: like its handlers they are never released under the lock */
+static void entries_free( struct list *entries )
 {
     struct entry *e, *next;
 
-    LIST_FOR_EACH_ENTRY_SAFE( e, next, &store->entries, struct entry, entry )
+    LIST_FOR_EACH_ENTRY_SAFE( e, next, entries, struct entry, entry )
     {
         list_remove( &e->entry );
-        WindowsDeleteString( e->key );
-        if (e->value) IInspectable_Release( e->value );
-        free( e );
+        entry_free( e );
     }
-    store->size = 0;
 }
 
 static void store_release( struct store *store )
 {
     if (InterlockedDecrement( &store->ref )) return;
-    entries_clear( store );
+    entries_free( &store->entries );
     store->cs.DebugInfo->Spare[0] = 0;
     DeleteCriticalSection( &store->cs );
     free( store );
@@ -429,11 +434,9 @@ static HRESULT WINAPI map_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key 
     {
         list_remove( &e->entry );
         store->size--;
-        WindowsDeleteString( e->key );
-        if (e->value) IInspectable_Release( e->value );
-        free( e );
     }
     LeaveCriticalSection( &store->cs );
+    if (e) entry_free( e );
     if (SUCCEEDED(hr)) raise_map_changed( impl, 1 );
     return hr;
 }
@@ -441,6 +444,7 @@ static HRESULT WINAPI map_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key 
 static HRESULT WINAPI map_Clear( IMap_HSTRING_IInspectable *iface )
 {
     struct property_set *impl = impl_from_IMap_HSTRING_IInspectable( iface );
+    struct list entries = LIST_INIT( entries );
     struct store *store = impl->store;
     UINT32 count;
 
@@ -457,8 +461,10 @@ static HRESULT WINAPI map_Clear( IMap_HSTRING_IInspectable *iface )
     }
     EnterCriticalSection( &store->cs );
     count = store->size + 1;
-    entries_clear( store );
+    list_move_tail( &entries, &store->entries );
+    store->size = 0;
     LeaveCriticalSection( &store->cs );
+    entries_free( &entries );
     raise_map_changed( impl, count );
     return S_OK;
 }
@@ -820,6 +826,7 @@ HRESULT property_set_create_view( IPropertySet *iface, IPropertySet **out )
 HRESULT property_set_load( IPropertySet *iface, HSTRING key, IInspectable *value )
 {
     struct store *store = impl_from_IPropertySet( iface )->store;
+    IInspectable *old = NULL;
     struct entry *e;
     HRESULT hr = S_OK;
 
@@ -828,7 +835,7 @@ HRESULT property_set_load( IPropertySet *iface, HSTRING key, IInspectable *value
     EnterCriticalSection( &store->cs );
     if ((e = find_entry( store, key )))
     {
-        if (e->value) IInspectable_Release( e->value );
+        old = e->value;
         if ((e->value = value)) IInspectable_AddRef( value );
     }
     else if (!(e = calloc( 1, sizeof(*e) ))) hr = E_OUTOFMEMORY;
@@ -840,6 +847,7 @@ HRESULT property_set_load( IPropertySet *iface, HSTRING key, IInspectable *value
         store->size++;
     }
     LeaveCriticalSection( &store->cs );
+    if (old) IInspectable_Release( old );
     return hr;
 }
 
