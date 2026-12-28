@@ -543,6 +543,7 @@ struct wayland_win_data
     BOOL layered_attribs_set;
     BOOL maximized;                /* WS_MAXIMIZE and not minimized, at the last change of the window's place */
     BOOL own_maximized_size;       /* maximized, but not over its monitor's work area: an ordinary window for the compositor */
+    int opaque_bars[4];            /* menu bar and scroll bars of a glass frame, see wex_get_opaque_bars */
     RECT maximized_config_rect;    /* the window rectangle for the maximized size that the compositor asked for last */
     /* size of the window surface win32u last created for the window (WAYLAND_CreateWindowSurface) */
     int surface_width, surface_height;
