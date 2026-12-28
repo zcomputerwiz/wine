@@ -239,22 +239,42 @@ static BOOL RunDlg_SplitCommand(LPCWSTR cmdline, LPCWSTR dir, WCHAR **program, W
     return FALSE;
 }
 
+/* The name that Run says it did not find, as on Windows: up to the first space, except what stands in quotes before
+ * arguments */
+static WCHAR *RunDlg_ProgramName(const WCHAR *cmdline)
+{
+    WCHAR *line, *name, *end = NULL, *rest;
+    DWORD len;
+
+    if (!(len = ExpandEnvironmentStringsW(cmdline, NULL, 0)) || !(line = malloc(len * sizeof(WCHAR)))) return NULL;
+    ExpandEnvironmentStringsW(cmdline, line, len);
+    for (name = line; iswspace(*name); name++) ;
+    if (*name == '"' && (end = wcschr(++name, '"')))
+    {
+        for (rest = end + 1; iswspace(*rest); rest++) ;
+        if (!*rest) *end = 0, end = NULL;
+    }
+    if (!end) for (end = name; *end && !iswspace(*end); end++) ;
+    *end = 0;
+    memmove(line, name, (end - name + 1) * sizeof(WCHAR));
+    return line;
+}
+
 /* The error ShellExecuteEx shows (do_error_dialog) for a call made without its UI. The call is not made again to
- * show it: a call that failed may still have done something (a folder opened before its DDE conversation failed).
- * What is not found is named, in the message and as its title, as on Windows: it is mostly a typing error. */
+ * show it: a call that failed may still have done something (a folder opened before its DDE conversation failed). */
 static void RunDlg_ReportError(HWND hwnd, const WCHAR *line, UINT_PTR err, DWORD last_error)
 {
-    WCHAR msg[2048], format[512];
+    WCHAR msg[2048], *name;
 
-    msg[0] = 0;
-    if ((err == SE_ERR_FNF || err == SE_ERR_PNF) &&
-        LoadStringW(shell32_hInstance, IDS_RUNDLG_NOT_FOUND, format, ARRAY_SIZE(format)))
+    if (err == SE_ERR_FNF || err == SE_ERR_PNF)
     {
-        _snwprintf(msg, ARRAY_SIZE(msg), format, line);
-        msg[ARRAY_SIZE(msg) - 1] = 0;
-        MessageBoxW(hwnd, msg, line, MB_ICONERROR);
+        name = RunDlg_ProgramName(line);
+        SHELL_ShowNotFound(hwnd, name && *name ? name : line);
+        free(name);
         return;
     }
+
+    msg[0] = 0;
     if (err == SE_ERR_NOASSOC)
         LoadStringW(shell32_hInstance, IDS_SHLEXEC_NOASSOC, msg, ARRAY_SIZE(msg));
     else
@@ -340,12 +360,15 @@ static INT_PTR CALLBACK RunDlgProc (HWND hwnd, UINT message, WPARAM wParam, LPAR
                         if (!ok && (err == SE_ERR_FNF || err == SE_ERR_PNF) &&
                             RunDlg_SplitCommand(psz, sei.lpDirectory, &program, &params))
                         {
-                            sei.fMask = 0;
+                            /* its own error, except for a name in quotes with nothing behind it: see RunDlg_ProgramName */
+                            if (*params) sei.fMask = 0;
                             sei.lpFile = program;
                             sei.lpParameters = params;
                             ok = ShellExecuteExW( &sei );
+                            err = (UINT_PTR)sei.hInstApp;
+                            last_error = GetLastError();
                         }
-                        else if (!ok)
+                        if (!ok && (sei.fMask & SEE_MASK_FLAG_NO_UI))
                             RunDlg_ReportError(hwnd, psz, err, last_error);
                         free(program);
                         free(params);
