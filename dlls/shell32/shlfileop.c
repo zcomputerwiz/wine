@@ -58,7 +58,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(shell);
 #define DE_MANYSRC1DEST    0x72
 #define DE_DIFFDIR         0x73
 #define DE_ROOTDIR         0x74
-#define DE_OPCANCELLED     0x75
 #define DE_DESTSUBTREE     0x76
 #define DE_ACCESSDENIEDSRC 0x78
 #define DE_PATHTOODEEP     0x79
@@ -320,10 +319,9 @@ static BOOL SHELL_ConfirmDialogW(HWND hWnd, int nKindOfDialog, LPCWSTR szDir, FI
                 op->dwYesToAllMask |= (1 << nKindOfDialog);
                 ret = IDYES;
             }
-            if (ret == IDCANCEL)
-                op->bCancelled = TRUE;
-            if (ret != IDYES)
-                op->req->fAnyOperationsAborted = TRUE;
+            /* "No" leaves this one item out, which is not an abort (measured on Windows 11) */
+            if (ret != IDYES && ret != IDNO)
+                op->bCancelled = op->req->fAnyOperationsAborted = TRUE;
         }
         return ret == IDYES;
 }
@@ -1257,7 +1255,7 @@ static DWORD do_copy_move(FILE_OPERATION *op, const FILE_ENTRY *from, const FILE
         if (!(op->req->fFlags & FOF_NOCONFIRMATION)
                 && !SHELL_ConfirmDialogW(op->req->hwnd, target_is_dir ? ASK_OVERWRITE_FOLDER : ASK_OVERWRITE_FILE,
                         PathFindFileNameW(target), op))
-            return DE_OPCANCELLED;
+            return op->bCancelled ? ERROR_CANCELLED : ERROR_SUCCESS;
         merge = target_is_dir;
     }
     if (PathIsPrefixW(from->szFullPath, to->szFullPath))
@@ -1515,7 +1513,8 @@ int WINAPI SHFileOperationW(LPSHFILEOPSTRUCTW lpFileOp)
     /* Parse source file list. */
     memset(&flFrom, 0, sizeof(flFrom));
     parse_file_list(&flFrom, lpFileOp->pFrom, lpFileOp->wFunc == FO_DELETE);
-    op.bManyItems = (flFrom.dwNumFiles > 1);
+    /* one folder is many items too: its files are asked about one by one, and the user can answer for all or stop */
+    op.bManyItems = flFrom.dwNumFiles > 1 || flFrom.bAnyDirectories || flFrom.bAnyFromWildcard;
 
     memset(&flTo, 0, sizeof(flTo));
     if ((ret = parse_target_file_list(lpFileOp, flFrom.dwNumFiles, &flTo)) != ERROR_SUCCESS)

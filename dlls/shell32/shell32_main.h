@@ -139,6 +139,15 @@ HRESULT WINAPI new_menu_create(IUnknown *outer, REFIID iid, void **out);
 BOOL get_folder_shortcut_target(const WCHAR *folder, WCHAR *target);
 HRESULT create_shortcut(const WCHAR *target, const WCHAR *dir);   /* "Shortcut to target.lnk" in dir */
 
+/* filedrop.c: files dropped on a folder or the Recycle Bin */
+WCHAR *file_drop_paths(IDataObject *data);
+DWORD file_drop_menu(POINTL pt, DWORD allowed, DWORD preferred);
+DWORD file_drop_start(IDataObject *data, WCHAR *paths, const WCHAR *folder, DWORD effect, FILEOP_FLAGS flags);
+HRESULT get_item_drop_target(IShellFolder2 *parent, HWND hwnd, LPCITEMIDLIST item, void **out);
+BOOL drop_passes_file(const WCHAR *path);
+BOOL file_drop_has_drive(const WCHAR *paths);
+void set_moved_in_place(IDataObject *data);
+
 /* undo.c: Edit > Undo of the shell's file operations */
 enum undo_kind { UNDO_NONE, UNDO_RENAME, UNDO_MOVE, UNDO_COPY, UNDO_DELETE };
 void undo_begin(enum undo_kind kind);

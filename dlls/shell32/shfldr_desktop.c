@@ -413,8 +413,17 @@ static HRESULT WINAPI ISF_Desktop_fnCreateViewObject (IShellFolder2 * iface,
 
     if (IsEqualIID (riid, &IID_IDropTarget))
     {
-        WARN ("IDropTarget not implemented\n");
-        hr = E_NOTIMPL;
+        /* that of the folder with the desktop's files */
+        LPITEMIDLIST pidl = ILCreateFromPathW (This->sPathTarget);
+        IShellFolder *folder;
+
+        hr = E_FAIL;
+        if (pidl && SUCCEEDED (hr = IShellFolder2_BindToObject (iface, pidl, NULL, &IID_IShellFolder, (void **)&folder)))
+        {
+            hr = IShellFolder_CreateViewObject (folder, hwndOwner, riid, ppvOut);
+            IShellFolder_Release (folder);
+        }
+        ILFree (pidl);
     }
     else if (IsEqualIID (riid, &IID_IContextMenu))
     {
@@ -542,8 +551,7 @@ static HRESULT WINAPI ISF_Desktop_fnGetUIObjectOf (IShellFolder2 * iface,
     }
     else if (IsEqualIID (riid, &IID_IDropTarget) && (cidl >= 1))
     {
-        hr = IShellFolder2_QueryInterface (iface,
-                                          &IID_IDropTarget, (LPVOID *) & pObj);
+        hr = cidl == 1 ? get_item_drop_target (iface, hwndOwner, apidl[0], (void **)&pObj) : E_FAIL;
     }
     else if ((IsEqualIID(riid,&IID_IShellLinkW) ||
               IsEqualIID(riid,&IID_IShellLinkA)) && (cidl == 1))
