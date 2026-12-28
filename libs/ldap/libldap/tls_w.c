@@ -245,9 +245,14 @@ tlsw_session_connect( LDAP *ld, tls_session *session, const char *name_in )
 		}
 	}
 
+	/* tell the server why its certificate is refused */
+	if ( out_bufs[1].cbBuffer && out_bufs[1].pvBuffer )
+		tlsw_send( s->sbiod, out_bufs[1].pvBuffer, out_bufs[1].cbBuffer );
+
 done:
 	ber_memfree( in_bufs[0].pvBuffer );
 	FreeContextBuffer( out_bufs[0].pvBuffer );
+	FreeContextBuffer( out_bufs[1].pvBuffer );
 	return status == SEC_E_OK ? 0 : -1;
 }
 

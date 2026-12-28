@@ -1040,10 +1040,11 @@ static SECURITY_STATUS check_server_cert(struct schan_context *ctx, unsigned int
     else if (ctx->cred_flags & SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT)
         flags = CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT;
     else if (ctx->cred_flags & SCH_CRED_REVOCATION_CHECK_CHAIN_END_CERT) flags = CERT_CHAIN_REVOCATION_CHECK_END_CERT;
+    /* one time limit for the whole chain, or the server could hold the program as long as it likes */
+    if (flags) flags |= CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT;
 
     para.RequestedUsage.Usage.cUsageIdentifier = 1;
     para.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
-    para.dwUrlRetrievalTimeout = 15000;
     if (!CertGetCertificateChain(NULL, ctx->cert, NULL, ctx->cert->hCertStore, &para, flags, NULL, &chain))
     {
         WARN("refused: no chain for the certificate of server %s, error %#lx\n", debugstr_w(ctx->server), GetLastError());
@@ -1369,7 +1370,8 @@ static SECURITY_STATUS establish_context(
         params.check_cert = FALSE;
         ret = GNUTLS_CALL( handshake, &params );
     }
-    /* for a version of gnutls that doesn't stop at the certificate */
+    /* For a version of gnutls that doesn't stop at the certificate. It doesn't notice a renegotiation, whose
+     * certificate isn't checked then. */
     if (ret == SEC_E_OK && !ctx->manual && !ctx->checked && !params.control_token)
         ret = check_server_cert( ctx, &alert );
     if (alert)
@@ -1393,9 +1395,9 @@ static SECURITY_STATUS establish_context(
             alloc_buffer.pvBuffer = NULL;
         }
     }
-    else
+    else if (idx != -1)
     {
-        pOutput->pBuffers[0].cbBuffer = 0;
+        pOutput->pBuffers[idx].cbBuffer = 0;
     }
     RtlFreeHeap( GetProcessHeap(), 0, alloc_buffer.pvBuffer );
 
@@ -1414,6 +1416,7 @@ static SECURITY_STATUS establish_context(
         if (buffer->BufferType != SECBUFFER_ALERT) continue;
         if (alert) get_alert( ctx, alert, buffer, fContextReq & ISC_REQ_ALLOCATE_MEMORY );
         else buffer->cbBuffer = 0;
+        break;
     }
 
     if (bIsServer)
