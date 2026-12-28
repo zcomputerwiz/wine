@@ -1040,7 +1040,8 @@ static SECURITY_STATUS check_server_cert(struct schan_context *ctx, unsigned int
     else if (ctx->cred_flags & SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT)
         flags = CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT;
     else if (ctx->cred_flags & SCH_CRED_REVOCATION_CHECK_CHAIN_END_CERT) flags = CERT_CHAIN_REVOCATION_CHECK_END_CERT;
-    /* one time limit for the whole chain, or the server could hold the program as long as it likes */
+    /* One time limit for the whole chain, or the server could hold the program as long as it likes. This is meant,
+     * also if Windows should not ask for it here. */
     if (flags) flags |= CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT;
 
     para.RequestedUsage.Usage.cUsageIdentifier = 1;

@@ -2070,16 +2070,17 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
     {
         BOOL cache_only = !!(retrieval->flags & CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL);
         CRYPT_RETRIEVE_AUX_INFO info = { sizeof(info), NULL, MAX_ISSUER_SIZE };
-        unsigned int i, failures = 0;
+        unsigned int i, pass, failures = 0;
         CERT_CONTEXT *new_cert;
         HCERTSTORE new_store;
         ULONGLONG start;
         DWORD timeout;
 
-        for(i=0; i < urls->cUrl && failures < MAX_ISSUER_FAILURES; i++)
+        /* The cache first, and the server if that has nothing or another certificate. */
+        for(i=pass=0; i < urls->cUrl && failures < MAX_ISSUER_FAILURES; pass ? i++ : 0, pass = !pass)
         {
-            TRACE("Trying URL %s\n", debugstr_w(urls->rgwszUrl[i]));
-            if (is_failed_url(urls->rgwszUrl[i])) continue;
+            TRACE("Trying URL %s, %s\n", debugstr_w(urls->rgwszUrl[i]), pass ? "server" : "cache");
+            if (pass && (cache_only || is_failed_url(urls->rgwszUrl[i]))) continue;
 
             start = GetTickCount64();
             if (start >= retrieval->end_time)
@@ -2089,15 +2090,17 @@ static PCCERT_CONTEXT CRYPT_FindIssuer(const CertificateChainEngine *engine, con
             }
             timeout = retrieval->end_time - start;
             res = CryptRetrieveObjectByUrlW(urls->rgwszUrl[i], CONTEXT_OID_CERTIFICATE,
-             cache_only ? CRYPT_CACHE_ONLY_RETRIEVAL : CRYPT_AIA_RETRIEVAL,
+             pass ? CRYPT_WIRE_ONLY_RETRIEVAL | CRYPT_AIA_RETRIEVAL : CRYPT_CACHE_ONLY_RETRIEVAL,
              timeout, (void**)&new_cert, NULL, NULL, NULL, &info);
             if(!res)
             {
-                TRACE("CryptRetrieveObjectByUrlW failed: %lu\n", GetLastError());
-                if (cache_only) continue;
+                DWORD error = GetLastError();
+
+                TRACE("CryptRetrieveObjectByUrlW failed: %lu\n", error);
+                if (!pass) continue;
                 failures++;
                 /* an address that got less time than usual may be a good one */
-                if (GetTickCount64() - start < timeout || timeout > ISSUER_URL_TIMEOUT - 1000)
+                if ((error != ERROR_TIMEOUT && error != ERROR_INTERNET_TIMEOUT) || timeout > ISSUER_URL_TIMEOUT - 1000)
                     add_failed_url(urls->rgwszUrl[i]);
                 continue;
             }
