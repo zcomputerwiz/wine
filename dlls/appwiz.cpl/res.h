@@ -74,6 +74,7 @@
 #define IDS_INVALID_SHA        16
 #define IDS_WAIT_COMPLETE      17
 #define IDS_DOWNLOAD_FAILED    18
+#define IDS_NEEDS_ADMIN        19
 
 /* Create Shortcut wizard (createlink.c) */
 #define IDD_LINK_LOCATION   1300

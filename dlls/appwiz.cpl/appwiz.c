@@ -136,6 +136,18 @@ static WCHAR *get_reg_str(HKEY hkey, const WCHAR *value)
     return ret;
 }
 
+/* a command line of an entry; RegGetValue replaces the variables of a REG_EXPAND_SZ value */
+static WCHAR *get_reg_command(HKEY hkey, const WCHAR *value)
+{
+    DWORD size;
+    WCHAR *ret;
+
+    if (RegGetValueW(hkey, NULL, value, RRF_RT_REG_SZ, NULL, NULL, &size) || !(ret = malloc(size))) return NULL;
+    if (!RegGetValueW(hkey, NULL, value, RRF_RT_REG_SZ, NULL, ret, &size)) return ret;
+    free(ret);
+    return NULL;
+}
+
 /******************************************************************************
  * Name       : ReadApplicationsFromRegistry
  * Description: Creates a linked list of uninstallable applications from the
@@ -149,7 +161,7 @@ static BOOL ReadApplicationsFromRegistry(HKEY root, BOOL machine)
     HKEY hkeyApp;
     int i;
     static int id = 0;
-    DWORD sizeOfSubKeyName, displen, uninstlen;
+    DWORD sizeOfSubKeyName, displen;
     DWORD dwNoModify, dwType, value, size;
     WCHAR subKeyName[256];
     WCHAR *command;
@@ -171,7 +183,6 @@ static BOOL ReadApplicationsFromRegistry(HKEY root, BOOL machine)
             continue;
         }
         displen = 0;
-        uninstlen = 0;
         if (!RegQueryValueExW(hkeyApp, L"DisplayName", 0, 0, NULL, &displen))
         {
             size = sizeof(value);
@@ -183,12 +194,7 @@ static BOOL ReadApplicationsFromRegistry(HKEY root, BOOL machine)
                 if (!(command = malloc(len * sizeof(WCHAR)))) goto err;
                 wsprintfW(command, L"msiexec /x%s", subKeyName);
             }
-            else if (!RegQueryValueExW(hkeyApp, L"UninstallString", 0, 0, NULL, &uninstlen))
-            {
-                if (!(command = malloc(uninstlen))) goto err;
-                RegQueryValueExW(hkeyApp, L"UninstallString", 0, 0, (BYTE *)command, &uninstlen);
-            }
-            else
+            else if (!(command = get_reg_command(hkeyApp, L"UninstallString")))
             {
                 RegCloseKey(hkeyApp);
                 sizeOfSubKeyName = ARRAY_SIZE(subKeyName);
@@ -274,11 +280,7 @@ static BOOL ReadApplicationsFromRegistry(HKEY root, BOOL machine)
                     if (!(info->path_modify = malloc(len * sizeof(WCHAR)))) goto err;
                     wsprintfW(info->path_modify, L"msiexec /i%s", subKeyName);
                 }
-                else if (!RegQueryValueExW(hkeyApp, L"ModifyPath", 0, 0, NULL, &displen))
-                {
-                    if (!(info->path_modify = malloc(displen))) goto err;
-                    RegQueryValueExW(hkeyApp, L"ModifyPath", 0, 0, (BYTE *)info->path_modify, &displen);
-                }
+                else info->path_modify = get_reg_command(hkeyApp, L"ModifyPath");
             }
 
             /* registry key */
@@ -517,7 +519,7 @@ static HANDLE run_uninstaller(HWND hwnd, int id, DWORD button)
             WCHAR *cmd = modify ? iter->path_modify : iter->path;
             WCHAR image[MAX_PATH];
             HANDLE process = NULL;
-            DWORD err;
+            DWORD err, size;
 
             TRACE("Uninstalling %s (%s)\n", wine_dbgstr_w(iter->title),
                 wine_dbgstr_w(iter->path));
@@ -532,9 +534,13 @@ static HANDLE run_uninstaller(HWND hwnd, int id, DWORD button)
                 /* the program is there, so its entry has to stay. CreateProcess does not find a program that the user
                  * may not read */
                 if (err == ERROR_FILE_NOT_FOUND) err = ERROR_ACCESS_DENIED;
-                if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, 0,
-                        errormsg, ARRAY_SIZE(errormsg), NULL))
-                    MessageBoxW(hwnd, errormsg, iter->title, MB_OK | MB_ICONSTOP);
+                /* what a standard user who needs the rights gets from ShellExecuteEx: no prompt offers them another account */
+                if (err == ERROR_NOT_SUPPORTED)
+                    size = LoadStringW(hInst, IDS_NEEDS_ADMIN, errormsg, ARRAY_SIZE(errormsg));
+                else
+                    size = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, 0,
+                            errormsg, ARRAY_SIZE(errormsg), NULL);
+                if (size) MessageBoxW(hwnd, errormsg, iter->title, MB_OK | MB_ICONSTOP);
             }
             else
             {
