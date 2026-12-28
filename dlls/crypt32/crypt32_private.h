@@ -462,11 +462,12 @@ CONTEXT_PROPERTY_LIST *ContextPropertyList_Create(void);
 BOOL ContextPropertyList_FindProperty(CONTEXT_PROPERTY_LIST *list, DWORD id,
  PCRYPT_DATA_BLOB blob);
 
-/* The same with a copy of the data, for lists that other threads may change.
- * Free it with CryptMemFree.
+/* The same for lists that other threads may change: copies the value to data, or
+ * gives its size if data is NULL. Returns FALSE if there is no such property;
+ * *ret is what the function that reads a property returns if there is one.
  */
-BOOL ContextPropertyList_CopyProperty(CONTEXT_PROPERTY_LIST *list, DWORD id,
- PCRYPT_DATA_BLOB blob);
+BOOL ContextPropertyList_GetProperty(CONTEXT_PROPERTY_LIST *list, DWORD id,
+ void *data, DWORD *size, BOOL *ret);
 
 BOOL ContextPropertyList_SetProperty(CONTEXT_PROPERTY_LIST *list, DWORD id,
  const BYTE *pbData, size_t cbData);
