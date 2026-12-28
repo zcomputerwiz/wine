@@ -826,6 +826,13 @@ typedef struct
 typedef struct
 {
     ULONG Flags;
+    ULONG SequenceNo;
+    ULONG PortContext;
+} ALPC_BASIC_INFORMATION32;
+
+typedef struct
+{
+    ULONG Flags;
     ULONG SectionHandle;
     ULONG ViewBase;
     ULONG ViewSize;

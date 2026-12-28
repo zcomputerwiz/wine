@@ -1923,22 +1923,6 @@ void WINAPI RtlGetDeviceFamilyInfoEnum(ULONGLONG *version, DWORD *family, DWORD 
 }
 
 /*********************************************************************
- *           NtQueryWnfStateData [NTDLL.@]
- *
- * Windows Notification Facility: not implemented; every state reads as never published (no data, change stamp 0).
- * The imports of dwmcorei.dll of the Windows App Runtime need the three functions to load.
- */
-NTSTATUS WINAPI NtQueryWnfStateData(const void *state_name, const void *type_id, const void *scope, ULONG *change_stamp,
-                                    void *buffer, ULONG *size)
-{
-    FIXME("%p %p %p %p %p %p: stub\n", state_name, type_id, scope, change_stamp, buffer, size);
-
-    if (change_stamp) *change_stamp = 0;
-    if (size) *size = 0;
-    return STATUS_SUCCESS;
-}
-
-/*********************************************************************
  *           RtlSubscribeWnfStateChangeNotification [NTDLL.@]
  */
 NTSTATUS WINAPI RtlSubscribeWnfStateChangeNotification(void **subscription, const void *state_name, ULONG change_stamp,

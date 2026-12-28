@@ -400,3 +400,33 @@ NTSTATUS WINAPI NtAlpcImpersonateClientOfPort( HANDLE port_handle, ALPC_PORT_MES
     SERVER_END_REQ;
     return status;
 }
+
+NTSTATUS WINAPI NtAlpcQueryInformation( HANDLE port_handle, ALPC_PORT_INFORMATION_CLASS class, void *info,
+                                        ULONG length, ULONG *ret_length )
+{
+    FIXME( "%p, %d, %p, %u, %p: semi-stub\n", port_handle, class, info, (int)length, ret_length );
+
+    if (class != AlpcBasicInformation) return STATUS_INVALID_INFO_CLASS;
+    if (length < sizeof(ALPC_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+    memset( info, 0, sizeof(ALPC_BASIC_INFORMATION) );
+    if (ret_length) *ret_length = sizeof(ALPC_BASIC_INFORMATION);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WINAPI NtAlpcCreateSecurityContext( HANDLE port_handle, ULONG flags, ALPC_SECURITY_ATTR *attr )
+{
+    static LONG counter;
+
+    FIXME( "%p, %#x, %p: semi-stub\n", port_handle, (int)flags, attr );
+
+    if (!attr) return STATUS_INVALID_PARAMETER;
+    /* the context handle of a security attribute only has to be a value that the sender gives back */
+    attr->ContextHandle = ULongToHandle( InterlockedIncrement( &counter ) * 4 );
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WINAPI NtAlpcDeleteSecurityContext( HANDLE port_handle, ULONG flags, HANDLE context )
+{
+    FIXME( "%p, %#x, %p: semi-stub\n", port_handle, (int)flags, context );
+    return STATUS_SUCCESS;
+}
