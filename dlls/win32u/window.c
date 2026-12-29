@@ -2266,6 +2266,24 @@ struct surface_region
     SIZE size;                       /* of the window's visible part, 0: not known */
 };
 
+/* The frame of a maximized window lies outside its monitor. Where another monitor is there, it is not shown on that one (BINT-82).
+ * FALSE when nothing has to be cut off, else the part to show, from the upper left corner of the window's visible part. Called
+ * with the WND pointer. */
+static BOOL get_maximized_part( const WND *win, RECT *part )
+{
+    RECT monitor, virtual_rect;
+    UINT dpi;
+
+    if ((win->dwStyle & (WS_MAXIMIZE | WS_MINIMIZE | WS_CHILD)) != WS_MAXIMIZE) return FALSE;
+    dpi = get_dpi_for_window( win->handle );
+    monitor = monitor_info_from_rect( win->rects.window, dpi ).rcMonitor;
+    if (!intersect_rect( part, &monitor, &win->rects.visible ) || EqualRect( part, &win->rects.visible )) return FALSE;
+    virtual_rect = get_virtual_screen_rect( dpi, MDT_DEFAULT );
+    if (EqualRect( &monitor, &virtual_rect )) return FALSE;
+    OffsetRect( part, -win->rects.visible.left, -win->rects.visible.top );
+    return TRUE;
+}
+
 /***********************************************************************
  *           get_surface_region
  */
@@ -2273,7 +2291,7 @@ static void get_surface_region( HWND hwnd, struct surface_region *sr )
 {
     WND *win = get_win_ptr( hwnd );
     HRGN region, shape = 0;
-    RECT visible;
+    RECT visible, part;
 
     memset( sr, 0, sizeof(*sr) );
     if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return;
@@ -2286,6 +2304,16 @@ static void get_surface_region( HWND hwnd, struct surface_region *sr )
         NtGdiCombineRgn( shape, shape, region, RGN_AND );
         if (win->dwExStyle & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
         NtGdiDeleteObjectApp( region );
+    }
+    if (get_maximized_part( win, &part ))
+    {
+        region = NtGdiCreateRectRgn( part.left, part.top, part.right, part.bottom );
+        if (!shape) shape = region;
+        else
+        {
+            NtGdiCombineRgn( shape, shape, region, RGN_AND );
+            NtGdiDeleteObjectApp( region );
+        }
     }
     window_surface_add_ref( win->surface );
     sr->surface = win->surface;
