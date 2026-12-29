@@ -44,6 +44,7 @@ const struct user_driver_funcs waylanddrv_funcs =
     .pDesktopWindowProc = WAYLAND_DesktopWindowProc,
     .pDestroyWindow = WAYLAND_DestroyWindow,
     .pSetIMECompositionRect = WAYLAND_SetIMECompositionRect,
+    .pGetCursorPos = WAYLAND_GetCursorPos,
     .pGetKeyboardLayout = WAYLAND_GetKeyboardLayout,
     .pGetKeyboardLayoutList = WAYLAND_GetKeyboardLayoutList,
     .pKbdLayerDescriptor = WAYLAND_KbdLayerDescriptor,

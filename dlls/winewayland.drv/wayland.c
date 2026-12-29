@@ -155,6 +155,11 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
         process_wayland.wex_manager_id = id;
         process_wayland.wex_manager_version = version;
         wex_window_manager_v1_add_listener(process_wayland.wex_manager, &wex_manager_listener, NULL);
+        if (version >= 25)
+        {
+            process_wayland.wex_pointer_manager = wl_registry_bind(registry, id, &wex_window_manager_v1_interface, 25);
+            wex_window_manager_v1_add_listener(process_wayland.wex_pointer_manager, &wex_manager_listener, NULL);
+        }
     }
     else if (strcmp(interface, "xx_zone_manager_v1") == 0)
         process_wayland.zone_manager = wl_registry_bind(registry, id, &xx_zone_manager_v1_interface, 1);

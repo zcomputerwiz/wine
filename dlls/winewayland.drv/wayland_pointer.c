@@ -1023,6 +1023,65 @@ void WAYLAND_SetCursor(HWND hwnd, HCURSOR hcursor)
     wayland_set_cursor(hwnd, hcursor, TRUE);
 }
 
+struct pointer_answer
+{
+    BOOL done;
+    double x, y;
+};
+
+static void pointer_position_position(void *data, struct wex_pointer_position_v1 *position, wl_fixed_t x, wl_fixed_t y)
+{
+    struct pointer_answer *answer = data;
+
+    answer->x = wl_fixed_to_double(x);
+    answer->y = wl_fixed_to_double(y);
+    answer->done = TRUE;
+}
+
+static const struct wex_pointer_position_v1_listener pointer_position_listener = { pointer_position_position };
+
+/***********************************************************************
+ *           WAYLAND_GetCursorPos
+ *
+ * win32u asks when the pointer has not moved for a while, as far as Wine knows. While it is over a window of this process that is
+ * so. Else it can be over the window of a Linux program, of which only the compositor knows (winex11 asks the X server).
+ */
+BOOL WAYLAND_GetCursorPos(LPPOINT pos)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wex_window_manager_v1 *manager;
+    struct wex_pointer_position_v1 *position;
+    struct pointer_answer answer = {0};
+    struct wl_event_queue *queue;
+    BOOL known;
+
+    if (!process_wayland.wex_pointer_manager) return TRUE;
+
+    pthread_mutex_lock(&pointer->mutex);
+    known = pointer->focused_hwnd || pointer->relative_mode || pointer->pending_warp;
+    pthread_mutex_unlock(&pointer->mutex);
+    if (known) return TRUE;
+
+    /* a queue of its own, so that any thread can wait here */
+    if (!(queue = wl_display_create_queue(process_wayland.wl_display))) return TRUE;
+    if ((manager = wl_proxy_create_wrapper(process_wayland.wex_pointer_manager)))
+    {
+        wl_proxy_set_queue((struct wl_proxy *)manager, queue);
+        if ((position = wex_window_manager_v1_get_pointer_position(manager)))
+        {
+            wex_pointer_position_v1_add_listener(position, &pointer_position_listener, &answer);
+            wl_display_roundtrip_queue(process_wayland.wl_display, queue);
+            wex_pointer_position_v1_destroy(position);
+        }
+        wl_proxy_wrapper_destroy(manager);
+    }
+    wl_event_queue_destroy(queue);
+
+    if (answer.done && wayland_output_point_from_layout(answer.x, answer.y, pos))
+        TRACE("pointer at %.2f,%.2f: %s\n", answer.x, answer.y, wine_dbgstr_point(pos));
+    return TRUE;
+}
+
 /***********************************************************************
  *           WAYLAND_SetCursorPos
  */

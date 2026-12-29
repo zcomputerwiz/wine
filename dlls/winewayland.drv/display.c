@@ -529,6 +529,33 @@ BOOL wex_wayland_output_origins(int x, int y, int *logical_x, int *logical_y, in
 }
 
 /***********************************************************************
+ *      wayland_output_point_from_layout
+ *
+ * The Win32 pixel at a point of the compositor's layout. FALSE when there is no output.
+ */
+BOOL wayland_output_point_from_layout(double x, double y, POINT *out)
+{
+    struct wl_array output_info_array;
+    struct output_info *best, *primary;
+    POINT in = { floor(x), floor(y) };
+
+    wl_array_init(&output_info_array);
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    output_info_array_collect(&output_info_array);
+    if ((best = output_info_array_nearest(&output_info_array, in, TRUE)))
+    {
+        const struct wayland_output_state *o = best->output;
+
+        primary = (struct output_info *)output_info_array.data;
+        out->x = best->x - primary->x + floor((x - o->logical_x) * o->current_mode->width / o->logical_w);
+        out->y = best->y - primary->y + floor((y - o->logical_y) * o->current_mode->height / o->logical_h);
+    }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    wl_array_release(&output_info_array);
+    return best != NULL;
+}
+
+/***********************************************************************
  *      wayland_output_layout_map
  *
  * Maps a point between the compositor's logical space (the zone's coordinates) and Win32's physical pixel space, output by
