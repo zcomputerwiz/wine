@@ -2427,8 +2427,10 @@ static void dcomp_aa_row_mask(const struct wined3d_dcomp_target_scene *scene,
 static BOOL dcomp_argb_target(HWND hwnd)
 {
     HWND root = GetAncestor(hwnd, GA_ROOT);
-    return root && root != hwnd && GetPropW(hwnd, WINE_DCOMP_ARGB_PROP)
-            && (GetPropW(root, WINE_DWM_ALPHA_PROP) || GetPropW(root, WINE_DWM_SHEET_PROP));
+    ULONG_PTR argb;
+
+    if (!root || root == hwnd || !(argb = (ULONG_PTR)GetPropW(hwnd, WINE_DCOMP_ARGB_PROP))) return FALSE;
+    return argb == 2 || GetPropW(root, WINE_DWM_ALPHA_PROP);
 }
 
 /* The pixels to compose over, for the CS thread. None below a target that keeps its alpha: what is there is the
@@ -2930,10 +2932,11 @@ static BOOL swapchain_gl_composite_opaque(struct wined3d_swapchain *swapchain,
     RECT client, src, dst;
     unsigned int i;
     int x, y;
-    BOOL background_required = !!dcomp_underlay(swapchain);
-    BOOL argb = dcomp_argb_target(swapchain->win_handle);
+    BOOL background_required, argb;
 
     if (!dcomp_gpu_scene(scene, swapchain->dcomp_target_layered) || !gl_info->fbo_ops.glBlitFramebuffer) return FALSE;
+    argb = dcomp_argb_target(swapchain->win_handle);
+    background_required = swapchain->dcomp_background && !(argb && swapchain->dcomp_background->from_parent);
     for (i = 0; i < scene->layer_count; ++i)
         if ((frame = scene->layers[i].frame) && !frame->gpu_valid && frame->pixels) return FALSE;
     if (!GetClientRect(swapchain->win_handle, &client)) return FALSE;
@@ -3015,8 +3018,10 @@ static BOOL dcomp_shape_root(HWND root, HWND target)
 {
     if (!GetPropW(root, L"__wine_dwm_sheet")) return FALSE;
     /* the compositor blends the alpha of a top-level target (GDI) or of a 32-bit child (dcomp_argb_target). Without
-     * DwmAlpha the window's own surface below the child is opaque: the shape cuts that */
-    if (!GetPropW(root, L"__wine_dwm_alpha")) return TRUE;
+     * DwmAlpha the window's own surface below the child is opaque: the shape cuts that, but not a backdrop, which is
+     * there to be seen through the child */
+    if (!GetPropW(root, L"__wine_dwm_alpha"))
+        return !(GetPropW(root, WINE_DWM_BACKDROP_PROP) && dcomp_argb_target(target));
     return target != root && !dcomp_argb_target(target);
 }
 

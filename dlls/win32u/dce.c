@@ -712,7 +712,6 @@ struct window_surface *window_surface_create( const struct window_surface_funcs 
                                               const RECT *rect, BITMAPINFO *info, HBITMAP bitmap )
 {
     struct window_surface *surface;
-    int fill = 0xff;
 
     if (!(surface = calloc( 1, funcs->size ))) return NULL;
     surface->funcs = funcs;
@@ -735,8 +734,8 @@ struct window_surface *window_surface_create( const struct window_surface_funcs 
 
     /* A sheet of glass is clear until it is painted, as on Windows. White was seen on Wayland, where the translucent picture of
      * a DirectComposition child is blended with this surface (on X11 it replaces it) */
-    if (dwm_alpha_used && NtUserGetProp( hwnd, WINE_DWM_ALPHA_PROP ) && NtUserGetProp( hwnd, WINE_DWM_SHEET_PROP )) fill = 0;
-    memset( window_surface_get_color( surface, info ), fill, info->bmiHeader.biSizeImage );
+    surface->clear = dwm_alpha_used && NtUserGetProp( hwnd, WINE_DWM_ALPHA_PROP ) && NtUserGetProp( hwnd, WINE_DWM_SHEET_PROP );
+    memset( window_surface_get_color( surface, info ), surface->clear ? 0 : 0xff, info->bmiHeader.biSizeImage );
 
     TRACE( "created surface %p for hwnd %p rect %s\n", surface, hwnd, wine_dbgstr_rect( &surface->rect ) );
     return surface;
@@ -752,6 +751,11 @@ void window_surface_copy_bits( struct window_surface *surface, struct window_sur
     char *dst, *src;
 
     if (surface == previous || surface == &dummy_surface || previous == &dummy_surface) return;
+    if (surface->clear && !previous->clear)  /* the window has become glass: it does not keep what was opaque, nor does the driver */
+    {
+        surface->bounds = surface->rect;
+        return;
+    }
     if (surface->alpha_mask || previous->alpha_mask) return;  /* the application gives all of a layered window's picture */
 
     window_surface_lock( previous );

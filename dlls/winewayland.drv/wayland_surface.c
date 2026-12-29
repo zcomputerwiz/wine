@@ -1712,7 +1712,7 @@ struct client_surface *WAYLAND_CreateClientSurface(HWND hwnd, int pixel_format, 
     if (!(client = client_surface_create(&wayland_client_surface_funcs, hwnd, pixel_format, raw))) return NULL;
     /* as winex11: wined3d keeps the frame's alpha then instead of shaping the window from it */
     if ((client->argb = dcomp_target_wants_argb(hwnd, TRUE) && (!pixel_format || wayland_format_has_alpha(pixel_format))))
-        NtUserSetProp(hwnd, WINE_DCOMP_ARGB_PROP, (HANDLE)1);
+        NtUserSetProp(hwnd, WINE_DCOMP_ARGB_PROP, (HANDLE)2);
     else
         NtUserRemoveProp(hwnd, WINE_DCOMP_ARGB_PROP);
 

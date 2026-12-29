@@ -73,7 +73,9 @@ static const WCHAR wine_dwm_sheetW[] =
 #define WINE_DWM_BACKDROP_BOTTOM_PROP wine_dwm_backdrop_bottomW
 
 /* Set by the display driver on a DirectComposition target whose client surface keeps its alpha on the way to the
- * compositor: wined3d hands the premultiplied frame on instead of shaping the window from it. */
+ * compositor: wined3d hands the premultiplied frame on instead of shaping the window from it. The value: 1 as long as
+ * the top-level window has DwmAlpha (X11, where that window has to have alpha too), 2 whatever the top-level window is
+ * (Wayland: the surface itself is blended). */
 static const WCHAR wine_dcomp_argbW[] =
         {'_','_','w','i','n','e','_','d','c','o','m','p','_','a','r','g','b',0};
 #define WINE_DCOMP_ARGB_PROP wine_dcomp_argbW
