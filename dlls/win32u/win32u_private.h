@@ -391,7 +391,7 @@ static inline BOOL is_client_surface_window( struct client_surface *surface, HWN
 {
     return get_client_surface_window( surface ) == hwnd;
 }
-extern void client_surface_update( struct client_surface *surface );
+extern void client_surface_update( struct client_surface *surface, SIZE *size );
 extern BOOL client_surface_set_color_space( struct client_surface *surface, VkColorSpaceKHR color_space );
 extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size, SIZE *monitor_size );
 extern void use_window_client_surface( struct client_surface *surface, BOOL use );

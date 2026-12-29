@@ -276,6 +276,7 @@ struct opengl_drawable
     int                                 format;         /* pixel format of the drawable */
     int                                 interval;       /* last set surface swap interval */
     SIZE                                virtual_size;   /* size in virtual coordinate space */
+    SIZE                                  swapped_size;       /* virtual size at the last swap */
     SIZE                                monitor_size;   /* size in raw physical coordinate space */
     BOOL                                doublebuffer;   /* pixel format is double buffered */
     BOOL                                stereo;         /* pixel format is stereo buffered */

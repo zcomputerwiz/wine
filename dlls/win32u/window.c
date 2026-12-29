@@ -511,10 +511,15 @@ static BOOL present_client_surfaces( HWND hwnd )
     return ret;
 }
 
-void client_surface_update( struct client_surface *surface )
+void client_surface_update( struct client_surface *surface, SIZE *size )
 {
     pthread_mutex_lock( &surfaces_lock );
     if (surface->hwnd) client_surface_update_locked( surface );
+    if (size)
+    {
+        size->cx = max( 1, surface->virtual_rect.right - surface->virtual_rect.left );
+        size->cy = max( 1, surface->virtual_rect.bottom - surface->virtual_rect.top );
+    }
     pthread_mutex_unlock( &surfaces_lock );
 }
 

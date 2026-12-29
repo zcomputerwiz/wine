@@ -31,6 +31,7 @@
 #include "ntstatus.h"
 #include "ntgdi_private.h"
 #include "win32u_private.h"
+#include "wine/dcomp_underlay.h"
 #include "ntuser_private.h"
 
 #include "wine/opengl_driver.h"
@@ -379,6 +380,7 @@ void *opengl_drawable_create( const struct opengl_drawable_funcs *funcs, int for
     {
         drawable->hwnd = get_client_surface_window( client );
         client_surface_get_size( client, &drawable->virtual_size, &drawable->monitor_size );
+        drawable->swapped_size = drawable->virtual_size;
         client_surface_add_ref( client );
     }
 
@@ -451,9 +453,24 @@ static void opengl_drawable_flush( struct opengl_drawable *drawable, int interva
 
 static BOOL opengl_drawable_swap( struct opengl_drawable *drawable )
 {
-    if (get_client_surface_window( drawable->client ) == NULL) return FALSE;
-    client_surface_update( drawable->client );
-    return drawable->funcs->swap( drawable );
+    HWND hwnd = get_client_surface_window( drawable->client ), sink;
+    SIZE size;
+    BOOL ret;
+
+    if (!hwnd) return FALSE;
+    client_surface_update( drawable->client, &size );
+    ret = drawable->funcs->swap( drawable );
+
+    /* Mesa asks for a window's size when the context is used first after a swap, for whatever it is. A frame drawn once after
+     * a later change of size is laid out for the new size, in a buffer of the old one: too low, or cut, as the origin is at
+     * the bottom (WineExplorer's scripts/swap-resize-probe.c). The next frame is right again, but a DirectComposition
+     * target may not be drawn again by its program: ask for the frame anew. */
+    if (size.cx != drawable->swapped_size.cx || size.cy != drawable->swapped_size.cy)
+    {
+        drawable->swapped_size = size;
+        if ((sink = NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP ))) NtUserPostMessage( sink, WM_WINE_DCOMP_REPAINT, 0, 0 );
+    }
+    return ret;
 }
 
 static struct opengl_context *get_thread_context( struct opengl_context *root, struct opengl_drawable *drawable )
