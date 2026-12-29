@@ -2169,7 +2169,8 @@ static void init_device_info( struct egl_platform *egl, const struct opengl_func
         if (extensions[GL_NVX_gpu_memory_info])
         {
             funcs->p_glGetIntegerv( GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, values );
-            egl->video_memory = values[0] / 1024;
+            /* Mesa's software renderers leave the size uninitialized */
+            if (egl->accelerated && values[0] > 0) egl->video_memory = values[0] / 1024;
         }
         TRACE( "  - video_memory: %u MiB\n", egl->video_memory );
 
@@ -4221,7 +4222,7 @@ BOOL get_opengl_gpus( struct list *gpus )
         gpu->name = strdup( egl->device_name );
         gpu->pci_id.vendor = egl->vendor_id;
         gpu->pci_id.device = egl->device_id;
-        gpu->memory = egl->video_memory;
+        gpu->memory = (ULONGLONG)egl->video_memory * 1024 * 1024;
         list_add_tail( gpus, &gpu->entry );
     }
 
