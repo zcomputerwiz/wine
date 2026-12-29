@@ -2715,6 +2715,9 @@ static void dcomp_gpu_scene_after_present(struct wined3d_swapchain *swapchain, s
 
     if (!count) return;
     swapchain->dcomp_gpu_scene_pending = 0;
+    /* Forgets the current program: the compile ends with glUseProgram(0), and a draw with the program that was current
+     * before would not set it again. Its output was black. */
+    swapchain->device->shader_backend->shader_disable(swapchain->device->shader_priv, &context_gl->c);
     dcomp_gpu_scene_compile(wined3d_device_gl(swapchain->device), context_gl->gl_info, count);
     context_invalidate_state(&context_gl->c, STATE_SHADER(WINED3D_SHADER_TYPE_PIXEL));
     context_invalidate_state(&context_gl->c, STATE_SHADER(WINED3D_SHADER_TYPE_VERTEX));
