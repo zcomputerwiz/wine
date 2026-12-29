@@ -295,6 +295,7 @@ void *free_user_handle( HANDLE handle, unsigned short type )
 static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct list client_surfaces = LIST_INIT( client_surfaces ); /* non-owning used client surfaces */
 static struct list unused_surfaces = LIST_INIT( unused_surfaces ); /* owning unused client surfaces */
+static UINT64 present_count;    /* for client_surface.presented, with surfaces_lock held */
 
 static void client_surface_detach_locked( struct client_surface *surface )
 {
@@ -440,6 +441,7 @@ void client_surface_present( struct client_surface *surface )
     if ((hwnd = surface->hwnd))
     {
         client_surface_update_locked( surface );
+        surface->presented = ++present_count;
         if (surface->offscreen) hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE | DCX_WINE_COMPOSITION );
         surface->funcs->present( surface, hdc );
         if (hdc) NtUserReleaseDC( hwnd, hdc );
@@ -471,10 +473,12 @@ static BOOL flush_window_surface_of( HWND hwnd )
 
 /* Copy the kept last frame of the window's offscreen client surfaces to the window again, without their renderer:
  * the window's pixels were lost (uncovered, reshaped) and the application may not draw again. Any thread may call
- * this; the surfaces lock keeps it apart from the renderer's own presents. Returns whether a surface was drawn. */
+ * this; the surfaces lock keeps it apart from the renderer's own presents. Returns whether a surface was drawn.
+ * A window can have several, when a swapchain takes over from another: the picture is that of the newest present, and
+ * a surface without one is black. */
 static BOOL present_client_surfaces( HWND hwnd )
 {
-    struct client_surface *surface;
+    struct client_surface *surface, *last = NULL;
     BOOL ret = FALSE;
     HDC hdc;
 
@@ -489,12 +493,18 @@ static BOOL present_client_surfaces( HWND hwnd )
     pthread_mutex_lock( &surfaces_lock );
     LIST_FOR_EACH_ENTRY( surface, &client_surfaces, struct client_surface, entry )
     {
-        if (surface->hwnd != hwnd || !surface->offscreen) continue;
-        client_surface_update_locked( surface );
-        if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE | DCX_WINE_COMPOSITION ))) continue;
-        surface->funcs->present( surface, hdc );
-        NtUserReleaseDC( hwnd, hdc );
-        ret = TRUE;
+        if (surface->hwnd != hwnd || !surface->offscreen || !surface->presented) continue;
+        if (!last || surface->presented > last->presented) last = surface;
+    }
+    if (last)
+    {
+        client_surface_update_locked( last );
+        if ((hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE | DCX_WINE_COMPOSITION )))
+        {
+            last->funcs->present( last, hdc );
+            NtUserReleaseDC( hwnd, hdc );
+            ret = TRUE;
+        }
     }
     pthread_mutex_unlock( &surfaces_lock );
     TRACE( "hwnd %p, presented %u\n", hwnd, ret );
@@ -1901,7 +1911,7 @@ static void invalidate_dcomp_underlay_dc( HWND hwnd, const WCHAR *str )
     update_window_state(hwnd);
 }
 
-static BOOL is_layered_child_without_redirection( HWND hwnd )
+BOOL is_layered_child_without_redirection( HWND hwnd )
 {
     return (get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) &&
            (get_window_long( hwnd, GWL_EXSTYLE ) & (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED)) ==
@@ -2309,9 +2319,10 @@ static void apply_surface_region( struct surface_region *sr )
 {
     if (sr->surface)
     {
-        window_surface_set_shape( sr->surface, sr->shape );
         window_surface_set_content_size( sr->surface, sr->size.cx, sr->size.cy );
+        /* before the shape, which flushes: a new surface would paint over the windows that are drawn directly */
         if (sr->has_clip) window_surface_set_clip( sr->surface, sr->clip_is_shape ? sr->shape : sr->clip );
+        window_surface_set_shape( sr->surface, sr->shape );
         window_surface_release( sr->surface );
     }
     if (sr->shape) NtGdiDeleteObjectApp( sr->shape );

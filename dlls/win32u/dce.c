@@ -1297,18 +1297,20 @@ static void update_visible_region( struct dce *dce )
 
     /* A window that GL paints directly has no surface and is left as it is: OpenGL presents through its DC (dcomp
      * test_dwm_alpha_gl, graphicscapture), and a window with a pixel format is not drawn with GDI by applications. */
-    if (surface && !(flags & DCX_WINE_COMPOSITION)
-            && (get_window_long( top_win, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP)
-            && dwm_composition_enabled())
+    if (!(flags & DCX_WINE_COMPOSITION) &&
+        (is_layered_child_without_redirection( dce->hwnd ) ||
+         (surface && (get_window_long( top_win, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP) && dwm_composition_enabled())))
     {
         /* The top-level has no redirection bitmap: what the application draws into any of its windows' DCs reaches
          * no screen, as on Windows (host probe: GetPixel gives CLR_INVALID, BitBlt from the DC copies black). The
          * DC keeps an empty visible region and the dummy surface; the composition's own DCs (DCX_WINE_COMPOSITION)
-         * keep the window's surface. A child's own style does not matter: only the top-level's. */
+         * keep the window's surface. A child's own style does not matter, unless it is layered as well (host probe:
+         * the same answers as for the top-level): that is the window of Chromium's GPU process, whose background
+         * is erased in black at each change of its size, with composition or without. */
         user_driver->pGetDC( dce->hdc, dce->hwnd, top_win, &win_rect, &top_rect, flags );
         NtGdiDeleteObjectApp( vis_rgn );
         set_visible_region( dce->hdc, 0, &dummy_surface.rect, &dummy_surface.rect, &dummy_surface, 0, no_dpi );
-        window_surface_release( surface );
+        if (surface) window_surface_release( surface );
     }
     else if (surface)
     {
