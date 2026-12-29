@@ -2276,6 +2276,11 @@ enum gpu_scene_kind
     GPU_SCENE_SCALE,
     GPU_SCENE_GROUP,
     GPU_SCENE_UNDERLAY,
+    /* GPU_SCENE_CLIP in a glass sheet, whose window gets the shape of the scene: with B opaque, with a rounded clip on
+     * B (the corner is over A, so the shape is the same), with B at opacity 0.4 */
+    GPU_SCENE_SHEET,
+    GPU_SCENE_SHEET_ROUND,
+    GPU_SCENE_SHEET_FADE,
     /* the target is a NOREDIRECTIONBITMAP | LAYERED child covering a white parent: no layered call, one
      * UpdateLayeredWindow call before the target, one after the first Commit, SetLayeredWindowAttributes alpha
      * 128, alpha 255 */
@@ -2344,8 +2349,12 @@ static void update_layered_green(HWND hwnd)
     DeleteObject(bitmap);
 }
 
+static void pump_for(DWORD ms);
+
 static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dcomp_stats *stats)
 {
+    BOOL sheet = kind == GPU_SCENE_SHEET || kind == GPU_SCENE_SHEET_ROUND || kind == GPU_SCENE_SHEET_FADE;
+    static const float mostly_opaque[4] = {0.25f, 0.0f, 0.5f, 0.75f};
     DXGI_SWAP_CHAIN_DESC1 desc = {100, 100, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2,
             DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_ALPHA_MODE_PREMULTIPLIED, 0};
     static const float translucent[4] = {0.25f, 0.0f, 0.5f, 0.5f};
@@ -2436,6 +2445,7 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
     }
     hr = pDCompositionCreateDevice2((IUnknown *)device, &IID_IDCompositionDesktopDevice, (void **)&desktop_device);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (sheet) SetPropW(hwnd, L"__wine_dwm_sheet", (HANDLE)1);
     hr = IDCompositionDesktopDevice_CreateTargetForHwnd(desktop_device, hwnd, TRUE, &target);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     IDCompositionDesktopDevice_CreateVisual(desktop_device, &root);
@@ -2455,7 +2465,7 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
     IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&buffer);
     ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)buffer, NULL, &rtv);
     ID3D11Device_GetImmediateContext(device, &context);
-    ID3D11DeviceContext_ClearRenderTargetView(context, rtv, translucent);
+    ID3D11DeviceContext_ClearRenderTargetView(context, rtv, sheet ? mostly_opaque : translucent);
     ID3D11DeviceContext_Release(context);
     ID3D11RenderTargetView_Release(rtv);
     ID3D11Texture2D_Release(buffer);
@@ -2490,6 +2500,13 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
             IDCompositionVisual3_SetOpacity(visual3, 0.6f);
             IDCompositionVisual3_Release(visual3);
             break;
+        case GPU_SCENE_SHEET_FADE:
+            IDCompositionVisual2_QueryInterface(visual_b, &IID_IDCompositionVisual3, (void **)&visual3);
+            IDCompositionVisual3_SetOpacity(visual3, 0.4f);
+            IDCompositionVisual3_Release(visual3);
+            /* fall through */
+        case GPU_SCENE_SHEET:
+        case GPU_SCENE_SHEET_ROUND:
         case GPU_SCENE_CLIP:
             /* the root is HARD, so its clip takes the pixels whose centre is inside */
             IDCompositionDesktopDevice_CreateRectangleClip(desktop_device, &clip);
@@ -2504,7 +2521,7 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
         case GPU_SCENE_CLIP_ROUND:
         case GPU_SCENE_CLIP_SOFT:
             IDCompositionDesktopDevice_CreateRectangleClip(desktop_device, &clip);
-            if (kind == GPU_SCENE_CLIP_ROUND)
+            if (kind == GPU_SCENE_CLIP_ROUND || kind == GPU_SCENE_SHEET_ROUND)
             {
                 IDCompositionRectangleClip_SetTopLeftRadiusX(clip, 8.0f);
                 IDCompositionRectangleClip_SetTopLeftRadiusY(clip, 8.0f);
@@ -2559,12 +2576,12 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
             ReleaseDC(hwnd, dc);
         }
         if (kind == GPU_SCENE_LAYERED_ULW_AFTER && i == 1) update_layered_green(hwnd);
-        if (kind == GPU_SCENE_CLIP)
+        if (kind == GPU_SCENE_CLIP || sheet)
         {
             IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&buffer);
             ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)buffer, NULL, &rtv);
             ID3D11Device_GetImmediateContext(device, &context);
-            ID3D11DeviceContext_ClearRenderTargetView(context, rtv, translucent);
+            ID3D11DeviceContext_ClearRenderTargetView(context, rtv, sheet ? mostly_opaque : translucent);
             ID3D11DeviceContext_Release(context);
             ID3D11RenderTargetView_Release(rtv);
             ID3D11Texture2D_Release(buffer);
@@ -2588,6 +2605,25 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
                 && GetPixel(screen, inside.x, inside.y) == GetPixel(screen, outside.x, outside.y))
             Sleep(20);
         ReleaseDC(NULL, screen);
+    }
+    if (sheet)
+    {
+        HRGN expected = CreateRectRgn(20, 31, 110, 110), region = CreateRectRgn(65, 75, 120, 140);
+        DWORD start = GetTickCount(), size;
+        RGNDATA *data;
+
+        /* A (alpha 0.75) and, at opacity 1, B; a worker sets the region */
+        if (kind != GPU_SCENE_SHEET_FADE) CombineRgn(expected, expected, region, RGN_OR);
+        while ((GetWindowRgn(hwnd, region) == ERROR || !EqualRgn(region, expected)) && GetTickCount() - start < 3000)
+            pump_for(20);
+        size = GetRegionData(region, 0, NULL);
+        data = malloc(size);
+        GetRegionData(region, size, data);
+        ok(EqualRgn(region, expected), "Got a region of %lu rectangles, bounds %s.\n", data->rdh.nCount,
+                wine_dbgstr_rect(&data->rdh.rcBound));
+        free(data);
+        DeleteObject(region);
+        DeleteObject(expected);
     }
     screen_pixels(hwnd, GPU_SCENE_SIZE, pixels);
     ret = get_dcomp_stats(swapchain, stats);
@@ -2775,6 +2811,40 @@ static void test_gpu_scene(void)
 done:
     free(gpu);
     free(cpu);
+}
+
+/* The target of a glass sheet (dwmapi's property): the pixels at least half covered become the window's region. The
+ * rounded clip takes the CPU compositor's per-pixel walk, the others the alpha rows of the GPU route's scenes. */
+static void test_gpu_scene_sheet(void)
+{
+    static const struct
+    {
+        enum gpu_scene_kind kind;
+        const char *name;
+    }
+    tests[] =
+    {
+        {GPU_SCENE_SHEET, "opaque"},
+        {GPU_SCENE_SHEET_ROUND, "rounded clip"},
+        {GPU_SCENE_SHEET_FADE, "fade"},
+    };
+    struct dcomp_stats stats;
+    unsigned int i;
+    DWORD *pixels;
+
+    if (strcmp(winetest_platform, "wine"))
+    {
+        skip("The shape of a sheet is Wine's.\n");
+        return;
+    }
+    pixels = malloc(GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels));
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("sheet, %s", tests[i].name);
+        compose_gpu_scene(tests[i].kind, pixels, &stats);
+        winetest_pop_context();
+    }
+    free(pixels);
 }
 
 /* A NOREDIRECTIONBITMAP | LAYERED target (Chromium's DirectComposition child) shows the composition tree as a plain
@@ -3391,6 +3461,157 @@ static DWORD get_texture_pixel(ID3D11Texture2D *texture, unsigned int x, unsigne
     }
     ID3D11Device_Release(device);
     return value;
+}
+
+/* The first frame of a scene the GPU route can take is composed on the CPU, and the route's program is compiled after
+ * it. What the application draws next, with the shaders it had set before, still arrives (it was black: BGFX-16). */
+static void test_gpu_scene_program(void)
+{
+    static const D3D11_INPUT_ELEMENT_DESC layout_desc[] =
+    {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    static const DWORD default_vs_code[] =
+    {
+#if 0
+        float4 main(float4 position : POSITION) : SV_POSITION
+        {
+            return position;
+        }
+#endif
+        0x43425844, 0x4fb19b86, 0x955fa240, 0x1a630688, 0x24eb9db4, 0x00000001, 0x000001e0, 0x00000006,
+        0x00000038, 0x00000084, 0x000000d0, 0x00000134, 0x00000178, 0x000001ac, 0x53414e58, 0x00000044,
+        0x00000044, 0xfffe0200, 0x00000020, 0x00000024, 0x00240000, 0x00240000, 0x00240000, 0x00240000,
+        0x00240000, 0xfffe0200, 0x0200001f, 0x80000005, 0x900f0000, 0x02000001, 0xc00f0000, 0x80e40000,
+        0x0000ffff, 0x50414e58, 0x00000044, 0x00000044, 0xfffe0200, 0x00000020, 0x00000024, 0x00240000,
+        0x00240000, 0x00240000, 0x00240000, 0x00240000, 0xfffe0200, 0x0200001f, 0x80000005, 0x900f0000,
+        0x02000001, 0xc00f0000, 0x80e40000, 0x0000ffff, 0x396e6f41, 0x0000005c, 0x0000005c, 0xfffe0200,
+        0x00000034, 0x00000028, 0x00240000, 0x00240000, 0x00240000, 0x00240000, 0x00240001, 0x00000000,
+        0xfffe0200, 0x0200001f, 0x80000005, 0x900f0000, 0x04000004, 0xc0030000, 0x90ff0000, 0xa0e40000,
+        0x90e40000, 0x02000001, 0xc00c0000, 0x90e40000, 0x0000ffff, 0x52444853, 0x0000003c, 0x00010040,
+        0x0000000f, 0x0300005f, 0x001010f2, 0x00000000, 0x04000067, 0x001020f2, 0x00000000, 0x00000001,
+        0x05000036, 0x001020f2, 0x00000000, 0x00101e46, 0x00000000, 0x0100003e, 0x4e475349, 0x0000002c,
+        0x00000001, 0x00000008, 0x00000020, 0x00000000, 0x00000000, 0x00000003, 0x00000000, 0x00000f0f,
+        0x49534f50, 0x4e4f4954, 0xababab00, 0x4e47534f, 0x0000002c, 0x00000001, 0x00000008, 0x00000020,
+        0x00000000, 0x00000001, 0x00000003, 0x00000000, 0x0000000f, 0x505f5653, 0x5449534f, 0x004e4f49,
+    };
+    static const DWORD ps_color_code[] =
+    {
+#if 0
+        float4 color;
+
+        float4 main() : SV_TARGET
+        {
+            return color;
+        }
+#endif
+        0x43425844, 0xe7ffb369, 0x72bb84ee, 0x6f684dcd, 0xd367d788, 0x00000001, 0x00000158, 0x00000005,
+        0x00000034, 0x00000080, 0x000000cc, 0x00000114, 0x00000124, 0x53414e58, 0x00000044, 0x00000044,
+        0xffff0200, 0x00000014, 0x00000030, 0x00240001, 0x00300000, 0x00300000, 0x00240000, 0x00300000,
+        0x00000000, 0x00000001, 0x00000000, 0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0x0000ffff,
+        0x396e6f41, 0x00000044, 0x00000044, 0xffff0200, 0x00000014, 0x00000030, 0x00240001, 0x00300000,
+        0x00300000, 0x00240000, 0x00300000, 0x00000000, 0x00000001, 0x00000000, 0xffff0200, 0x02000001,
+        0x800f0800, 0xa0e40000, 0x0000ffff, 0x52444853, 0x00000040, 0x00000040, 0x00000010, 0x04000059,
+        0x00208e46, 0x00000000, 0x00000001, 0x03000065, 0x001020f2, 0x00000000, 0x06000036, 0x001020f2,
+        0x00000000, 0x00208e46, 0x00000000, 0x00000000, 0x0100003e, 0x4e475349, 0x00000008, 0x00000000,
+        0x00000008, 0x4e47534f, 0x0000002c, 0x00000001, 0x00000008, 0x00000020, 0x00000000, 0x00000000,
+        0x00000003, 0x00000000, 0x0000000f, 0x545f5653, 0x45475241, 0xabab0054,
+    };
+    static const float quad[] = {-1.0f, -1.0f, 0.0f, -1.0f, 1.0f, 0.0f, 1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 0.0f};
+    static const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f}, red[4] = {1.0f, 0.0f, 0.0f, 1.0f}, black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    D3D11_TEXTURE2D_DESC texture_desc = {64, 64, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET};
+    D3D11_BUFFER_DESC vb_desc = {sizeof(quad), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER};
+    D3D11_BUFFER_DESC cb_desc = {sizeof(green), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+    D3D11_SUBRESOURCE_DATA vb_data = {quad}, cb_data = {green};
+    D3D11_VIEWPORT viewport = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+    IDCompositionSurfaceFactory *surface_factory;
+    IDCompositionDesktopDevice *desktop_device;
+    unsigned int stride = 12, offset = 0;
+    IDCompositionSurface *surface;
+    ID3D11DeviceContext *context;
+    IDCompositionVisual2 *visual;
+    ID3D11RenderTargetView *rtv;
+    IDCompositionTarget *target;
+    ID3D11InputLayout *layout;
+    ID3D11Texture2D *texture;
+    ID3D11VertexShader *vs;
+    ID3D11PixelShader *ps;
+    ID3D11Buffer *vb, *cb;
+    ID3D11Device *device;
+    DWORD colour;
+    HWND hwnd;
+    HRESULT hr;
+
+    if (!pDCompositionCreateDevice2 || !(device = create_d3d11_device()))
+    {
+        skip("No device.\n");
+        return;
+    }
+    hwnd = CreateWindowExW(WS_EX_TOPMOST, L"static", L"dcomp_gpu_program", WS_POPUP | WS_VISIBLE, 0, 0, 100, 100,
+            NULL, NULL, NULL, NULL);
+    hr = pDCompositionCreateDevice2((IUnknown *)device, &IID_IDCompositionDesktopDevice, (void **)&desktop_device);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(desktop_device, hwnd, TRUE, &target);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual);
+    hr = IDCompositionDesktopDevice_CreateSurfaceFactory(desktop_device, (IUnknown *)device, &surface_factory);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDCompositionSurfaceFactory_CreateSurface(surface_factory, 80, 80, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    render_surface_color(device, surface, 0.0f, 0.5f, 1.0f);
+    IDCompositionVisual2_SetContent(visual, (IUnknown *)surface);
+
+    ID3D11Device_GetImmediateContext(device, &context);
+    ID3D11Device_CreateTexture2D(device, &texture_desc, NULL, &texture);
+    ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)texture, NULL, &rtv);
+    ID3D11Device_CreateInputLayout(device, layout_desc, ARRAY_SIZE(layout_desc), default_vs_code,
+            sizeof(default_vs_code), &layout);
+    hr = ID3D11Device_CreateVertexShader(device, default_vs_code, sizeof(default_vs_code), NULL, &vs);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID3D11Device_CreatePixelShader(device, ps_color_code, sizeof(ps_color_code), NULL, &ps);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID3D11Device_CreateBuffer(device, &vb_desc, &vb_data, &vb);
+    ID3D11Device_CreateBuffer(device, &cb_desc, &cb_data, &cb);
+    ID3D11DeviceContext_IASetInputLayout(context, layout);
+    ID3D11DeviceContext_IASetPrimitiveTopology(context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ID3D11DeviceContext_IASetVertexBuffers(context, 0, 1, &vb, &stride, &offset);
+    ID3D11DeviceContext_VSSetShader(context, vs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(context, ps, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(context, 0, 1, &cb);
+    ID3D11DeviceContext_OMSetRenderTargets(context, 1, &rtv, NULL);
+    ID3D11DeviceContext_RSSetViewports(context, 1, &viewport);
+    ID3D11DeviceContext_Draw(context, 4, 0);
+    colour = get_texture_pixel(texture, 32, 32);
+    ok(colour == 0xff00ff00, "Got %#lx before the scene.\n", colour);
+
+    ID3D11DeviceContext_Draw(context, 4, 0);
+    IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)visual);
+    commit_and_wait(desktop_device);
+    /* no state changes here but the constant and the clear */
+    ID3D11DeviceContext_ClearRenderTargetView(context, rtv, black);
+    ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)cb, 0, NULL, red, 0, 0);
+    ID3D11DeviceContext_Draw(context, 4, 0);
+    colour = get_texture_pixel(texture, 32, 32);
+    ok(colour == 0xffff0000, "Got %#lx after the scene's first frame.\n", colour);
+
+    ID3D11DeviceContext_ClearState(context);
+    ID3D11Buffer_Release(cb);
+    ID3D11Buffer_Release(vb);
+    ID3D11PixelShader_Release(ps);
+    ID3D11VertexShader_Release(vs);
+    ID3D11InputLayout_Release(layout);
+    ID3D11RenderTargetView_Release(rtv);
+    ID3D11Texture2D_Release(texture);
+    ID3D11DeviceContext_Release(context);
+    IDCompositionSurface_Release(surface);
+    IDCompositionSurfaceFactory_Release(surface_factory);
+    IDCompositionVisual2_Release(visual);
+    IDCompositionTarget_Release(target);
+    IDCompositionDesktopDevice_Release(desktop_device);
+    ID3D11Device_Release(device);
+    DestroyWindow(hwnd);
 }
 
 /* BeginDraw(rect), a Direct2D Clear of the whole target it hands out (no clip), EndDraw. With subresource, the d2d target is
@@ -6259,6 +6480,8 @@ START_TEST(dcomp)
     test_swapchain_layer_held_buffers();
     test_cpu_composition_fast();
     test_gpu_scene();
+    test_gpu_scene_sheet();
+    test_gpu_scene_program();
     test_gpu_scene_layered();
     test_plain_toplevel();
     test_dwm_alpha_gl();

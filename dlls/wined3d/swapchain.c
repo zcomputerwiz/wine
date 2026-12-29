@@ -3093,6 +3093,35 @@ static void dcomp_queue_shape(HWND hwnd, HWND target, HRGN region)
     LeaveCriticalSection(&dcomp_shape_cs);
 }
 
+/* The composed alpha of a row, over nothing: what dcomp_render_pixel gives for the scenes dcomp_gpu_scene_layers
+ * takes. The shape is computed at every present, and a whole window through dcomp_render_pixel took about 60 ms. */
+static void dcomp_row_alpha(const struct dcomp_gpu_layer *layers, unsigned int count, int y, int width, float *alpha)
+{
+    unsigned int i;
+    int x, x0, x1;
+
+    memset(alpha, 0, width * sizeof(*alpha));
+    for (i = 0; i < count; ++i)
+    {
+        const struct dcomp_gpu_layer *layer = &layers[i];
+        const struct wined3d_dcomp_frame *frame = layer->frame;
+        float opacity = layer->opacity, a;
+        const uint32_t *row;
+
+        if (!frame || !frame->pixels || y < layer->clip.top || y >= layer->clip.bottom
+                || y < layer->y || y >= layer->y + (int)frame->height)
+            continue;
+        x0 = max(0, max(layer->clip.left, layer->x));
+        x1 = min(width, min(layer->clip.right, layer->x + (int)frame->width));
+        row = frame->pixels + (size_t)(y - layer->y) * frame->width;
+        for (x = x0; x < x1; ++x)
+        {
+            a = (layer->ignore_alpha ? 1.0f : (row[x - layer->x] >> 24) / 255.0f) * opacity;
+            alpha[x] = a + alpha[x] * (1.0f - a);
+        }
+    }
+}
+
 /* The region, in window coordinates, of the composed pixels whose alpha is at least one half. Rows with the same
  * runs share their rectangles. */
 static RGNDATA *dcomp_shape_region(struct wined3d_swapchain *swapchain, struct wined3d_context *context,
@@ -3101,23 +3130,32 @@ static RGNDATA *dcomp_shape_region(struct wined3d_swapchain *swapchain, struct w
     const struct wined3d_dcomp_target_scene *scene = &swapchain->target_scene;
     struct dcomp_sample_transform transforms[WINED3D_DCOMP_MAX_LAYERS];
     unsigned int count = 0, capacity = 64, row_start = 0, row_count = 0, prev_start = 0, prev_count = 0, i;
+    struct dcomp_gpu_layer layers[WINED3D_DCOMP_GPU_MAX_LAYERS];
+    unsigned int layer_count;
     RGNDATA *data;
     RECT *rects, *grown, bound;
     struct dcomp_color color;
+    float *alpha = NULL;
     BOOL soft_border, inside, same;
     int x, y, run;
 
     if (!scene->layer_count || !dcomp_prepare_layers(swapchain, scene, context, transforms, &soft_border)) return NULL;
     if (!(rects = malloc(capacity * sizeof(*rects)))) return NULL;
+    if (!dcomp_gpu_scene_layers(scene, layers, &layer_count)) alpha = malloc(client->right * sizeof(*alpha));
     SetRectEmpty(&bound);
     for (y = 0; y < client->bottom; ++y)
     {
         row_start = count;
         row_count = 0;
+        if (alpha) dcomp_row_alpha(layers, layer_count, y, client->right, alpha);
         for (x = 0, run = -1; x <= client->right; ++x)
         {
             inside = FALSE;
-            if (x < client->right)
+            if (x < client->right && alpha)
+            {
+                inside = alpha[x] >= 0.5f;
+            }
+            else if (x < client->right)
             {
                 color = (struct dcomp_color){0};
                 dcomp_render_pixel(scene, transforms, 0, x + 0.5f, y + 0.5f, x + 0.5f, y + 0.5f, 1.0f, &color);
@@ -3162,10 +3200,12 @@ static RGNDATA *dcomp_shape_region(struct wined3d_swapchain *swapchain, struct w
     data->rdh.nRgnSize = count * sizeof(RECT);
     data->rdh.rcBound = bound;
     memcpy(data->Buffer, rects, count * sizeof(RECT));
+    free(alpha);
     free(rects);
     return data;
 
 failed:
+    free(alpha);
     free(rects);
     return NULL;
 }
