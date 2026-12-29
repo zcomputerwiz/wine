@@ -2427,7 +2427,7 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
     struct message *msg;
     struct thread *foreground;
     unsigned char vkey = input->kbd.vkey, hook_vkey = vkey;
-    unsigned int message_code, time;
+    unsigned int message_code, hook_code, time;
     lparam_t lparam = input->kbd.scan << 16;
     unsigned int flags = 0;
     BOOL unicode = input->kbd.flags & KEYEVENTF_UNICODE;
@@ -2505,6 +2505,10 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
         break;
     }
 
+    /* the hook gets the release of Alt as WM_KEYUP, also where the window gets WM_SYSKEYUP */
+    hook_code = message_code;
+    if (message_code == WM_SYSKEYUP && (vkey == VK_LMENU || vkey == VK_RMENU)) hook_code = WM_KEYUP;
+
     /* send numpad vkeys if NumLock is active */
     if ((input->kbd.vkey & KBDNUMPAD) && (desktop_shm->keystate[VK_NUMLOCK] & 0x01) &&
         !(desktop_shm->keystate[VK_SHIFT] & 0x80))
@@ -2576,15 +2580,22 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
         else if (desktop_shm->keystate[vkey] & 0x80) flags |= KF_REPEAT;
 
         lparam &= 0xff0000; /* mask off scan code high bits for non-unicode input */
-        msg_data->flags |= (flags & (KF_EXTENDED | KF_ALTDOWN | KF_UP)) >> 8;
+        msg_data->flags |= (flags & KF_EXTENDED) >> 8;
     }
+    if (input->kbd.flags & KEYEVENTF_KEYUP) msg_data->flags |= LLKHF_UP;
+    /* Alt counts only where it makes a WM_SYSKEY message, so not with Ctrl, and not for F10 alone */
+    if ((hook_code == WM_SYSKEYDOWN || hook_code == WM_SYSKEYUP) &&
+        ((desktop_shm->keystate[VK_MENU] & 0x80) || vkey == VK_LMENU || vkey == VK_RMENU))
+        msg_data->flags |= LLKHF_ALTDOWN;
 
     msg->wparam = vkey;
     msg->lparam = (flags << 16) | lparam | 1u /* repeat count */;
     if (vkey == VK_LCONTROL && input->kbd.scan == ALTGR_CONTROL_SCAN) lparam = ALTGR_CONTROL_SCAN << 16;
 
-    if (!(wait = send_hook_ll_message( desktop, msg, WH_KEYBOARD_LL, lparam | hook_vkey, sender )))
-        queue_hardware_message( desktop, msg, 1 );
+    msg->msg = hook_code;
+    wait = send_hook_ll_message( desktop, msg, WH_KEYBOARD_LL, lparam | hook_vkey, sender );
+    msg->msg = message_code;
+    if (!wait) queue_hardware_message( desktop, msg, 1 );
 
     return wait;
 }
