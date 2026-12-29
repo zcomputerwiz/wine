@@ -2602,12 +2602,12 @@ static BOOL swapchain_composite_layers(struct wined3d_swapchain *swapchain, stru
     return TRUE;
 }
 
-/* A target whose client window winex11 made 32-bit (a DirectComposition target in a glass window, DwmAlpha): its
+/* A target whose client surface the driver made 32-bit (a DirectComposition target in a glass window, DwmAlpha): its
  * frame keeps its alpha on the way to the compositor, which blends it, soft shadows and all. */
 static BOOL dcomp_argb_target(HWND hwnd)
 {
     HWND root = GetAncestor(hwnd, GA_ROOT);
-    return root && root != hwnd && GetPropW(hwnd, L"__wine_dcomp_argb") && GetPropW(root, L"__wine_dwm_alpha");
+    return root && root != hwnd && GetPropW(hwnd, WINE_DCOMP_ARGB_PROP) && GetPropW(root, L"__wine_dwm_alpha");
 }
 
 /* In a 32-bit drawable, an opaque layer (DXGI_ALPHA_MODE_IGNORE) must not carry the alpha it was drawn with. */

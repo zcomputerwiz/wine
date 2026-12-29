@@ -712,6 +712,7 @@ struct window_surface *window_surface_create( const struct window_surface_funcs 
                                               const RECT *rect, BITMAPINFO *info, HBITMAP bitmap )
 {
     struct window_surface *surface;
+    int fill = 0xff;
 
     if (!(surface = calloc( 1, funcs->size ))) return NULL;
     surface->funcs = funcs;
@@ -732,7 +733,10 @@ struct window_surface *window_surface_create( const struct window_surface_funcs 
 
     pthread_mutex_init( &surface->mutex, NULL );
 
-    memset( window_surface_get_color( surface, info ), 0xff, info->bmiHeader.biSizeImage );
+    /* A sheet of glass is clear until it is painted, as on Windows. White was seen on Wayland, where the translucent picture of
+     * a DirectComposition child is blended with this surface (on X11 it replaces it) */
+    if (dwm_alpha_used && NtUserGetProp( hwnd, WINE_DWM_ALPHA_PROP ) && NtUserGetProp( hwnd, WINE_DWM_SHEET_PROP )) fill = 0;
+    memset( window_surface_get_color( surface, info ), fill, info->bmiHeader.biSizeImage );
 
     TRACE( "created surface %p for hwnd %p rect %s\n", surface, hwnd, wine_dbgstr_rect( &surface->rect ) );
     return surface;

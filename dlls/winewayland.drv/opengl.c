@@ -143,6 +143,15 @@ static EGLConfig egl_config_for_format(int format)
     return egl->configs[(format - 1) % egl->config_count];
 }
 
+/* does a window surface of the format carry the alpha that is drawn into it? */
+BOOL wayland_format_has_alpha(int format)
+{
+    EGLint size = 0;
+
+    return egl && format > 0 && funcs->p_eglGetConfigAttrib(egl->display, egl_config_for_format(format), EGL_ALPHA_SIZE, &size) &&
+           size == 8;
+}
+
 static BOOL wayland_opengl_surface_create(struct client_surface *client, int format, struct opengl_drawable **drawable)
 {
     struct wayland_client_surface *surface = impl_from_client_surface(client);
@@ -157,7 +166,9 @@ static BOOL wayland_opengl_surface_create(struct client_surface *client, int for
 
     p_egl_describe_pixel_format( format, &desc );
 
-    if (!egl->extensions[EGL_EXT_present_opaque])
+    if (surface->argb)
+        TRACE("hwnd %p keeps the alpha of its frames\n", hwnd);
+    else if (!egl->extensions[EGL_EXT_present_opaque])
         WARN("Missing EGL_EXT_present_opaque extension\n");
     else
     {
@@ -359,6 +370,10 @@ UINT WAYLAND_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, c
 }
 
 #else /* No GL */
+BOOL wayland_format_has_alpha(int format)
+{
+    return FALSE;
+}
 
 UINT WAYLAND_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs)
 {

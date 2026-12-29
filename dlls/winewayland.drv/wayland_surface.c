@@ -33,6 +33,8 @@
 
 #include "waylanddrv.h"
 #include "wexwayland.h"
+#include "ntuser.h"
+#include "wine/dcomp_underlay.h"
 #include "wine/debug.h"
 #include "wine/server.h"
 
@@ -1708,6 +1710,11 @@ struct client_surface *WAYLAND_CreateClientSurface(HWND hwnd, int pixel_format, 
     struct wl_region *empty_region;
 
     if (!(client = client_surface_create(&wayland_client_surface_funcs, hwnd, pixel_format, raw))) return NULL;
+    /* as winex11: wined3d keeps the frame's alpha then instead of shaping the window from it */
+    if ((client->argb = dcomp_target_wants_argb(hwnd) && (!pixel_format || wayland_format_has_alpha(pixel_format))))
+        NtUserSetProp(hwnd, WINE_DCOMP_ARGB_PROP, (HANDLE)1);
+    else
+        NtUserRemoveProp(hwnd, WINE_DCOMP_ARGB_PROP);
 
     client->wl_surface =
         wl_compositor_create_surface(process_wayland.wl_compositor);

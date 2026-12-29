@@ -294,6 +294,7 @@ struct wayland_client_surface
     RECT wex_render_rect;
     struct wp_viewport *wp_viewport;
     struct wp_color_management_surface_v1 *color_management;
+    BOOL argb;                               /* its frames keep their alpha (dcomp_target_wants_argb) */
 };
 
 extern struct wayland_client_surface *impl_from_client_surface(struct client_surface *client);
@@ -661,6 +662,7 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
 struct client_surface *WAYLAND_CreateClientSurface(HWND hwnd, int pixel_format, BOOL raw);
 BOOL WAYLAND_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface);
 UINT WAYLAND_VulkanInit(UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs);
+BOOL wayland_format_has_alpha(int format);
 UINT WAYLAND_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs);
 
 #endif /* __WINE_WAYLANDDRV_H */
