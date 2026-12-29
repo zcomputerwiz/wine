@@ -1617,6 +1617,7 @@ struct x11drv_window_surface
     struct x11drv_image  *image;
     BOOL                  byteswap;
     BOOL                  keep_alpha;  /* DWM glass (DwmAlpha): the pixels' alpha reaches the compositor */
+    BYTE                 *cut_shape;   /* the shape the window has instead of its own (get_unblended_shape) */
     BOOL                  shape_synced; /* the window has this surface's shape, not the one of the surface before it */
 };
 
@@ -1814,6 +1815,27 @@ static void x11drv_surface_set_clip( struct window_surface *window_surface, cons
     }
 }
 
+/* Without a compositor nothing blends the picture of UpdateLayeredWindow: what is not fully transparent is seen as it is, and
+ * the soft shadow round a menu (black, little alpha) was a black rim. Returns a copy of the shape without such pixels; what
+ * is at least half covered stays, as the dark panel of a volume display. */
+static BYTE *get_unblended_shape( const BITMAPINFO *color_info, const void *color_bits,
+                                  const BITMAPINFO *shape_info, const void *shape_bits )
+{
+    int x, y, width = color_info->bmiHeader.biWidth, height = abs( color_info->bmiHeader.biHeight );
+    int color_stride = color_info->bmiHeader.biSizeImage / height;
+    int shape_stride = shape_info->bmiHeader.biSizeImage / abs( shape_info->bmiHeader.biHeight );
+    const BYTE *color = color_bits;
+    BYTE *shape, *row;
+
+    if (!(shape = malloc( shape_info->bmiHeader.biSizeImage ))) return NULL;
+    memcpy( shape, shape_bits, shape_info->bmiHeader.biSizeImage );
+    for (y = 0, row = shape; y < height; y++, row += shape_stride, color += color_stride)
+        for (x = 0; x < width; x++)
+            if (((const UINT32 *)color)[x] < 0x80000000 && !(((const UINT32 *)color)[x] & 0xffffff))
+                row[x / 8] &= ~(0x80 >> (x & 7));
+    return shape;
+}
+
 /***********************************************************************
  *           x11drv_surface_flush
  */
@@ -1828,6 +1850,7 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
     XImage *ximage = surface->image->ximage;
     const unsigned char *src = color_bits;
     unsigned char *dst = (unsigned char *)ximage->data;
+    BYTE *cut_shape = NULL;
 
     if (alpha_bits == -1)
     {
@@ -1864,6 +1887,15 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
      * as a change: a window that lost its region and then grew stayed cut to its old size (BINT-73) */
     if (!surface->shape_synced && !shape_bits) shape_changed = TRUE;
     surface->shape_synced = TRUE;
+
+    /* the shadow can change without the shape, and a compositor can come and go */
+    if (shape_bits && alpha_mask == 0xff000000 && color_info->bmiHeader.biBitCount == 32 && !X11DRV_has_compositor( gdi_display ))
+        cut_shape = get_unblended_shape( color_info, color_bits, shape_info, shape_bits );
+    if (cut_shape && surface->cut_shape && !shape_changed)
+        shape_changed = memcmp( cut_shape, surface->cut_shape, shape_info->bmiHeader.biSizeImage );
+    else if (cut_shape || surface->cut_shape) shape_changed = TRUE;
+    free( surface->cut_shape );
+    if ((surface->cut_shape = cut_shape)) shape_bits = cut_shape;
 
     if (shape_changed)
     {
@@ -1904,6 +1936,7 @@ static void x11drv_surface_destroy( struct window_surface *window_surface )
     TRACE( "freeing %p\n", surface );
     if (surface->gc) XFreeGC( gdi_display, surface->gc );
     if (surface->image) x11drv_image_destroy( surface->image );
+    free( surface->cut_shape );
 }
 
 static const struct window_surface_funcs x11drv_surface_funcs =
