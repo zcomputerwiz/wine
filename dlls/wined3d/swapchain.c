@@ -3232,6 +3232,19 @@ static void dcomp_update_shape(struct wined3d_swapchain *swapchain, struct wined
         if (!dcomp_has_opaque_cover(&swapchain->target_scene, &client)
                 && !(data = dcomp_shape_region(swapchain, context, &client, dx, dy)))
             return;
+        /* and a shape that is the whole window is none. Both forms can take turns from frame to frame (Copilot), and
+         * each change of the region makes the application draw another frame: that never ended. */
+        if (data && data->rdh.nCount == 1)
+        {
+            const RECT *r = (const RECT *)data->Buffer;
+
+            if (r->left <= 0 && r->top <= 0 && r->right >= window.right - window.left
+                    && r->bottom >= window.bottom - window.top)
+            {
+                free(data);
+                data = NULL;
+            }
+        }
     }
     /* dcomp hides a sheet until its first shape (an empty region): replaced here, or removed if there is none */
     if ((unshaped = !!GetPropW(root, WINE_DCOMP_UNSHAPED_PROP)))
