@@ -927,6 +927,7 @@ enum dcomp_scene_op
     DCOMP_SCENE_PREPARE,    /* snapshot SCENE (NULL: drop the prepared one) */
     DCOMP_SCENE_ACTIVATE,   /* publish the prepared snapshot */
     DCOMP_SCENE_REVOKE,     /* present the underlay alone and drop the active scene */
+    DCOMP_SCENE_DROP,       /* drop the active scene, the window shows another swapchain's */
 };
 
 static HRESULT swapchain_target_scene(struct wined3d_swapchain *swapchain, enum dcomp_scene_op op,
@@ -1115,11 +1116,12 @@ HRESULT CDECL wined3d_swapchain_activate_target_scene(struct wined3d_swapchain *
     return swapchain_target_scene(swapchain, DCOMP_SCENE_ACTIVATE, NULL);
 }
 
-HRESULT CDECL wined3d_swapchain_revoke_target_scene(struct wined3d_swapchain *swapchain)
+/* replaced: another swapchain shows its scene in the window already, and the underlay would cover it. */
+HRESULT CDECL wined3d_swapchain_revoke_target_scene(struct wined3d_swapchain *swapchain, BOOL replaced)
 {
-    TRACE("swapchain %p.\n", swapchain);
+    TRACE("swapchain %p, replaced %d.\n", swapchain, replaced);
 
-    return swapchain_target_scene(swapchain, DCOMP_SCENE_REVOKE, NULL);
+    return swapchain_target_scene(swapchain, replaced ? DCOMP_SCENE_DROP : DCOMP_SCENE_REVOKE, NULL);
 }
 
 static HRESULT dcomp_prepare_gpu_frame(struct wined3d_swapchain *swapchain)

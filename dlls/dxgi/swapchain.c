@@ -813,15 +813,23 @@ static HRESULT STDMETHODCALLTYPE dcomp_binding_activate_scene(IWineDCompSwapChai
 }
 
 /* WineD3D restores the current application underlay while revoking the scene, without consuming another
- * transaction's prepared scene. */
+ * transaction's prepared scene. Not when another swapchain has the target already (Commit activates the new content
+ * before it revokes the old): the underlay would cover its picture, for good if the application draws no more
+ * (Chromium changes swapchains when its window is resized: a static page stayed black). */
 static HRESULT STDMETHODCALLTYPE dcomp_binding_revoke_scene(IWineDCompSwapChain *iface)
 {
     struct d3d11_swapchain *swapchain = impl_from_IWineDCompSwapChain(iface);
+    HWND sink = NULL;
     HRESULT hr;
 
     AcquireSRWLockExclusive(&dcomp_binding_lock);
-    if (swapchain->target_hwnd) dcomp_remove_repaint_sink(swapchain->target_hwnd, swapchain->sink_wnd);
-    hr = wined3d_swapchain_revoke_target_scene(swapchain->wined3d_swapchain);
+    if (swapchain->target_hwnd)
+    {
+        dcomp_remove_repaint_sink(swapchain->target_hwnd, swapchain->sink_wnd);
+        /* the newest swapchain bound to the target has its sink there */
+        sink = GetPropW(swapchain->target_hwnd, WINE_DCOMP_REPAINT_SINK_PROP);
+    }
+    hr = wined3d_swapchain_revoke_target_scene(swapchain->wined3d_swapchain, !!sink);
     dcomp_swapchain_clear_target(swapchain);
     dcomp_surface_frames_trim(swapchain, FALSE);
     ReleaseSRWLockExclusive(&dcomp_binding_lock);
