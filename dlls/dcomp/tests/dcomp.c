@@ -2262,14 +2262,16 @@ static void test_surface_snapshots(void)
     DestroyWindow(hwnd);
 }
 
-/* WineExplorer's D-GPU 1a: scenes of whole-pixel translations without clips are composed by a GLSL pass that must give
+/* WineExplorer's D-GPU 1a: scenes of whole-pixel translations and clips are composed by a GLSL pass that must give
  * the CPU compositor's pixels (exactly at opacity 1, within 1 per overlapping layer with fades); every other feature
  * falls back to the CPU with a reason (wined3d's WINED3D_DCOMP_GPU_* codes). */
 enum gpu_scene_kind
 {
     GPU_SCENE_PLAIN,
     GPU_SCENE_FADE,
-    GPU_SCENE_CLIP,
+    GPU_SCENE_CLIP,         /* on B and on the root, and A presents again into the scene */
+    GPU_SCENE_CLIP_ROUND,
+    GPU_SCENE_CLIP_SOFT,    /* a soft clip edge inside a pixel */
     GPU_SCENE_SUBPIXEL,
     GPU_SCENE_SCALE,
     GPU_SCENE_GROUP,
@@ -2489,8 +2491,25 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
             IDCompositionVisual3_Release(visual3);
             break;
         case GPU_SCENE_CLIP:
+            /* the root is HARD, so its clip takes the pixels whose centre is inside */
             IDCompositionDesktopDevice_CreateRectangleClip(desktop_device, &clip);
-            IDCompositionRectangleClip_SetLeft(clip, 5.0f);
+            IDCompositionRectangleClip_SetLeft(clip, 20.5f);
+            IDCompositionRectangleClip_SetTop(clip, 30.6f);
+            IDCompositionRectangleClip_SetRight(clip, 120.4f);
+            IDCompositionRectangleClip_SetBottom(clip, 190.0f);
+            IDCompositionVisual2_SetClip_1(root, (IDCompositionClip *)clip);
+            IDCompositionRectangleClip_Release(clip);
+            clip = NULL;
+            /* fall through */
+        case GPU_SCENE_CLIP_ROUND:
+        case GPU_SCENE_CLIP_SOFT:
+            IDCompositionDesktopDevice_CreateRectangleClip(desktop_device, &clip);
+            if (kind == GPU_SCENE_CLIP_ROUND)
+            {
+                IDCompositionRectangleClip_SetTopLeftRadiusX(clip, 8.0f);
+                IDCompositionRectangleClip_SetTopLeftRadiusY(clip, 8.0f);
+            }
+            IDCompositionRectangleClip_SetLeft(clip, kind == GPU_SCENE_CLIP_SOFT ? 5.5f : 5.0f);
             IDCompositionRectangleClip_SetTop(clip, 5.0f);
             IDCompositionRectangleClip_SetRight(clip, 70.0f);
             IDCompositionRectangleClip_SetBottom(clip, 70.0f);
@@ -2540,6 +2559,18 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
             ReleaseDC(hwnd, dc);
         }
         if (kind == GPU_SCENE_LAYERED_ULW_AFTER && i == 1) update_layered_green(hwnd);
+        if (kind == GPU_SCENE_CLIP)
+        {
+            IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&buffer);
+            ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)buffer, NULL, &rtv);
+            ID3D11Device_GetImmediateContext(device, &context);
+            ID3D11DeviceContext_ClearRenderTargetView(context, rtv, translucent);
+            ID3D11DeviceContext_Release(context);
+            ID3D11RenderTargetView_Release(rtv);
+            ID3D11Texture2D_Release(buffer);
+            hr = IDXGISwapChain1_Present(swapchain, 0, 0);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        }
         render_surface_color(device, surface, 0.0f, 0.5f, 1.0f);
         commit_and_wait(desktop_device);
         Sleep(50);
@@ -2586,7 +2617,7 @@ done:
 
 static void gpu_scene_child(const char *file)
 {
-    DWORD *pixels = malloc(3 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels)), written;
+    DWORD *pixels = malloc(4 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels)), written;
     struct dcomp_stats stats;
     HANDLE h;
 
@@ -2594,8 +2625,9 @@ static void gpu_scene_child(const char *file)
     ok(stats.gpu_scene_reason == 1, "Got reason %u, expected 1 (disabled).\n", stats.gpu_scene_reason);
     compose_gpu_scene(GPU_SCENE_FADE, pixels + GPU_SCENE_SIZE * GPU_SCENE_SIZE, &stats);
     compose_gpu_scene(GPU_SCENE_UNDERLAY, pixels + 2 * GPU_SCENE_SIZE * GPU_SCENE_SIZE, &stats);
+    compose_gpu_scene(GPU_SCENE_CLIP, pixels + 3 * GPU_SCENE_SIZE * GPU_SCENE_SIZE, &stats);
     h = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    WriteFile(h, pixels, 3 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels), &written, NULL);
+    WriteFile(h, pixels, 4 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels), &written, NULL);
     CloseHandle(h);
     free(pixels);
 }
@@ -2622,13 +2654,14 @@ static void test_gpu_scene(void)
     }
     fallbacks[] =
     {
-        {GPU_SCENE_CLIP, 4, "clip"},
+        {GPU_SCENE_CLIP_ROUND, 4, "rounded clip"},
+        {GPU_SCENE_CLIP_SOFT, 4, "soft clip inside a pixel"},
         {GPU_SCENE_SUBPIXEL, 3, "sub-pixel offset"},
         {GPU_SCENE_SCALE, 3, "scale"},
         {GPU_SCENE_GROUP, 5, "group"},
     };
-    static const enum gpu_scene_kind compared[] = {GPU_SCENE_PLAIN, GPU_SCENE_FADE, GPU_SCENE_UNDERLAY};
-    static const char *const names[] = {"plain", "fade", "underlay"};
+    static const enum gpu_scene_kind compared[] = {GPU_SCENE_PLAIN, GPU_SCENE_FADE, GPU_SCENE_UNDERLAY, GPU_SCENE_CLIP};
+    static const char *const names[] = {"plain", "fade", "underlay", "clip"};
     char path[MAX_PATH], file[MAX_PATH], cmdline[3 * MAX_PATH];
     unsigned int size = GPU_SCENE_SIZE * GPU_SCENE_SIZE, i, j, d, max_diff, diffs;
     DWORD *gpu, *cpu, read;
@@ -2667,6 +2700,19 @@ static void test_gpu_scene(void)
         if (compared[i] != GPU_SCENE_FADE)
             ok(gpu[i * size + 110 * GPU_SCENE_SIZE + 100] == 0x0080ff, "Got %#lx in B.\n",
                     gpu[i * size + 110 * GPU_SCENE_SIZE + 100]);
+        if (compared[i] == GPU_SCENE_CLIP)
+        {
+            const DWORD *p = gpu + i * size;
+
+            /* A begins at the root's clip: column 20 (20.5 is inside), row 31 (30.5 is not) */
+            ok(p[50 * GPU_SCENE_SIZE + 20] != p[50 * GPU_SCENE_SIZE + 19], "The root's clip has no left edge.\n");
+            ok(p[31 * GPU_SCENE_SIZE + 50] != p[30 * GPU_SCENE_SIZE + 50], "The root's clip has no top edge.\n");
+            /* B between its own clip and the root's */
+            ok(p[110 * GPU_SCENE_SIZE + 119] == 0x0080ff, "Got %#lx in B.\n", p[110 * GPU_SCENE_SIZE + 119]);
+            ok(p[110 * GPU_SCENE_SIZE + 120] != 0x0080ff, "B passes the root's clip.\n");
+            ok(p[139 * GPU_SCENE_SIZE + 100] == 0x0080ff, "Got %#lx in B.\n", p[139 * GPU_SCENE_SIZE + 100]);
+            ok(p[140 * GPU_SCENE_SIZE + 100] != 0x0080ff, "B passes its own clip.\n");
+        }
         if (compared[i] == GPU_SCENE_UNDERLAY)
         {
             DWORD outside = gpu[i * size + 190 * GPU_SCENE_SIZE + 190], in_a = gpu[i * size + 20 * GPU_SCENE_SIZE + 20];
