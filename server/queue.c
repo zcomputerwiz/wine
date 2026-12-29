@@ -71,6 +71,7 @@ struct message_result
     unsigned int           error;         /* error code to pass back to sender */
     lparam_t               result;        /* reply result */
     struct message        *hardware_msg;  /* hardware message if low-level hook result */
+    int                    hooked_key;    /* it is a key message, counted in the desktop's hooked_keys */
     struct desktop        *desktop;       /* desktop for hardware message */
     struct message        *callback_msg;  /* message to queue for callback */
     void                  *data;          /* message reply data */
@@ -202,6 +203,7 @@ static struct cursor_pos cursor_history[64];
 static unsigned int cursor_history_latest;
 
 static void queue_hardware_message( struct desktop *desktop, struct message *msg, int always_queue );
+static void hooked_key_done( struct message_result *result );
 static void free_message( struct message *msg );
 static void stop_key_repeat( struct desktop *desktop );
 
@@ -995,6 +997,7 @@ static int merge_message( struct thread_input *input, const struct message *msg 
 /* free a result structure */
 static void free_result( struct message_result *result )
 {
+    if (result->hooked_key) hooked_key_done( result );
     if (result->timeout) remove_timeout_user( result->timeout );
     free( result->data );
     if (result->callback_msg) free_message( result->callback_msg );
@@ -1033,6 +1036,7 @@ static void store_message_result( struct message_result *res, lparam_t result, u
             queue_hardware_message( res->desktop, res->hardware_msg, 0 );
 
         res->hardware_msg = NULL;
+        if (res->hooked_key) hooked_key_done( res );
     }
 
     if (res->sender)
@@ -1128,6 +1132,7 @@ static struct message_result *alloc_message_result( struct msg_queue *send_queue
         result->data_size    = 0;
         result->timeout      = NULL;
         result->hardware_msg = NULL;
+        result->hooked_key   = 0;
         result->desktop      = NULL;
         result->callback_msg = NULL;
 
@@ -2015,6 +2020,11 @@ static int send_hook_ll_message( struct desktop *desktop, struct message *hardwa
     }
     msg->result->hardware_msg = hardware_msg;
     msg->result->desktop = (struct desktop *)grab_object( desktop );
+    if (id == WH_KEYBOARD_LL)
+    {
+        msg->result->hooked_key = 1;
+        desktop->hooked_keys++;
+    }
     list_add_tail( &queue->msg_list[SEND_MESSAGE], &msg->entry );
     set_queue_bits( queue, QS_SENDMESSAGE );
     return 1;
@@ -2598,6 +2608,49 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
     if (!wait) queue_hardware_message( desktop, msg, 1 );
 
     return wait;
+}
+
+struct waiting_key
+{
+    struct list    entry;
+    user_handle_t  win;
+    union hw_input input;
+};
+
+/* A key of the keyboard. What it is depends on the keys before it (Alt makes it a WM_SYSKEY message), and while a hook has one of
+ * those the key state is without it: as on Windows, the key waits until the hook has answered (it has two seconds). */
+static void queue_keyboard_input( struct desktop *desktop, user_handle_t win, const union hw_input *input )
+{
+    struct waiting_key *key;
+
+    if (!desktop->hooked_keys || !(key = mem_alloc( sizeof(*key) )))
+    {
+        queue_keyboard_message( desktop, win, input, IMO_HARDWARE, NULL, 0 );
+        return;
+    }
+    key->win   = win;
+    key->input = *input;
+    if (!key->input.kbd.time) key->input.kbd.time = get_tick_count();
+    list_add_tail( &desktop->waiting_keys, &key->entry );
+}
+
+/* A low-level hook has answered for a key, or never will. The result keeps the desktop, so none is left waiting on a desktop
+ * that goes away. */
+static void hooked_key_done( struct message_result *result )
+{
+    struct desktop *desktop = result->desktop;
+    struct list *ptr;
+
+    result->hooked_key = 0;
+    desktop->hooked_keys--;
+    while (!desktop->hooked_keys && (ptr = list_head( &desktop->waiting_keys )))
+    {
+        struct waiting_key *key = LIST_ENTRY( ptr, struct waiting_key, entry );
+
+        list_remove( &key->entry );
+        queue_keyboard_message( desktop, key->win, &key->input, IMO_HARDWARE, NULL, 0 );
+        free( key );
+    }
 }
 
 struct pointer
@@ -3440,7 +3493,8 @@ DECL_HANDLER(send_hardware_message)
                                     !!(req->flags & SEND_HWMSG_KEEP_ZORDER) );
         break;
     case INPUT_KEYBOARD:
-        wait = queue_keyboard_message( desktop, req->win, &req->input, origin, sender, 0 );
+        if (sender) wait = queue_keyboard_message( desktop, req->win, &req->input, origin, sender, 0 );
+        else queue_keyboard_input( desktop, req->win, &req->input );
         break;
     case INPUT_HARDWARE:
         queue_custom_hardware_message( desktop, req->win, origin, &req->input );
