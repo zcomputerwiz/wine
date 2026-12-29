@@ -1508,6 +1508,36 @@ static DWORD draw_menu_part(HWND hwnd, HDC hdc, const RECT *rect, int part, int 
     return NCFRAME_MENU_DRAWN | color;
 }
 
+/* The program has taken the caption into its client area (WM_NCCALCSIZE) and left only the edges, to size the window with:
+ * Chromium, for one. On Windows 10 and later those edges are not seen. */
+static BOOL has_own_caption(HWND hwnd, int frame_height)
+{
+    RECT window, client;
+
+    if (!GetWindowRect(hwnd, &window) || !GetClientRect(hwnd, &client)) return FALSE;
+    MapWindowPoints(hwnd, NULL, (POINT *)&client, 2);
+    return !IsRectEmpty(&client) && client.top - window.top <= frame_height;
+}
+
+/* the edges of such a window under a theme with frames of its own: a line, and within it the plain colour of a modern
+ * frame. The theme's would stand round a window that has nothing else of the theme. */
+static void paint_plain_edges(HWND hwnd, HDC hdc, RECT rect, BOOL active)
+{
+    DWORD dark = 0;
+    HBRUSH brush;
+
+    /* Chromium does not say whether it is dark; it follows the system */
+    query_dwm_window_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    if (!dark) dark = ShouldAppsUseDarkMode();
+    brush = CreateSolidBrush(dark ? (active ? RGB(80, 80, 80) : RGB(60, 60, 60)) : active ? RGB(180, 180, 180) : RGB(210, 210, 210));
+    FrameRect(hdc, &rect, brush);
+    DeleteObject(brush);
+    InflateRect(&rect, -1, -1);
+    brush = CreateSolidBrush(dark ? RGB(32, 32, 32) : RGB(243, 243, 243));
+    FillRect(hdc, &rect, brush);
+    DeleteObject(brush);
+}
+
 BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD style, DWORD ex_style, UINT flags)
 {
     if (flags & NCFRAME_MENU) return draw_menu_part(hwnd, hdc, &rect, style, ex_style);
@@ -1584,6 +1614,13 @@ BOOL WINAPI UXTHEME_NonClientFrameDraw(HWND hwnd, HDC hdc, RECT rect, DWORD styl
         return FALSE;
     }
     if (GetPropW(hwnd, L"__wine_nc_buttons")) RemovePropW(hwnd, L"__wine_nc_buttons");
+    if (!(style & WS_MINIMIZE) && has_own_caption(hwnd, bh))
+    {
+        /* win32u has cut the client area out of hdc */
+        nc_update_region(hwnd, NULL, 0, 0, w, h, top_h);
+        if (!target) paint_plain_edges(hwnd, hdc, rect, active);
+        return TRUE;
+    }
     theme = UXTHEME_OpenNonClientTheme(GetDpiForWindow(hwnd));
     if (!theme) return FALSE;
 
