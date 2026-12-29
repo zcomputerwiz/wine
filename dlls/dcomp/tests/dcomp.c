@@ -2155,11 +2155,11 @@ static void test_surface_snapshots(void)
         IDCompositionVisual2_AddVisual(visual, (IDCompositionVisual *)visual3, FALSE, NULL);
         render_surface_color(d3d11_device, surface, 0.0f, 1.0f, 0.0f);
         commit_and_wait(desktop_device);
-        /* Wine: the scene moves from dcomp's own producer to the swap chain, and revoking the former presents the
-         * window's underlay over the swap chain's first frame (BNPAD-15); the next Commit shows */
-        todo_wine expect_rendered_color(hwnd, 50, 50, RGB(0, 0xff, 0));
-        todo_wine expect_rendered_color(hwnd, 140, 20, RGB(0xff, 0, 0xff));
-        todo_wine expect_rendered_color(hwnd, 20, 140, RGB(0xff, 0xff, 0));
+        /* the scene moves from dcomp's own producer to the swap chain: revoking the former must not cover the latter's
+         * first frame (BNPAD-15) */
+        expect_rendered_color(hwnd, 50, 50, RGB(0, 0xff, 0));
+        expect_rendered_color(hwnd, 140, 20, RGB(0xff, 0, 0xff));
+        expect_rendered_color(hwnd, 20, 140, RGB(0xff, 0xff, 0));
         commit_and_wait(desktop_device);
         expect_rendered_color(hwnd, 50, 50, RGB(0, 0xff, 0));
         expect_rendered_color(hwnd, 140, 20, RGB(0xff, 0, 0xff));
