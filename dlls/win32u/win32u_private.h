@@ -45,6 +45,7 @@ extern HICON create_small_icon( HICON handle );
 
 /* dce.c */
 extern struct window_surface dummy_surface;
+extern void window_surface_copy_bits( struct window_surface *surface, struct window_surface *previous );
 extern void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_rect, struct ratio scale,
                                    struct window_surface **window_surface );
 extern struct window_surface *get_driver_window_surface( struct window_surface *surface, struct ratio scale );

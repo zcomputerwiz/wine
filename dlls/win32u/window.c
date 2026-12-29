@@ -2493,7 +2493,25 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
     else if (create_layered || is_layered) needs_surface = TRUE;
 
     if (needs_surface)
+    {
+        struct window_surface *previous = NULL;
+        WND *win;
+
         create_window_surface( hwnd, create_layered, surface_rect, scale, &new_surface );
+
+        /* A new surface was white until it was painted. A window with a region flushes it at once, so it was white for a moment at
+         * each change of its size, and what the compositor keeps of a minimized window had a white block (BINT-71). */
+        if ((win = get_win_ptr( hwnd )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
+        {
+            if ((previous = win->surface)) window_surface_add_ref( previous );
+            release_win_ptr( win );
+        }
+        if (previous)
+        {
+            if (new_surface) window_surface_copy_bits( new_surface, previous );
+            window_surface_release( previous );
+        }
+    }
     else if (new_surface && new_surface != &dummy_surface)
     {
         window_surface_release( new_surface );

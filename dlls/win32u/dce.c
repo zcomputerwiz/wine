@@ -738,6 +738,39 @@ struct window_surface *window_surface_create( const struct window_surface_funcs 
     return surface;
 }
 
+/* The picture of the surface that a new one replaces, as far as both reach: what is not painted yet looks as before, not white. The
+ * new surface is not the window's yet, so nobody else has it. */
+void window_surface_copy_bits( struct window_surface *surface, struct window_surface *previous )
+{
+    char dst_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )], src_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
+    BITMAPINFO *dst_info = (BITMAPINFO *)dst_buf, *src_info = (BITMAPINFO *)src_buf;
+    int y, height, src_height, dst_height, src_stride, dst_stride;
+    char *dst, *src;
+
+    if (surface == previous || surface == &dummy_surface || previous == &dummy_surface) return;
+    if (surface->alpha_mask || previous->alpha_mask) return;  /* the application gives all of a layered window's picture */
+
+    window_surface_lock( previous );
+    if ((dst = window_surface_get_color( surface, dst_info )) && (src = window_surface_get_color( previous, src_info )) &&
+        dst_info->bmiHeader.biBitCount == src_info->bmiHeader.biBitCount &&
+        dst_info->bmiHeader.biCompression == src_info->bmiHeader.biCompression &&
+        (dst_info->bmiHeader.biHeight < 0) == (src_info->bmiHeader.biHeight < 0))
+    {
+        src_height = abs( src_info->bmiHeader.biHeight );
+        dst_height = abs( dst_info->bmiHeader.biHeight );
+        src_stride = src_info->bmiHeader.biSizeImage / src_height;
+        dst_stride = dst_info->bmiHeader.biSizeImage / dst_height;
+        height = min( src_height, dst_height );
+        if (src_info->bmiHeader.biHeight > 0)  /* bottom up: the top lines are the last ones */
+        {
+            src += (src_height - height) * src_stride;
+            dst += (dst_height - height) * dst_stride;
+        }
+        for (y = 0; y < height; y++) memcpy( dst + y * dst_stride, src + y * src_stride, min( src_stride, dst_stride ) );
+    }
+    window_surface_unlock( previous );
+}
+
 void window_surface_add_ref( struct window_surface *surface )
 {
     InterlockedIncrement( &surface->ref );
