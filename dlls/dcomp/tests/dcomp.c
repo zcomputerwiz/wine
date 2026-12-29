@@ -2277,10 +2277,12 @@ enum gpu_scene_kind
     GPU_SCENE_GROUP,
     GPU_SCENE_UNDERLAY,
     /* GPU_SCENE_CLIP in a glass sheet, whose window gets the shape of the scene: with B opaque, with a rounded clip on
-     * B (the corner is over A, so the shape is the same), with B at opacity 0.4 */
+     * B (the corner is over A, so the shape is the same), with B at opacity 0.4; then A, still translucent, over the
+     * whole window: no shape */
     GPU_SCENE_SHEET,
     GPU_SCENE_SHEET_ROUND,
     GPU_SCENE_SHEET_FADE,
+    GPU_SCENE_SHEET_FULL,
     /* the target is a NOREDIRECTIONBITMAP | LAYERED child covering a white parent: no layered call, one
      * UpdateLayeredWindow call before the target, one after the first Commit, SetLayeredWindowAttributes alpha
      * 128, alpha 255 */
@@ -2353,7 +2355,7 @@ static void pump_for(DWORD ms);
 
 static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dcomp_stats *stats)
 {
-    BOOL sheet = kind == GPU_SCENE_SHEET || kind == GPU_SCENE_SHEET_ROUND || kind == GPU_SCENE_SHEET_FADE;
+    BOOL sheet = kind >= GPU_SCENE_SHEET && kind <= GPU_SCENE_SHEET_FULL;
     static const float mostly_opaque[4] = {0.25f, 0.0f, 0.5f, 0.75f};
     DXGI_SWAP_CHAIN_DESC1 desc = {100, 100, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2,
             DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_ALPHA_MODE_PREMULTIPLIED, 0};
@@ -2380,6 +2382,7 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
     HRESULT hr;
 
     memset(stats, 0, sizeof(*stats));
+    if (kind == GPU_SCENE_SHEET_FULL) desc.Width = desc.Height = GPU_SCENE_SIZE;
     if (kind >= GPU_SCENE_LAYERED)
     {
         static ATOM class;
@@ -2472,8 +2475,8 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
     hr = IDXGISwapChain1_Present(swapchain, 0, 0);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     IDCompositionVisual2_SetContent(visual_a, (IUnknown *)swapchain);
-    IDCompositionVisual2_SetOffsetX(visual_a, 10.0f);
-    IDCompositionVisual2_SetOffsetY(visual_a, 10.0f);
+    IDCompositionVisual2_SetOffsetX(visual_a, kind == GPU_SCENE_SHEET_FULL ? 0.0f : 10.0f);
+    IDCompositionVisual2_SetOffsetY(visual_a, kind == GPU_SCENE_SHEET_FULL ? 0.0f : 10.0f);
 
     /* B: an opaque surface over part of A, SOFT border and linear interpolation as XAML sets them */
     hr = IDCompositionDesktopDevice_CreateSurfaceFactory(desktop_device, (IUnknown *)device, &surface_factory);
@@ -2606,7 +2609,16 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
             Sleep(20);
         ReleaseDC(NULL, screen);
     }
-    if (sheet)
+    if (kind == GPU_SCENE_SHEET_FULL)
+    {
+        /* a region of the whole window is a change for the application, which draws again: Copilot never stopped */
+        HRGN region = CreateRectRgn(0, 0, 0, 0);
+
+        pump_for(200);
+        ok(GetWindowRgn(hwnd, region) == ERROR, "Got a region.\n");
+        DeleteObject(region);
+    }
+    else if (sheet)
     {
         HRGN expected = CreateRectRgn(20, 31, 110, 110), region = CreateRectRgn(65, 75, 120, 140);
         DWORD start = GetTickCount(), size;
@@ -2827,6 +2839,7 @@ static void test_gpu_scene_sheet(void)
         {GPU_SCENE_SHEET, "opaque"},
         {GPU_SCENE_SHEET_ROUND, "rounded clip"},
         {GPU_SCENE_SHEET_FADE, "fade"},
+        {GPU_SCENE_SHEET_FULL, "whole window"},
     };
     struct dcomp_stats stats;
     unsigned int i;
