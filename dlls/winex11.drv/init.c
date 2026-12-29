@@ -482,7 +482,7 @@ struct client_surface *X11DRV_CreateClientSurface( HWND hwnd, int format, BOOL r
 
     if (format && !visual_from_pixel_format( format, &visual )) return NULL;
     /* GL needs an EGL config with that visual; Vulkan (no format) only the visual */
-    if (argb_visual.visualid && dcomp_target_wants_argb( hwnd ) && (!format || (argb_config = egl_argb_config_for_format( format ))))
+    if (argb_visual.visualid && dcomp_target_wants_argb( hwnd, FALSE ) && (!format || (argb_config = egl_argb_config_for_format( format ))))
         visual = argb_visual;
     /* wined3d then keeps the frame's alpha instead of shaping the window from it */
     if (visual.visualid == argb_visual.visualid && argb_visual.visualid) NtUserSetProp( hwnd, WINE_DCOMP_ARGB_PROP, (HANDLE)1 );

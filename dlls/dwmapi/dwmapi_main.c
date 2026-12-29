@@ -680,7 +680,7 @@ HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
     if (margins && IsWindow(hwnd) && !(GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD))
     {
         /* Glass sheets are marked: where nothing can blend a DirectComposition target's alpha (no DwmAlpha, or a
-         * target that is a child window, whose GL output has no alpha), the target gives its window a region from
+         * child window whose output has no alpha), the target gives its window a region from
          * the alpha instead (wined3d). */
         if (margins->cxLeftWidth < 0 || margins->cxRightWidth < 0 ||
             margins->cyTopHeight < 0 || margins->cyBottomHeight < 0)

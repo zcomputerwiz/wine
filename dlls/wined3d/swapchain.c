@@ -2421,6 +2421,25 @@ static void dcomp_aa_row_mask(const struct wined3d_dcomp_target_scene *scene,
     }
 }
 
+/* A target whose client surface the driver made 32-bit (a DirectComposition target in a glass window, DwmAlpha; on
+ * Wayland in any sheet of glass): its frame keeps its alpha on the way to the compositor, which blends it, soft shadows
+ * and all. */
+static BOOL dcomp_argb_target(HWND hwnd)
+{
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    return root && root != hwnd && GetPropW(hwnd, WINE_DCOMP_ARGB_PROP)
+            && (GetPropW(root, WINE_DWM_ALPHA_PROP) || GetPropW(root, WINE_DWM_SHEET_PROP));
+}
+
+/* The pixels to compose over, for the CS thread. None below a target that keeps its alpha: what is there is the
+ * compositor's to show. dcomp_background_for_window knows that only of DwmAlpha, the driver decides with the drawable. */
+static struct wined3d_dcomp_background *dcomp_underlay(const struct wined3d_swapchain *swapchain)
+{
+    struct wined3d_dcomp_background *background = swapchain->dcomp_background;
+
+    return background && background->from_parent && dcomp_argb_target(swapchain->win_handle) ? NULL : background;
+}
+
 /* Read the window's GDI backing bitmap, not the screen / GL drawable that
  * contains our previously composed frame. Never bake our output into its own
  * underlay. DIB storage is prepared transactionally, with no retained HDC tied
@@ -2452,7 +2471,7 @@ static BOOL dcomp_has_opaque_cover(const struct wined3d_dcomp_target_scene *scen
 
 static BOOL dcomp_capture_background(struct wined3d_swapchain *swapchain, struct wined3d_context *context, BOOL required)
 {
-    struct wined3d_dcomp_background *background = swapchain->dcomp_background;
+    struct wined3d_dcomp_background *background = dcomp_underlay(swapchain);
     unsigned int width = swapchain->composite_texture->resource.width;
     unsigned int height = swapchain->composite_texture->resource.height;
     unsigned int pitch, slice_pitch, x, y;
@@ -2600,14 +2619,6 @@ static BOOL swapchain_composite_layers(struct wined3d_swapchain *swapchain, stru
     wined3d_texture_invalidate_location(swapchain->composite_texture, 0, ~WINED3D_LOCATION_SYSMEM);
     ++swapchain->dcomp_cpu_compositions;
     return TRUE;
-}
-
-/* A target whose client surface the driver made 32-bit (a DirectComposition target in a glass window, DwmAlpha): its
- * frame keeps its alpha on the way to the compositor, which blends it, soft shadows and all. */
-static BOOL dcomp_argb_target(HWND hwnd)
-{
-    HWND root = GetAncestor(hwnd, GA_ROOT);
-    return root && root != hwnd && GetPropW(hwnd, WINE_DCOMP_ARGB_PROP) && GetPropW(root, L"__wine_dwm_alpha");
 }
 
 /* In a 32-bit drawable, an opaque layer (DXGI_ALPHA_MODE_IGNORE) must not carry the alpha it was drawn with. */
@@ -2827,7 +2838,7 @@ static BOOL swapchain_gl_composite_scene(struct wined3d_swapchain *swapchain, st
     program = device_gl->dcomp_scene_programs[count];
 
     /* the CPU compositor's start: the GDI underlay unless an opaque layer covers it, else transparent black */
-    underlay = swapchain->dcomp_background && !dcomp_has_opaque_cover(scene, &client);
+    underlay = dcomp_underlay(swapchain) && !dcomp_has_opaque_cover(scene, &client);
     if (underlay)
     {
         if (!dcomp_capture_background(swapchain, context, TRUE)) return FALSE;
@@ -2919,7 +2930,7 @@ static BOOL swapchain_gl_composite_opaque(struct wined3d_swapchain *swapchain,
     RECT client, src, dst;
     unsigned int i;
     int x, y;
-    BOOL background_required = !!swapchain->dcomp_background;
+    BOOL background_required = !!dcomp_underlay(swapchain);
     BOOL argb = dcomp_argb_target(swapchain->win_handle);
 
     if (!dcomp_gpu_scene(scene, swapchain->dcomp_target_layered) || !gl_info->fbo_ops.glBlitFramebuffer) return FALSE;
@@ -3003,9 +3014,10 @@ static BOOL dcomp_alpha_window(const struct wined3d_swapchain *swapchain)
 static BOOL dcomp_shape_root(HWND root, HWND target)
 {
     if (!GetPropW(root, L"__wine_dwm_sheet")) return FALSE;
-    /* the compositor blends the alpha of a top-level target (GDI) or of a 32-bit child (dcomp_argb_target) */
-    if (target == root) return !GetPropW(root, L"__wine_dwm_alpha");
-    return !dcomp_argb_target(target);
+    /* the compositor blends the alpha of a top-level target (GDI) or of a 32-bit child (dcomp_argb_target). Without
+     * DwmAlpha the window's own surface below the child is opaque: the shape cuts that */
+    if (!GetPropW(root, L"__wine_dwm_alpha")) return TRUE;
+    return target != root && !dcomp_argb_target(target);
 }
 
 /* Setting the region of another process's window waits for its thread (the window position is updated there), and

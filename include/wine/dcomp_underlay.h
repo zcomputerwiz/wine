@@ -80,13 +80,14 @@ static const WCHAR wine_dcomp_argbW[] =
 
 #ifdef WINE_UNIX_LIB
 /* For the display drivers: a DirectComposition target (it has dxgi's repaint sink) that is a child of a glass window
- * (DwmAlpha). Its frame has alpha that only the compositor can blend. */
-static inline BOOL dcomp_target_wants_argb( HWND hwnd )
+ * (DwmAlpha). Its frame has alpha that only the compositor can blend. composited: there always is one (Wayland), so
+ * the child of a sheet of glass keeps its alpha without DwmAlpha as well. */
+static inline BOOL dcomp_target_wants_argb( HWND hwnd, BOOL composited )
 {
     HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
 
     return root && root != hwnd && NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP ) &&
-           NtUserGetProp( root, WINE_DWM_ALPHA_PROP );
+           (NtUserGetProp( root, WINE_DWM_ALPHA_PROP ) || (composited && NtUserGetProp( root, WINE_DWM_SHEET_PROP )));
 }
 #endif
 
