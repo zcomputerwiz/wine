@@ -32,8 +32,12 @@
 
 char *process_name = NULL;
 
-static const struct user_driver_funcs waylanddrv_funcs =
+const struct user_driver_funcs waylanddrv_funcs =
 {
+    .dc_funcs.pCreateDC = WAYLAND_CreateDC,
+    .dc_funcs.pDeleteDC = WAYLAND_DeleteDC,
+    .dc_funcs.pGetImage = WAYLAND_GetImage,
+    .dc_funcs.priority = GDI_PRIORITY_GRAPHICS_DRV,
     .pActivateWindow = WAYLAND_ActivateWindow,
     .pClipboardWindowProc = WAYLAND_ClipboardWindowProc,
     .pClipCursor = WAYLAND_ClipCursor,

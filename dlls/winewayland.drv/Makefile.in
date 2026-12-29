@@ -29,6 +29,7 @@ SOURCES = \
 	wayland_layer.c \
 	wayland_output.c \
 	wayland_pointer.c \
+	wayland_screen.c \
 	wayland_surface.c \
 	wayland_text_input.c \
 	wayland_zones.c \
@@ -38,6 +39,7 @@ SOURCES = \
 	window_surface.c \
 	wlr-data-control-unstable-v1.xml \
 	wlr-foreign-toplevel-management-unstable-v1.xml \
+	wlr-screencopy-unstable-v1.xml \
 	wex-window-v1.xml \
 	xdg-output-unstable-v1.xml \
 	xdg-shell.xml \

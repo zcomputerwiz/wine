@@ -38,6 +38,7 @@
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include "wlr-data-control-unstable-v1-client-protocol.h"
+#include "wlr-screencopy-unstable-v1-client-protocol.h"
 #include "xdg-toplevel-icon-v1-client-protocol.h"
 #include "pointer-warp-v1-client-protocol.h"
 #include "alpha-modifier-v1-client-protocol.h"
@@ -66,6 +67,7 @@
 
 extern char *process_name;
 extern struct wayland process_wayland;
+extern const struct user_driver_funcs waylanddrv_funcs;
 
 /**********************************************************************
  *          Definitions for wayland types
@@ -194,6 +196,7 @@ struct wayland
     struct zwp_relative_pointer_manager_v1 *zwp_relative_pointer_manager_v1;
     struct zwp_text_input_manager_v3 *zwp_text_input_manager_v3;
     struct zwlr_data_control_manager_v1 *zwlr_data_control_manager_v1;
+    struct zwlr_screencopy_manager_v1 *zwlr_screencopy_manager_v1;
     struct wl_data_device_manager *wl_data_device_manager;
     struct xdg_toplevel_icon_manager_v1 *xdg_toplevel_icon_manager_v1;
     struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1;
@@ -463,6 +466,19 @@ BOOL wayland_output_create(uint32_t id, uint32_t version);
 void wayland_output_destroy(struct wayland_output *output);
 void wayland_output_use_xdg_extension(struct wayland_output *output);
 
+/* a picture of an output (wayland_screen.c) */
+struct wayland_output_capture
+{
+    RECT monitor;  /* in Win32's physical pixels */
+    int transform;
+    struct zwlr_screencopy_frame_v1 *frame;
+    struct wayland_shm_buffer *buffer;
+    BOOL done, ready, y_invert;
+};
+unsigned int wayland_output_capture_rect(const RECT *rect, struct zwlr_screencopy_manager_v1 *manager,
+                                         const struct zwlr_screencopy_frame_v1_listener *listener,
+                                         struct wayland_output_capture *captures, unsigned int max);
+
 /**********************************************************************
  *          Wayland surface
  */
@@ -619,6 +635,9 @@ RGNDATA *get_region_data(HRGN region);
  */
 
 LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+BOOL WAYLAND_CreateDC(PHYSDEV *pdev, LPCWSTR device, LPCWSTR output, const DEVMODEW *devmode);
+BOOL WAYLAND_DeleteDC(PHYSDEV dev);
+DWORD WAYLAND_GetImage(PHYSDEV dev, BITMAPINFO *info, struct gdi_image_bits *bits, struct bitblt_coords *src);
 BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset);
 LRESULT WAYLAND_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 void WAYLAND_DestroyWindow(HWND hwnd);
