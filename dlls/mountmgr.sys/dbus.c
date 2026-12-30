@@ -26,6 +26,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <dlfcn.h>
@@ -440,25 +441,29 @@ static void udisks2_mount( const char *udi )
     p_dbus_message_unref( request );
 }
 
+static BOOL is_place_for_data( const char *mount_point )
+{
+    return starts_with( mount_point, "/media/" ) || starts_with( mount_point, "/run/media/" ) || starts_with( mount_point, "/mnt/" );
+}
+
 /* A disk inside the computer that is mounted as one for data: Windows gives it a letter that stays, so its link in dosdevices has the name of
  * the file system instead of the device's, which changes with the order of the disks. The computer's own file systems have none. */
-static const char *get_fixed_disk( const char *uuid, const char *mount_point, char *buffer, size_t size )
+static const char *get_fixed_disk( const char *device, const char *uuid, char *buffer, size_t size )
 {
-    static const char *const places[] = { "/media/", "/run/media/", "/mnt/" };
-    unsigned int i;
+    struct stat st, other;
 
-    for (i = 0; i < ARRAY_SIZE(places); i++) if (mount_point && starts_with( mount_point, places[i] )) break;
-    if (i == ARRAY_SIZE(places) || !uuid || !uuid[0] || strchr( uuid, '/' )) return NULL;
-    if (snprintf( buffer, size, "/dev/disk/by-uuid/%s", uuid ) >= size || access( buffer, F_OK )) return NULL;
-    return buffer;
+    if (!uuid || !uuid[0] || strchr( uuid, '/' )) return NULL;
+    if (snprintf( buffer, size, "/dev/disk/by-uuid/%s", uuid ) >= size) return NULL;
+    /* of two copies of a disk only one has the name */
+    return !stat( device, &st ) && !stat( buffer, &other ) && st.st_rdev == other.st_rdev ? buffer : device;
 }
 
 /* is_new: it may be mounted. Later it is not: the user may have unmounted it. */
 static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMessageIter *block, BOOL is_new )
 {
-    dbus_bool_t auto_mount = FALSE, ignore = FALSE;
-    BOOL partitions = FALSE, filesystem = FALSE;
-    DBusMessageIter iter, variant, paths, string;
+    dbus_bool_t auto_mount = FALSE, ignore = FALSE, system = FALSE;
+    BOOL partitions = FALSE, filesystem = FALSE, data = FALSE;
+    DBusMessageIter iter, variant, paths, string, bytes;
     const char *device = NULL;
     const char *mount_point = NULL;
     const char *type = NULL;
@@ -487,6 +492,15 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
                     {
                         p_dbus_message_iter_recurse( &variant, &string );
                         mount_point = udisks2_string_from_array( &string );
+                        for (data = TRUE; p_dbus_message_iter_get_arg_type( &paths ) == DBUS_TYPE_ARRAY; p_dbus_message_iter_next( &paths ))
+                        {
+                            const char *place = NULL;
+                            int len = 0;
+
+                            p_dbus_message_iter_recurse( &paths, &bytes );
+                            p_dbus_message_iter_get_fixed_array( &bytes, &place, &len );
+                            if (!len || place[len - 1] || !is_place_for_data( place )) data = FALSE;
+                        }
                     }
                 }
             }
@@ -505,6 +519,8 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
                     p_dbus_message_iter_get_basic( &variant, &auto_mount );
                 else if (!strcmp( name, "HintIgnore" ))
                     p_dbus_message_iter_get_basic( &variant, &ignore );
+                else if (!strcmp( name, "HintSystem" ))
+                    p_dbus_message_iter_get_basic( &variant, &system );
                 else if (!strcmp( name, "Drive" ))
                 {
                     p_dbus_message_iter_get_basic( &variant, &drive );
@@ -548,9 +564,9 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
     if (device)
     {
         if (removable) queue_device_op( ADD_DOS_DEVICE, udi, device, mount_point, drive_type, guid_ptr, id, label, NULL );
-        else if ((fixed = get_fixed_disk( fs_uuid, mount_point, fixed_name, sizeof(fixed_name) )))
+        else if (system && data && (fixed = get_fixed_disk( device, fs_uuid, fixed_name, sizeof(fixed_name) )))
             queue_device_op( ADD_DOS_DEVICE, udi, fixed, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, id, label, NULL );
-        else if (filesystem && !mount_point) queue_device_op( REMOVE_DEVICE, udi, NULL, NULL, 0, NULL, NULL, NULL, NULL );
+        else if (system && filesystem && !mount_point) queue_device_op( REMOVE_DEVICE, udi, NULL, NULL, 0, NULL, NULL, NULL, NULL );
         else if (guid_ptr) queue_device_op( ADD_VOLUME, udi, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, id, label, NULL );
     }
 }

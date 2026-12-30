@@ -715,7 +715,8 @@ static HRESULT restore_trash_item( LPCITEMIDLIST pidl )
     lstrcpynW( dir, data->cFileName, ARRAY_SIZE(dir) );
     PathRemoveFileSpecW( dir );
     SHCreateDirectoryExW( NULL, dir, NULL );   /* its folder may be gone too */
-    if (!MoveFileW( from, data->cFileName ))
+    /* never from the bin of a disk to another one: a link on a disk from elsewhere could lead there */
+    if (!MoveFileExW( from, data->cFileName, PathIsPrefixW( trash_dir, from ) ? MOVEFILE_COPY_ALLOWED : 0 ))
     {
         WARN( "failed to restore %s to %s\n", debugstr_w(from), debugstr_w(data->cFileName) );
         return HRESULT_FROM_WIN32( GetLastError() );

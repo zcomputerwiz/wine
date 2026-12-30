@@ -219,7 +219,7 @@ static NTSTATUS add_drive( void *args )
     struct stat dev_st, drive_st;
     int drive, first, last, avail = 0;
 
-    if (stat( params->device, &dev_st ) == -1 || !is_valid_device( &dev_st )) return STATUS_NO_SUCH_DEVICE;
+    if (!params->device || stat( params->device, &dev_st ) == -1 || !is_valid_device( &dev_st )) return STATUS_NO_SUCH_DEVICE;
 
     if (!(path = get_dosdevices_path( "a::" ))) return STATUS_NO_MEMORY;
     p = path + strlen(path) - 3;
