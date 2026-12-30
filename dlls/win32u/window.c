@@ -359,21 +359,55 @@ static RECT get_client_surface_rects( HWND toplevel, HWND hwnd, RECT *monitor_re
     return rect;
 }
 
-static void client_surface_update_locked( struct client_surface *surface )
+static BOOL rect_grows( const RECT *from, const RECT *to )
+{
+    return to->right - to->left > from->right - from->left || to->bottom - to->top > from->bottom - from->top;
+}
+
+/* A minimized window, also while it is being restored: WS_MINIMIZE goes before the window has its place again. */
+static BOOL has_minimized_place( HWND hwnd )
+{
+    UINT dpi = get_dpi_for_window( hwnd );
+    RECT rect;
+
+    if (!get_client_rect( hwnd, &rect, dpi ) || !IsRectEmpty( &rect )) return FALSE;
+    return is_iconic( hwnd ) || (get_window_rect( hwnd, &rect, dpi ) && rect.left == -32000 && rect.top == -32000);
+}
+
+/* returns whether the surface has grown */
+static BOOL client_surface_update_locked( struct client_surface *surface )
 {
     RECT virtual_rect = surface->virtual_rect, monitor_rect = surface->monitor_rect;
     HWND toplevel = surface->toplevel;
+    BOOL grown;
 
     surface->toplevel = NtUserGetAncestor( surface->hwnd, GA_ROOT );
+    /* A minimized window has no client area. Its surface keeps the size, and with it the last frame, which is there at once
+     * when the window is restored (BXAML-72). Nothing changes for the surfaces of its children, whose size stays anyway. */
+    if (surface->hwnd == toplevel && surface->toplevel == toplevel && !IsRectEmpty( &virtual_rect ) &&
+        has_minimized_place( toplevel )) return FALSE;
     surface->virtual_rect = get_client_surface_rects( surface->toplevel, surface->hwnd, &surface->monitor_rect );
 
     TRACE( "updating %s, toplevel %p, virtual_rect %s, monitor_rect %s\n", debugstr_client_surface( surface ), surface->toplevel,
            wine_dbgstr_rect( &surface->virtual_rect ), wine_dbgstr_rect( &surface->monitor_rect ) );
     surface->funcs->update( surface );
 
+    /* the last frame has no pixels for what is new: present_client_surfaces has nothing to copy until the next present */
+    if ((grown = rect_grows( &virtual_rect, &surface->virtual_rect ) || rect_grows( &monitor_rect, &surface->monitor_rect )))
+        surface->presented = 0;
+
     surface->updated = surface->updated || surface->toplevel != toplevel ||
                        !EqualRect( &surface->virtual_rect, &virtual_rect ) ||
                        !EqualRect( &surface->monitor_rect, &monitor_rect );
+    return grown;
+}
+
+/* The last frame is not right for the surface's size. */
+void client_surface_drop_frame( struct client_surface *surface )
+{
+    pthread_mutex_lock( &surfaces_lock );
+    surface->presented = 0;
+    pthread_mutex_unlock( &surfaces_lock );
 }
 
 void update_client_surfaces( HWND hwnd )
@@ -440,8 +474,7 @@ void client_surface_present( struct client_surface *surface )
     pthread_mutex_lock( &surfaces_lock );
     if ((hwnd = surface->hwnd))
     {
-        client_surface_update_locked( surface );
-        surface->presented = ++present_count;
+        if (!client_surface_update_locked( surface )) surface->presented = ++present_count;
         if (surface->offscreen) hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE | DCX_WINE_COMPOSITION );
         surface->funcs->present( surface, hdc );
         if (hdc) NtUserReleaseDC( hwnd, hdc );
@@ -493,18 +526,16 @@ static BOOL present_client_surfaces( HWND hwnd )
     pthread_mutex_lock( &surfaces_lock );
     LIST_FOR_EACH_ENTRY( surface, &client_surfaces, struct client_surface, entry )
     {
-        if (surface->hwnd != hwnd || !surface->offscreen || !surface->presented) continue;
+        if (surface->hwnd != hwnd || !surface->offscreen) continue;
+        client_surface_update_locked( surface );
+        if (!surface->presented) continue;
         if (!last || surface->presented > last->presented) last = surface;
     }
-    if (last)
+    if (last && (hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE | DCX_WINE_COMPOSITION )))
     {
-        client_surface_update_locked( last );
-        if ((hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE | DCX_WINE_COMPOSITION )))
-        {
-            last->funcs->present( last, hdc );
-            NtUserReleaseDC( hwnd, hdc );
-            ret = TRUE;
-        }
+        last->funcs->present( last, hdc );
+        NtUserReleaseDC( hwnd, hdc );
+        ret = TRUE;
     }
     pthread_mutex_unlock( &surfaces_lock );
     TRACE( "hwnd %p, presented %u\n", hwnd, ret );
@@ -877,7 +908,13 @@ HWND WINAPI NtUserSetParent( HWND hwnd, HWND parent )
     old_toplevel = NtUserGetAncestor( old_parent, GA_ROOT );
     if (new_toplevel != old_toplevel)
     {
+        HWND receiver;
+
         invalidate_opengl_swapchains( old_toplevel, full_handle );
+        /* the window or its children may be DirectComposition targets (include/wine/dcomp_underlay.h) */
+        if (new_toplevel && old_toplevel && (receiver = NtUserGetProp( old_toplevel, WINE_DCOMP_REPAINT_RECEIVER_PROP )) &&
+            !NtUserGetProp( new_toplevel, WINE_DCOMP_REPAINT_RECEIVER_PROP ))
+            NtUserSetProp( new_toplevel, WINE_DCOMP_REPAINT_RECEIVER_PROP, receiver );
         if (new_toplevel) update_window_state( new_toplevel );
         if (old_toplevel) update_window_state( old_toplevel );
     }

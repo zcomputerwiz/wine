@@ -468,6 +468,7 @@ static BOOL opengl_drawable_swap( struct opengl_drawable *drawable )
     if (size.cx != drawable->swapped_size.cx || size.cy != drawable->swapped_size.cy)
     {
         drawable->swapped_size = size;
+        client_surface_drop_frame( drawable->client );
         if ((sink = NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP ))) NtUserPostMessage( sink, WM_WINE_DCOMP_REPAINT, 0, 0 );
     }
     return ret;
