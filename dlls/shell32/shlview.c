@@ -365,7 +365,8 @@ struct thumbnail
     LPCITEMIDLIST pidl;   /* the item's data in the list, NULL when the picture's place is free */
     int index;            /* its picture */
     BOOL changed;         /* the item has other contents now: draw it again */
-    BOOL has_picture;   /* not the icon */
+    BOOL has_picture;     /* not the icon */
+    int id;               /* of what was asked of thumbnail.c last */
 };
 
 static void free_thumbnails(IShellViewImpl *This)
@@ -403,7 +404,8 @@ static int thumbnail_index(IShellViewImpl *This, LPCITEMIDLIST pidl)
     WCHAR path[MAX_PATH] = {0};
     HBITMAP bitmap;
     STRRET str;
-    BOOL folder;
+    BOOL folder, picture;
+    static int last_id;   /* any view's: only different ones matter */
     UINT i, place = This->thumbnail_count;
 
     for (i = 0; i < This->thumbnail_count; i++)
@@ -424,19 +426,23 @@ static int thumbnail_index(IShellViewImpl *This, LPCITEMIDLIST pidl)
         This->thumbnail_count++;
     }
     map = This->thumbnail_map + place;
-    map->pidl = pidl;
-    map->changed = FALSE;
-    if (map->index == -1)
-    {
-        map->has_picture = FALSE;
-        bitmap = make_icon_thumbnail(This, pidl);
-        map->index = ImageList_Add(This->thumbnails, bitmap, NULL);
-        DeleteObject(bitmap);
-    }
     if (SUCCEEDED(IShellFolder_GetDisplayNameOf(This->pSFParent, pidl, SHGDN_FORPARSING, &str)))
         StrRetToBufW(&str, pidl, path, ARRAY_SIZE(path));
     folder = _ILIsFolder(pidl);
-    if (path[0] && (folder ? path[0] != ':' : is_thumbnail_picture(path))) request_thumbnail(This->thumbnail_client, map->index, path, folder);
+    picture = path[0] && (folder ? path[0] != ':' : is_thumbnail_picture(path));
+    /* one that has changed keeps its picture until the new one is there */
+    if (map->index == -1 || map->pidl != pidl || !picture)
+    {
+        bitmap = make_icon_thumbnail(This, pidl);
+        if (map->index == -1) map->index = ImageList_Add(This->thumbnails, bitmap, NULL);
+        else ImageList_Replace(This->thumbnails, map->index, bitmap, NULL);
+        DeleteObject(bitmap);
+        map->has_picture = FALSE;
+    }
+    map->pidl = pidl;
+    map->changed = FALSE;
+    map->id = ++last_id;
+    if (picture) request_thumbnail(This->thumbnail_client, map->id, path, folder);
     return map->index;
 }
 
@@ -486,14 +492,14 @@ static int LV_FindItemByPidl(IShellViewImpl *This, LPCITEMIDLIST pidl);
 static void on_thumbnail_ready(IShellViewImpl *This, LPARAM lparam)
 {
     HBITMAP bitmap;
-    int index, row;
+    int id, row;
     UINT i;
 
-    if (!(bitmap = get_thumbnail_result(This->thumbnail_client, lparam, &index))) return;
+    if (!(bitmap = get_thumbnail_result(This->thumbnail_client, lparam, &id))) return;
     for (i = 0; This->thumbnails && i < This->thumbnail_count; i++)
     {
-        if (This->thumbnail_map[i].index != index || !This->thumbnail_map[i].pidl) continue;
-        ImageList_Replace(This->thumbnails, index, bitmap, NULL);
+        if (This->thumbnail_map[i].id != id || !This->thumbnail_map[i].pidl) continue;
+        ImageList_Replace(This->thumbnails, This->thumbnail_map[i].index, bitmap, NULL);
         This->thumbnail_map[i].has_picture = TRUE;
         if ((row = LV_FindItemByPidl(This, ILFindLastID(This->thumbnail_map[i].pidl))) != -1) SendMessageW(This->hWndList, LVM_REDRAWITEMS, row, row);
         break;
@@ -2797,6 +2803,8 @@ static LRESULT CALLBACK ShellView_WndProc(HWND hWnd, UINT uMessage, WPARAM wPara
 {
 	IShellViewImpl * pThis = (IShellViewImpl*)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
 	LPCREATESTRUCTW lpcs;
+	MSG msg;
+	int id;
 
 	TRACE("(hwnd=%p msg=%x wparm=%Ix lparm=%Ix)\n",hWnd, uMessage, wParam, lParam);
 
@@ -2852,6 +2860,7 @@ static LRESULT CALLBACK ShellView_WndProc(HWND hWnd, UINT uMessage, WPARAM wPara
 				icon_async_destroy_view(pThis->icon_view);
 				reset_thumbnail_client(pThis->thumbnail_client, TRUE);
 				pThis->thumbnail_client = NULL;
+				while (PeekMessageW(&msg, hWnd, SHV_THUMBNAIL_READY, SHV_THUMBNAIL_READY, PM_REMOVE)) get_thumbnail_result(NULL, msg.lParam, &id);
 				pThis->icon_view = NULL;
 				if (pThis->underline_font)
 				{
@@ -2975,6 +2984,7 @@ static ULONG WINAPI IShellView_fnRelease(IShellView3 *iface)
 
 	  icon_async_destroy_view(This->icon_view);
 	  This->icon_view = NULL;
+	  reset_thumbnail_client(This->thumbnail_client, TRUE);
 
 	  free(This);
 	}

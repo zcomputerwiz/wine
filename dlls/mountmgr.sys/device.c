@@ -740,6 +740,7 @@ static void delete_disk_device( struct disk_device *device )
     if (device->ejecting)
     {
         device->deleted = TRUE;
+        device->volume = NULL;
         return;
     }
     TRACE( "deleting device %s\n", debugstr_w(device->name.Buffer) );
@@ -1961,7 +1962,9 @@ NTSTATUS do_drive_operation( const struct mountmgr_drive_operation *op, BOOL *re
         return STATUS_SUCCESS;
     }
 
-    if (send_notify( letter, DBT_DEVICEQUERYREMOVE ))
+    /* the links of the configuration are the computer's own, whatever UDisks says of the disk */
+    if (!external && op->operation != MOUNTMGR_DRIVE_EJECT) status = STATUS_ACCESS_DENIED;
+    else if (send_notify( letter, DBT_DEVICEQUERYREMOVE ))
     {
         params.device = device;
         status = MOUNTMGR_CALL( drive_operation, &params );
@@ -1969,7 +1972,7 @@ NTSTATUS do_drive_operation( const struct mountmgr_drive_operation *op, BOOL *re
     }
     else status = STATUS_DEVICE_BUSY;
     TRACE( "operation %lu on %c: %s: %#lx, result %d\n", op->operation, 'a' + letter, debugstr_a(device), status, params.result );
-    if (status || op->operation != MOUNTMGR_DRIVE_EJECT) send_notify( letter, DBT_DEVICEQUERYREMOVEFAILED );
+    if (status != STATUS_ACCESS_DENIED && (status || op->operation != MOUNTMGR_DRIVE_EJECT)) send_notify( letter, DBT_DEVICEQUERYREMOVEFAILED );
     free( device );
     return status;
 }
@@ -2008,13 +2011,14 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
            irpsp->Parameters.DeviceIoControl.InputBufferLength,
            irpsp->Parameters.DeviceIoControl.OutputBufferLength );
 
+    EnterCriticalSection( &device_section );
+
     /* a disc that is not mounted is the CD-ROM driver's own business */
     if ((irpsp->Parameters.DeviceIoControl.IoControlCode == IOCTL_STORAGE_EJECT_MEDIA ||
          irpsp->Parameters.DeviceIoControl.IoControlCode == IOCTL_DISK_EJECT_MEDIA) &&
         ((dev->type != DEVICE_CDROM && dev->type != DEVICE_DVD) || (dev->volume && dev->volume->unix_mount)))
     {
         irp->Tail.Overlay.DriverContext[0] = dev;
-        EnterCriticalSection( &device_section );
         if (!is_trusted_caller( irp )) status = STATUS_ACCESS_DENIED;
         else if (dev->ejecting) status = STATUS_DEVICE_BUSY;
         else if (!TrySubmitThreadpoolCallback( eject_callback, irp, NULL )) status = STATUS_NO_MEMORY;
@@ -2029,8 +2033,6 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         IoCompleteRequest( irp, IO_NO_INCREMENT );
         return status;
     }
-
-    EnterCriticalSection( &device_section );
 
     switch(irpsp->Parameters.DeviceIoControl.IoControlCode)
     {

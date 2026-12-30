@@ -75,7 +75,7 @@ char *get_real_unix_name(const WCHAR *path)
     HANDLE mountmgr;
     DWORD size;
 
-    if (!name || !(link = strstr(name, "/dosdevices/")) || link[13] != ':' || !link[12]) return name;
+    if (!name || !(link = strstr(name, "/dosdevices/")) || !link[12] || link[13] != ':') return name;
     memset(buffer, 0, sizeof(buffer));
     drive->letter = link[12];
     if ((mountmgr = CreateFileW(MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL))

@@ -136,6 +136,7 @@ struct operation
     struct mountmgr_drive_operation op;
     WCHAR root[4];
     HWND hwnd;
+    HANDLE thread;
     BOOL running, result;
     DWORD err;
     BOOL formatted;
@@ -164,11 +165,8 @@ static void set_running(struct operation *operation, BOOL running, const UINT *c
 
 static BOOL start_operation(struct operation *operation)
 {
-    HANDLE thread;
-
-    if (!(thread = CreateThread(NULL, 0, operation_thread, operation, 0, NULL))) return FALSE;
-    CloseHandle(thread);
-    return TRUE;
+    if (operation->thread) CloseHandle(operation->thread);
+    return (operation->thread = CreateThread(NULL, 0, operation_thread, operation, 0, NULL)) != NULL;
 }
 
 /* ReactOS' dialogs with a progress bar */
@@ -176,8 +174,17 @@ static INT_PTR show_operation_dialog(HWND hwnd, UINT id, DLGPROC proc, struct op
 {
     static const INITCOMMONCONTROLSEX init = { sizeof(init), ICC_PROGRESS_CLASS };
 
+    INT_PTR ret;
+
     InitCommonControlsEx(&init);
-    return DialogBoxParamW(shell32_hInstance, MAKEINTRESOURCEW(id), hwnd, proc, (LPARAM)operation);
+    ret = DialogBoxParamW(shell32_hInstance, MAKEINTRESOURCEW(id), hwnd, proc, (LPARAM)operation);
+    if (operation->thread)
+    {
+        WaitForSingleObject(operation->thread, INFINITE);   /* the window may have gone with its owner */
+        CloseHandle(operation->thread);
+        operation->thread = NULL;
+    }
+    return ret;
 }
 
 static void init_operation_dialog(HWND hwnd, struct operation *operation)
@@ -419,13 +426,12 @@ static void draw_pie(const DRAWITEMSTRUCT *item, const struct drive_page *page)
 
 static void set_size(HWND hwnd, UINT id_bytes, UINT id_size, ULONGLONG size)
 {
-    static NUMBERFMTW format = { 0, 0, 3, (WCHAR *)L"", (WCHAR *)L",", 1 };
+    NUMBERFMTW format = { 0, 0, 3, (WCHAR *)L"", (WCHAR *)L",", 1 };
     WCHAR number[32], bytes[48], text[64], separator[4];
 
     if (GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STHOUSAND, separator, ARRAY_SIZE(separator))) format.lpThousandSep = separator;
     swprintf(number, ARRAY_SIZE(number), L"%I64u", size);
     if (!GetNumberFormatW(LOCALE_USER_DEFAULT, 0, number, &format, bytes, ARRAY_SIZE(bytes))) lstrcpyW(bytes, number);
-    format.lpThousandSep = (WCHAR *)L",";
     LoadStringW(shell32_hInstance, IDS_DRIVE_BYTES, text, ARRAY_SIZE(text));
     lstrcatW(bytes, L" ");
     lstrcpynW(bytes + lstrlenW(bytes), text, ARRAY_SIZE(bytes) - lstrlenW(bytes));

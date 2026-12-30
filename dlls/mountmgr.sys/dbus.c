@@ -25,6 +25,7 @@
 #include "config.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <dlfcn.h>
@@ -96,7 +97,8 @@ static BOOL automount;
 /* A disk that was ejected but not taken out may show up again at once, from a card reader for instance. Whoever ejected it does not want it
  * mounted. */
 static char ejected_drive[256];
-static LONGLONG ejected_time;   /* set last */
+static LONGLONG ejected_time;
+static pthread_mutex_t ejected_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static LONGLONG get_milliseconds(void)
 {
@@ -104,6 +106,24 @@ static LONGLONG get_milliseconds(void)
 
     clock_gettime( CLOCK_MONOTONIC, &now );
     return now.tv_sec * 1000LL + now.tv_nsec / 1000000;
+}
+
+static void set_ejected_drive( const char *drive )
+{
+    pthread_mutex_lock( &ejected_mutex );
+    snprintf( ejected_drive, sizeof(ejected_drive), "%s", drive );
+    ejected_time = get_milliseconds();
+    pthread_mutex_unlock( &ejected_mutex );
+}
+
+static BOOL was_just_ejected( const char *drive )
+{
+    BOOL ret;
+
+    pthread_mutex_lock( &ejected_mutex );
+    ret = drive && !strcmp( drive, ejected_drive ) && get_milliseconds() - ejected_time < 1500;
+    pthread_mutex_unlock( &ejected_mutex );
+    return ret;
 }
 static DBusConnection *connection;
 
@@ -490,8 +510,7 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
 
     /* the partitions of a disk have the letters, not the disk; and one that is a secret of the maker has none */
     if (partitions || ignore) return;
-    if (is_new && automount && auto_mount && filesystem && !mount_point &&
-        !(drive && ejected_time && get_milliseconds() - ejected_time < 1500 && !strcmp( drive, ejected_drive ))) udisks2_mount( udi );
+    if (is_new && automount && auto_mount && filesystem && !mount_point && !was_just_ejected( drive )) udisks2_mount( udi );
 
     TRACE( "udi %s device %s mount point %s uuid %s type %s label %s removable %u\n",
            debugstr_a(udi), debugstr_a(device), debugstr_a(mount_point),
@@ -849,10 +868,9 @@ NTSTATUS drive_operation( void *args )
             if (other.mounted) status = udisks2_unmount( bus, other.udi );
         if (!status)
         {
-            snprintf( ejected_drive, sizeof(ejected_drive), "%s", block.drive );
-            ejected_time = get_milliseconds();
+            set_ejected_drive( block.drive );   /* it may be back before the answer */
             status = udisks2_eject_drive( bus, &dict, block.drive );
-            ejected_time = get_milliseconds();
+            set_ejected_drive( status ? "" : block.drive );
         }
         break;
 

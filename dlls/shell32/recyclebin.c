@@ -272,15 +272,17 @@ static BOOL get_volume_bin( const char *top, BOOL create, struct trash_bin *bin 
         LocalFree( sa.lpSecurityDescriptor );
         if (!ret) return FALSE;
     }
-    /* somebody else could have made it, to see what is thrown away, or to have something put back */
-    if (!is_own_folder( dir )) return FALSE;
     swprintf( bin->files, ARRAY_SIZE(bin->files), L"%s\\files", dir );
     swprintf( bin->info, ARRAY_SIZE(bin->info), L"%s\\info", dir );
     strcpy( bin->top, top );
-    if (!create) return TRUE;
-    CreateDirectoryW( bin->files, NULL );
-    CreateDirectoryW( bin->info, NULL );
-    return PathIsDirectoryW( bin->files ) && PathIsDirectoryW( bin->info );
+    /* somebody else could have made it, to see what is thrown away, or to have something put back */
+    if (!is_own_folder( dir )) return FALSE;
+    if (create)
+    {
+        CreateDirectoryW( bin->files, NULL );
+        CreateDirectoryW( bin->info, NULL );
+    }
+    return is_own_folder( bin->files ) && is_own_folder( bin->info );
 }
 
 static BOOL get_home_bin( struct trash_bin *bin )
@@ -293,8 +295,9 @@ static BOOL get_home_bin( struct trash_bin *bin )
     return TRUE;
 }
 
-/* The bin for a file. As on Windows there is none for sticks, discs and the network: what is deleted there is gone. */
-static BOOL get_file_bin( const WCHAR *path, BOOL create, struct trash_bin *bin )
+/* The bin for a file. As on Windows there is none for sticks, discs and the network: what is deleted there is gone.
+ * home_too: the one in the home folder will do, where the user may not make one: a file is copied there */
+static BOOL get_file_bin( const WCHAR *path, BOOL create, BOOL home_too, struct trash_bin *bin )
 {
     char *name, *home, top[MAX_PATH], home_top[MAX_PATH];
     WCHAR root[] = { path[0], ':', '\\', 0 };
@@ -305,6 +308,7 @@ static BOOL get_file_bin( const WCHAR *path, BOOL create, struct trash_bin *bin 
         UINT type = GetDriveTypeW( root );
         if (type != DRIVE_FIXED && type != DRIVE_RAMDISK) return FALSE;
     }
+    else if (PathIsUNCW( path )) return FALSE;
     if (!get_home_bin( bin )) return FALSE;
     if (is_macos() || !(name = get_real_unix_name( path ))) return TRUE;
     if (!(home = wine_get_unix_file_name( bin->files )))
@@ -315,16 +319,14 @@ static BOOL get_file_bin( const WCHAR *path, BOOL create, struct trash_bin *bin 
     other = get_mount_point( name, top, &disk ) && get_mount_point( home, home_top, &home_disk ) && disk && strcmp( top, home_top );
     HeapFree( GetProcessHeap(), 0, name );
     HeapFree( GetProcessHeap(), 0, home );
-    /* where the user may not make one it is the one in the home folder: a file is copied there */
-    if (other && !get_volume_bin( top, create, bin )) get_home_bin( bin );
-    return TRUE;
+    return !other || get_volume_bin( top, create, bin ) || (home_too && get_home_bin( bin ));
 }
 
 BOOL is_trash_available( const WCHAR *path )
 {
     struct trash_bin bin;
 
-    return get_file_bin( path, FALSE, &bin );
+    return get_file_bin( path, FALSE, TRUE, &bin );
 }
 
 static void encode( const char *src, char *dst )
@@ -380,10 +382,21 @@ static BOOL write_trashinfo_file( HANDLE handle, const WCHAR *orig_path, const s
 {
     char *path, *name, *buffer;
     SYSTEMTIME now;
+    DWORD written;
+    BOOL ret;
 
     if (!(path = name = get_real_unix_name( orig_path ))) return FALSE;
-    /* the disk may be somewhere else the next time */
-    if (bin->top[0]) name += strcmp( bin->top, "/" ) ? strlen( bin->top ) + 1 : 1;
+    if (bin->top[0])   /* the disk may be somewhere else the next time */
+    {
+        size_t len = strcmp( bin->top, "/" ) ? strlen( bin->top ) : 0;
+
+        if (strncmp( name, bin->top, len ) || name[len] != '/' || !name[len + 1])
+        {
+            HeapFree( GetProcessHeap(), 0, path );
+            return FALSE;
+        }
+        name += len + 1;
+    }
     GetLocalTime( &now );
 
     buffer = malloc( strlen(path) * 3 + 128 );
@@ -391,10 +404,11 @@ static BOOL write_trashinfo_file( HANDLE handle, const WCHAR *orig_path, const s
     encode( name, buffer + strlen(buffer) );
     sprintf( buffer + strlen(buffer), "\nDeletionDate=%04u-%02u-%02uT%02u:%02u:%02u\n",
              now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
-    WriteFile( handle, buffer, strlen(buffer), NULL, NULL );
+    /* without it nobody would find the file in the bin: the disk may be full */
+    ret = WriteFile( handle, buffer, strlen(buffer), &written, NULL ) && written == strlen(buffer);
     HeapFree( GetProcessHeap(), 0, path );
     free( buffer );
-    return TRUE;
+    return ret;
 }
 
 static void read_trashinfo_file( HANDLE handle, const struct trash_bin *bin, WIN32_FIND_DATAW *data )
@@ -423,10 +437,15 @@ static void read_trashinfo_file( HANDLE handle, const struct trash_bin *bin, WIN
         {
             p = decode( p + 5 );
             full = NULL;
-            if (*p != '/' && bin->top[0] && strncmp( p, "../", 3 ) && !strstr( p, "/../" ) &&
-                (full = malloc( strlen( bin->top ) + strlen( p ) + 2 )))
-                sprintf( full, "%s/%s", strcmp( bin->top, "/" ) ? bin->top : "", p );
-            path = full || *p == '/' ? wine_get_dos_file_name( full ? full : p ) : NULL;
+            /* a disk may come from anywhere, and says only where on itself a file was */
+            if (bin->top[0] && *p != '/' && (full = malloc( strlen( bin->top ) + strlen( p ) + 3 )))
+            {
+                sprintf( full, "%s/%s/", strcmp( bin->top, "/" ) ? bin->top : "", p );
+                if (strstr( full, "/../" )) full[0] = 0;
+                else full[strlen( full ) - 1] = 0;
+            }
+            if (bin->top[0]) path = full && full[0] ? wine_get_dos_file_name( full ) : NULL;
+            else path = *p == '/' ? wine_get_dos_file_name( p ) : NULL;
             free( full );
             if (path)
             {
@@ -480,7 +499,8 @@ BOOL trash_file( const WCHAR *path )
     struct trash_bin bin;
     WCHAR full[MAX_PATH], inside[MAX_PATH];
 
-    if (!GetFullPathNameW( path, ARRAY_SIZE(full), full, NULL ) || !get_file_bin( full, TRUE, &bin )) return FALSE;
+    len = GetFullPathNameW( path, ARRAY_SIZE(full), full, NULL );
+    if (!len || len >= ARRAY_SIZE(full) || !get_file_bin( full, TRUE, TRUE, &bin )) return FALSE;
     /* what is in the bin already is deleted for good */
     if (get_dos_name( bin.files, inside ) && PathIsPrefixW( inside, full )) return FALSE;
 
@@ -633,7 +653,7 @@ static HRESULT enum_trash_items( const WCHAR *root, LPITEMIDLIST **pidls, int *r
     *ret_count = 0;
     if (root && root[0])
     {
-        if (get_file_bin( root, FALSE, &bin )) hr = enum_bin( &bin, &ret, &count, &size );
+        if (get_file_bin( root, FALSE, FALSE, &bin )) hr = enum_bin( &bin, &ret, &count, &size );
     }
     else
     {
