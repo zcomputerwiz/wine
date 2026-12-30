@@ -504,8 +504,12 @@ BOOL WINAPI DECLSPEC_HOTPATCH AreFileApisANSI(void)
 /******************************************************************************
  *  copy_file
  */
-static BOOL copy_file( const WCHAR *source, const WCHAR *dest, COPYFILE2_EXTENDED_PARAMETERS *params )
+static BOOL copy_file( const WCHAR *source, const WCHAR *dest, COPYFILE2_EXTENDED_PARAMETERS *params,
+                       LPPROGRESS_ROUTINE routine, void *routine_param )
 {
+    static const DWORD chunk_size = 1024 * 1024;  /* a report for each, as on Windows */
+    LARGE_INTEGER total, done, reported;
+    DWORD action = PROGRESS_CONTINUE, error;
     DWORD flags = params ? params->dwCopyFlags : 0;
     BOOL *cancel_ptr = params ? params->pfCancel : NULL;
     PCOPYFILE2_PROGRESS_ROUTINE progress = params ? params->pProgressRoutine : NULL;
@@ -518,8 +522,6 @@ static BOOL copy_file( const WCHAR *source, const WCHAR *dest, COPYFILE2_EXTENDE
     BOOL ret = FALSE;
     char *buffer;
 
-    if (cancel_ptr)
-        FIXME("pfCancel is not supported\n");
     if (progress)
         FIXME("PCOPYFILE2_PROGRESS_ROUTINE is not supported\n");
 
@@ -577,9 +579,13 @@ static BOOL copy_file( const WCHAR *source, const WCHAR *dest, COPYFILE2_EXTENDE
         }
     }
 
-    if ((h2 = CreateFileW( dest, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                           (flags & COPY_FILE_FAIL_IF_EXISTS) ? CREATE_NEW : CREATE_ALWAYS,
-                           info.FileAttributes, h1 )) == INVALID_HANDLE_VALUE)
+    /* with the right to delete it again; without, where somebody has it open and does not share that */
+    h2 = CreateFileW( dest, GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                      (flags & COPY_FILE_FAIL_IF_EXISTS) ? CREATE_NEW : CREATE_ALWAYS, info.FileAttributes, h1 );
+    if (h2 == INVALID_HANDLE_VALUE && (GetLastError() == ERROR_SHARING_VIOLATION || GetLastError() == ERROR_ACCESS_DENIED))
+        h2 = CreateFileW( dest, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                          (flags & COPY_FILE_FAIL_IF_EXISTS) ? CREATE_NEW : CREATE_ALWAYS, info.FileAttributes, h1 );
+    if (h2 == INVALID_HANDLE_VALUE)
     {
         WARN("Unable to open dest %s\n", debugstr_w(dest));
         HeapFree( GetProcessHeap(), 0, buffer );
@@ -587,26 +593,59 @@ static BOOL copy_file( const WCHAR *source, const WCHAR *dest, COPYFILE2_EXTENDE
         return FALSE;
     }
 
-    while (ReadFile( h1, buffer, buffer_size, &count, NULL ) && count)
+    done.QuadPart = reported.QuadPart = 0;
+    if (!GetFileSizeEx( h1, &total )) total.QuadPart = 0;
+    if (routine) action = routine( total, done, total, done, 1, CALLBACK_STREAM_SWITCH, h1, h2, routine_param );
+
+    for (;;)
     {
         char *p = buffer;
+
+        if (action == PROGRESS_CANCEL || action == PROGRESS_STOP || (cancel_ptr && *cancel_ptr))
+        {
+            SetLastError( ERROR_REQUEST_ABORTED );
+            goto done;
+        }
+        if (action == PROGRESS_QUIET) routine = NULL;
+        /* a source that cannot be read to its end is no copy, and must not be deleted by a move */
+        if (!ReadFile( h1, buffer, buffer_size, &count, NULL ) && GetLastError() != ERROR_HANDLE_EOF) goto done;
+        done.QuadPart += count;
+        error = count;
         while (count != 0)
         {
             DWORD res;
-            if (!WriteFile( h2, p, count, &res, NULL ) || !res) goto done;
+            if (!WriteFile( h2, p, count, &res, NULL )) goto done;
+            if (!res)
+            {
+                SetLastError( ERROR_DISK_FULL );
+                goto done;
+            }
             p += res;
             count -= res;
         }
+        if (routine && done.QuadPart > reported.QuadPart && (!error || done.QuadPart - reported.QuadPart >= chunk_size))
+        {
+            if (total.QuadPart < done.QuadPart) total = done;
+            reported = done;
+            action = routine( total, done, total, done, 1, CALLBACK_CHUNK_FINISHED, h1, h2, routine_param );
+        }
+        else if (!error) break;
     }
     ret = TRUE;
 done:
+    error = GetLastError();
     /* Maintain the timestamp of source file to destination file and read-only attribute */
     info.FileAttributes &= FILE_ATTRIBUTE_READONLY;
     NtSetInformationFile( h2, &io, &info, sizeof(info), FileBasicInformation );
     HeapFree( GetProcessHeap(), 0, buffer );
+    if (!ret)  /* no part of a file stays, as on Windows */
+    {
+        FILE_DISPOSITION_INFORMATION disposition = { TRUE };
+        NtSetInformationFile( h2, &io, &disposition, sizeof(disposition), FileDispositionInformation );
+    }
     CloseHandle( h1 );
     CloseHandle( h2 );
-    if (ret) SetLastError( 0 );
+    SetLastError( ret ? 0 : error );
     return ret;
 }
 
@@ -615,7 +654,7 @@ done:
  */
 HRESULT WINAPI CopyFile2( const WCHAR *source, const WCHAR *dest, COPYFILE2_EXTENDED_PARAMETERS *params )
 {
-    return copy_file(source, dest, params) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    return copy_file(source, dest, params, NULL, NULL) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 }
 
 
@@ -627,18 +666,13 @@ BOOL WINAPI CopyFileExW( const WCHAR *source, const WCHAR *dest, LPPROGRESS_ROUT
 {
     COPYFILE2_EXTENDED_PARAMETERS params;
 
-    if (progress)
-        FIXME("LPPROGRESS_ROUTINE is not supported\n");
-    if (cancel_ptr)
-        FIXME("cancel_ptr is not supported\n");
-
     params.dwSize = sizeof(params);
     params.dwCopyFlags = flags;
     params.pProgressRoutine = NULL;
     params.pvCallbackContext = NULL;
-    params.pfCancel = NULL;
+    params.pfCancel = cancel_ptr;
 
-    return copy_file( source, dest, &params );
+    return copy_file( source, dest, &params, progress, param );
 }
 
 

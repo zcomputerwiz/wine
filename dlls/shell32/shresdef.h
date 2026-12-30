@@ -166,6 +166,11 @@
 #define IDS_FILEOP_OTHER_KIND       219
 #define IDS_FILEOP_ADMIN            220
 #define IDS_FILEOP_ADMIN_ITEM       221
+#define IDS_PROGRESS_MOVE           222   /* FO_MOVE, FO_COPY and FO_DELETE, in their order */
+#define IDS_PROGRESS_COPY           223
+#define IDS_PROGRESS_DELETE         224
+#define IDS_PROGRESS_FROM_TO        225
+#define IDS_PROGRESS_FROM           226
 #define IDS_OPEN_WITH               188
 #define IDS_OPEN_WITH_DOTS          189
 #define IDS_OPEN_WITH_CHOOSE        190

@@ -48,7 +48,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(browseui);
 #define UPDATE_TITLE            0x2
 #define UPDATE_LINE1            0x4
 #define UPDATE_LINE2            (UPDATE_LINE1<<1)
-#define UPDATE_LINE3            (UPDATE_LINE2<<2)
+#define UPDATE_LINE3            (UPDATE_LINE2<<1)
 
 
 #define WM_DLG_UPDATE   (WM_APP+1)  /* set to the dialog when it should update */
@@ -156,13 +156,20 @@ static void load_time_strings(ProgressDialog *This)
     }
 }
 
+/* without the lock: the dialog's thread may be waiting for it, with a click on Cancel */
 static void end_dialog(ProgressDialog *This)
 {
-    SendMessageW(This->hwnd, WM_DLG_DESTROY, 0, 0);
-    /* native doesn't re-enable the window? */
-    if (This->hwndDisabledParent)
-        EnableWindow(This->hwndDisabledParent, TRUE);
-    This->hwnd = NULL;
+    HWND hwnd, parent;
+
+    EnterCriticalSection(&This->cs);
+    hwnd = This->hwnd;
+    parent = This->hwndDisabledParent;
+    This->hwnd = This->hwndDisabledParent = NULL;
+    LeaveCriticalSection(&This->cs);
+
+    /* native doesn't re-enable the window? Before the dialog goes, or another window would become active */
+    if (parent) EnableWindow(parent, TRUE);
+    if (hwnd) SendMessageW(hwnd, WM_DLG_DESTROY, 0, 0);
 }
 
 static INT_PTR CALLBACK dialog_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -199,7 +206,7 @@ static INT_PTR CALLBACK dialog_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         case WM_DLG_UPDATE:
             EnterCriticalSection(&This->cs);
-            update_dialog(This, This->dwUpdate);
+            if (This->hwnd) update_dialog(This, This->dwUpdate);
             This->dwUpdate = 0;
             LeaveCriticalSection(&This->cs);
             return TRUE;
@@ -219,9 +226,12 @@ static INT_PTR CALLBACK dialog_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 if (!This->cancelMsg)
                     This->cancelMsg = load_string(BROWSEUI_hinstance, IDS_CANCELLING);
 
-                set_progress_marquee(This);
-                EnableWindow(GetDlgItem(This->hwnd, IDCANCEL), FALSE);
-                update_dialog(This, UPDATE_LINE1|UPDATE_LINE2|UPDATE_LINE3);
+                if (This->hwnd)  /* else it is about to be destroyed */
+                {
+                    set_progress_marquee(This);
+                    EnableWindow(GetDlgItem(This->hwnd, IDCANCEL), FALSE);
+                    update_dialog(This, UPDATE_LINE1|UPDATE_LINE2|UPDATE_LINE3);
+                }
                 LeaveCriticalSection(&This->cs);
             }
             return TRUE;
@@ -260,8 +270,7 @@ static void ProgressDialog_Destructor(ProgressDialog *This)
 {
     int i;
     TRACE("destroying %p\n", This);
-    if (This->hwnd)
-        end_dialog(This);
+    end_dialog(This);
     for (i = 0; i < ARRAY_SIZE(This->lines); i++)
         free(This->lines[i]);
     free(This->cancelMsg);
@@ -361,7 +370,7 @@ static HRESULT WINAPI ProgressDialog_StartProgressDialog(IProgressDialog *iface,
     if (hwndParent && (dwFlags & PROGDLG_MODAL))
     {
         HWND hwndDisable = GetAncestor(hwndParent, GA_ROOT);
-        if (EnableWindow(hwndDisable, FALSE))
+        if (!EnableWindow(hwndDisable, FALSE))  /* it was enabled */
             This->hwndDisabledParent = hwndDisable;
     }
 
@@ -378,11 +387,7 @@ static HRESULT WINAPI ProgressDialog_StopProgressDialog(IProgressDialog *iface)
 {
     ProgressDialog *This = impl_from_IProgressDialog(iface);
 
-    EnterCriticalSection(&This->cs);
-    if (This->hwnd)
-        end_dialog(This);
-    LeaveCriticalSection(&This->cs);
-
+    end_dialog(This);
     return S_OK;
 }
 

@@ -255,6 +255,18 @@ static BOOL should_notify( LPCITEMIDLIST changed, LPCITEMIDLIST watched, BOOL su
     return FALSE;
 }
 
+static BOOL has_listener( LONG event )
+{
+    NOTIFICATIONLIST *item;
+    BOOL ret = FALSE;
+
+    EnterCriticalSection( &SHELL32_ChangenotifyCS );
+    LIST_FOR_EACH_ENTRY( item, &notifications, NOTIFICATIONLIST, entry )
+        if ((ret = !!(item->wEventMask & event))) break;
+    LeaveCriticalSection( &SHELL32_ChangenotifyCS );
+    return ret;
+}
+
 /*************************************************************************
  * SHChangeNotify				[SHELL32.@]
  */
@@ -304,6 +316,10 @@ void WINAPI SHChangeNotify(LONG wEventId, UINT uFlags, LPCVOID dwItem1, LPCVOID 
         WARN("mutually incompatible events listed\n");
         return;
     }
+
+    /* an item list for a path takes registry and file accesses, for each file of a long operation */
+    if (((uFlags & SHCNF_TYPE) == SHCNF_PATHA || (uFlags & SHCNF_TYPE) == SHCNF_PATHW) && !(wEventId & SHCNE_ASSOCCHANGED) &&
+        !has_listener( wEventId )) return;
 
     /* convert paths in IDLists*/
     switch (uFlags & SHCNF_TYPE)
