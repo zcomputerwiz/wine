@@ -965,6 +965,9 @@ void run_dbus_loop( BOOL do_automount )
         return;
     }
 
+    /* or libdbus ends this process, and the drives with it, when the bus is started again */
+    p_dbus_connection_set_exit_on_disconnect( connection, FALSE );
+
     /* what the logon screen mounts would belong to it, not to the user */
     automount = do_automount && !(session && !strcmp( session, "greeter" ));
 
@@ -1007,6 +1010,7 @@ static DBusConnection *get_dhcp_connection(void)
             WARN( "failed to get system dbus connection: %s\n", error.message );
             p_dbus_error_free( &error );
         }
+        else p_dbus_connection_set_exit_on_disconnect( dhcp_connection, FALSE );
     }
     return dhcp_connection;
 }
