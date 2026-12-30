@@ -85,6 +85,8 @@ typedef struct
     BOOL bManyItems;
     int nested;   /* inside a folder that is copied or moved: its items are not recorded for undo */
     BOOL bCancelled;
+    WCHAR failed[MAX_PATH];      /* the item the operation stopped at */
+    WCHAR failed_dir[MAX_PATH];  /* the folder it was to go to */
 } FILE_OPERATION;
 
 /* Confirm dialogs with an optional "Yes To All" as used in file operations confirmations
@@ -1226,7 +1228,7 @@ static BOOL get_collision_name(WCHAR *target)
     return FALSE;
 }
 
-static DWORD do_copy_move(FILE_OPERATION *op, const FILE_ENTRY *from, const FILE_ENTRY *to, BOOL append_file_name)
+static DWORD copy_move_item(FILE_OPERATION *op, const FILE_ENTRY *from, const FILE_ENTRY *to, BOOL append_file_name)
 {
     WCHAR target[MAX_PATH], target_dir[MAX_PATH];
     DWORD ret;
@@ -1262,9 +1264,13 @@ static DWORD do_copy_move(FILE_OPERATION *op, const FILE_ENTRY *from, const FILE
     if (PathIsPrefixW(from->szFullPath, to->szFullPath))
         return DE_DESTSUBTREE;
 
-    /* Create target dir. */
-    if (!PathFileExistsW(target_dir))
-        SHCreateDirectoryExW(NULL, target_dir, NULL);
+    /* Create target dir. An empty folder has nothing in it whose copy could fail for the want of one. */
+    if (!PathFileExistsW(target_dir) && (ret = SHCreateDirectoryExW(NULL, target_dir, NULL)) == ERROR_ACCESS_DENIED)
+    {
+        PathRemoveFileSpecW(target_dir);
+        if (!op->failed_dir[0]) wcscpy(op->failed_dir, target_dir);
+        return ret;
+    }
 
     /* Source contains wildcard. */
     if (has_wildcard(from->szFullPath))
@@ -1280,6 +1286,16 @@ static DWORD do_copy_move(FILE_OPERATION *op, const FILE_ENTRY *from, const FILE
         ret = SHNotifyMoveFileW(from->szFullPath, target);
 
     if (!ret && !op->nested) undo_add(from->szFullPath, target);
+    if (ret && !op->failed_dir[0]) wcscpy(op->failed_dir, target_dir);
+    return ret;
+}
+
+static DWORD do_copy_move(FILE_OPERATION *op, const FILE_ENTRY *from, const FILE_ENTRY *to, BOOL append_file_name)
+{
+    DWORD ret = copy_move_item(op, from, to, append_file_name);
+
+    /* the innermost one; a folder is copied as "*.*" of it, which is no item */
+    if (ret && !op->failed[0] && !has_wildcard(from->szFullPath)) lstrcpynW(op->failed, from->szFullPath, ARRAY_SIZE(op->failed));
     return ret;
 }
 
@@ -1352,8 +1368,9 @@ static BOOL confirm_delete_list(HWND hWnd, DWORD fFlags, BOOL fTrash, const FILE
 }
 
 /* the FO_DELETE operation */
-static int delete_files(LPSHFILEOPSTRUCTW lpFileOp, const FILE_LIST *flFrom)
+static int delete_files(FILE_OPERATION *op, const FILE_LIST *flFrom)
 {
+    SHFILEOPSTRUCTW *lpFileOp = op->req;
     const FILE_ENTRY *fileEntry;
     DWORD i;
     int ret;
@@ -1426,10 +1443,82 @@ static int delete_files(LPSHFILEOPSTRUCTW lpFileOp, const FILE_LIST *flFrom)
             ret = SHELL_DeleteDirectoryW(lpFileOp->hwnd, fileEntry->szFullPath, FALSE);
 
         if (ret)
+        {
+            lstrcpynW(op->failed, fileEntry->szFullPath, ARRAY_SIZE(op->failed));
             return ret;
+        }
     }
 
     return ERROR_SUCCESS;
+}
+
+/* Whether there is write access, asked for with a file that goes when it is closed. */
+static BOOL can_write_to(const WCHAR *dir)
+{
+    WCHAR path[MAX_PATH];
+    HANDLE file;
+
+    if (!GetTempFileNameW(dir, L"wex", GetCurrentProcessId() ^ GetTickCount(), path)) return FALSE;
+    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    return file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_ACCESS_DENIED;
+}
+
+/* What stopped the operation is said by the shell, not by its callers, as on Windows; they are told that it was cancelled then. A
+ * source that does not exist and a wrong use of the function are the caller's to report. Returns the operation's result. */
+static DWORD show_operation_error(FILE_OPERATION *op, DWORD err)
+{
+    WCHAR format[256], reason[512] = {0}, text[1024], title[64];
+    UINT func = op->req->wFunc, id = 0;
+    DWORD_PTR args[2];
+
+    switch (err)
+    {
+    case ERROR_SUCCESS:
+    case ERROR_CANCELLED:
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_INVALID_NAME:
+    case DE_OPCANCELLED:
+    case DE_MANYSRC1DEST:
+    case DE_DIFFDIR:
+    case DE_INVALIDFILES:
+        return err;
+    case DE_SAMEFILE:
+    case DE_DESTSAMETREE:
+        id = IDS_FILEOP_SAME;
+        break;
+    case DE_DESTSUBTREE:
+        id = IDS_FILEOP_SUBTREE;
+        break;
+    case DE_FLDDESTISFILE:
+    case DE_FILEDESTISFLD:
+        id = IDS_FILEOP_OTHER_KIND;
+        break;
+    case ERROR_ACCESS_DENIED:
+        /* the item, or where it was to go */
+        id = op->failed_dir[0] && !can_write_to(op->failed_dir) ? IDS_FILEOP_NO_ACCESS_TO : IDS_FILEOP_NO_ACCESS;
+        break;
+    }
+    if (op->req->fAnyOperationsAborted || (op->req->fFlags & FOF_NOERRORUI)) return err;
+
+    if (id)
+    {
+        LoadStringW(shell32_hInstance, id, format, ARRAY_SIZE(format));
+        args[0] = (DWORD_PTR)op->failed_dir;
+        FormatMessageW(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, format, 0, 0, reason, ARRAY_SIZE(reason),
+                       (va_list *)args);
+    }
+    else FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, 0, reason, ARRAY_SIZE(reason), NULL);
+
+    LoadStringW(shell32_hInstance, IDS_FILEOP_MOVE_TEXT + func - FO_MOVE, format, ARRAY_SIZE(format));
+    LoadStringW(shell32_hInstance, IDS_FILEOP_MOVE_TITLE + func - FO_MOVE, title, ARRAY_SIZE(title));
+    args[0] = (DWORD_PTR)PathFindFileNameW(op->failed);
+    args[1] = (DWORD_PTR)reason;
+    FormatMessageW(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, format, 0, 0, text, ARRAY_SIZE(text), (va_list *)args);
+    MessageBoxW(op->req->hwnd, text, title, MB_OK | MB_ICONERROR);
+    op->req->fAnyOperationsAborted = TRUE;
+    return ERROR_CANCELLED;
 }
 
 /* The FO_RENAME operation of SHFileOperation. */
@@ -1537,16 +1626,18 @@ int WINAPI SHFileOperationW(LPSHFILEOPSTRUCTW lpFileOp)
             ret = copy_move_files(&op, &flFrom, &flTo);
             break;
         case FO_DELETE:
-            ret = delete_files(lpFileOp, &flFrom);
+            ret = delete_files(&op, &flFrom);
             break;
         case FO_RENAME:
             ret = rename_files(lpFileOp, &flFrom, &flTo);
+            if (ret && flFrom.dwNumFiles) lstrcpynW(op.failed, flFrom.feFiles[0].szFullPath, ARRAY_SIZE(op.failed));
             break;
         default:
             assert(0); /* Should never be here. */
     }
 
     if (lpFileOp->fFlags & FOF_ALLOWUNDO) undo_end();
+    ret = show_operation_error(&op, ret);
     file_list_destroy(&flFrom);
     file_list_destroy(&flTo);
 

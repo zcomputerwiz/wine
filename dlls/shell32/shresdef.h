@@ -151,6 +151,19 @@
 #define IDS_NAME_NOT_USABLE         203
 #define IDS_NAME_NOT_USABLE_TITLE   204
 #define IDS_NAME_STOPPED_AT         205
+#define IDS_FILEOP_MOVE_TITLE       207   /* FO_MOVE, FO_COPY, FO_DELETE and FO_RENAME, in their order */
+#define IDS_FILEOP_COPY_TITLE       208
+#define IDS_FILEOP_DELETE_TITLE     209
+#define IDS_FILEOP_RENAME_TITLE     210
+#define IDS_FILEOP_MOVE_TEXT        211
+#define IDS_FILEOP_COPY_TEXT        212
+#define IDS_FILEOP_DELETE_TEXT      213
+#define IDS_FILEOP_RENAME_TEXT      214
+#define IDS_FILEOP_NO_ACCESS_TO     215
+#define IDS_FILEOP_NO_ACCESS        216
+#define IDS_FILEOP_SAME             217
+#define IDS_FILEOP_SUBTREE          218
+#define IDS_FILEOP_OTHER_KIND       219
 #define IDS_OPEN_WITH               188
 #define IDS_OPEN_WITH_DOTS          189
 #define IDS_OPEN_WITH_CHOOSE        190
