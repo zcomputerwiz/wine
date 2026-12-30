@@ -361,6 +361,29 @@ HRESULT WINAPI SHIsFileAvailableOffline(LPCWSTR path, LPDWORD status)
     return E_FAIL;
 }
 
+static BOOL is_folder_link(const WCHAR *path)
+{
+    DWORD attributes = GetFileAttributesW(path);
+
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+/* Removes a link to a folder, never anything of the folder. RemoveDirectoryW stands for the folder in Wine, so that a program that tidies
+ * up does not take the links of the user's folders away. */
+static DWORD remove_folder_link(const WCHAR *path)
+{
+    ULONG flags = FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS;
+    HANDLE file = CreateFileW(path, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0);
+    DWORD ret = ERROR_SUCCESS;
+
+    if (file == INVALID_HANDLE_VALUE) return GetLastError();
+    if (!SetFileInformationByHandle(file, FileDispositionInfoEx, &flags, sizeof(flags))) ret = GetLastError();
+    CloseHandle(file);
+    if (!ret) SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW, path, NULL);
+    return ret;
+}
+
 /**************************************************************************
  * SHELL_DeleteDirectory()  [internal]
  *
@@ -373,6 +396,8 @@ static DWORD SHELL_DeleteDirectoryW(HWND hwnd, LPCWSTR pszDir, BOOL bShowUI)
     HANDLE  hFind;
     WIN32_FIND_DATAW wfd;
     WCHAR   szTemp[MAX_PATH];
+
+    if (is_folder_link(pszDir)) return remove_folder_link(pszDir);
 
     PathCombineW(szTemp, pszDir, L"*");
     hFind = FindFirstFileW(szTemp, &wfd);
@@ -595,6 +620,7 @@ DWORD WINAPI Win32DeleteFileAW(LPCVOID path)
 static DWORD SHNotifyMoveFileW(LPCWSTR src, LPCWSTR dest)
 {
 	BOOL ret;
+	DWORD err = ERROR_SUCCESS;
 
 	TRACE("(%s %s)\n", debugstr_w(src), debugstr_w(dest));
 
@@ -607,6 +633,8 @@ static DWORD SHNotifyMoveFileW(LPCWSTR src, LPCWSTR dest)
 	if (!ret)
 	{
 	  DWORD dwAttr;
+
+	  err = GetLastError();
 
 	  dwAttr = SHFindAttrW(dest, FALSE);
 	  if (INVALID_FILE_ATTRIBUTES == dwAttr)
@@ -623,7 +651,7 @@ static DWORD SHNotifyMoveFileW(LPCWSTR src, LPCWSTR dest)
 	  SHChangeNotify(SHCNE_RENAMEITEM, SHCNF_PATHW, src, dest);
 	  return ERROR_SUCCESS;
 	}
-	return GetLastError();
+	return err;
 }
 
 /************************************************************************
@@ -1186,10 +1214,20 @@ static DWORD copy_move_dir(FILE_OPERATION *op, const WCHAR *dir, const WCHAR *ta
 {
     WCHAR buffer[MAX_PATH];
     FILE_ENTRY from_dir, to_dir;
+    BOOL move_link;
     DWORD ret;
 
     if (op->req->fFlags & FOF_FILESONLY)
         return ERROR_SUCCESS;
+
+    /* on the same drive a folder moves as it is, with the links in it */
+    if (op->req->wFunc == FO_MOVE && !PathFileExistsW(target) && MoveFileW(dir, target))
+    {
+        SHChangeNotify(SHCNE_RENAMEFOLDER, SHCNF_PATHW, dir, target);
+        return ERROR_SUCCESS;
+    }
+    /* what a link leads to is not moved away from there: it is copied, and the link removed */
+    if ((move_link = op->req->wFunc == FO_MOVE && is_folder_link(dir))) op->req->wFunc = FO_COPY;
 
     PathCombineW(buffer, dir, L"*.*");
     file_entry_init(&from_dir, buffer, INVALID_FILE_ATTRIBUTES, TRUE);
@@ -1199,7 +1237,12 @@ static DWORD copy_move_dir(FILE_OPERATION *op, const WCHAR *dir, const WCHAR *ta
     ret = do_copy_move(op, &from_dir, &to_dir, TRUE);
     op->nested--;
 
-    if (op->req->wFunc == FO_MOVE && ret == ERROR_SUCCESS)
+    if (move_link)
+    {
+        op->req->wFunc = FO_MOVE;
+        if (!ret) ret = remove_folder_link(dir);
+    }
+    else if (op->req->wFunc == FO_MOVE && ret == ERROR_SUCCESS)
         RemoveDirectoryW(dir);
 
     file_entry_destroy(&to_dir);
@@ -1270,7 +1313,7 @@ static DWORD copy_move_item(FILE_OPERATION *op, const FILE_ENTRY *from, const FI
     /* Create target dir. An empty folder has nothing in it whose copy could fail for the want of one. */
     if (!PathFileExistsW(target_dir) && (ret = SHCreateDirectoryExW(NULL, target_dir, NULL)) == ERROR_ACCESS_DENIED)
     {
-        PathRemoveFileSpecW(target_dir);
+        while (PathRemoveFileSpecW(target_dir) && !PathFileExistsW(target_dir)) ;
         if (!op->failed_dir[0]) wcscpy(op->failed_dir, target_dir);
         return ret;
     }
@@ -1465,7 +1508,7 @@ static BOOL can_write_to(const WCHAR *dir)
     WCHAR path[MAX_PATH];
     HANDLE file;
 
-    if (!GetTempFileNameW(dir, L"wex", GetCurrentProcessId() ^ GetTickCount(), path)) return FALSE;
+    if (!GetTempFileNameW(dir, L"wex", GetTickCount() | 1, path)) return FALSE;   /* 0 would make the file */
     file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     return file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_ACCESS_DENIED;
@@ -1490,14 +1533,14 @@ static BOOL is_machine_path(const WCHAR *path)
     return PathIsPrefixW(public, path) || !PathIsPrefixW(profiles, path);
 }
 
-/* the name of a file for an elevated program */
-static BOOL get_admin_path(const WCHAR *path, WCHAR *out)
+/* The name of a file for an elevated program, without "..", doubled backslashes and quotation marks (Linux allows those in a name). */
+static BOOL get_admin_path(const WCHAR *name, WCHAR *out)
 {
+    WCHAR path[MAX_PATH], *p;
     char *unix_name;
-    WCHAR *p;
     int len;
 
-    if (wcslen(path) >= MAX_PATH) return FALSE;
+    if (!(len = GetFullPathNameW(name, ARRAY_SIZE(path), path, NULL)) || len >= ARRAY_SIZE(path)) return FALSE;
     if (is_machine_path(path))
     {
         wcscpy(out, path);
@@ -1508,7 +1551,7 @@ static BOOL get_admin_path(const WCHAR *path, WCHAR *out)
     len = MultiByteToWideChar(CP_UNIXCP, 0, unix_name, -1, out + 2, MAX_PATH - 2);
     HeapFree(GetProcessHeap(), 0, unix_name);
     for (p = out; len && *p; p++) if (*p == '/') *p = '\\';
-    return len != 0;
+    return len && !wcschr(out, '"');
 }
 
 static BOOL is_limited_administrator(void)
@@ -1538,15 +1581,19 @@ static BOOL append_admin_argument(WCHAR *line, size_t size, const WCHAR *path)
 static WCHAR *get_admin_arguments(const FILE_OPERATION *op, const FILE_LIST *from, const FILE_LIST *to)
 {
     static const WCHAR *const names[] = {L"move", L"copy", L"delete", L"rename"};
-    static const FILEOP_FLAGS flags = FOF_FILESONLY | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NORECURSION | FOF_RENAMEONCOLLISION;
+    FILEOP_FLAGS flags = op->req->fFlags & (FOF_FILESONLY | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NORECURSION | FOF_RENAMEONCOLLISION);
     const size_t size = 32000;   /* a command line has at most 32767 characters */
     WCHAR *line;
     DWORD i;
 
     if ((op->req->fFlags & FOF_MULTIDESTFILES) || from->bAnyFromWildcard) return NULL;
     if (op->req->wFunc != FO_DELETE && to->dwNumFiles != 1) return NULL;
+    if (op->req->wFunc == FO_MOVE && (flags & FOF_RENAMEONCOLLISION)) return NULL;
+    /* It has been asked whether to delete. But if that was about the Recycle Bin, only this item was confirmed to go for good. */
+    if (op->req->wFunc == FO_DELETE && (!(op->req->fFlags & FOF_ALLOWUNDO) || op->failed_index + 1 == from->dwNumFiles))
+        flags |= FOF_NOCONFIRMATION;
     if (!(line = malloc(size * sizeof(*line)))) return NULL;
-    swprintf(line, size, L"%s %x", names[op->req->wFunc - FO_MOVE], op->req->fFlags & flags);
+    swprintf(line, size, L"%s %x", names[op->req->wFunc - FO_MOVE], flags);
     if (op->req->wFunc != FO_DELETE && !append_admin_argument(line, size, to->feFiles[0].szFullPath)) goto failed;
     for (i = op->failed_index; i < from->dwNumFiles; i++)
         if (!append_admin_argument(line, size, from->feFiles[i].szFullPath)) goto failed;
@@ -1583,14 +1630,14 @@ static INT_PTR CALLBACK admin_question_proc(HWND hwnd, UINT msg, WPARAM wparam, 
     return FALSE;
 }
 
-/* Runs the operation elevated and waits for its end, while the caller's windows are painted. ERROR_CANCELLED also for what the
- * program has said itself. */
-static DWORD run_as_administrator(HWND owner, const WCHAR *arguments)
+/* Runs the operation elevated and waits for its end, while the caller's windows are painted. FALSE when it could not be started; *ret
+ * is the operation's result, ERROR_CANCELLED also for a no in the consent prompt. */
+static BOOL run_as_administrator(HWND owner, const WCHAR *arguments, DWORD *ret)
 {
     SHELLEXECUTEINFOW info = {sizeof(info)};
+    BOOL enabled, started, quit = FALSE;
     WCHAR program[MAX_PATH];
-    BOOL enabled;
-    DWORD ret;
+    int quit_code = 0;
     MSG msg;
 
     GetSystemDirectoryW(program, ARRAY_SIZE(program));
@@ -1602,19 +1649,25 @@ static DWORD run_as_administrator(HWND owner, const WCHAR *arguments)
     info.lpParameters = arguments;
     info.nShow = SW_SHOWNORMAL;
     enabled = owner && !EnableWindow(owner, FALSE);
-    if (!ShellExecuteExW(&info)) ret = GetLastError();
-    else if (!info.hProcess) ret = ERROR_SUCCESS;
-    else
+    *ret = ERROR_SUCCESS;
+    if (!(started = ShellExecuteExW(&info))) *ret = GetLastError();
+    else if (info.hProcess)
     {
         while (MsgWaitForMultipleObjects(1, &info.hProcess, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
         {
             while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE))
             {
+                if (msg.message == WM_QUIT)
+                {
+                    quit = TRUE;
+                    quit_code = msg.wParam;
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
-        if (!GetExitCodeProcess(info.hProcess, &ret) || ret) ret = ERROR_CANCELLED;
+        if (!GetExitCodeProcess(info.hProcess, ret)) *ret = ERROR_CANCELLED;
         CloseHandle(info.hProcess);
     }
     if (enabled)
@@ -1622,7 +1675,8 @@ static DWORD run_as_administrator(HWND owner, const WCHAR *arguments)
         EnableWindow(owner, TRUE);
         SetForegroundWindow(owner);
     }
-    return ret;
+    if (quit) PostQuitMessage(quit_code);   /* for the caller's loop */
+    return started || *ret == ERROR_CANCELLED;
 }
 
 /* Asks an administrator whether to go on with administrator rights, and does so. FALSE: it is no question of that, *err stays. */
@@ -1631,6 +1685,7 @@ static BOOL continue_as_administrator(FILE_OPERATION *op, const FILE_LIST *from,
 {
     WCHAR format[256], text[256 + MAX_PATH], dir[MAX_PATH], *arguments;
     struct admin_question question = {title, text};
+    BOOL started = TRUE;
     DWORD_PTR args[1];
     DWORD ret;
 
@@ -1644,11 +1699,11 @@ static BOOL continue_as_administrator(FILE_OPERATION *op, const FILE_LIST *from,
     FormatMessageW(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, format, 0, 0, text, ARRAY_SIZE(text), (va_list *)args);
     if (DialogBoxParamW(shell32_hInstance, MAKEINTRESOURCEW(IDD_FILEOP_ADMIN), op->req->hwnd, admin_question_proc,
                         (LPARAM)&question) != IDOK) ret = ERROR_CANCELLED;
-    else ret = run_as_administrator(op->req->hwnd, arguments);
+    else started = run_as_administrator(op->req->hwnd, arguments, &ret);
     free(arguments);
 
-    TRACE("ret %lu\n", ret);
-    if (ret && ret != ERROR_CANCELLED) return FALSE;   /* it could not be started: the plain message */
+    TRACE("started %d, ret %lu\n", started, ret);
+    if (!started) return FALSE;   /* the plain message */
     op->req->fAnyOperationsAborted = ret != ERROR_SUCCESS;
     *err = ret;
     /* the program's own notifications name the user's files otherwise */
@@ -1688,12 +1743,11 @@ static DWORD show_operation_error(FILE_OPERATION *op, const FILE_LIST *from, con
     case DE_FILEDESTISFLD:
         id = IDS_FILEOP_OTHER_KIND;
         break;
-    case ERROR_ACCESS_DENIED:
-        /* the item, or where it was to go */
-        id = op->failed_dir[0] && !can_write_to(op->failed_dir) ? IDS_FILEOP_NO_ACCESS_TO : IDS_FILEOP_NO_ACCESS;
-        break;
     }
     if (op->req->fAnyOperationsAborted || (op->req->fFlags & FOF_NOERRORUI)) return err;
+    /* the item, or where it was to go */
+    if (err == ERROR_ACCESS_DENIED)
+        id = op->failed_dir[0] && !can_write_to(op->failed_dir) ? IDS_FILEOP_NO_ACCESS_TO : IDS_FILEOP_NO_ACCESS;
 
     LoadStringW(shell32_hInstance, IDS_FILEOP_MOVE_TITLE + func - FO_MOVE, title, ARRAY_SIZE(title));
     if (err == ERROR_ACCESS_DENIED &&

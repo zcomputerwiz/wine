@@ -236,7 +236,7 @@ static DWORD PROGMAN_OnExecute(WCHAR *command, int argc, WCHAR **argv)
 
         shfos.wFunc = FO_DELETE;
         shfos.pFrom = path2;
-        shfos.fFlags = FOF_NOCONFIRMATION;
+        shfos.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI;
 
         ret = SHFileOperationW(&shfos);
 

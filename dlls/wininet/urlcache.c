@@ -1731,7 +1731,7 @@ static BOOL cache_container_delete_dir(LPCWSTR lpszPath)
     shfos.wFunc = FO_DELETE;
     shfos.pFrom = path;
     shfos.pTo = NULL;
-    shfos.fFlags = FOF_NOCONFIRMATION;
+    shfos.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI;
     shfos.fAnyOperationsAborted = FALSE;
     ret = SHFileOperationW(&shfos);
     if (ret)

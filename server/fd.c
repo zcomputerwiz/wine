@@ -1057,17 +1057,27 @@ static void device_destroy( struct object *obj )
 /****************************************************************/
 /* inode functions */
 
+/* A removal with POSIX semantics is of the name itself: of a link to a folder the link goes, whatever is in the folder. Without them the
+ * name stands for the folder, which has to be empty. */
+static int removes_link( const struct closed_fd *fd, unsigned int flags )
+{
+    struct stat st;
+
+    return (flags & FILE_DISPOSITION_POSIX_SEMANTICS) && fd->unix_name && !sysrun_lstat( fd->unix_name, &st ) && S_ISLNK( st.st_mode );
+}
+
 static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
 {
     /* make sure it is still the same file; the check needs the same rights as the unlink (B28: in a directory only
      * the system group can search, the user's rights do not see the file and nothing was deleted) */
     struct stat st;
+    int link = removes_link( fd, fd->disp_flags );
 
     /* only a file that an elevated program or one of session 0 opened */
-    if ((fd->sysrun || session0_server) && sysrun_remove_closed( fd->unix_name, fd->sysrun, inode->device->dev, inode->ino )) return;
+    if ((fd->sysrun || session0_server) && sysrun_remove_closed( fd->unix_name, fd->sysrun, inode->device->dev, inode->ino, link )) return;
     if (!stat( fd->unix_name, &st ) && st.st_dev == inode->device->dev && st.st_ino == inode->ino)
     {
-        if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
+        if (S_ISDIR(st.st_mode) && !link) rmdir( fd->unix_name );
         else unlink( fd->unix_name );
     }
 }
@@ -1077,6 +1087,27 @@ static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
 static int is_open_until_removed( const struct closed_fd *fd )
 {
     return session0_server && (fd->disp_flags & FILE_DISPOSITION_DELETE);
+}
+
+/* WineExplorer BXSRV-30: whether the file can be removed from its folder when it is closed, which is too late to say no. Linux asks
+ * for rights on the folder, not on the file. Session 0 has a way of its own (unlink_closed_fd). */
+static int can_remove_file( const struct fd *fd )
+{
+    const char *name = fd->closed->unix_name, *slash;
+    struct stat st_dir, st;
+    char *dir;
+    int ret;
+
+    if (session0_server || !name || !(slash = strrchr( name, '/' ))) return 1;
+    if (fd->closed->sysrun && sysrun_can_remove( name, fd->closed->sysrun )) return 1;
+    if (!(dir = mem_alloc( slash - name + 2 ))) return 0;
+    memcpy( dir, name, slash - name + 1 );
+    dir[slash - name + 1] = 0;
+    if (faccessat( AT_FDCWD, dir, W_OK | X_OK, AT_EACCESS )) ret = errno != EACCES && errno != EROFS;   /* moved meanwhile: nothing is known */
+    else ret = !geteuid() || stat( dir, &st_dir ) || !(st_dir.st_mode & S_ISVTX) || st_dir.st_uid == geteuid() ||
+               lstat( name, &st ) || st.st_uid == geteuid();   /* of a link, the link's owner */
+    free( dir );
+    return ret;
 }
 
 /* close all pending file descriptors in the closed list */
@@ -2719,6 +2750,11 @@ again:
             set_error( STATUS_CANNOT_DELETE );
             goto error;
         }
+        if ((options & FILE_DELETE_ON_CLOSE) && !can_remove_file( fd ))
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            goto error;
+        }
 
         fd->closed->disp_flags = (options & FILE_DELETE_ON_CLOSE) ? FILE_DISPOSITION_DELETE : 0;
 
@@ -3590,6 +3626,7 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
                 return;
             }
         }
+        else if (S_ISDIR( st.st_mode ) && removes_link( fd->closed, flags )) ;  /* nothing of the directory is touched */
         else if (S_ISDIR( st.st_mode ))  /* can't remove read-only or non-empty directories */
         {
             /* Windows 11 (measured): read-only first, also for a non-empty directory */
@@ -3611,6 +3648,11 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
         else if (!S_ISLNK( st.st_mode ))  /* can't unlink special files */
         {
             set_error( STATUS_INVALID_PARAMETER );
+            return;
+        }
+        if (!can_remove_file( fd ))
+        {
+            set_error( STATUS_ACCESS_DENIED );
             return;
         }
     }
