@@ -986,7 +986,7 @@ static unsigned int modifier_bit(uint32_t key)
 }
 
 /* The window that loses the focus releases all keys. It may belong to another process, and do so after this one has found them down: a
- * mouse button looks again, or a drag with Ctrl would end as one without. */
+ * key or a mouse button looks again, or a drag with Ctrl would end as one without. */
 void wayland_keyboard_press_entered_modifiers(void)
 {
     unsigned int i;
@@ -1138,6 +1138,8 @@ static void keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
         send_altgr_control(hwnd, state);
         altgr_control_sent = TRUE;
     }
+
+    if (state != WL_KEYBOARD_KEY_STATE_RELEASED && !modifier_bit(key)) wayland_keyboard_press_entered_modifiers();
 
     input.type = INPUT_KEYBOARD;
     input.ki.wScan = (scan & 0x300) ? scan + 0xdf00 : scan;

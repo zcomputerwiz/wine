@@ -808,7 +808,7 @@ static HRESULT do_paste(ContextMenu *menu, HWND hwnd, BOOL async)
     IPersistFolder2 *dst_persist;
     const DWORD *drop_effect;
     IShellFolder *dst_folder;
-    WCHAR dst_path[MAX_PATH];
+    WCHAR dst_path[MAX_PATH + 1] = {0};   /* a list */
     SHFILEOPSTRUCTW op = {0};
     ITEMIDLIST *dst_pidl;
     IDataObject *data;

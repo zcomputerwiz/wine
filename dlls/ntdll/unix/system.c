@@ -4467,7 +4467,7 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
 {
     DIR *d = opendir("/sys/class/power_supply");
     struct dirent *de;
-    char s[16], path[64];
+    char s[16], status[16], path[64];
     BOOL found_ac = FALSE;
     LONG64 voltage; /* microvolts */
     LONG power, rate = 0; /* milliwatts */
@@ -4497,10 +4497,10 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
         }
         else if (strcmp(s, "Battery\n") == 0)
         {
-            if (!get_sys_str(path, "status", s)) continue;
+            if (!get_sys_str(path, "status", status)) continue;
             bs->BatteryPresent = TRUE;
-            if (strcmp(s, "Charging\n") == 0) bs->Charging = TRUE;
-            if (strcmp(s, "Discharging\n") == 0) bs->Discharging = TRUE;
+            if (strcmp(status, "Charging\n") == 0) bs->Charging = TRUE;
+            if (strcmp(status, "Discharging\n") == 0) bs->Discharging = TRUE;
             /* a driver has the energy in microwatt hours, or the charge in microampere hours */
             if (get_sys_str(path, "energy_full", s))
             {
@@ -4515,7 +4515,8 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
                 bs->RemainingCapacity += get_sys_int(path, "charge_now") * voltage / 1e9;
                 power = get_sys_int(path, "current_now") * voltage / 1e9;
             }
-            rate += abs(power);
+            if (strcmp(status, "Charging\n") == 0) rate += abs(power);
+            if (strcmp(status, "Discharging\n") == 0) rate -= abs(power);
         }
     }
 
@@ -4526,8 +4527,8 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
     if (bs->Discharging) bs->Charging = FALSE;
     if (bs->BatteryPresent)
     {
-        bs->Rate = bs->Charging ? rate : -rate;
-        bs->EstimatedTime = !bs->Charging && rate ? 3600 * (LONG64)bs->RemainingCapacity / rate : ~0u;
+        bs->Rate = rate;
+        bs->EstimatedTime = rate < 0 ? min( 3600 * (LONG64)bs->RemainingCapacity / -rate, ~0u ) : ~0u;
     }
     return STATUS_SUCCESS;
 }

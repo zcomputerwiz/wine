@@ -3027,6 +3027,7 @@ static BOOL add_dir_name( struct dir_names *dir, const char *name )
     for (i = 0; i < len; i++) upper[i] = ntdll_towupper( upper[i] );
     for (ptr = get_dir_name_bucket( dir, upper, len ); *ptr; ptr = &(*ptr)->next)
         if (!strcmp( (*ptr)->name, name )) return TRUE;
+    if (dir->count >= DIR_NAMES_MAX_ENTRIES) return FALSE;
     size = (size + sizeof(WCHAR) - 1) & ~(sizeof(WCHAR) - 1);
     if (!(entry = malloc( size + len * sizeof(WCHAR) ))) return FALSE;
     entry->next = NULL;
@@ -3094,7 +3095,8 @@ static void update_dir_names(void)
     }
 }
 
-/* Others change these file systems only by way of this kernel, so that it knows of it. */
+/* Others change these file systems only by way of this kernel, so that it knows of it. (What is under an overlay must not change while it is
+ * mounted.) */
 static BOOL is_watched_file_system( int fd )
 {
     struct statfs st;

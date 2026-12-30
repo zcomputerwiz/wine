@@ -2190,12 +2190,13 @@ static void do_file_work_alone(void *arg)
     free_file_work(arg);
 }
 
-static WCHAR *copy_path_list(const WCHAR *list)
+static WCHAR *copy_path_list(const WCHAR *list, BOOL single)
 {
     const WCHAR *p = list;
     WCHAR *ret;
 
-    while (*p) p += wcslen(p) + 1;
+    if (single) p += wcslen(p);
+    else while (*p) p += wcslen(p) + 1;
     if ((ret = calloc(p - list + 2, sizeof(WCHAR)))) memcpy(ret, list, (p - list) * sizeof(WCHAR));
     return ret;
 }
@@ -2212,8 +2213,8 @@ int start_file_operation(const SHFILEOPSTRUCTW *op, IDataObject *source)
 
     if (!(work = calloc(1, sizeof(*work)))) return ERROR_OUTOFMEMORY;
     work->op = *op;
-    work->op.pFrom = copy_path_list(op->pFrom);
-    work->op.pTo = op->pTo ? copy_path_list(op->pTo) : NULL;
+    work->op.pFrom = copy_path_list(op->pFrom, FALSE);
+    work->op.pTo = op->pTo ? copy_path_list(op->pTo, !(op->fFlags & FOF_MULTIDESTFILES)) : NULL;   /* callers end a single one like a string */
     if (!work->op.pFrom || (op->pTo && !work->op.pTo))
     {
         free_file_work(work);

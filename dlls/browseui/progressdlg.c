@@ -113,9 +113,9 @@ static void set_progress_marquee(ProgressDialog *This)
         GetWindowLongW(hProgress, GWL_STYLE)|PBS_MARQUEE);
 }
 
-static void open_animation(ProgressDialog *This)
+static void open_animation(HWND hwnd, HINSTANCE module, UINT animation)
 {
-    if (!SendDlgItemMessageW(This->hwnd, IDC_ANIMATION, ACM_OPENW, (WPARAM)This->animation_module, This->animation))
+    if (!SendDlgItemMessageW(hwnd, IDC_ANIMATION, ACM_OPENW, (WPARAM)module, animation))
         WARN("Failed to load animation\n");
 }
 
@@ -196,7 +196,7 @@ static INT_PTR CALLBACK dialog_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             This = params->This;
             This->hwnd = hwnd;
 
-            if (This->animation) open_animation(This);
+            if (This->animation) open_animation(hwnd, This->animation_module, This->animation);
             if (This->dwFlags & PROGDLG_NOPROGRESSBAR)
                 ShowWindow(GetDlgItem(hwnd, IDC_PROGRESS_BAR), SW_HIDE);
             if (This->dwFlags & PROGDLG_NOCANCEL)
@@ -423,14 +423,19 @@ static HRESULT WINAPI ProgressDialog_SetAnimation(IProgressDialog *iface, HINSTA
 {
     ProgressDialog *This = impl_from_IProgressDialog(iface);
 
+    HWND hwnd;
+
     TRACE("(%p, %p, %u)\n", iface, hInstance, uiResourceId);
 
     if (IS_INTRESOURCE(uiResourceId))
     {
         /* mostly before the window is there */
+        EnterCriticalSection(&This->cs);
         This->animation_module = hInstance;
         This->animation = uiResourceId;
-        if (This->hwnd) open_animation(This);
+        hwnd = This->hwnd;
+        LeaveCriticalSection(&This->cs);
+        if (hwnd) open_animation(hwnd, hInstance, uiResourceId);
     }
 
     return S_OK;
