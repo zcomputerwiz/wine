@@ -530,8 +530,7 @@
 
 /* 
 AVI resources, windows shell32 has 14 of them: 150-152 and 160-170
-FIXME: Need to add them, but for now just let them use the same: searching.avi 
-(also to limit shell32's size)
+FIXME: Need to add the others. The folders and the bin have clips of our own, the searches use the same: searching.avi
 */
 #define IDR_AVI_SEARCH             150
 #define IDR_AVI_SEARCHING          151

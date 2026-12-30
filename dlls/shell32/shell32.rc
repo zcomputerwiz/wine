@@ -1308,20 +1308,20 @@ IDR_AVI_SEARCHING AVI resources/searching.avi
 /* @makedep: resources/searching.avi */
 IDR_AVI_SEARCH AVI resources/searching.avi
 
-/* @makedep: resources/searching.avi */
-IDR_AVI_FILEMOVE AVI resources/searching.avi
+/* @makedep: resources/filecopy.avi */
+IDR_AVI_FILEMOVE AVI resources/filecopy.avi
 
-/* @makedep: resources/searching.avi */
-IDR_AVI_FILECOPY AVI resources/searching.avi
+/* @makedep: resources/filecopy.avi */
+IDR_AVI_FILECOPY AVI resources/filecopy.avi
 
 /* @makedep: resources/searching.avi */
 IDR_AVI_FINDCOMPUTER AVI resources/searching.avi
 
-/* @makedep: resources/searching.avi */
-IDR_AVI_FILENUKE AVI resources/searching.avi
+/* @makedep: resources/filedelete.avi */
+IDR_AVI_FILENUKE AVI resources/filedelete.avi
 
-/* @makedep: resources/searching.avi */
-IDR_AVI_FILEDELETE AVI resources/searching.avi
+/* @makedep: resources/filedelete.avi */
+IDR_AVI_FILEDELETE AVI resources/filedelete.avi
 
 /* @makedep: ../../AUTHORS */
 AUTHORS RCDATA ../../AUTHORS

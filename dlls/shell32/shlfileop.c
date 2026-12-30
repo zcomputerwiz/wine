@@ -1406,6 +1406,7 @@ static void show_progress(FILE_OPERATION *op)
     }
     LoadStringW(shell32_hInstance, IDS_PROGRESS_MOVE + op->req->wFunc - FO_MOVE, title, ARRAY_SIZE(title));
     IProgressDialog_SetTitle(op->progress, title);
+    IProgressDialog_SetAnimation(op->progress, shell32_hInstance, op->req->wFunc == FO_DELETE ? IDR_AVI_FILEDELETE : IDR_AVI_FILECOPY);
     /* A window of this thread stands still anyway. One of another thread goes on, and may be closed before this one. */
     if (owner && GetWindowThreadProcessId(owner, NULL) != GetCurrentThreadId()) owner = NULL;
     if (owner) op->owner_disabled = !EnableWindow(owner, FALSE);
@@ -1787,14 +1788,21 @@ static BOOL get_admin_path(const WCHAR *name, WCHAR *out)
     return len && !wcschr(out, '"');
 }
 
-static BOOL is_limited_administrator(void)
+/* Whether the consent prompt can give the user administrator rights: an administrator's own, or with the name and password of one where
+ * that is switched on (the broker obeys the same value, and by itself). */
+static BOOL can_become_administrator(void)
 {
     TOKEN_ELEVATION_TYPE type;
-    DWORD size;
+    TOKEN_ELEVATION elevation;
+    HANDLE token = GetCurrentThreadEffectiveToken();
+    DWORD size, value;
 
-    return __wine_elevation_enforced() &&
-           GetTokenInformation(GetCurrentThreadEffectiveToken(), TokenElevationType, &type, sizeof(type), &size) &&
-           type == TokenElevationTypeLimited;
+    if (!__wine_elevation_enforced() || !GetTokenInformation(token, TokenElevationType, &type, sizeof(type), &size)) return FALSE;
+    if (type != TokenElevationTypeDefault) return type == TokenElevationTypeLimited;
+    if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) || elevation.TokenIsElevated) return FALSE;
+    size = sizeof(value);
+    return !RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\WineExplorer\\Elevation", L"EnableStandardUserElevation",
+                         RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &value, &size) && value == 1;
 }
 
 static BOOL append_admin_argument(WCHAR *line, size_t size, const WCHAR *path)
@@ -1924,7 +1932,7 @@ static BOOL continue_as_administrator(FILE_OPERATION *op, const FILE_LIST *from,
 
     lstrcpynW(dir, op->failed, ARRAY_SIZE(dir));
     if (!denied_dir) PathRemoveFileSpecW(dir);
-    if (!is_machine_path(denied_dir ? denied_dir : dir) || !is_limited_administrator()) return FALSE;
+    if (!is_machine_path(denied_dir ? denied_dir : dir) || !can_become_administrator()) return FALSE;
     if (!(arguments = get_admin_arguments(op, from, to))) return FALSE;
 
     LoadStringW(shell32_hInstance, denied_dir ? IDS_FILEOP_ADMIN : IDS_FILEOP_ADMIN_ITEM, format, ARRAY_SIZE(format));

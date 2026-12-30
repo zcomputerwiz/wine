@@ -66,6 +66,8 @@ typedef struct tagProgressDialog {
     LPWSTR cancelMsg;
     LPWSTR title;
     BOOL isCancelled;
+    HINSTANCE animation_module;
+    UINT animation;
     ULONGLONG ullCompleted;
     ULONGLONG ullTotal;
     HWND hwndDisabledParent;    /* For modal dialog: the parent that need to be re-enabled when the dialog ends */
@@ -109,6 +111,12 @@ static void set_progress_marquee(ProgressDialog *This)
     HWND hProgress = GetDlgItem(This->hwnd, IDC_PROGRESS_BAR);
     SetWindowLongW(hProgress, GWL_STYLE,
         GetWindowLongW(hProgress, GWL_STYLE)|PBS_MARQUEE);
+}
+
+static void open_animation(ProgressDialog *This)
+{
+    if (!SendDlgItemMessageW(This->hwnd, IDC_ANIMATION, ACM_OPENW, (WPARAM)This->animation_module, This->animation))
+        WARN("Failed to load animation\n");
 }
 
 static void update_dialog(ProgressDialog *This, DWORD dwUpdate)
@@ -188,6 +196,7 @@ static INT_PTR CALLBACK dialog_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             This = params->This;
             This->hwnd = hwnd;
 
+            if (This->animation) open_animation(This);
             if (This->dwFlags & PROGDLG_NOPROGRESSBAR)
                 ShowWindow(GetDlgItem(hwnd, IDC_PROGRESS_BAR), SW_HIDE);
             if (This->dwFlags & PROGDLG_NOCANCEL)
@@ -418,8 +427,10 @@ static HRESULT WINAPI ProgressDialog_SetAnimation(IProgressDialog *iface, HINSTA
 
     if (IS_INTRESOURCE(uiResourceId))
     {
-        if (!SendDlgItemMessageW(This->hwnd, IDC_ANIMATION, ACM_OPENW, (WPARAM)hInstance, uiResourceId))
-            WARN("Failed to load animation\n");
+        /* mostly before the window is there */
+        This->animation_module = hInstance;
+        This->animation = uiResourceId;
+        if (This->hwnd) open_animation(This);
     }
 
     return S_OK;
