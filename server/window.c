@@ -1677,14 +1677,23 @@ static struct region *clip_pixel_format_children( struct window *parent, struct 
 
     LIST_FOR_EACH_ENTRY_REV( ptr, &parent->children, struct window, entry )
     {
-        if (!is_visible( ptr ) || is_transparent( ptr )) continue;
-        /* add the visible rect */
-        set_region_rect( clip, &ptr->visible_rect );
-        if (ptr->win_region && !intersect_window_region( clip, ptr )) break;
-        offset_region( clip, offset_x, offset_y );
-        if (!intersect_region( clip, clip, parent_clip )) break;
-        if (!union_region( region, region, clip )) break;
-        if (!(ptr->paint_flags & (PAINT_HAS_PIXEL_FORMAT | PAINT_PIXEL_FORMAT_CHILD))) continue;
+        if (!is_visible( ptr )) continue;
+        if (is_transparent( ptr ))
+        {
+            /* what is below shows through it, unless it is drawn directly: a flush of the surface would then paint over
+             * its picture (the window of Chromium's GPU process is one) */
+            if (!(ptr->paint_flags & PAINT_HAS_PIXEL_FORMAT)) continue;
+        }
+        else
+        {
+            /* add the visible rect */
+            set_region_rect( clip, &ptr->visible_rect );
+            if (ptr->win_region && !intersect_window_region( clip, ptr )) break;
+            offset_region( clip, offset_x, offset_y );
+            if (!intersect_region( clip, clip, parent_clip )) break;
+            if (!union_region( region, region, clip )) break;
+            if (!(ptr->paint_flags & (PAINT_HAS_PIXEL_FORMAT | PAINT_PIXEL_FORMAT_CHILD))) continue;
+        }
 
         /* subtract the client rect if it uses a custom pixel format */
         set_region_rect( clip, &ptr->client_rect );

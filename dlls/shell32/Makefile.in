@@ -22,6 +22,7 @@ SOURCES = \
 	debughlp.c \
 	dialogs.c \
 	dragdrophelper.c \
+	drive.c \
 	ebrowser.c \
 	enumidlist.c \
 	enumobjects.c \
@@ -105,4 +106,5 @@ SOURCES = \
 	shlview.c \
 	shlview_cmenu.c \
 	shpolicy.c \
-	systray.c
+	systray.c \
+	thumbnail.c

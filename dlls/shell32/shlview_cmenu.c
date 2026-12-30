@@ -51,7 +51,10 @@ WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
 /* Open With takes at most 32 programs, Choose Program and its submenu's own item: Open With and Send To are added
  * only when the caller's range reaches here */
-#define EXTRA_ID_END (OPENWITH_ID_OFFSET + 0x40)
+/* of a drive, in the space after them */
+#define EJECT_ID_OFFSET (OPENWITH_ID_OFFSET + 0x40)
+#define FORMAT_ID_OFFSET (EJECT_ID_OFFSET + 1)
+#define EXTRA_ID_END (FORMAT_ID_OFFSET + 1)
 
 enum send_to_kind { SEND_TO_SHORTCUT, SEND_TO_COPY, SEND_TO_PROGRAM };
 
@@ -257,7 +260,28 @@ static BOOL get_item_path(ContextMenu *This, WCHAR *path)
     ILFree(pidl);
     return ret;
 }
-static void do_send_to(ContextMenu *This, HWND hwnd, UINT index);
+static void do_send_to(ContextMenu *This, HWND hwnd, UINT index, BOOL async);
+
+/* Format... and Eject come before Cut and Copy */
+static void add_drive_menu(HMENU hmenu, UINT first, const WCHAR *root)
+{
+    UINT type = GetDriveTypeW(root), flags = MF_BYCOMMAND | MF_STRING, before = first + FCIDM_SHVIEW_CUT - FCIDM_BASE;
+    WCHAR text[64];
+
+    if (type != DRIVE_REMOVABLE && type != DRIVE_FIXED && type != DRIVE_CDROM) return;
+    if (GetMenuState(hmenu, before, MF_BYCOMMAND) == ~0u) before = first + FCIDM_SHVIEW_COPY - FCIDM_BASE;
+    if (type != DRIVE_CDROM)
+    {
+        LoadStringW(shell32_hInstance, IDS_MENU_FORMAT, text, ARRAY_SIZE(text));
+        InsertMenuW(hmenu, before, flags | (is_external_drive(root) ? 0 : MF_GRAYED), first + FORMAT_ID_OFFSET, text);
+    }
+    if (type != DRIVE_FIXED || is_external_drive(root))
+    {
+        LoadStringW(shell32_hInstance, IDS_MENU_EJECT, text, ARRAY_SIZE(text));
+        InsertMenuW(hmenu, before, flags, first + EJECT_ID_OFFSET, text);
+    }
+    InsertMenuW(hmenu, before, MF_BYCOMMAND | MF_SEPARATOR, 0, NULL);
+}
 
 static HRESULT WINAPI ItemMenu_QueryContextMenu(
 	IContextMenu3 *iface,
@@ -320,6 +344,12 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
         if (extra) add_send_to_menu(This, hmenu, pos ? pos + 1 : 0, idCmdFirst);
         if (This->send_to_count)  /* its commands and its submenu's own item (add_send_to_menu) */
             uIDMax = max(uIDMax, idCmdFirst + SENDTO_ID_OFFSET + This->send_to_count + 1);
+
+        if (extra && This->cidl == 1 && _ILIsDrive(This->apidl[0]) && get_item_path(This, path))
+        {
+            add_drive_menu(hmenu, idCmdFirst, path);
+            uIDMax = max(uIDMax, idCmdFirst + EXTRA_ID_END);
+        }
 
         SetMenuDefaultItem(hmenu, 0, MF_BYPOSITION);
 
@@ -416,16 +446,55 @@ static void execute_verb(ContextMenu *menu, const CMINVOKECOMMANDINFO *invoke, c
  *
  * deletes the currently selected items
  */
-static void DoDelete(ContextMenu *This)
+struct delete_work
 {
     ISFHelper *helper;
+    UINT cidl;
+    ITEMIDLIST **apidl;
+};
 
-    IShellFolder_QueryInterface(This->parent, &IID_ISFHelper, (void**)&helper);
-    if (helper)
+static void do_delete_work(void *arg)
+{
+    struct delete_work *work = arg;
+
+    ISFHelper_DeleteItems(work->helper, work->cidl, (LPCITEMIDLIST*)work->apidl);
+    ISFHelper_Release(work->helper);
+    _ILFreeaPidl(work->apidl, work->cidl);
+    free(work);
+}
+
+/* whether the caller of a menu goes on before a command is done */
+static BOOL is_async(const CMINVOKECOMMANDINFO *info)
+{
+    return !!(info->fMask & CMIC_MASK_ASYNCOK);
+}
+
+static void DoDelete(ContextMenu *This, const CMINVOKECOMMANDINFO *info)
+{
+    struct delete_work *work;
+
+    if (!(work = calloc(1, sizeof(*work)))) return;
+    if (FAILED(IShellFolder_QueryInterface(This->parent, &IID_ISFHelper, (void**)&work->helper)) ||
+        !(work->apidl = _ILCopyaPidl((LPCITEMIDLIST*)This->apidl, This->cidl)))
     {
-        ISFHelper_DeleteItems(helper, This->cidl, (LPCITEMIDLIST*)This->apidl);
-        ISFHelper_Release(helper);
+        if (work->helper) ISFHelper_Release(work->helper);
+        free(work);
+        return;
     }
+    work->cidl = This->cidl;
+    if (is_async(info)) run_in_background(info->hwnd, do_delete_work, work);
+    else do_delete_work(work);
+}
+
+static void do_undo(void *hwnd)
+{
+    undo_run(hwnd);
+}
+
+/* a file operation of a menu command */
+static int do_file_operation(SHFILEOPSTRUCTW *op, BOOL async)
+{
+    return async ? start_file_operation(op) : file_operation_on_items(op);
 }
 
 static void do_copy(ContextMenu *This, HWND hwnd, DWORD drop_effect)
@@ -669,7 +738,7 @@ static void add_send_to_menu(ContextMenu *This, HMENU hmenu, UINT pos, UINT firs
     InsertMenuW(hmenu, pos + 1, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
 }
 
-static void do_send_to(ContextMenu *This, HWND hwnd, UINT index)
+static void do_send_to(ContextMenu *This, HWND hwnd, UINT index, BOOL async)
 {
     const struct send_to *target = &This->send_to[index];
     WCHAR *paths, *p, *args;
@@ -688,7 +757,7 @@ static void do_send_to(ContextMenu *This, HWND hwnd, UINT index)
         op.pFrom = paths;
         op.pTo = target->path;
         op.fFlags = FOF_ALLOWUNDO;
-        file_operation_on_items(&op);
+        do_file_operation(&op, async);
         break;
     case SEND_TO_PROGRAM:
         /* the program gets the items as arguments */
@@ -768,12 +837,12 @@ static HRESULT do_paste_shortcut(ContextMenu *menu)
     return hr;
 }
 
-static HRESULT do_paste(ContextMenu *menu, HWND hwnd)
+static HRESULT do_paste(ContextMenu *menu, HWND hwnd, BOOL async)
 {
     IPersistFolder2 *dst_persist;
     const DWORD *drop_effect;
     IShellFolder *dst_folder;
-    WCHAR dst_path[MAX_PATH];
+    WCHAR dst_path[MAX_PATH + 1] = {0};   /* a list */
     SHFILEOPSTRUCTW op = {0};
     ITEMIDLIST *dst_pidl;
     IDataObject *data;
@@ -852,7 +921,7 @@ static HRESULT do_paste(ContextMenu *menu, HWND hwnd)
         {
             op.pFrom = src_paths;
             rename_copies_in_place(&op, src_paths);
-            if ((ret = file_operation_on_items(&op)))
+            if ((ret = do_file_operation(&op, async)))
             {
                 WARN("Failed to copy, ret %d.\n", ret);
                 hr = E_FAIL;
@@ -872,7 +941,7 @@ static HRESULT do_paste(ContextMenu *menu, HWND hwnd)
 
         op.pFrom = (const WCHAR *)((const char *)dropfiles + dropfiles->pFiles);
         rename_copies_in_place(&op, op.pFrom);
-        if ((ret = file_operation_on_items(&op)))
+        if ((ret = do_file_operation(&op, async)))
         {
             WARN("Failed to copy, ret %d.\n", ret);
             hr = E_FAIL;
@@ -1678,6 +1747,7 @@ static void DoOpenProperties(ContextMenu *This, HWND hwnd)
 	LPDATAOBJECT lpDo;
 	WCHAR wszFiletype[MAX_PATH];
 	WCHAR wszFilename[MAX_PATH];
+	WCHAR path[MAX_PATH];
 	PROPSHEETHEADERW psh;
 	HPROPSHEETPAGE hpages[MAX_PROP_PAGES];
 	HPSXA hpsxa;
@@ -1721,6 +1791,9 @@ static void DoOpenProperties(ContextMenu *This, HWND hwnd)
 	    IShellFolder_Release(lpSF);
 	    IShellFolder_Release(lpDesktopSF);
 	}
+
+	if (This->cidl == 1 && _ILIsDrive(This->apidl[0]) && get_item_path(This, path))
+	    add_drive_pages(path, Properties_AddPropSheetCallback, (LPARAM)&psh);
 
 	if (SUCCEEDED(ret))
 	{
@@ -1775,7 +1848,17 @@ static HRESULT WINAPI ItemMenu_InvokeCommand(
         }
         if (id >= SENDTO_ID_OFFSET && id - SENDTO_ID_OFFSET < This->send_to_count)
         {
-            do_send_to(This, lpcmi->hwnd, id - SENDTO_ID_OFFSET);
+            do_send_to(This, lpcmi->hwnd, id - SENDTO_ID_OFFSET, is_async(lpcmi));
+            return S_OK;
+        }
+
+        if ((id == EJECT_ID_OFFSET || id == FORMAT_ID_OFFSET) && _ILIsDrive(This->apidl[0]))
+        {
+            WCHAR path[MAX_PATH];
+
+            if (!get_item_path(This, path)) return E_FAIL;
+            if (id == EJECT_ID_OFFSET) eject_drive(lpcmi->hwnd, path);
+            else SHFormatDrive(lpcmi->hwnd, PathGetDriveNumberW(path), SHFMT_ID_DEFAULT, 0);
             return S_OK;
         }
 
@@ -1809,7 +1892,7 @@ static HRESULT WINAPI ItemMenu_InvokeCommand(
         }
         case FCIDM_SHVIEW_DELETE:
             TRACE("Verb FCIDM_SHVIEW_DELETE\n");
-            DoDelete(This);
+            DoDelete(This, lpcmi);
             break;
         case FCIDM_SHVIEW_COPY:
             TRACE("Verb FCIDM_SHVIEW_COPY\n");
@@ -1820,7 +1903,7 @@ static HRESULT WINAPI ItemMenu_InvokeCommand(
             do_copy(This, lpcmi->hwnd, DROPEFFECT_MOVE);
             break;
         case FCIDM_SHVIEW_INSERT:
-            do_paste(This, lpcmi->hwnd);
+            do_paste(This, lpcmi->hwnd, is_async(lpcmi));
             break;
         case FCIDM_SHVIEW_CREATELINK:
             do_create_shortcuts(This);
@@ -1838,13 +1921,13 @@ static HRESULT WINAPI ItemMenu_InvokeCommand(
     {
         TRACE("Verb is %s\n",debugstr_a(lpcmi->lpVerb));
         if (strcmp(lpcmi->lpVerb,"delete")==0)
-            DoDelete(This);
+            DoDelete(This, lpcmi);
         else if (strcmp(lpcmi->lpVerb,"copy")==0)
             do_copy(This, lpcmi->hwnd, DROPEFFECT_COPY | DROPEFFECT_LINK);
         else if (strcmp(lpcmi->lpVerb,"cut")==0)
             do_copy(This, lpcmi->hwnd, DROPEFFECT_MOVE);
         else if (!strcmp(lpcmi->lpVerb, "paste"))
-            do_paste(This, lpcmi->hwnd);
+            do_paste(This, lpcmi->hwnd, is_async(lpcmi));
         else if (!strcmp(lpcmi->lpVerb, "link"))
             do_create_shortcuts(This);
         else if (strcmp(lpcmi->lpVerb,"properties")==0)
@@ -2381,8 +2464,8 @@ static HRESULT WINAPI BackgroundMenu_InvokeCommand(
         }
         else if (!strcmp(lpcmi->lpVerb, "paste"))
         {
-            do_paste(This, lpcmi->hwnd);
-            if (view) IShellView_Refresh(view);
+            do_paste(This, lpcmi->hwnd, is_async(lpcmi));
+            if (view && !is_async(lpcmi)) IShellView_Refresh(view);
         }
         else if (!strcmp(lpcmi->lpVerb, "pastelink"))
         {
@@ -2390,7 +2473,8 @@ static HRESULT WINAPI BackgroundMenu_InvokeCommand(
         }
         else if (!strcmp(lpcmi->lpVerb, "undo"))
         {
-            undo_run(lpcmi->hwnd);
+            if (is_async(lpcmi)) run_in_background(lpcmi->hwnd, do_undo, lpcmi->hwnd);
+            else do_undo(lpcmi->hwnd);
         }
         else
         {
@@ -2427,7 +2511,8 @@ static HRESULT WINAPI BackgroundMenu_InvokeCommand(
                 break;
 
             case FCIDM_SHVIEW_UNDO:
-                undo_run(lpcmi->hwnd);
+                if (is_async(lpcmi)) run_in_background(lpcmi->hwnd, do_undo, lpcmi->hwnd);
+                else do_undo(lpcmi->hwnd);
                 break;
 
 	    case FCIDM_SHVIEW_REFRESH:
@@ -2439,8 +2524,8 @@ static HRESULT WINAPI BackgroundMenu_InvokeCommand(
                 break;
 
             case FCIDM_SHVIEW_INSERT:
-                do_paste(This, lpcmi->hwnd);
-                if (view) IShellView_Refresh(view);
+                do_paste(This, lpcmi->hwnd, is_async(lpcmi));
+                if (view && !is_async(lpcmi)) IShellView_Refresh(view);
                 break;
 
             case FCIDM_SHVIEW_PROPERTIES:

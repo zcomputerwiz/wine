@@ -295,6 +295,7 @@ void *free_user_handle( HANDLE handle, unsigned short type )
 static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct list client_surfaces = LIST_INIT( client_surfaces ); /* non-owning used client surfaces */
 static struct list unused_surfaces = LIST_INIT( unused_surfaces ); /* owning unused client surfaces */
+static UINT64 present_count;    /* for client_surface.presented, with surfaces_lock held */
 
 static void client_surface_detach_locked( struct client_surface *surface )
 {
@@ -358,21 +359,55 @@ static RECT get_client_surface_rects( HWND toplevel, HWND hwnd, RECT *monitor_re
     return rect;
 }
 
-static void client_surface_update_locked( struct client_surface *surface )
+static BOOL rect_grows( const RECT *from, const RECT *to )
+{
+    return to->right - to->left > from->right - from->left || to->bottom - to->top > from->bottom - from->top;
+}
+
+/* A minimized window, also while it is being restored: WS_MINIMIZE goes before the window has its place again. */
+static BOOL has_minimized_place( HWND hwnd )
+{
+    UINT dpi = get_dpi_for_window( hwnd );
+    RECT rect;
+
+    if (!get_client_rect( hwnd, &rect, dpi ) || !IsRectEmpty( &rect )) return FALSE;
+    return is_iconic( hwnd ) || (get_window_rect( hwnd, &rect, dpi ) && rect.left == -32000 && rect.top == -32000);
+}
+
+/* returns whether the surface has grown */
+static BOOL client_surface_update_locked( struct client_surface *surface )
 {
     RECT virtual_rect = surface->virtual_rect, monitor_rect = surface->monitor_rect;
     HWND toplevel = surface->toplevel;
+    BOOL grown;
 
     surface->toplevel = NtUserGetAncestor( surface->hwnd, GA_ROOT );
+    /* A minimized window has no client area. Its surface keeps the size, and with it the last frame, which is there at once
+     * when the window is restored (BXAML-72). Nothing changes for the surfaces of its children, whose size stays anyway. */
+    if (surface->hwnd == toplevel && surface->toplevel == toplevel && !IsRectEmpty( &virtual_rect ) &&
+        has_minimized_place( toplevel )) return FALSE;
     surface->virtual_rect = get_client_surface_rects( surface->toplevel, surface->hwnd, &surface->monitor_rect );
 
     TRACE( "updating %s, toplevel %p, virtual_rect %s, monitor_rect %s\n", debugstr_client_surface( surface ), surface->toplevel,
            wine_dbgstr_rect( &surface->virtual_rect ), wine_dbgstr_rect( &surface->monitor_rect ) );
     surface->funcs->update( surface );
 
+    /* the last frame has no pixels for what is new: present_client_surfaces has nothing to copy until the next present */
+    if ((grown = rect_grows( &virtual_rect, &surface->virtual_rect ) || rect_grows( &monitor_rect, &surface->monitor_rect )))
+        surface->presented = 0;
+
     surface->updated = surface->updated || surface->toplevel != toplevel ||
                        !EqualRect( &surface->virtual_rect, &virtual_rect ) ||
                        !EqualRect( &surface->monitor_rect, &monitor_rect );
+    return grown;
+}
+
+/* The last frame is not right for the surface's size. */
+void client_surface_drop_frame( struct client_surface *surface )
+{
+    pthread_mutex_lock( &surfaces_lock );
+    surface->presented = 0;
+    pthread_mutex_unlock( &surfaces_lock );
 }
 
 void update_client_surfaces( HWND hwnd )
@@ -439,7 +474,7 @@ void client_surface_present( struct client_surface *surface )
     pthread_mutex_lock( &surfaces_lock );
     if ((hwnd = surface->hwnd))
     {
-        client_surface_update_locked( surface );
+        if (!client_surface_update_locked( surface )) surface->presented = ++present_count;
         if (surface->offscreen) hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE | DCX_WINE_COMPOSITION );
         surface->funcs->present( surface, hdc );
         if (hdc) NtUserReleaseDC( hwnd, hdc );
@@ -471,10 +506,12 @@ static BOOL flush_window_surface_of( HWND hwnd )
 
 /* Copy the kept last frame of the window's offscreen client surfaces to the window again, without their renderer:
  * the window's pixels were lost (uncovered, reshaped) and the application may not draw again. Any thread may call
- * this; the surfaces lock keeps it apart from the renderer's own presents. Returns whether a surface was drawn. */
+ * this; the surfaces lock keeps it apart from the renderer's own presents. Returns whether a surface was drawn.
+ * A window can have several, when a swapchain takes over from another: the picture is that of the newest present, and
+ * a surface without one is black. */
 static BOOL present_client_surfaces( HWND hwnd )
 {
-    struct client_surface *surface;
+    struct client_surface *surface, *last = NULL;
     BOOL ret = FALSE;
     HDC hdc;
 
@@ -491,8 +528,12 @@ static BOOL present_client_surfaces( HWND hwnd )
     {
         if (surface->hwnd != hwnd || !surface->offscreen) continue;
         client_surface_update_locked( surface );
-        if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE | DCX_WINE_COMPOSITION ))) continue;
-        surface->funcs->present( surface, hdc );
+        if (!surface->presented) continue;
+        if (!last || surface->presented > last->presented) last = surface;
+    }
+    if (last && (hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE | DCX_WINE_COMPOSITION )))
+    {
+        last->funcs->present( last, hdc );
         NtUserReleaseDC( hwnd, hdc );
         ret = TRUE;
     }
@@ -501,10 +542,15 @@ static BOOL present_client_surfaces( HWND hwnd )
     return ret;
 }
 
-void client_surface_update( struct client_surface *surface )
+void client_surface_update( struct client_surface *surface, SIZE *size )
 {
     pthread_mutex_lock( &surfaces_lock );
     if (surface->hwnd) client_surface_update_locked( surface );
+    if (size)
+    {
+        size->cx = max( 1, surface->virtual_rect.right - surface->virtual_rect.left );
+        size->cy = max( 1, surface->virtual_rect.bottom - surface->virtual_rect.top );
+    }
     pthread_mutex_unlock( &surfaces_lock );
 }
 
@@ -862,7 +908,13 @@ HWND WINAPI NtUserSetParent( HWND hwnd, HWND parent )
     old_toplevel = NtUserGetAncestor( old_parent, GA_ROOT );
     if (new_toplevel != old_toplevel)
     {
+        HWND receiver;
+
         invalidate_opengl_swapchains( old_toplevel, full_handle );
+        /* the window or its children may be DirectComposition targets (include/wine/dcomp_underlay.h) */
+        if (new_toplevel && old_toplevel && (receiver = NtUserGetProp( old_toplevel, WINE_DCOMP_REPAINT_RECEIVER_PROP )) &&
+            !NtUserGetProp( new_toplevel, WINE_DCOMP_REPAINT_RECEIVER_PROP ))
+            NtUserSetProp( new_toplevel, WINE_DCOMP_REPAINT_RECEIVER_PROP, receiver );
         if (new_toplevel) update_window_state( new_toplevel );
         if (old_toplevel) update_window_state( old_toplevel );
     }
@@ -1901,7 +1953,7 @@ static void invalidate_dcomp_underlay_dc( HWND hwnd, const WCHAR *str )
     update_window_state(hwnd);
 }
 
-static BOOL is_layered_child_without_redirection( HWND hwnd )
+BOOL is_layered_child_without_redirection( HWND hwnd )
 {
     return (get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) &&
            (get_window_long( hwnd, GWL_EXSTYLE ) & (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED)) ==
@@ -2347,9 +2399,10 @@ static void apply_surface_region( struct surface_region *sr )
 {
     if (sr->surface)
     {
-        window_surface_set_shape( sr->surface, sr->shape );
         window_surface_set_content_size( sr->surface, sr->size.cx, sr->size.cy );
+        /* before the shape, which flushes: a new surface would paint over the windows that are drawn directly */
         if (sr->has_clip) window_surface_set_clip( sr->surface, sr->clip_is_shape ? sr->shape : sr->clip );
+        window_surface_set_shape( sr->surface, sr->shape );
         window_surface_release( sr->surface );
     }
     if (sr->shape) NtGdiDeleteObjectApp( sr->shape );
@@ -2515,7 +2568,25 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
     else if (create_layered || is_layered) needs_surface = TRUE;
 
     if (needs_surface)
+    {
+        struct window_surface *previous = NULL;
+        WND *win;
+
         create_window_surface( hwnd, create_layered, surface_rect, scale, &new_surface );
+
+        /* A new surface was white until it was painted. A window with a region flushes it at once, so it was white for a moment at
+         * each change of its size, and what the compositor keeps of a minimized window had a white block (BINT-71). */
+        if ((win = get_win_ptr( hwnd )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
+        {
+            if ((previous = win->surface)) window_surface_add_ref( previous );
+            release_win_ptr( win );
+        }
+        if (previous)
+        {
+            if (new_surface) window_surface_copy_bits( new_surface, previous );
+            window_surface_release( previous );
+        }
+    }
     else if (new_surface && new_surface != &dummy_surface)
     {
         window_surface_release( new_surface );

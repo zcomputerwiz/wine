@@ -158,6 +158,29 @@ void undo_menu_text(WCHAR *text, UINT size);
 BOOL undo_run(HWND hwnd);
 
 int file_operation_on_items(SHFILEOPSTRUCTW *op);
+
+/* thumbnail.c */
+#define THUMBNAIL_SIZE 96
+struct thumbnail_client;
+char *get_real_unix_name(const WCHAR *path);
+PSECURITY_DESCRIPTOR get_private_descriptor(void);
+BOOL is_thumbnail_picture(const WCHAR *path);
+BOOL draw_picture(HDC hdc, const WCHAR *path, const RECT *rc);
+HBITMAP make_thumbnail(const WCHAR *path, BOOL folder, HICON icon);
+struct thumbnail_client *create_thumbnail_client(HWND hwnd, UINT msg);
+void reset_thumbnail_client(struct thumbnail_client *client, BOOL destroy);
+void request_thumbnail(struct thumbnail_client *client, int index, const WCHAR *path, BOOL folder);
+HBITMAP get_thumbnail_result(struct thumbnail_client *client, LPARAM lparam, int *index);
+
+/* shfldr_mycomp.c */
+void drive_type_name(const WCHAR *root, WCHAR *name, UINT size);
+
+/* drive.c */
+BOOL is_external_drive(const WCHAR *root);
+void eject_drive(HWND hwnd, const WCHAR *root);
+void add_drive_pages(const WCHAR *root, LPFNADDPROPSHEETPAGE add_page, LPARAM lparam);
+void run_in_background(HWND hwnd, void (*func)(void *), void *arg);
+int start_file_operation(const SHFILEOPSTRUCTW *op);
 BOOL restore_trashed_file(const WCHAR *path);
 struct open_with_menu;
 HRESULT open_with_choose(HWND parent, const WCHAR *file);

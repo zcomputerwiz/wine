@@ -86,6 +86,8 @@ struct desktop
     unsigned char        alt_pressed;      /* last key press was Alt (used to determine msg on release) */
     unsigned char        altgr_control;    /* last key press was the left Ctrl key of AltGr; a hook may still have it */
     struct key_repeat    key_repeat;       /* key auto-repeat */
+    unsigned int         hooked_keys;      /* key messages that a low-level hook has not answered yet */
+    struct list          waiting_keys;     /* the keys of the keyboard that came meanwhile */
     unsigned int         clip_flags;       /* last cursor clip flags */
     user_handle_t        cursor_win;       /* window that contains the cursor */
     user_handle_t        press_win;        /* window at the cursor's position when the first mouse button went down */

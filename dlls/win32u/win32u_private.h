@@ -45,6 +45,7 @@ extern HICON create_small_icon( HICON handle );
 
 /* dce.c */
 extern struct window_surface dummy_surface;
+extern void window_surface_copy_bits( struct window_surface *surface, struct window_surface *previous );
 extern void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_rect, struct ratio scale,
                                    struct window_surface **window_surface );
 extern struct window_surface *get_driver_window_surface( struct window_surface *surface, struct ratio scale );
@@ -355,6 +356,7 @@ extern BOOL is_window_unicode( HWND hwnd );
 extern BOOL is_window_visible( HWND hwnd );
 extern BOOL is_zoomed( HWND hwnd );
 extern BOOL set_window_pixel_format( HWND hwnd, int format, BOOL internal );
+extern BOOL is_layered_child_without_redirection( HWND hwnd );
 extern int get_window_pixel_format( HWND hwnd );
 extern DWORD get_window_long( HWND hwnd, INT offset );
 extern UINT get_window_fnid( HWND hwnd );
@@ -390,7 +392,8 @@ static inline BOOL is_client_surface_window( struct client_surface *surface, HWN
 {
     return get_client_surface_window( surface ) == hwnd;
 }
-extern void client_surface_update( struct client_surface *surface );
+extern void client_surface_update( struct client_surface *surface, SIZE *size );
+extern void client_surface_drop_frame( struct client_surface *surface );
 extern BOOL client_surface_set_color_space( struct client_surface *surface, VkColorSpaceKHR color_space );
 extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size, SIZE *monitor_size );
 extern void use_window_client_surface( struct client_surface *surface, BOOL use );

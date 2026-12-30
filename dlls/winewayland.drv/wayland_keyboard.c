@@ -969,6 +969,53 @@ static void send_altgr_control(HWND hwnd, uint32_t state)
     NtUserSendHardwareInput(hwnd, 0, &input, 0);
 }
 
+static const uint32_t modifier_keys[] =
+{
+    KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT, KEY_LEFTMETA, KEY_RIGHTMETA
+};
+
+/* the modifiers that were down when the focus came, and still are */
+static unsigned int entered_modifiers;
+
+static unsigned int modifier_bit(uint32_t key)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(modifier_keys); i++) if (modifier_keys[i] == key) return 1u << i;
+    return 0;
+}
+
+/* The window that loses the focus releases all keys. It may belong to another process, and do so after this one has found them down: a
+ * key or a mouse button looks again, or a drag with Ctrl would end as one without. */
+void wayland_keyboard_press_entered_modifiers(void)
+{
+    unsigned int i;
+    HWND hwnd;
+
+    if (!entered_modifiers || !(hwnd = wayland_keyboard_get_focused_hwnd())) return;
+
+    for (i = 0; i < ARRAY_SIZE(modifier_keys); i++)
+    {
+        INPUT input = {.type = INPUT_KEYBOARD};
+        uint32_t key = modifier_keys[i];
+        UINT scan, vkey;
+
+        if (!(entered_modifiers & (1u << i))) continue;
+        scan = key2scan(key);
+        input.ki.wScan = (scan & 0x300) ? scan + 0xdf00 : scan;
+        vkey = NtUserMapVirtualKeyEx(input.ki.wScan, MAPVK_VSC_TO_VK_EX, keyboard_hkl);
+        if (NtUserGetAsyncKeyState(vkey) & 0x8000) continue;
+        if (key == KEY_RIGHTALT && keyboard_altgr && !(NtUserGetAsyncKeyState(VK_CONTROL) & 0x8000))
+        {
+            send_altgr_control(hwnd, WL_KEYBOARD_KEY_STATE_PRESSED);
+            altgr_control_sent = TRUE;
+        }
+        input.ki.dwFlags = KEYEVENTF_SCANCODE;
+        if (scan & ~0xff) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        NtUserSendHardwareInput(hwnd, 0, &input, 0);
+    }
+}
+
 static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard,
                                   uint32_t serial, struct wl_surface *wl_surface,
                                   struct wl_array *keys)
@@ -1014,34 +1061,10 @@ static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard
      * particular, entering Wine from a native terminal for Alt+Tab must carry
      * Alt/Shift into the Win32 switcher before the Tab press arrives. Restore
      * modifiers only: ordinary held keys must not become fresh text input. */
-    wl_array_for_each(key, keys)
-    {
-        INPUT input = {.type = INPUT_KEYBOARD};
-        UINT scan, vkey;
-        switch (*key)
-        {
-        case KEY_LEFTSHIFT: case KEY_RIGHTSHIFT:
-        case KEY_LEFTCTRL: case KEY_RIGHTCTRL:
-        case KEY_LEFTALT: case KEY_RIGHTALT:
-        case KEY_LEFTMETA: case KEY_RIGHTMETA:
-            break;
-        default:
-            continue;
-        }
-        scan = key2scan(*key);
-        input.ki.wScan = (scan & 0x300) ? scan + 0xdf00 : scan;
-        vkey = NtUserMapVirtualKeyEx(input.ki.wScan, MAPVK_VSC_TO_VK_EX, keyboard_hkl);
-        if (*key == KEY_LEFTCTRL) left_control_down = TRUE;
-        if (NtUserGetAsyncKeyState(vkey) & 0x8000) continue;
-        if (*key == KEY_RIGHTALT && keyboard_altgr && !(NtUserGetAsyncKeyState(VK_CONTROL) & 0x8000))
-        {
-            send_altgr_control(hwnd, WL_KEYBOARD_KEY_STATE_PRESSED);
-            altgr_control_sent = TRUE;
-        }
-        input.ki.dwFlags = KEYEVENTF_SCANCODE;
-        if (scan & ~0xff) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-        NtUserSendHardwareInput(hwnd, 0, &input, 0);
-    }
+    entered_modifiers = 0;
+    wl_array_for_each(key, keys) entered_modifiers |= modifier_bit(*key);
+    left_control_down = !!(entered_modifiers & modifier_bit(KEY_LEFTCTRL));
+    wayland_keyboard_press_entered_modifiers();
 }
 
 static void keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
@@ -1071,6 +1094,7 @@ static void keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
      * and for any key repetition to stop. */
     release_all_keys(hwnd);
     altgr_control_sent = left_control_down = FALSE;
+    entered_modifiers = 0;
 
     if ((win = wayland_win_data_get(hwnd)))
     {
@@ -1100,6 +1124,8 @@ static void keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
 
     TRACE_(key)("serial=%u hwnd=%p key=%d scan=%#x state=%#x\n", serial, hwnd, key, scan, state);
 
+    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) entered_modifiers &= ~modifier_bit(key);
+
     /* Windows sends VK_CONTROL + VK_MENU only if the layout has KLLF_ALTGR, and VK_CONTROL only if no Ctrl key is down */
     if (key == KEY_LEFTCTRL) left_control_down = state != WL_KEYBOARD_KEY_STATE_RELEASED;
     if (key == KEY_RIGHTALT && state == WL_KEYBOARD_KEY_STATE_RELEASED)
@@ -1112,6 +1138,8 @@ static void keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
         send_altgr_control(hwnd, state);
         altgr_control_sent = TRUE;
     }
+
+    if (state != WL_KEYBOARD_KEY_STATE_RELEASED && !modifier_bit(key)) wayland_keyboard_press_entered_modifiers();
 
     input.type = INPUT_KEYBOARD;
     input.ki.wScan = (scan & 0x300) ? scan + 0xdf00 : scan;

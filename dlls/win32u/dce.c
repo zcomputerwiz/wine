@@ -377,11 +377,20 @@ static const struct window_surface_funcs scaled_surface_funcs =
     .destroy = scaled_surface_destroy
 };
 
+/* Any thread may be flushing the surface into its target, with the surface's lock held: the target changes only under that
+ * lock. Without it the flush went on in a target that was freed; it faulted, and what it had locked stayed so for good
+ * (BGFX-36). Only the window's own thread changes it, and may read it without the lock. */
 static void scaled_surface_set_target( struct scaled_surface *surface, struct window_surface *target, struct ratio scale )
 {
-    if (surface->target_surface) window_surface_release( surface->target_surface );
-    window_surface_add_ref( (surface->target_surface = target) );
+    struct window_surface *previous;
+
+    window_surface_add_ref( target );
+    window_surface_lock( &surface->header );
+    previous = surface->target_surface;
+    surface->target_surface = target;
     surface->scale = scale;
+    window_surface_unlock( &surface->header );
+    if (previous) window_surface_release( previous );
 }
 
 static struct window_surface *scaled_surface_create( HWND hwnd, const RECT *surface_rect, UINT dpi, struct ratio scale,
@@ -732,10 +741,51 @@ struct window_surface *window_surface_create( const struct window_surface_funcs 
 
     pthread_mutex_init( &surface->mutex, NULL );
 
-    memset( window_surface_get_color( surface, info ), 0xff, info->bmiHeader.biSizeImage );
+    /* A sheet of glass is clear until it is painted, as on Windows. White was seen on Wayland, where the translucent picture of
+     * a DirectComposition child is blended with this surface (on X11 it replaces it) */
+    surface->clear = dwm_alpha_used && NtUserGetProp( hwnd, WINE_DWM_ALPHA_PROP ) && NtUserGetProp( hwnd, WINE_DWM_SHEET_PROP );
+    memset( window_surface_get_color( surface, info ), surface->clear ? 0 : 0xff, info->bmiHeader.biSizeImage );
 
     TRACE( "created surface %p for hwnd %p rect %s\n", surface, hwnd, wine_dbgstr_rect( &surface->rect ) );
     return surface;
+}
+
+/* The picture of the surface that a new one replaces, as far as both reach: what is not painted yet looks as before, not white. The
+ * new surface is not the window's yet, so nobody else has it. */
+void window_surface_copy_bits( struct window_surface *surface, struct window_surface *previous )
+{
+    char dst_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )], src_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
+    BITMAPINFO *dst_info = (BITMAPINFO *)dst_buf, *src_info = (BITMAPINFO *)src_buf;
+    int y, height, src_height, dst_height, src_stride, dst_stride;
+    char *dst, *src;
+
+    if (surface == previous || surface == &dummy_surface || previous == &dummy_surface) return;
+    if (surface->clear && !previous->clear)  /* the window has become glass: it does not keep what was opaque, nor does the driver */
+    {
+        surface->bounds = surface->rect;
+        return;
+    }
+    if (surface->alpha_mask || previous->alpha_mask) return;  /* the application gives all of a layered window's picture */
+
+    window_surface_lock( previous );
+    if ((dst = window_surface_get_color( surface, dst_info )) && (src = window_surface_get_color( previous, src_info )) &&
+        dst_info->bmiHeader.biBitCount == src_info->bmiHeader.biBitCount &&
+        dst_info->bmiHeader.biCompression == src_info->bmiHeader.biCompression &&
+        (dst_info->bmiHeader.biHeight < 0) == (src_info->bmiHeader.biHeight < 0))
+    {
+        src_height = abs( src_info->bmiHeader.biHeight );
+        dst_height = abs( dst_info->bmiHeader.biHeight );
+        src_stride = src_info->bmiHeader.biSizeImage / src_height;
+        dst_stride = dst_info->bmiHeader.biSizeImage / dst_height;
+        height = min( src_height, dst_height );
+        if (src_info->bmiHeader.biHeight > 0)  /* bottom up: the top lines are the last ones */
+        {
+            src += (src_height - height) * src_stride;
+            dst += (dst_height - height) * dst_stride;
+        }
+        for (y = 0; y < height; y++) memcpy( dst + y * dst_stride, src + y * src_stride, min( src_stride, dst_stride ) );
+    }
+    window_surface_unlock( previous );
 }
 
 void window_surface_add_ref( struct window_surface *surface )
@@ -941,6 +991,29 @@ static void apply_dwm_backdrop( struct window_surface *surface, const struct dwm
     }
 }
 
+/* Ask for the DirectComposition targets in a window whose surface was flushed. The receiver's process may have ended
+ * before others that have targets there: the sink of one of those takes its place. */
+static void request_dcomp_repaint( HWND hwnd, HWND receiver )
+{
+    HWND *list, sink = 0;
+    int i;
+
+    if (NtUserPostMessage( receiver, WM_WINE_DCOMP_REPAINT, (WPARAM)hwnd, 0 ) || is_window( receiver )) return;
+
+    if (!is_window( (sink = NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP )) ) && (list = list_window_children( hwnd )))
+    {
+        for (i = 0; list[i]; i++) if (is_window( (sink = NtUserGetProp( list[i], WINE_DCOMP_REPAINT_SINK_PROP )) )) break;
+        if (!list[i]) sink = 0;
+        free( list );
+    }
+    if (!is_window( sink )) NtUserRemoveProp( hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP );
+    else
+    {
+        NtUserSetProp( hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP, sink );
+        NtUserPostMessage( sink, WM_WINE_DCOMP_REPAINT, (WPARAM)hwnd, 0 );
+    }
+}
+
 void window_surface_flush( struct window_surface *surface )
 {
     char color_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
@@ -949,7 +1022,7 @@ void window_surface_flush( struct window_surface *surface )
     BITMAPINFO *shape_info = (BITMAPINFO *)shape_buf;
     RECT dirty = surface->rect, bounds;
     void *color_bits;
-    HWND repaint_sink = 0;
+    HWND repaint_receiver = 0;
     struct dwm_backdrop backdrop;
 
     get_dwm_backdrop( surface == &dummy_surface ? 0 : surface->hwnd, &backdrop );
@@ -979,16 +1052,16 @@ void window_surface_flush( struct window_surface *surface )
                                    shape_changed, shape_info, shape_bits ))
         {
             reset_bounds( &surface->bounds );
-            repaint_sink = NtUserGetProp(surface->hwnd, WINE_DCOMP_REPAINT_SINK_PROP);
+            repaint_receiver = NtUserGetProp(surface->hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP);
         }
     }
 
     window_surface_unlock( surface );
     /* Asynchronous: never enter a renderer while holding the backing lock.
      * Only actual dirty flushes notify; idle windows schedule no work. */
-    /* not when this flush comes from the sink's own repaint (it would retrigger itself, B197) */
-    if (repaint_sink && HandleToULong( NtUserGetProp( repaint_sink, WINE_DCOMP_REPAINTING_PROP ) ) != GetCurrentThreadId())
-        NtUserPostMessage(repaint_sink, WM_WINE_DCOMP_REPAINT, 0, 0);
+    /* not when this flush comes from the repaint itself (it would retrigger itself, B197) */
+    if (repaint_receiver && HandleToULong( NtUserGetProp( surface->hwnd, WINE_DCOMP_REPAINTING_PROP ) ) != GetCurrentThreadId())
+        request_dcomp_repaint( surface->hwnd, repaint_receiver );
 }
 
 void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask )
@@ -1297,18 +1370,20 @@ static void update_visible_region( struct dce *dce )
 
     /* A window that GL paints directly has no surface and is left as it is: OpenGL presents through its DC (dcomp
      * test_dwm_alpha_gl, graphicscapture), and a window with a pixel format is not drawn with GDI by applications. */
-    if (surface && !(flags & DCX_WINE_COMPOSITION)
-            && (get_window_long( top_win, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP)
-            && dwm_composition_enabled())
+    if (!(flags & DCX_WINE_COMPOSITION) &&
+        (is_layered_child_without_redirection( dce->hwnd ) ||
+         (surface && (get_window_long( top_win, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP) && dwm_composition_enabled())))
     {
         /* The top-level has no redirection bitmap: what the application draws into any of its windows' DCs reaches
          * no screen, as on Windows (host probe: GetPixel gives CLR_INVALID, BitBlt from the DC copies black). The
          * DC keeps an empty visible region and the dummy surface; the composition's own DCs (DCX_WINE_COMPOSITION)
-         * keep the window's surface. A child's own style does not matter: only the top-level's. */
+         * keep the window's surface. A child's own style does not matter, unless it is layered as well (host probe:
+         * the same answers as for the top-level): that is the window of Chromium's GPU process, whose background
+         * is erased in black at each change of its size, with composition or without. */
         user_driver->pGetDC( dce->hdc, dce->hwnd, top_win, &win_rect, &top_rect, flags );
         NtGdiDeleteObjectApp( vis_rgn );
         set_visible_region( dce->hdc, 0, &dummy_surface.rect, &dummy_surface.rect, &dummy_surface, 0, no_dpi );
-        window_surface_release( surface );
+        if (surface) window_surface_release( surface );
     }
     else if (surface)
     {

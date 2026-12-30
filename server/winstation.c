@@ -297,6 +297,8 @@ static bool desktop_init( struct object *obj, const void *init_data )
     memset( &desktop->key_repeat, 0, sizeof(desktop->key_repeat) );
     list_init( &desktop->threads );
     list_init( &desktop->hotkeys );
+    desktop->hooked_keys = 0;
+    list_init( &desktop->waiting_keys );
     list_init( &desktop->pointers );
     list_add_tail( &winstation->desktops, &desktop->entry );
 

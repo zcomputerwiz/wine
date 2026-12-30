@@ -374,6 +374,92 @@ static void test_caption_removed_drops_theme_region(void)
     DeleteObject(region);
 }
 
+static LRESULT WINAPI own_caption_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NCCALCSIZE && wp)
+    {
+        /* the caption goes, the other three edges stay */
+        RECT *rect = &((NCCALCSIZE_PARAMS *)lp)->rgrc[0];
+        int frame = GetSystemMetrics(SM_CXFRAME);
+
+        rect->left += frame;
+        rect->right -= frame;
+        rect->bottom -= frame;
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+/* BGFX-19: a theme with frames of its own does not draw them round a window whose program has taken the caption */
+static void test_own_caption(void)
+{
+    WNDCLASSA cls = {.lpfnWndProc = own_caption_wndproc, .hInstance = GetModuleHandleA(NULL), .lpszClassName = "NCFrameOwnCaption",
+                     .hbrBackground = GetStockObject(WHITE_BRUSH)};
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    COLORREF left, right, bottom;
+    HWND hwnd;
+    HDC hdc;
+
+    if (strcmp(winetest_platform, "wine") || !IsThemeActive() || get_gate_status())
+    {
+        skip("no theme that draws frames\n");
+        DeleteObject(region);
+        return;
+    }
+    RegisterClassA(&cls);
+    hwnd = CreateWindowExA(WS_EX_TOPMOST, "NCFrameOwnCaption", "own", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 400, 300,
+                           NULL, NULL, NULL, NULL);
+    ok(hwnd != NULL, "CreateWindowEx failed: %lu\n", GetLastError());
+    flush_events();
+    /* the caption goes only now, as WM_NCCALCSIZE has no parameters while a window is made */
+    SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+    RedrawWindow(hwnd, NULL, NULL, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW);
+    flush_events();
+    ok(GetWindowRgn(hwnd, region) == ERROR, "the theme shaped the window\n");
+    hdc = GetWindowDC(hwnd);
+    left = GetPixel(hdc, 2, 150);
+    right = GetPixel(hdc, 397, 150);
+    bottom = GetPixel(hdc, 200, 297);
+    ReleaseDC(hwnd, hdc);
+    ok(left == RGB(243, 243, 243) && right == left && bottom == left, "got %06lx, %06lx, %06lx\n", left, right, bottom);
+    DestroyWindow(hwnd);
+    UnregisterClassA("NCFrameOwnCaption", GetModuleHandleA(NULL));
+    DeleteObject(region);
+}
+
+/* BGFX-18: a frame (shadow, border) only for a caption, a sizing border, or a window that asks */
+static void test_popup_frame(void)
+{
+    static const struct { DWORD style; BOOL policy, frame; } tests[] =
+    {
+        {WS_POPUP, FALSE, FALSE},
+        {WS_POPUP, TRUE, TRUE},
+        {WS_POPUP | WS_THICKFRAME, FALSE, TRUE},
+        {WS_POPUP | WS_CAPTION, FALSE, TRUE},
+    };
+    HRESULT (WINAPI *pDwmExtendFrameIntoClientArea)(HWND, const MARGINS *);
+    MARGINS sheet = {-1, -1, -1, -1};
+    unsigned int i;
+
+    pDwmExtendFrameIntoClientArea = (void *)GetProcAddress(GetModuleHandleA("dwmapi.dll"), "DwmExtendFrameIntoClientArea");
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        HWND hwnd = CreateWindowExA(0, "NCFrameTestClass", "popup", tests[i].style, 50, 50, 200, 100, NULL, NULL, NULL, NULL);
+        DWORD policy = DWMNCRP_ENABLED;
+
+        pDwmExtendFrameIntoClientArea(hwnd, &sheet);
+        if (!GetPropA(hwnd, "__wine_dwm_alpha"))
+        {
+            skip("no glass\n");
+            DestroyWindow(hwnd);
+            return;
+        }
+        if (tests[i].policy) pDwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy));
+        ok(!GetPropA(hwnd, "__wine_dwm_frame") == !tests[i].frame, "%u: frame %p\n", i, GetPropA(hwnd, "__wine_dwm_frame"));
+        DestroyWindow(hwnd);
+    }
+}
+
 START_TEST(ncframe)
 {
     if (!init_dwmapi())
@@ -384,6 +470,7 @@ START_TEST(ncframe)
 
     register_test_class();
     test_caption_removed_drops_theme_region();
+    test_own_caption();
 
     if (!get_gate_status())
     {
@@ -395,4 +482,5 @@ START_TEST(ncframe)
     test_gate_on_geometry();
     test_gate_on_hit_test();
     test_dark_mode_and_caption_color();
+    test_popup_frame();
 }

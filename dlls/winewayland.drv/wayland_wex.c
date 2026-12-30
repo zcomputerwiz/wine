@@ -633,13 +633,19 @@ static unsigned int window_layer(HWND hwnd)
            WEX_WINDOW_V1_LAYER_TOPMOST : WEX_WINDOW_V1_LAYER_NORMAL;
 }
 
-/* the layer stacking compares: a shell window that is not topmost stacks with the normal windows (set_topmost) */
+/* the layer stacking compares: a shell window that is not topmost stacks with the normal windows (set_topmost), one that is with
+ * the topmost ones, for a compositor that has them in one stack */
+static unsigned int shell_stack_layer(BOOL notopmost)
+{
+    if (notopmost) return WEX_WINDOW_V1_LAYER_NORMAL;
+    return process_wayland.wex_manager_version >= 26 ? WEX_WINDOW_V1_LAYER_TOPMOST : WEX_WINDOW_V1_LAYER_SHELL;
+}
+
 static unsigned int stack_layer(struct wayland_surface *surface)
 {
     unsigned int layer = window_layer(surface->hwnd);
     /* what was sent, not the property: exact against a compositor without set_topmost (the property alone says nothing there) */
-    if (layer == WEX_WINDOW_V1_LAYER_SHELL && surface->wex_notopmost == 1)
-        return WEX_WINDOW_V1_LAYER_NORMAL;
+    if (layer == WEX_WINDOW_V1_LAYER_SHELL) return shell_stack_layer(surface->wex_notopmost == 1);
     return layer;
 }
 
@@ -652,11 +658,9 @@ static unsigned int hwnd_stack_layer(HWND hwnd)
     {
         /* a window of another process (the taskbar, from a program's point of view): what its process sent is not known here,
          * the property it sets first is, and a compositor of version 21 or later is the one that acts on it */
-        if (process_wayland.wex_manager_version >= 21 && NtUserGetProp(hwnd, WEX_WAYLAND_NOTOPMOST_PROP))
-            layer = WEX_WINDOW_V1_LAYER_NORMAL;
-        return layer;
+        return shell_stack_layer(process_wayland.wex_manager_version >= 21 && NtUserGetProp(hwnd, WEX_WAYLAND_NOTOPMOST_PROP));
     }
-    if (data->wayland_surface && data->wayland_surface->wex_notopmost == 1) layer = WEX_WINDOW_V1_LAYER_NORMAL;
+    layer = shell_stack_layer(data->wayland_surface && data->wayland_surface->wex_notopmost == 1);
     wayland_win_data_release(data);
     return layer;
 }

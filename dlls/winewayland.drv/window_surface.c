@@ -576,6 +576,13 @@ BOOL WAYLAND_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_re
     TRACE("hwnd %p, layered %u, dwm_alpha %u, surface_rect %s, surface %p\n",
           hwnd, layered, dwm_alpha, wine_dbgstr_rect(surface_rect), surface);
 
+    if (hwnd == NtUserGetDesktopWindow())
+    {
+        /* no surface, as with winex11: reading its DC is reading the screen, also in the process that owns it */
+        if (*surface) window_surface_release(*surface);
+        *surface = NULL;
+        return TRUE;
+    }
     if ((previous = *surface) && previous->funcs == &wayland_window_surface_funcs)
     {
         struct wayland_window_surface *prev_wws = wayland_window_surface_cast(previous);

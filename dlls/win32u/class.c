@@ -1042,7 +1042,8 @@ static ULONG_PTR get_class_long_size( HWND hwnd, INT offset, UINT size, BOOL ans
     }
 
     if (offset == GCLP_WNDPROC) return (ULONG_PTR)get_winproc( (WNDPROC)ret, ansi );
-    if (offset == GCLP_HICONSM && !ret && (class = get_class_ptr( hwnd, FALSE )))
+    /* the icon that this process has made of the large one; the class of another process's window is not here */
+    if (offset == GCLP_HICONSM && !ret && (class = get_class_ptr( hwnd, FALSE )) && class != OBJ_OTHER_PROCESS)
     {
         ret = (UINT_PTR)class->icon_internal;
         release_class_ptr( class );

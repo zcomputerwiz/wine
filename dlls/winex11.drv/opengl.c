@@ -36,6 +36,7 @@
 #include <sys/socket.h>
 #ifdef HAVE_SYS_UN_H
 #include <sys/un.h>
+#include <unistd.h>
 #endif
 
 #include "ntstatus.h"
@@ -195,6 +196,8 @@ struct gl_drawable
 {
     struct opengl_drawable         base;
     GLXDrawable                    drawable;     /* drawable for rendering with GL */
+    BOOL                           counts_swaps; /* the EGL driver tells how many swaps are done */
+    UINT64                         swaps;        /* number of EGL swaps so far */
 };
 
 static struct gl_drawable *impl_from_opengl_drawable( struct opengl_drawable *base )
@@ -214,6 +217,7 @@ static struct glx_pixel_format *pixel_formats;
 static int nb_pixel_formats;
 static const struct egl_platform *egl;
 static BOOL (*p_egl_describe_pixel_format)( int format, struct wgl_pixel_format *pf );
+static EGLBoolean (*p_eglGetSyncValuesCHROMIUM)( EGLDisplay display, EGLSurface surface, UINT64 *ust, UINT64 *msc, UINT64 *sbc );
 
 /* Selects the preferred GLX swap control method for use by wglSwapIntervalEXT */
 static enum glx_swap_control_method swap_control_method = GLX_SWAP_CONTROL_NONE;
@@ -557,6 +561,8 @@ static BOOL x11drv_egl_surface_create( struct client_surface *client, int format
     struct wgl_pixel_format desc;
     struct gl_drawable *gl;
 
+    if (!p_eglGetSyncValuesCHROMIUM)
+        p_eglGetSyncValuesCHROMIUM = (void *)funcs->p_eglGetProcAddress( "eglGetSyncValuesCHROMIUM" );
     p_egl_describe_pixel_format( format, &desc );
 
     if (desc.framebuffer_srgb_capable)
@@ -580,6 +586,7 @@ static BOOL x11drv_egl_surface_create( struct client_surface *client, int format
         opengl_drawable_release( &gl->base );
         return FALSE;
     }
+    gl->counts_swaps = !!p_eglGetSyncValuesCHROMIUM;
 
     TRACE( "Created drawable %s with client window %lx\n", debugstr_opengl_drawable( &gl->base ), surface->window );
     XFlush( gdi_display );
@@ -1521,16 +1528,46 @@ static void x11drv_egl_surface_flush( struct opengl_drawable *base, UINT flags )
     client_surface_present( base->client );
 }
 
+/* With DRI3 the X server carries out a swap later, once the GPU has drawn the frame and the refresh to wait for has come. A copy
+ * from the window before that takes an older frame, and the last one of a window that is not drawn again never showed. Each
+ * query is a round trip. The wait is bounded, a swap can take long while the screen is off. */
+static void egl_wait_for_swap( struct gl_drawable *gl )
+{
+    UINT64 ust, msc, sbc = 0;
+    int i;
+
+    for (i = 0; i < 200; i++)
+    {
+        if (!p_eglGetSyncValuesCHROMIUM( egl->display, gl->base.surface, &ust, &msc, &sbc ))
+        {
+            gl->counts_swaps = FALSE; /* drawn by the CPU: the swap is an ordinary request */
+            return;
+        }
+        if (sbc >= gl->swaps)
+        {
+            gl->swaps = sbc;
+            return;
+        }
+        usleep( 500 );
+    }
+    WARN( "%s swap %s is not done, at %s\n", debugstr_opengl_drawable( &gl->base ), wine_dbgstr_longlong( gl->swaps ),
+          wine_dbgstr_longlong( sbc ) );
+    gl->swaps = sbc; /* the next swap does not wait in vain; the count is right again once all swaps are done */
+}
+
 static BOOL x11drv_egl_surface_swap( struct opengl_drawable *base )
 {
     struct gl_drawable *gl = impl_from_opengl_drawable( base );
 
     TRACE( "%s\n", debugstr_opengl_drawable( base ) );
 
-    funcs->p_eglSwapBuffers( egl->display, gl->base.surface );
+    if (funcs->p_eglSwapBuffers( egl->display, gl->base.surface )) gl->swaps++;
 
     if (InterlockedCompareExchange( &base->client->offscreen, 0, 0 ))
-        XFlush( gdi_display );
+    {
+        if (gl->counts_swaps) egl_wait_for_swap( gl );
+        else XFlush( gdi_display );
+    }
 
     client_surface_present( base->client );
     return TRUE;

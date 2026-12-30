@@ -186,7 +186,7 @@ static NTSTATUS run_loop( void *args )
 
     run_loop_params = *params;
     run_diskarbitration_loop();
-    run_dbus_loop();
+    run_dbus_loop( params->automount );
     return STATUS_SUCCESS;
 }
 
@@ -219,12 +219,24 @@ static NTSTATUS add_drive( void *args )
     struct stat dev_st, drive_st;
     int drive, first, last, avail = 0;
 
-    if (stat( params->device, &dev_st ) == -1 || !is_valid_device( &dev_st )) return STATUS_NO_SUCH_DEVICE;
+    if (!params->device || stat( params->device, &dev_st ) == -1 || !is_valid_device( &dev_st )) return STATUS_NO_SUCH_DEVICE;
 
     if (!(path = get_dosdevices_path( "a::" ))) return STATUS_NO_MEMORY;
     p = path + strlen(path) - 3;
 
     memset( in_use, 0, sizeof(in_use) );
+
+    /* the letter that it has had */
+    for (drive = 2; drive < 26; drive++)
+    {
+        char link[300];
+        ssize_t len;
+
+        *p = 'a' + drive;
+        if ((len = readlink( path, link, sizeof(link) - 1 )) <= 0) continue;
+        link[len] = 0;
+        if (!strncmp( link, "/dev/disk/by-uuid/", 18 ) && !strcmp( link, params->device )) goto done;
+    }
 
     switch (params->type)
     {
@@ -268,7 +280,16 @@ static NTSTATUS add_drive( void *args )
             {
                 in_use[drive] = 1;
                 if (!is_valid_device( &drive_st )) continue;
-                if (dev_st.st_rdev == drive_st.st_rdev) goto done;
+                if (dev_st.st_rdev == drive_st.st_rdev)
+                {
+                    /* a stick had the device's name before */
+                    if (!strncmp( params->device, "/dev/disk/by-uuid/", 18 ))
+                    {
+                        unlink( path );
+                        if (symlink( params->device, path ) == -1) break;
+                    }
+                    goto done;
+                }
             }
         }
         if (avail != -1)
@@ -410,6 +431,7 @@ static NTSTATUS get_volume_size_info( void *args )
         goto done;
     }
     bsize = stfs.f_bsize;
+    info->fs_magic = stfs.f_type;
 #endif
 
 #ifdef __APPLE__
@@ -651,6 +673,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     cdrom_read,
     cdrom_ioctl,
     dismount,
+    drive_operation,
     detect_serial_ports,
     detect_parallel_ports,
     set_shell_folder,

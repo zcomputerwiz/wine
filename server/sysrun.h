@@ -145,8 +145,10 @@ extern int sysrun_open_link( const char *path );
 extern int sysrun_rename( const char *old, int old_ok, const char *new, int new_ok );
 extern int sysrun_link( const char *old, int old_ok, const char *new, int new_ok );
 extern int sysrun_unlink( const char *path );
-/* the same for a file that is removed when it is closed */
-extern int sysrun_remove_closed( const char *path, int note, dev_t dev, ino_t ino );
+/* the same for a file that is removed when it is closed; link: the name is a link that goes itself */
+extern int sysrun_remove_closed( const char *path, int note, dev_t dev, ino_t ino, int link );
+/* whether that will be possible, for a file of an elevated program */
+extern int sysrun_can_remove( const char *path, int note );
 extern int sysrun_stat( const char *path, struct stat *st );
 extern int sysrun_lstat( const char *path, struct stat *st );
 extern int sysrun_fstatat( int dir, const char *path, struct stat *st, int flags );

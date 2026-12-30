@@ -20105,7 +20105,7 @@ static void test_hotkey(void)
     keybd_event(VK_LMENU, 0, 0, 0);
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
         DispatchMessageA(&msg);
-    ok_sequence(WmHotkeyPressALT, "window hotkey press ALT", TRUE);
+    ok_sequence(WmHotkeyPressALT, "window hotkey press ALT", FALSE);
 
     keybd_event(hotkey_letter, 0, 0, 0);
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))

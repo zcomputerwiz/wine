@@ -18,8 +18,17 @@ static const WCHAR wine_dcomp_repaint_sinkW[] =
         {'_','_','w','i','n','e','_','d','c','o','m','p','_','r','e','p','a','i','n','t','_','s','i','n','k',0};
 #define WINE_DCOMP_REPAINT_SINK_PROP wine_dcomp_repaint_sinkW
 #define WM_WINE_DCOMP_REPAINT (WM_USER + 0x103)
-/* Set by dxgi on a repaint sink while that sink's thread repaints (the value is the thread id): the window surface flush
- * the repaint itself causes on that thread does not ask the sink for another repaint. */
+/* The repaint sink above is a target's: WM_WINE_DCOMP_REPAINT asks it for that target's picture. A top-level window with
+ * targets in it, or a target itself, names a receiver besides, a window of dxgi that lives as long as its process: each
+ * flush of the window's surface sends it WM_WINE_DCOMP_REPAINT with the top-level window in wparam, and it looks up the
+ * targets that are there then, those of other processes too. So nothing has to be handed on when a target is made or
+ * goes; SetParent gives it to a new top-level window. The property stays until the window goes. When the receiver's
+ * process has ended, the flush names a sink that is left: every sink can be the receiver. */
+static const WCHAR wine_dcomp_repaint_receiverW[] =
+        {'_','_','w','i','n','e','_','d','c','o','m','p','_','r','e','p','a','i','n','t','_','r','e','c','e','i','v','e','r',0};
+#define WINE_DCOMP_REPAINT_RECEIVER_PROP wine_dcomp_repaint_receiverW
+/* Set by dxgi on a top-level window while a thread draws a target's picture into its surface through GDI (the value is
+ * the thread id): the flush of the surface on that thread does not ask for another repaint. */
 static const WCHAR wine_dcomp_repaintingW[] =
         {'_','_','w','i','n','e','_','d','c','o','m','p','_','r','e','p','a','i','n','t','i','n','g',0};
 #define WINE_DCOMP_REPAINTING_PROP wine_dcomp_repaintingW
@@ -63,11 +72,35 @@ static const WCHAR wine_dwm_backdrop_bottomW[] =
 static const WCHAR wine_dwm_alphaW[] =
         {'_','_','w','i','n','e','_','d','w','m','_','a','l','p','h','a',0};
 #define WINE_DWM_ALPHA_PROP wine_dwm_alphaW     /* the window's own pixels have alpha (dwmapi) */
+static const WCHAR wine_dwm_sheetW[] =
+        {'_','_','w','i','n','e','_','d','w','m','_','s','h','e','e','t',0};
+#define WINE_DWM_SHEET_PROP wine_dwm_sheetW     /* the whole client area is glass (dwmapi, a negative margin) */
 #define WINE_DWM_BACKDROP_PROP wine_dwm_backdropW
 #define WINE_DWM_BACKDROP_LEFT_PROP wine_dwm_backdrop_leftW
 #define WINE_DWM_BACKDROP_RIGHT_PROP wine_dwm_backdrop_rightW
 #define WINE_DWM_BACKDROP_TOP_PROP wine_dwm_backdrop_topW
 #define WINE_DWM_BACKDROP_BOTTOM_PROP wine_dwm_backdrop_bottomW
+
+/* Set by the display driver on a DirectComposition target whose client surface keeps its alpha on the way to the
+ * compositor: wined3d hands the premultiplied frame on instead of shaping the window from it. The value: 1 as long as
+ * the top-level window has DwmAlpha (X11, where that window has to have alpha too), 2 whatever the top-level window is
+ * (Wayland: the surface itself is blended). */
+static const WCHAR wine_dcomp_argbW[] =
+        {'_','_','w','i','n','e','_','d','c','o','m','p','_','a','r','g','b',0};
+#define WINE_DCOMP_ARGB_PROP wine_dcomp_argbW
+
+#ifdef WINE_UNIX_LIB
+/* For the display drivers: a DirectComposition target (it has dxgi's repaint sink) that is a child of a glass window
+ * (DwmAlpha). Its frame has alpha that only the compositor can blend. composited: there always is one (Wayland), so
+ * the child of a sheet of glass keeps its alpha without DwmAlpha as well. */
+static inline BOOL dcomp_target_wants_argb( HWND hwnd, BOOL composited )
+{
+    HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
+
+    return root && root != hwnd && NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP ) &&
+           (NtUserGetProp( root, WINE_DWM_ALPHA_PROP ) || (composited && NtUserGetProp( root, WINE_DWM_SHEET_PROP )));
+}
+#endif
 
 /* A device context flag (GetDCEx) private to the composition's own users (wined3d's GDI presentation of a swap chain
  * or a DirectComposition target). The application device contexts of a window whose top-level has no redirection

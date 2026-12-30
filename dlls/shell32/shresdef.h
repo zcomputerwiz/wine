@@ -151,6 +151,81 @@
 #define IDS_NAME_NOT_USABLE         203
 #define IDS_NAME_NOT_USABLE_TITLE   204
 #define IDS_NAME_STOPPED_AT         205
+#define IDS_FILEOP_MOVE_TITLE       207   /* FO_MOVE, FO_COPY, FO_DELETE and FO_RENAME, in their order */
+#define IDS_FILEOP_COPY_TITLE       208
+#define IDS_FILEOP_DELETE_TITLE     209
+#define IDS_FILEOP_RENAME_TITLE     210
+#define IDS_FILEOP_MOVE_TEXT        211
+#define IDS_FILEOP_COPY_TEXT        212
+#define IDS_FILEOP_DELETE_TEXT      213
+#define IDS_FILEOP_RENAME_TEXT      214
+#define IDS_FILEOP_NO_ACCESS_TO     215
+#define IDS_FILEOP_NO_ACCESS        216
+#define IDS_FILEOP_SAME             217
+#define IDS_FILEOP_SUBTREE          218
+#define IDS_FILEOP_OTHER_KIND       219
+#define IDS_FILEOP_ADMIN            220
+#define IDS_FILEOP_ADMIN_ITEM       221
+#define IDS_PROGRESS_MOVE           222   /* FO_MOVE, FO_COPY and FO_DELETE, in their order */
+#define IDS_PROGRESS_COPY           223
+#define IDS_PROGRESS_DELETE         224
+#define IDS_PROGRESS_FROM_TO        225
+#define IDS_PROGRESS_FROM           226
+
+/* drive.c */
+#define IDS_MENU_EJECT               293
+#define IDS_MENU_FORMAT              294
+#define IDS_EJECT_TITLE              295
+#define IDS_EJECT_FAILED             296
+#define IDS_FORMAT_TITLE             297
+#define IDS_FORMAT_WARNING           298
+#define IDS_FORMAT_COMPLETE          299
+#define IDS_FORMAT_FAILED            300
+#define IDS_FORMAT_DEFAULT_UNIT      301
+#define IDS_FORMAT_CAPACITY_UNKNOWN  302
+#define IDS_CHECK_TITLE              303
+#define IDS_CHECK_COMPLETE           304
+#define IDS_CHECK_ERRORS             305
+#define IDS_CHECK_NOT_FIXED          306
+#define IDS_CHECK_FAILED             307
+#define IDS_DRIVE_IN_USE             308
+#define IDS_DRIVE_NO_ACCESS          309
+#define IDS_DRIVE_NOT_SUPPORTED      310
+#define IDS_DRIVE_BYTES              311
+
+#define IDD_FORMAT_DRIVE             16
+#define IDD_CHECK_DISK               17
+#define IDD_DRIVE_PROPERTIES         18
+#define IDD_DRIVE_TOOLS              19
+
+#define IDC_FORMAT_CAPACITY          28673
+#define IDC_FORMAT_QUICK             28674
+#define IDC_FORMAT_COMPRESS          28675
+#define IDC_FORMAT_FS                28677
+#define IDC_FORMAT_PROGRESS          28678
+#define IDC_FORMAT_LABEL             28679
+#define IDC_FORMAT_UNIT              28680
+#define IDC_CHECK_FIX                14000
+#define IDC_CHECK_SCAN               14001
+#define IDC_CHECK_PROGRESS           14002
+#define IDC_DRIVE_CHECK              14000
+#define IDC_DRIVE_DEFRAG             14001
+#define IDC_DRIVE_BACKUP             14002
+#define IDC_DRIVE_LABEL              14000
+#define IDC_DRIVE_TYPE               14001
+#define IDC_DRIVE_FS                 14002
+#define IDC_DRIVE_USED               14003
+#define IDC_DRIVE_USED_SIZE          14004
+#define IDC_DRIVE_FREE               14005
+#define IDC_DRIVE_FREE_SIZE          14006
+#define IDC_DRIVE_TOTAL              14007
+#define IDC_DRIVE_TOTAL_SIZE         14008
+#define IDC_DRIVE_LETTER             14009
+#define IDC_DRIVE_CLEANUP            14010
+#define IDC_DRIVE_USED_BOX           14013
+#define IDC_DRIVE_FREE_BOX           14014
+#define IDC_DRIVE_PIE                14015
+#define IDC_DRIVE_ICON               14016
 #define IDS_OPEN_WITH               188
 #define IDS_OPEN_WITH_DOTS          189
 #define IDS_OPEN_WITH_CHOOSE        190
@@ -186,6 +261,7 @@
 #define IDD_FOLDER_OPTIONS_VIEW      12
 #define IDD_FOLDER_OPTIONS_FILETYPES 13
 #define IDD_RECYCLE_BIN_PROPERTIES   14
+#define IDD_FILEOP_ADMIN             15
 
 #define IDC_FOPT_TASKICON            14100
 #define IDC_FOPT_COMMONTASKS         14101
@@ -517,8 +593,7 @@
 
 /* 
 AVI resources, windows shell32 has 14 of them: 150-152 and 160-170
-FIXME: Need to add them, but for now just let them use the same: searching.avi 
-(also to limit shell32's size)
+FIXME: Need to add the others. The folders and the bin have clips of our own, the searches use the same: searching.avi
 */
 #define IDR_AVI_SEARCH             150
 #define IDR_AVI_SEARCHING          151

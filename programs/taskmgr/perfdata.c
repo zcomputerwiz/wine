@@ -151,7 +151,7 @@ void PerfDataRefresh(void)
     SYSTEM_PERFORMANCE_INFORMATION    SysPerfInfo;
     SYSTEM_TIMEOFDAY_INFORMATION      SysTimeInfo;
     SYSTEM_CACHE_INFORMATION        SysCacheInfo;
-    LPBYTE                            SysHandleInfoData;
+    SYSTEM_HANDLE_INFORMATION         SysHandleInfo;
     SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION *SysProcessorTimeInfo;
     double                            CurrentKernelTime;
     ULONG nprocs = NtCurrentTeb()->Peb->NumberOfProcessors;
@@ -180,23 +180,12 @@ void PerfDataRefresh(void)
         return;
     }
 
-    /* Get handle information
-     * We don't know how much data there is so just keep
-     * increasing the buffer size until the call succeeds
-     */
-    BufferSize = 0;
-    do
-    {
-        BufferSize += 0x10000;
-        SysHandleInfoData = HeapAlloc(GetProcessHeap(), 0, BufferSize);
-
-        status = NtQuerySystemInformation(SystemHandleInformation, SysHandleInfoData, BufferSize, &ulSize);
-
-        if (status == 0xC0000004 /*STATUS_INFO_LENGTH_MISMATCH*/) {
-            HeapFree(GetProcessHeap(), 0, SysHandleInfoData);
-        }
-
-    } while (status == 0xC0000004 /*STATUS_INFO_LENGTH_MISMATCH*/);
+    /* Get the number of handles: the size that a list of them would need tells it, the list itself is not wanted */
+    ulSize = 0;
+    memset(&SysHandleInfo, 0, sizeof(SysHandleInfo));
+    status = NtQuerySystemInformation(SystemHandleInformation, &SysHandleInfo, sizeof(SysHandleInfo), &ulSize);
+    if (status == 0xC0000004 /*STATUS_INFO_LENGTH_MISMATCH*/ && ulSize > FIELD_OFFSET(SYSTEM_HANDLE_INFORMATION, Handle))
+        SysHandleInfo.Count = (ulSize - FIELD_OFFSET(SYSTEM_HANDLE_INFORMATION, Handle)) / sizeof(SYSTEM_HANDLE_ENTRY);
 
     /* Get process information
      * We don't know how much data there is so just keep
@@ -237,8 +226,7 @@ void PerfDataRefresh(void)
     /*
      * Save system handle info
      */
-    memcpy(&SystemHandleInfo, SysHandleInfoData, sizeof(SYSTEM_HANDLE_INFORMATION));
-    HeapFree(GetProcessHeap(), 0, SysHandleInfoData);
+    SystemHandleInfo = SysHandleInfo;
     
     for (CurrentKernelTime=0, Idx=0; Idx<nprocs; Idx++) {
         /* the kernel time contains the idle time, and that of DPCs and interrupts */

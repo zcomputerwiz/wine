@@ -154,7 +154,7 @@ BOOL SHELL_IsShortcut(LPCITEMIDLIST pidlLast)
 DWORD_PTR WINAPI SHGetFileInfoW(LPCWSTR path,DWORD dwFileAttributes,
                                 SHFILEINFOW *psfi, UINT sizeofpsfi, UINT flags )
 {
-    WCHAR szLocation[MAX_PATH], szFullPath[MAX_PATH];
+    WCHAR szLocation[MAX_PATH], szFullPath[MAX_PATH], szDrive[MAX_PATH];
     int iIndex;
     DWORD_PTR ret = TRUE;
     DWORD dwAttributes = 0;
@@ -271,7 +271,9 @@ DWORD_PTR WINAPI SHGetFileInfoW(LPCWSTR path,DWORD dwFileAttributes,
     /* get the type name */
     if (SUCCEEDED(hr) && (flags & SHGFI_TYPENAME))
     {
-        if (!(flags & SHGFI_USEFILEATTRIBUTES) || (flags & SHGFI_PIDL))
+        if (pidlLast && _ILIsDrive(pidlLast) && _ILSimpleGetTextW(pidlLast, szDrive, ARRAY_SIZE(szDrive)))
+            drive_type_name(szDrive, psfi->szTypeName, ARRAY_SIZE(psfi->szTypeName));
+        else if (!(flags & SHGFI_USEFILEATTRIBUTES) || (flags & SHGFI_PIDL))
         {
             char ftype[80];
 

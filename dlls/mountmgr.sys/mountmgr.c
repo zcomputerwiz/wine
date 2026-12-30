@@ -371,6 +371,29 @@ err:
     IoCompleteRequest( irp, IO_NO_INCREMENT );
 }
 
+/* implementation of IOCTL_MOUNTMGR_DRIVE_OPERATION */
+static void WINAPI drive_operation_callback( TP_CALLBACK_INSTANCE *instance, void *context )
+{
+    IRP *irp = context;
+    IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
+    struct mountmgr_drive_operation op = *(struct mountmgr_drive_operation *)irp->AssociatedIrp.SystemBuffer;
+    BOOL result = FALSE;
+    NTSTATUS status;
+
+    TpCallbackMayRunLong( instance );
+    op.fs[ARRAY_SIZE(op.fs) - 1] = 0;
+    op.label[ARRAY_SIZE(op.label) - 1] = 0;
+    status = do_drive_operation( &op, &result );
+    irp->IoStatus.Information = 0;
+    if (!status && irpsp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(ULONG))
+    {
+        *(ULONG *)irp->AssociatedIrp.SystemBuffer = result;
+        irp->IoStatus.Information = sizeof(ULONG);
+    }
+    irp->IoStatus.Status = status;
+    IoCompleteRequest( irp, IO_NO_INCREMENT );
+}
+
 static void WINAPI query_symbol_file_callback( TP_CALLBACK_INSTANCE *instance, void *context )
 {
     IRP *irp = context;
@@ -494,6 +517,21 @@ static NTSTATUS WINAPI mountmgr_ioctl( DEVICE_OBJECT *device, IRP *irp )
             return (irp->IoStatus.Status = STATUS_PENDING);
         status = STATUS_NO_MEMORY;
         break;
+    case IOCTL_MOUNTMGR_DRIVE_OPERATION:
+        if (irpsp->Parameters.DeviceIoControl.InputBufferLength != sizeof(struct mountmgr_drive_operation))
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (!is_trusted_caller( irp ))
+        {
+            status = STATUS_ACCESS_DENIED;
+            break;
+        }
+        if (TrySubmitThreadpoolCallback( drive_operation_callback, irp, NULL ))
+            return (irp->IoStatus.Status = STATUS_PENDING);
+        status = STATUS_NO_MEMORY;
+        break;
     case IOCTL_MOUNTMGR_READ_CREDENTIAL:
         if (irpsp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(struct mountmgr_credential))
         {
@@ -560,7 +598,12 @@ static DWORD WINAPI device_op_thread( void *arg )
 
 static DWORD WINAPI run_loop_thread( void *arg )
 {
-    struct run_loop_params params = {.op_thread = arg, .op_apc = device_op};
+    struct run_loop_params params = {.op_thread = arg, .op_apc = device_op, .automount = TRUE};
+    DWORD value, size = sizeof(value);
+
+    /* what "mountvol /N" sets */
+    if (!RegGetValueW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Services\\mountmgr", L"NoAutoMount",
+                       RRF_RT_REG_DWORD, NULL, &value, &size ) && value) params.automount = FALSE;
     return MOUNTMGR_CALL( run_loop, &params );
 }
 

@@ -208,6 +208,9 @@ void init_threading(void)
         if (nice_limit >= 0 && debug_level) fprintf(stderr, "wine: RLIMIT_NICE is <= 20, unable to use setpriority safely\n");
     }
     if (nice_limit < 0 && debug_level) fprintf(stderr, "wine: Using setpriority to control niceness in the [%d,%d] range\n", nice_limit, -nice_limit );
+    /* what the server does is done in the kernel on Windows and never waits behind the threads it serves: the server
+     * gets the highest priority a thread can have here. On a busy machine every call waited for a processor */
+    if (nice_limit < 0) setpriority( PRIO_PROCESS, getpid(), nice_limit );
 }
 
 static void apply_thread_priority( struct thread *thread )

@@ -680,6 +680,14 @@ static void wined3d_cs_exec_nop(struct wined3d_cs *cs, const void *data)
 {
 }
 
+/* Of a swapchain with a waitable object the application takes the slots, one for each frame of its own: a redraw of the
+ * retained frames took none. */
+static BOOL dcomp_present_has_slot(const struct wined3d_swapchain *swapchain, uint32_t flags)
+{
+    return !(flags & WINED3D_PRESENT_CLEAR_ONLY)
+            || !(swapchain->state.desc.flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT);
+}
+
 static void wined3d_cs_exec_present(struct wined3d_cs *cs, const void *data)
 {
     static LARGE_INTEGER freq;
@@ -698,6 +706,7 @@ static void wined3d_cs_exec_present(struct wined3d_cs *cs, const void *data)
     swapchain = op->swapchain;
     desc = &swapchain->state.desc;
     back_buffer = swapchain->back_buffers[0];
+    InterlockedExchange(&swapchain->dcomp_repaint_queued, FALSE);
     wined3d_swapchain_set_window(swapchain, op->dst_window_override);
 
     if ((logo_texture = swapchain->device->logo_texture))
@@ -774,7 +783,7 @@ static void wined3d_cs_exec_present(struct wined3d_cs *cs, const void *data)
         }
     }
 
-    ReleaseSemaphore(swapchain->frame_latency_semaphore, 1, NULL);
+    if (dcomp_present_has_slot(swapchain, op->flags)) ReleaseSemaphore(swapchain->frame_latency_semaphore, 1, NULL);
 }
 
 static void wined3d_cs_release_frame_latency(void *object)
@@ -796,7 +805,8 @@ HRESULT wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain 
     if ((swapchain->state.desc.flags & WINED3D_SWAPCHAIN_REPORT_OCCLUSION) && IsIconic(swapchain->win_handle))
     {
         TRACE("Window %p is minimised, not presenting.\n", swapchain->win_handle);
-        wined3d_cs_destroy_object(cs, wined3d_cs_release_frame_latency, swapchain);
+        if (dcomp_present_has_slot(swapchain, flags))
+            wined3d_cs_destroy_object(cs, wined3d_cs_release_frame_latency, swapchain);
         return WINED3DOK_PRESENT_OCCLUDED;
     }
 

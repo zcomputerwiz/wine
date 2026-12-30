@@ -246,6 +246,32 @@ NTSTATUS WINAPI wow64_NtCancelSynchronousIoFile( UINT *args )
 
 
 /**********************************************************************
+ *           wow64_NtCopyFileChunk
+ */
+NTSTATUS WINAPI wow64_NtCopyFileChunk( UINT *args )
+{
+    HANDLE source = get_handle( &args );
+    HANDLE dest = get_handle( &args );
+    HANDLE event = get_handle( &args );
+    IO_STATUS_BLOCK32 *io32 = get_ptr( &args );
+    ULONG length = get_ulong( &args );
+    LARGE_INTEGER *source_offset = get_ptr( &args );
+    LARGE_INTEGER *dest_offset = get_ptr( &args );
+    ULONG *source_key = get_ptr( &args );
+    ULONG *dest_key = get_ptr( &args );
+    ULONG flags = get_ulong( &args );
+
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+
+    status = NtCopyFileChunk( source, dest, event, iosb_32to64( &io, io32 ), length, source_offset, dest_offset,
+                              source_key, dest_key, flags );
+    put_iosb( io32, &io );
+    return status;
+}
+
+
+/**********************************************************************
  *           wow64_NtCreateFile
  */
 NTSTATUS WINAPI wow64_NtCreateFile( UINT *args )

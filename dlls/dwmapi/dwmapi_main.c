@@ -492,6 +492,17 @@ static void store_backdrop_margins(HWND hwnd, const MARGINS *margins)
     }
 }
 
+/* Which windows DWM gives a frame, with its shadow, border and corners: those with a caption or a sizing border, and those
+ * that ask for it. A plain popup has none, extended margins or not (measured on Windows 11, WineExplorer's
+ * scripts/popup-frame-probe.c): Chromium's menus are such popups with a sheet of glass and a shadow of their own. */
+static BOOL window_has_frame(HWND hwnd)
+{
+    DWORD policy = DWMNCRP_USEWINDOWSTYLE, style = GetWindowLongW(hwnd, GWL_STYLE);
+
+    get_stored_attribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy);
+    return policy == DWMNCRP_ENABLED || (style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) != 0;
+}
+
 /* quiet: not the program's doing, so it hears nothing of it, as on Windows */
 static void set_glass(HWND hwnd, const MARGINS *margins, BOOL quiet)
 {
@@ -517,7 +528,8 @@ static void set_glass(HWND hwnd, const MARGINS *margins, BOOL quiet)
         /* flat8 is opaque: publish its compositor kind without making the surface a glass sheet. */
         for (i = 0; i < 4; i++) RemovePropW(hwnd, margin_props[i]);
         RemovePropW(hwnd, L"__wine_dwm_alpha");
-        SetPropW(hwnd, L"__wine_dwm_frame", (HANDLE)3);
+        if (window_has_frame(hwnd)) SetPropW(hwnd, L"__wine_dwm_frame", (HANDLE)3);
+        else RemovePropW(hwnd, L"__wine_dwm_frame");
     }
     else if (dwm_alpha_is_enabled() && (any || dwm_frame_is_enabled()))
     {
@@ -528,7 +540,7 @@ static void set_glass(HWND hwnd, const MARGINS *margins, BOOL quiet)
             SetPropW(hwnd, margin_props[i], (HANDLE)(LONG_PTR)stored);
         }
         SetPropW(hwnd, L"__wine_dwm_alpha", (HANDLE)1);
-        if (dwm_frame_is_enabled())
+        if (dwm_frame_is_enabled() && window_has_frame(hwnd))
             SetPropW(hwnd, L"__wine_dwm_frame", (HANDLE)(ULONG_PTR)(dwm_frame_style() == 1 ? 2 : 1));
         else
             RemovePropW(hwnd, L"__wine_dwm_frame");
@@ -668,7 +680,7 @@ HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
     if (margins && IsWindow(hwnd) && !(GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD))
     {
         /* Glass sheets are marked: where nothing can blend a DirectComposition target's alpha (no DwmAlpha, or a
-         * target that is a child window, whose GL output has no alpha), the target gives its window a region from
+         * child window whose output has no alpha), the target gives its window a region from
          * the alpha instead (wined3d). */
         if (margins->cxLeftWidth < 0 || margins->cxRightWidth < 0 ||
             margins->cyTopHeight < 0 || margins->cyBottomHeight < 0)
@@ -810,6 +822,14 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
     else if (attributenum == DWMWA_BORDER_COLOR)
         changed = set_flag_prop(hwnd, L"__wine_dwm_border", value == DWMWA_COLOR_DEFAULT ? 0 :
                                 value == DWMWA_COLOR_NONE ? 0x2000000 : 0x1000000 | (value & 0xffffff));
+    if (attributenum == DWMWA_NCRENDERING_POLICY && GetPropW(hwnd, L"__wine_dwm_alpha") && dwm_frame_is_enabled() &&
+        (GetPropW(hwnd, L"__wine_dwm_frame") != NULL) != window_has_frame(hwnd))
+    {
+        MARGINS margins;
+
+        get_glass_margins(hwnd, &margins);
+        set_glass(hwnd, &margins, TRUE);
+    }
     if (changed && GetPropW(hwnd, L"__wine_dwm_frame"))
         repaint_frame(hwnd, attributenum == DWMWA_USE_IMMERSIVE_DARK_MODE || attributenum == DWMWA_BORDER_COLOR);
     return S_OK;

@@ -33,6 +33,8 @@
 
 #include "waylanddrv.h"
 #include "wexwayland.h"
+#include "ntuser.h"
+#include "wine/dcomp_underlay.h"
 #include "wine/debug.h"
 #include "wine/server.h"
 
@@ -1145,8 +1147,10 @@ static BOOL wayland_surface_reconfigure_xdg(struct wayland_surface *surface, REC
     }
     /* If this is the initial configure, and we have a compatible requested
      * config, use that, in order to draw windows that don't go through the
-     * message loop (e.g., some splash screens). */
-    else if (!surface->current.serial && surface->requested.serial &&
+     * message loop (e.g., some splash screens). Not while the window's thread
+     * processes an earlier one: that would be acknowledged after this one,
+     * which is a protocol error and ends the program. */
+    else if (!surface->current.serial && !surface->processing.serial && surface->requested.serial &&
              wayland_surface_config_is_compatible(&surface->requested, rect,
                                                   window->state))
     {
@@ -1708,6 +1712,11 @@ struct client_surface *WAYLAND_CreateClientSurface(HWND hwnd, int pixel_format, 
     struct wl_region *empty_region;
 
     if (!(client = client_surface_create(&wayland_client_surface_funcs, hwnd, pixel_format, raw))) return NULL;
+    /* as winex11: wined3d keeps the frame's alpha then instead of shaping the window from it */
+    if ((client->argb = dcomp_target_wants_argb(hwnd, TRUE) && (!pixel_format || wayland_format_has_alpha(pixel_format))))
+        NtUserSetProp(hwnd, WINE_DCOMP_ARGB_PROP, (HANDLE)2);
+    else
+        NtUserRemoveProp(hwnd, WINE_DCOMP_ARGB_PROP);
 
     client->wl_surface =
         wl_compositor_create_surface(process_wayland.wl_compositor);

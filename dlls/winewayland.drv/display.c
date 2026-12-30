@@ -415,6 +415,45 @@ static void output_info_array_collect(struct wl_array *output_info_array)
     output_info_array_arrange_physical_coords(output_info_array);
 }
 
+/***********************************************************************
+ *      wayland_output_capture_rect
+ *
+ * Asks for a picture of each output that the rectangle (Win32's physical pixels) touches. The requests are made with
+ * output_mutex held, so the outputs are still there; the manager's queue gets the answers. Returns the number of them.
+ */
+unsigned int wayland_output_capture_rect(const RECT *rect, struct zwlr_screencopy_manager_v1 *manager,
+                                         const struct zwlr_screencopy_frame_v1_listener *listener,
+                                         struct wayland_output_capture *captures, unsigned int max)
+{
+    struct output_info *info, *primary = NULL;
+    struct wl_array output_info_array;
+    unsigned int count = 0;
+
+    wl_array_init(&output_info_array);
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    output_info_array_collect(&output_info_array);
+    wl_array_for_each(info, &output_info_array)
+    {
+        struct wayland_output *output = wl_container_of(info->output, output, current);
+        struct wayland_output_capture *capture = &captures[count];
+        RECT overlap;
+
+        if (!primary) primary = info;
+        if (count == max) break;
+        SetRect(&capture->monitor, info->x - primary->x, info->y - primary->y,
+                info->x - primary->x + info->output->current_mode->width,
+                info->y - primary->y + info->output->current_mode->height);
+        if (!intersect_rect(&overlap, &capture->monitor, rect)) continue;
+        capture->transform = info->output->transform;
+        if (!(capture->frame = zwlr_screencopy_manager_v1_capture_output(manager, 0, output->wl_output))) continue;
+        zwlr_screencopy_frame_v1_add_listener(capture->frame, listener, capture);
+        count++;
+    }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    wl_array_release(&output_info_array);
+    return count;
+}
+
 /* The output nearest a point, in the logical space or in the physical one. */
 static struct output_info *output_info_array_nearest(struct wl_array *output_info_array, POINT in, BOOL logical)
 {
@@ -487,6 +526,33 @@ BOOL wex_wayland_output_origins(int x, int y, int *logical_x, int *logical_y, in
     pthread_mutex_unlock(&process_wayland.output_mutex);
     wl_array_release(&output_info_array);
     return ret;
+}
+
+/***********************************************************************
+ *      wayland_output_point_from_layout
+ *
+ * The Win32 pixel at a point of the compositor's layout. FALSE when there is no output.
+ */
+BOOL wayland_output_point_from_layout(double x, double y, POINT *out)
+{
+    struct wl_array output_info_array;
+    struct output_info *best, *primary;
+    POINT in = { floor(x), floor(y) };
+
+    wl_array_init(&output_info_array);
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    output_info_array_collect(&output_info_array);
+    if ((best = output_info_array_nearest(&output_info_array, in, TRUE)))
+    {
+        const struct wayland_output_state *o = best->output;
+
+        primary = (struct output_info *)output_info_array.data;
+        out->x = best->x - primary->x + floor((x - o->logical_x) * o->current_mode->width / o->logical_w);
+        out->y = best->y - primary->y + floor((y - o->logical_y) * o->current_mode->height / o->logical_h);
+    }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    wl_array_release(&output_info_array);
+    return best != NULL;
 }
 
 /***********************************************************************

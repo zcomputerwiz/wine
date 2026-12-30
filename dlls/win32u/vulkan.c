@@ -2073,7 +2073,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
     {
         struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
         struct surface *surface = swapchain->surface;
-        client_surface_update( surface->client );
+        client_surface_update( surface->client, NULL );
     }
 
     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );

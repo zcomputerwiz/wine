@@ -1503,6 +1503,11 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
     origin_moved = is_virtual_desktop() && !data->embedded && data->whole_window != root_window &&
                    (origin.x != data->origin.x || origin.y != data->origin.y);
 
+    /* An earlier request to be raised counts until its ConfigureNotify, and X sends none for a window that was on top already.
+     * Wine stacks the windows of a virtual desktop itself, and others can have been raised above this one since: the Start menu
+     * was mapped below them from the second time on. */
+    if (is_virtual_desktop() && data->whole_window != root_window) old_above = FALSE;
+
     if (!origin_moved && EqualRect( old_rect, new_rect ) && (old_above || !above || data->managed)) return; /* rects are the same, no need to be raised, nothing to update */
     if (window_needs_config_change_delay( data ))
     {

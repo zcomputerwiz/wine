@@ -589,6 +589,140 @@ static BOOL dcomp_gpu_scene(const struct wined3d_dcomp_target_scene *scene, BOOL
     return content;
 }
 
+/* D-GPU 1a (WineExplorer docs/DCOMP_GPU_SCENE.md): scenes of whole-pixel translations, with clips that cut at whole
+ * pixels, are composed by one GLSL pass that does what swapchain_composite_layers does per pixel, in the same order
+ * and in float, and writes once. Under these conditions SOFT borders never take sub-samples and bilinear sampling hits
+ * texel centres, so the pass samples with texelFetch. Anything else goes to the CPU compositor, with a reason. */
+static BOOL dcomp_gpu_scene_enabled(void)
+{
+    static LONG enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *value = getenv("WINE_DCOMP_GPU");
+        enabled = !(value && *value == '0');
+        if (!enabled) FIXME("WINE_DCOMP_GPU=0: DirectComposition scenes are composed on the CPU.\n");
+    }
+    return enabled;
+}
+
+static const char *dcomp_gpu_reason_name(unsigned int reason)
+{
+    static const char *const names[] =
+    {
+        "ok", "disabled", "renderer", "transform", "clip", "group", "layers", "frame", "program", "window", "empty",
+    };
+    return reason < ARRAY_SIZE(names) ? names[reason] : "?";
+}
+
+struct dcomp_gpu_layer
+{
+    const struct wined3d_dcomp_frame *frame;
+    RECT clip;
+    int x, y;
+    float opacity;
+    BOOL ignore_alpha;
+};
+
+/* Whole pixels clear of every window; dcomp's "no clip on this side" is a huge float. */
+#define DCOMP_GPU_CLIP_LIMIT 65536
+
+/* A clip edge as the first target pixel at or after it: dcomp_inside_clip tests the pixel centre. A SOFT edge inside a
+ * pixel needs coverage. */
+static BOOL dcomp_gpu_clip_edge(float edge, float offset, BOOL soft, LONG *pixel)
+{
+    if (isnan(edge)) return FALSE;
+    edge = max(-DCOMP_GPU_CLIP_LIMIT, min(DCOMP_GPU_CLIP_LIMIT, edge));
+    if (soft && floorf(edge) != edge) return FALSE;
+    *pixel = ceilf(edge - 0.5f) + offset;
+    return TRUE;
+}
+
+/* Exactly the scenes for which the pass equals the CPU compositor, whatever their frames; fills the content layers in
+ * drawing order. Used on the application's thread too (which frames to keep on the GPU). */
+static unsigned int dcomp_gpu_scene_layers(const struct wined3d_dcomp_target_scene *scene,
+        struct dcomp_gpu_layer *out, unsigned int *count)
+{
+    static const RECT no_clip = {-2 * DCOMP_GPU_CLIP_LIMIT, -2 * DCOMP_GPU_CLIP_LIMIT,
+            2 * DCOMP_GPU_CLIP_LIMIT, 2 * DCOMP_GPU_CLIP_LIMIT};
+    unsigned int stack[WINED3D_DCOMP_MAX_LAYERS], depth = 0, i, j, leaves;
+    float effective[WINED3D_DCOMP_MAX_LAYERS];
+    BOOL skipped[WINED3D_DCOMP_MAX_LAYERS];
+    RECT clips[WINED3D_DCOMP_MAX_LAYERS];
+
+    *count = 0;
+    for (i = 0; i < scene->layer_count; ++i)
+    {
+        const struct wined3d_dcomp_layer *layer = &scene->layers[i];
+        float inherited = 1.0f;
+        BOOL parent_skipped = FALSE;
+
+        while (depth && i >= scene->layers[stack[depth - 1]].subtree_end) --depth;
+        clips[i] = no_clip;
+        if (depth)
+        {
+            inherited = effective[stack[depth - 1]];
+            parent_skipped = skipped[stack[depth - 1]];
+            clips[i] = clips[stack[depth - 1]];
+        }
+        if (!isfinite(layer->m31) || !isfinite(layer->m32) || layer->m11 != 1.0f || layer->m22 != 1.0f
+                || layer->m12 != 0.0f || layer->m21 != 0.0f
+                || floorf(layer->m31) != layer->m31 || floorf(layer->m32) != layer->m32
+                || fabsf(layer->m31) > 16384.0f || fabsf(layer->m32) > 16384.0f)
+            return WINED3D_DCOMP_GPU_TRANSFORM;
+        if (layer->has_clip)
+        {
+            const struct wined3d_dcomp_clip_rect *rect = &layer->clip_rect;
+            RECT clip;
+
+            if (layer->radius_tl_x > 0.0f || layer->radius_tl_y > 0.0f || layer->radius_tr_x > 0.0f
+                    || layer->radius_tr_y > 0.0f || layer->radius_bl_x > 0.0f || layer->radius_bl_y > 0.0f
+                    || layer->radius_br_x > 0.0f || layer->radius_br_y > 0.0f
+                    || !dcomp_gpu_clip_edge(rect->left, layer->m31, layer->soft_border, &clip.left)
+                    || !dcomp_gpu_clip_edge(rect->top, layer->m32, layer->soft_border, &clip.top)
+                    || !dcomp_gpu_clip_edge(rect->right, layer->m31, layer->soft_border, &clip.right)
+                    || !dcomp_gpu_clip_edge(rect->bottom, layer->m32, layer->soft_border, &clip.bottom))
+                return WINED3D_DCOMP_GPU_CLIP;
+            /* not IntersectRect, which makes an empty result {0, 0, 0, 0}; an empty one here contains no pixel either */
+            clips[i].left = max(clips[i].left, clip.left);
+            clips[i].top = max(clips[i].top, clip.top);
+            clips[i].right = min(clips[i].right, clip.right);
+            clips[i].bottom = min(clips[i].bottom, clip.bottom);
+        }
+        /* as dcomp_render_pixel: a layer at opacity <= 0 draws nothing, nor does its subtree */
+        effective[i] = inherited * layer->opacity;
+        skipped[i] = parent_skipped || !(effective[i] > 0.0f);
+        if (!layer->opacity_mode && effective[i] != 1.0f && !skipped[i])
+        {
+            /* an isolated group equals its single leaf drawn at the group's opacity; several need a temporary */
+            for (j = i, leaves = 0; j < layer->subtree_end && j < scene->layer_count; ++j)
+                if (scene->layers[j].frame || scene->layers[j].swapchain) ++leaves;
+            if (leaves > 1) return WINED3D_DCOMP_GPU_GROUP;
+        }
+        if (layer->subtree_end > i + 1 && depth < ARRAY_SIZE(stack)) stack[depth++] = i;
+        if ((!layer->frame && !layer->swapchain) || skipped[i]) continue;
+        if (*count == WINED3D_DCOMP_GPU_MAX_LAYERS) return WINED3D_DCOMP_GPU_LAYERS;
+        out[*count].frame = layer->frame;
+        out[*count].clip = clips[i];
+        out[*count].x = layer->m31;
+        out[*count].y = layer->m32;
+        out[*count].opacity = effective[i];
+        out[*count].ignore_alpha = layer->ignore_alpha;
+        ++*count;
+    }
+    return *count ? WINED3D_DCOMP_GPU_OK : WINED3D_DCOMP_GPU_EMPTY;
+}
+
+/* Whether a present into this scene keeps its frame on the GPU: either GL route may compose it. */
+static BOOL dcomp_gpu_scene_capture(const struct wined3d_dcomp_target_scene *scene, BOOL layered)
+{
+    struct dcomp_gpu_layer layers[WINED3D_DCOMP_GPU_MAX_LAYERS];
+    unsigned int count;
+
+    if (dcomp_gpu_scene(scene, layered)) return TRUE;
+    return !layered && dcomp_gpu_scene_enabled() && !dcomp_gpu_scene_layers(scene, layers, &count);
+}
+
 void CDECL wined3d_swapchain_get_dcomp_stats(struct wined3d_swapchain *swapchain,
         struct wined3d_dcomp_stats *stats)
 {
@@ -868,6 +1002,8 @@ void * CDECL wined3d_swapchain_get_parent(const struct wined3d_swapchain *swapch
     return swapchain->parent;
 }
 
+static void dcomp_leave_gdi_present(struct wined3d_swapchain *swapchain);
+
 void CDECL wined3d_swapchain_set_window(struct wined3d_swapchain *swapchain, HWND window)
 {
     if (!window)
@@ -883,6 +1019,7 @@ void CDECL wined3d_swapchain_set_window(struct wined3d_swapchain *swapchain, HWN
     if (swapchain->dc)
         wined3d_release_dc(swapchain->win_handle, swapchain->dc);
 
+    dcomp_leave_gdi_present(swapchain);
     swapchain->win_handle = window;
 
     if (!(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE | DCX_WINE_COMPOSITION)))
@@ -927,6 +1064,7 @@ enum dcomp_scene_op
     DCOMP_SCENE_PREPARE,    /* snapshot SCENE (NULL: drop the prepared one) */
     DCOMP_SCENE_ACTIVATE,   /* publish the prepared snapshot */
     DCOMP_SCENE_REVOKE,     /* present the underlay alone and drop the active scene */
+    DCOMP_SCENE_DROP,       /* drop the active scene, the window shows another swapchain's */
 };
 
 static HRESULT swapchain_target_scene(struct wined3d_swapchain *swapchain, enum dcomp_scene_op op,
@@ -1115,11 +1253,12 @@ HRESULT CDECL wined3d_swapchain_activate_target_scene(struct wined3d_swapchain *
     return swapchain_target_scene(swapchain, DCOMP_SCENE_ACTIVATE, NULL);
 }
 
-HRESULT CDECL wined3d_swapchain_revoke_target_scene(struct wined3d_swapchain *swapchain)
+/* replaced: another swapchain shows its scene in the window already, and the underlay would cover it. */
+HRESULT CDECL wined3d_swapchain_revoke_target_scene(struct wined3d_swapchain *swapchain, BOOL replaced)
 {
-    TRACE("swapchain %p.\n", swapchain);
+    TRACE("swapchain %p, replaced %d.\n", swapchain, replaced);
 
-    return swapchain_target_scene(swapchain, DCOMP_SCENE_REVOKE, NULL);
+    return swapchain_target_scene(swapchain, replaced ? DCOMP_SCENE_DROP : DCOMP_SCENE_REVOKE, NULL);
 }
 
 static HRESULT dcomp_prepare_gpu_frame(struct wined3d_swapchain *swapchain)
@@ -1163,6 +1302,7 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
     struct wined3d_texture *surface;
     struct wined3d_dcomp_background *background = NULL;
     RECT client;
+    BOOL repaint;
     HRESULT hr;
 
     TRACE("swapchain %p, src_rect %s, dst_rect %s, dst_window_override %p, swap_interval %u, flags %#x.\n",
@@ -1183,6 +1323,10 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
     if (flags & ~(WINED3D_PRESENT_CLEAR | WINED3D_PRESENT_CLEAR_ONLY | WINED3D_PRESENT_CAPTURE_ONLY
             | WINED3D_PRESENT_TRY_WAIT))
         FIXME("Ignoring flags %#x.\n", flags);
+
+    /* a repaint that the CS has not begun yet reads the window's pixels later than this request */
+    if ((repaint = flags & WINED3D_PRESENT_TRY_WAIT) && InterlockedOr(&swapchain->dcomp_repaint_queued, 0))
+        return WINED3D_OK;
 
     if (!(swapchain->state.desc.flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT))
     {
@@ -1242,7 +1386,7 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
 
     if ((swapchain->app_has_scene || (flags & WINED3D_PRESENT_CAPTURE_ONLY)) && !(flags & WINED3D_PRESENT_CLEAR_ONLY)
             && wined3d_get_renderer() == WINED3D_RENDERER_OPENGL
-            && ((flags & WINED3D_PRESENT_CAPTURE_ONLY) || dcomp_gpu_scene(&swapchain->app_scene, swapchain->app_layered))
+            && ((flags & WINED3D_PRESENT_CAPTURE_ONLY) || dcomp_gpu_scene_capture(&swapchain->app_scene, swapchain->app_layered))
             && (hr = dcomp_prepare_gpu_frame(swapchain)) != S_OK)
     {
         if (hr == S_FALSE)
@@ -1313,8 +1457,10 @@ gpu_frame_done:
         dst_rect = &d;
     }
 
+    if (repaint) InterlockedExchange(&swapchain->dcomp_repaint_queued, TRUE);
     hr = wined3d_cs_emit_present(swapchain->device->cs, swapchain, src_rect,
             dst_rect, dst_window_override, swap_interval, flags);
+    if (repaint && hr != WINED3D_OK) InterlockedExchange(&swapchain->dcomp_repaint_queued, FALSE);
     /* No drain after a clear-only present (C): the scene it composes is the CS's own, released only after the CS
      * hands it back. WINE_DCOMP_DRAIN=1 restores the drain. */
     if (swapchain->app_has_scene && (flags & WINED3D_PRESENT_CLEAR_ONLY) && dcomp_drain_mode())
@@ -1921,7 +2067,7 @@ static BOOL swapchain_capture_frame(struct wined3d_swapchain *swapchain, struct 
     struct wined3d_dcomp_frame *frame = dcomp_cs_frame(swapchain);
 
     if (!frame) return FALSE;
-    if (wined3d_get_renderer() == WINED3D_RENDERER_OPENGL && (unbound || dcomp_gpu_scene(&swapchain->target_scene, swapchain->dcomp_target_layered))
+    if (wined3d_get_renderer() == WINED3D_RENDERER_OPENGL && (unbound || dcomp_gpu_scene_capture(&swapchain->target_scene, swapchain->dcomp_target_layered))
             && frame->gpu_texture && frame->gpu_texture->resource.width == texture->resource.width
             && frame->gpu_texture->resource.height == texture->resource.height
             && frame->gpu_texture->resource.format->id == texture->resource.format->id
@@ -2285,6 +2431,27 @@ static void dcomp_aa_row_mask(const struct wined3d_dcomp_target_scene *scene,
     }
 }
 
+/* A target whose client surface the driver made 32-bit (a DirectComposition target in a glass window, DwmAlpha; on
+ * Wayland in any sheet of glass): its frame keeps its alpha on the way to the compositor, which blends it, soft shadows
+ * and all. */
+static BOOL dcomp_argb_target(HWND hwnd)
+{
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    ULONG_PTR argb;
+
+    if (!root || root == hwnd || !(argb = (ULONG_PTR)GetPropW(hwnd, WINE_DCOMP_ARGB_PROP))) return FALSE;
+    return argb == 2 || GetPropW(root, WINE_DWM_ALPHA_PROP);
+}
+
+/* The pixels to compose over, for the CS thread. None below a target that keeps its alpha: what is there is the
+ * compositor's to show. dcomp_background_for_window knows that only of DwmAlpha, the driver decides with the drawable. */
+static struct wined3d_dcomp_background *dcomp_underlay(const struct wined3d_swapchain *swapchain)
+{
+    struct wined3d_dcomp_background *background = swapchain->dcomp_background;
+
+    return background && background->from_parent && dcomp_argb_target(swapchain->win_handle) ? NULL : background;
+}
+
 /* Read the window's GDI backing bitmap, not the screen / GL drawable that
  * contains our previously composed frame. Never bake our output into its own
  * underlay. DIB storage is prepared transactionally, with no retained HDC tied
@@ -2316,7 +2483,7 @@ static BOOL dcomp_has_opaque_cover(const struct wined3d_dcomp_target_scene *scen
 
 static BOOL dcomp_capture_background(struct wined3d_swapchain *swapchain, struct wined3d_context *context, BOOL required)
 {
-    struct wined3d_dcomp_background *background = swapchain->dcomp_background;
+    struct wined3d_dcomp_background *background = dcomp_underlay(swapchain);
     unsigned int width = swapchain->composite_texture->resource.width;
     unsigned int height = swapchain->composite_texture->resource.height;
     unsigned int pitch, slice_pitch, x, y;
@@ -2327,6 +2494,8 @@ static BOOL dcomp_capture_background(struct wined3d_swapchain *swapchain, struct
     uint32_t *row;
     BOOL success = FALSE;
 
+    /* before the pixels are read: a repaint that misses the flag then has its pixels read here */
+    InterlockedExchange(&swapchain->dcomp_over_window, background && required);
     if (background && required)
     {
         if (background->width != width || background->height != height) return FALSE;
@@ -2466,14 +2635,6 @@ static BOOL swapchain_composite_layers(struct wined3d_swapchain *swapchain, stru
     return TRUE;
 }
 
-/* A target whose client window winex11 made 32-bit (a DirectComposition target in a glass window, DwmAlpha): its
- * frame keeps its alpha on the way to the compositor, which blends it, soft shadows and all. */
-static BOOL dcomp_argb_target(HWND hwnd)
-{
-    HWND root = GetAncestor(hwnd, GA_ROOT);
-    return root && root != hwnd && GetPropW(hwnd, L"__wine_dcomp_argb") && GetPropW(root, L"__wine_dwm_alpha");
-}
-
 /* In a 32-bit drawable, an opaque layer (DXGI_ALPHA_MODE_IGNORE) must not carry the alpha it was drawn with. */
 static void dcomp_gl_make_opaque(struct wined3d_context_gl *context_gl, const RECT *rect, LONG height)
 {
@@ -2492,88 +2653,28 @@ static void dcomp_gl_make_opaque(struct wined3d_context_gl *context_gl, const RE
     context_invalidate_state(&context_gl->c, STATE_FRAMEBUFFER);
 }
 
-/* D-GPU 1a (WineExplorer docs/DCOMP_GPU_SCENE.md): scenes of whole-pixel translations without clips are composed by
- * one GLSL pass that does what swapchain_composite_layers does per pixel, in the same order and in float, and writes
- * once. Under these conditions SOFT borders never take sub-samples and bilinear sampling hits texel centres, so the
- * pass samples with texelFetch. Anything else goes to the CPU compositor, with a reason. */
-static BOOL dcomp_gpu_scene_enabled(void)
-{
-    static LONG enabled = -1;
-
-    if (enabled < 0)
-    {
-        const char *value = getenv("WINE_DCOMP_GPU");
-        enabled = !(value && *value == '0');
-        if (!enabled) FIXME("WINE_DCOMP_GPU=0: DirectComposition scenes are composed on the CPU.\n");
-    }
-    return enabled;
-}
-
-static const char *dcomp_gpu_reason_name(unsigned int reason)
-{
-    static const char *const names[] =
-    {
-        "ok", "disabled", "renderer", "transform", "clip", "group", "layers", "frame", "program", "window", "empty",
-    };
-    return reason < ARRAY_SIZE(names) ? names[reason] : "?";
-}
-
-struct dcomp_gpu_layer
-{
-    const struct wined3d_dcomp_frame *frame;
-    int x, y;
-    float opacity;
-    BOOL ignore_alpha;
-};
-
-/* Exactly the conditions under which the pass equals the CPU compositor; fills the content layers in drawing order. */
+/* CS thread: the scene rule, and the frames it needs. */
 static unsigned int dcomp_gpu_scene_qualify(const struct wined3d_swapchain *swapchain,
         const struct wined3d_gl_info *gl_info, const struct wined3d_dcomp_target_scene *scene,
         struct dcomp_gpu_layer *out, unsigned int *count)
 {
-    unsigned int stack[WINED3D_DCOMP_MAX_LAYERS], depth = 0, i, j, leaves;
-    float effective[WINED3D_DCOMP_MAX_LAYERS];
-    BOOL skipped[WINED3D_DCOMP_MAX_LAYERS];
+    unsigned int reason, i, j;
 
     *count = 0;
     if (!dcomp_gpu_scene_enabled()) return WINED3D_DCOMP_GPU_DISABLED;
     if (gl_info->glsl_version < MAKEDWORD_VERSION(1, 30)) return WINED3D_DCOMP_GPU_RENDERER;
     if (swapchain->dcomp_target_layered) return WINED3D_DCOMP_GPU_WINDOW;
-    for (i = 0; i < scene->layer_count; ++i)
+    if ((reason = dcomp_gpu_scene_layers(scene, out, count))) return reason;
+    for (i = j = 0; i < *count; ++i)
     {
-        const struct wined3d_dcomp_layer *layer = &scene->layers[i];
-        float inherited = 1.0f;
-        BOOL parent_skipped = FALSE;
+        const struct wined3d_dcomp_frame *frame = out[i].frame;
 
-        while (depth && i >= scene->layers[stack[depth - 1]].subtree_end) --depth;
-        if (depth)
-        {
-            inherited = effective[stack[depth - 1]];
-            parent_skipped = skipped[stack[depth - 1]];
-        }
-        if (!isfinite(layer->m31) || !isfinite(layer->m32) || layer->m11 != 1.0f || layer->m22 != 1.0f
-                || layer->m12 != 0.0f || layer->m21 != 0.0f
-                || floorf(layer->m31) != layer->m31 || floorf(layer->m32) != layer->m32
-                || fabsf(layer->m31) > 16384.0f || fabsf(layer->m32) > 16384.0f)
-            return WINED3D_DCOMP_GPU_TRANSFORM;
-        if (layer->has_clip) return WINED3D_DCOMP_GPU_CLIP;
-        /* as dcomp_render_pixel: a layer at opacity <= 0 draws nothing, nor does its subtree */
-        effective[i] = inherited * layer->opacity;
-        skipped[i] = parent_skipped || !(effective[i] > 0.0f);
-        if (!layer->opacity_mode && effective[i] != 1.0f && !skipped[i])
-        {
-            /* an isolated group equals its single leaf drawn at the group's opacity; several need a temporary */
-            for (j = i, leaves = 0; j < layer->subtree_end && j < scene->layer_count; ++j)
-                if (scene->layers[j].frame) ++leaves;
-            if (leaves > 1) return WINED3D_DCOMP_GPU_GROUP;
-        }
-        if (layer->subtree_end > i + 1 && depth < ARRAY_SIZE(stack)) stack[depth++] = i;
-        if (!layer->frame || skipped[i]) continue;
-        if (!layer->frame->gpu_valid || !layer->frame->gpu_texture
-                || layer->frame->gpu_texture->resource.width < layer->frame->width
-                || layer->frame->gpu_texture->resource.height < layer->frame->height)
+        /* a swapchain that has not presented yet draws nothing */
+        if (!frame) continue;
+        if (!frame->gpu_valid || !frame->gpu_texture || frame->gpu_texture->resource.width < frame->width
+                || frame->gpu_texture->resource.height < frame->height)
             return WINED3D_DCOMP_GPU_FRAME;
-        switch (layer->frame->gpu_texture->resource.format->id)
+        switch (frame->gpu_texture->resource.format->id)
         {
             case WINED3DFMT_B8G8R8A8_UNORM:
             case WINED3DFMT_R8G8B8A8_UNORM:
@@ -2581,17 +2682,10 @@ static unsigned int dcomp_gpu_scene_qualify(const struct wined3d_swapchain *swap
             default:
                 return WINED3D_DCOMP_GPU_FRAME;
         }
-        if (!is_identity_fixup(layer->frame->gpu_texture->resource.format->color_fixup))
-            return WINED3D_DCOMP_GPU_FRAME;
-        if (*count == WINED3D_DCOMP_GPU_MAX_LAYERS) return WINED3D_DCOMP_GPU_LAYERS;
-        out[*count].frame = layer->frame;
-        out[*count].x = layer->m31;
-        out[*count].y = layer->m32;
-        out[*count].opacity = effective[i];
-        out[*count].ignore_alpha = layer->ignore_alpha;
-        ++*count;
+        if (!is_identity_fixup(frame->gpu_texture->resource.format->color_fixup)) return WINED3D_DCOMP_GPU_FRAME;
+        out[j++] = out[i];
     }
-    if (!*count) return WINED3D_DCOMP_GPU_EMPTY;
+    if (!(*count = j)) return WINED3D_DCOMP_GPU_EMPTY;
     if (!wined3d_device_gl(swapchain->device)->dcomp_scene_programs[*count]) return WINED3D_DCOMP_GPU_PROGRAM;
     if (wined3d_device_gl(swapchain->device)->dcomp_scene_programs[*count] == ~0u) return WINED3D_DCOMP_GPU_RENDERER;
     return WINED3D_DCOMP_GPU_OK;
@@ -2637,7 +2731,8 @@ static void dcomp_gpu_scene_compile(struct wined3d_device_gl *device_gl, const s
     fs = GL_EXTCALL(glCreateShader(GL_FRAGMENT_SHADER));
     source[0] = 0;
     dcomp_append(source, 8192, "#version %u\nuniform sampler2D underlay;\nuniform int has_underlay;\n"
-            "uniform int height;\nuniform ivec4 rect[%u];\nuniform vec2 params[%u];\n", version, count, count);
+            "uniform int height;\nuniform ivec4 rect[%u];\nuniform ivec4 clip[%u];\nuniform vec2 params[%u];\n",
+            version, count, count, count);
     for (i = 0; i < count; ++i) dcomp_append(source, 8192, "uniform sampler2D frame%u;\n", i);
     if (!legacy) dcomp_append(source, 8192, "out vec4 ps_out;\n");
     /* the order and the arithmetic of dcomp_render_pixel and dcomp_blend */
@@ -2650,13 +2745,14 @@ static void dcomp_gpu_scene_compile(struct wined3d_device_gl *device_gl, const s
     for (i = 0; i < count; ++i)
         dcomp_append(source, 8192,
                 "    q = p - rect[%u].xy;\n"
-                "    if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, rect[%u].zw)))\n"
+                "    if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, rect[%u].zw))\n"
+                "            && all(greaterThanEqual(p, clip[%u].xy)) && all(lessThan(p, clip[%u].zw)))\n"
                 "    {\n"
                 "        s = texelFetch(frame%u, q, 0);\n"
                 "        if (params[%u].y != 0.0) s.a = 1.0;\n"
                 "        o = params[%u].x;\n"
                 "        c = s * o + c * (1.0 - s.a * o);\n"
-                "    }\n", i, i, i, i, i);
+                "    }\n", i, i, i, i, i, i, i);
     dcomp_append(source, 8192, "    %s = c;\n}\n", legacy ? "gl_FragData[0]" : "ps_out");
     ptr = source;
     GL_EXTCALL(glShaderSource(fs, 1, &ptr, NULL));
@@ -2713,6 +2809,9 @@ static void dcomp_gpu_scene_after_present(struct wined3d_swapchain *swapchain, s
 
     if (!count) return;
     swapchain->dcomp_gpu_scene_pending = 0;
+    /* Forgets the current program: the compile ends with glUseProgram(0), and a draw with the program that was current
+     * before would not set it again. Its output was black. */
+    swapchain->device->shader_backend->shader_disable(swapchain->device->shader_priv, &context_gl->c);
     dcomp_gpu_scene_compile(wined3d_device_gl(swapchain->device), context_gl->gl_info, count);
     context_invalidate_state(&context_gl->c, STATE_SHADER(WINED3D_SHADER_TYPE_PIXEL));
     context_invalidate_state(&context_gl->c, STATE_SHADER(WINED3D_SHADER_TYPE_VERTEX));
@@ -2727,7 +2826,7 @@ static BOOL swapchain_gl_composite_scene(struct wined3d_swapchain *swapchain, st
     struct wined3d_texture *back_buffer = swapchain->back_buffers[0];
     struct dcomp_gpu_layer layers[WINED3D_DCOMP_GPU_MAX_LAYERS];
     struct wined3d_context *context = &context_gl->c;
-    GLint rects[WINED3D_DCOMP_GPU_MAX_LAYERS * 4];
+    GLint rects[WINED3D_DCOMP_GPU_MAX_LAYERS * 4], clips[WINED3D_DCOMP_GPU_MAX_LAYERS * 4];
     GLfloat params[WINED3D_DCOMP_GPU_MAX_LAYERS * 2];
     static const float quad[] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};
     unsigned int reason, count, i;
@@ -2753,8 +2852,9 @@ static BOOL swapchain_gl_composite_scene(struct wined3d_swapchain *swapchain, st
     program = device_gl->dcomp_scene_programs[count];
 
     /* the CPU compositor's start: the GDI underlay unless an opaque layer covers it, else transparent black */
-    underlay = swapchain->dcomp_background && !dcomp_has_opaque_cover(scene, &client);
-    if (underlay)
+    underlay = dcomp_underlay(swapchain) && !dcomp_has_opaque_cover(scene, &client);
+    if (!underlay) InterlockedExchange(&swapchain->dcomp_over_window, FALSE);
+    else
     {
         if (!dcomp_capture_background(swapchain, context, TRUE)) return FALSE;
         if (!wined3d_texture_load_location(swapchain->composite_texture, 0, context, WINED3D_LOCATION_TEXTURE_RGB))
@@ -2769,6 +2869,10 @@ static BOOL swapchain_gl_composite_scene(struct wined3d_swapchain *swapchain, st
         rects[i * 4 + 1] = layers[i].y;
         rects[i * 4 + 2] = layers[i].frame->width;
         rects[i * 4 + 3] = layers[i].frame->height;
+        clips[i * 4] = layers[i].clip.left;
+        clips[i * 4 + 1] = layers[i].clip.top;
+        clips[i * 4 + 2] = layers[i].clip.right;
+        clips[i * 4 + 3] = layers[i].clip.bottom;
         params[i * 2] = layers[i].opacity;
         params[i * 2 + 1] = layers[i].ignore_alpha ? 1.0f : 0.0f;
     }
@@ -2786,6 +2890,8 @@ static BOOL swapchain_gl_composite_scene(struct wined3d_swapchain *swapchain, st
     GL_EXTCALL(glUniform1i(location, client.bottom));
     location = GL_EXTCALL(glGetUniformLocation(program, "rect"));
     GL_EXTCALL(glUniform4iv(location, count, rects));
+    location = GL_EXTCALL(glGetUniformLocation(program, "clip"));
+    GL_EXTCALL(glUniform4iv(location, count, clips));
     location = GL_EXTCALL(glGetUniformLocation(program, "params"));
     GL_EXTCALL(glUniform2fv(location, count, params));
     for (i = 0; i <= count; ++i)
@@ -2839,10 +2945,11 @@ static BOOL swapchain_gl_composite_opaque(struct wined3d_swapchain *swapchain,
     RECT client, src, dst;
     unsigned int i;
     int x, y;
-    BOOL background_required = !!swapchain->dcomp_background;
-    BOOL argb = dcomp_argb_target(swapchain->win_handle);
+    BOOL background_required, argb;
 
     if (!dcomp_gpu_scene(scene, swapchain->dcomp_target_layered) || !gl_info->fbo_ops.glBlitFramebuffer) return FALSE;
+    argb = dcomp_argb_target(swapchain->win_handle);
+    background_required = swapchain->dcomp_background && !(argb && swapchain->dcomp_background->from_parent);
     for (i = 0; i < scene->layer_count; ++i)
         if ((frame = scene->layers[i].frame) && !frame->gpu_valid && frame->pixels) return FALSE;
     if (!GetClientRect(swapchain->win_handle, &client)) return FALSE;
@@ -2857,7 +2964,8 @@ static BOOL swapchain_gl_composite_opaque(struct wined3d_swapchain *swapchain,
     }
     /* A full opaque covering leaf makes the underlay irrelevant. Otherwise
      * upload current GDI backing pixels, without reading GPU producer images. */
-    if (background_required)
+    if (!background_required) InterlockedExchange(&swapchain->dcomp_over_window, FALSE);
+    else
     {
         if (!dcomp_capture_background(swapchain, context, TRUE)) return FALSE;
         if (!wined3d_texture_load_location(swapchain->composite_texture, 0,
@@ -2923,9 +3031,12 @@ static BOOL dcomp_alpha_window(const struct wined3d_swapchain *swapchain)
 static BOOL dcomp_shape_root(HWND root, HWND target)
 {
     if (!GetPropW(root, L"__wine_dwm_sheet")) return FALSE;
-    /* the compositor blends the alpha of a top-level target (GDI) or of a 32-bit child (dcomp_argb_target) */
-    if (target == root) return !GetPropW(root, L"__wine_dwm_alpha");
-    return !dcomp_argb_target(target);
+    /* the compositor blends the alpha of a top-level target (GDI) or of a 32-bit child (dcomp_argb_target). Without
+     * DwmAlpha the window's own surface below the child is opaque: the shape cuts that, but not a backdrop, which is
+     * there to be seen through the child */
+    if (!GetPropW(root, L"__wine_dwm_alpha"))
+        return !(GetPropW(root, WINE_DWM_BACKDROP_PROP) && dcomp_argb_target(target));
+    return target != root && !dcomp_argb_target(target);
 }
 
 /* Setting the region of another process's window waits for its thread (the window position is updated there), and
@@ -2969,7 +3080,7 @@ static DWORD WINAPI dcomp_shape_worker(void *arg)
         TRACE("Window %p, target %p, region %p.\n", request->hwnd, request->target, request->region);
         /* Without a redraw, which would paint the window over the composed content. The window's surface is
          * flushed again all the same, and a static target presents no more: the target's retained frames are asked
-         * for (dxgi gives the top-level window the target's repaint sink, so its later flushes do the same). */
+         * for (later flushes of the top-level window do the same). */
         if (SetWindowRgn(request->hwnd, request->region, FALSE))
         {
             HWND sink = GetPropW(request->target, WINE_DCOMP_REPAINT_SINK_PROP);
@@ -3013,6 +3124,35 @@ static void dcomp_queue_shape(HWND hwnd, HWND target, HRGN region)
     LeaveCriticalSection(&dcomp_shape_cs);
 }
 
+/* The composed alpha of a row, over nothing: what dcomp_render_pixel gives for the scenes dcomp_gpu_scene_layers
+ * takes. The shape is computed at every present, and a whole window through dcomp_render_pixel took about 60 ms. */
+static void dcomp_row_alpha(const struct dcomp_gpu_layer *layers, unsigned int count, int y, int width, float *alpha)
+{
+    unsigned int i;
+    int x, x0, x1;
+
+    memset(alpha, 0, width * sizeof(*alpha));
+    for (i = 0; i < count; ++i)
+    {
+        const struct dcomp_gpu_layer *layer = &layers[i];
+        const struct wined3d_dcomp_frame *frame = layer->frame;
+        float opacity = layer->opacity, a;
+        const uint32_t *row;
+
+        if (!frame || !frame->pixels || y < layer->clip.top || y >= layer->clip.bottom
+                || y < layer->y || y >= layer->y + (int)frame->height)
+            continue;
+        x0 = max(0, max(layer->clip.left, layer->x));
+        x1 = min(width, min(layer->clip.right, layer->x + (int)frame->width));
+        row = frame->pixels + (size_t)(y - layer->y) * frame->width;
+        for (x = x0; x < x1; ++x)
+        {
+            a = (layer->ignore_alpha ? 1.0f : (row[x - layer->x] >> 24) / 255.0f) * opacity;
+            alpha[x] = a + alpha[x] * (1.0f - a);
+        }
+    }
+}
+
 /* The region, in window coordinates, of the composed pixels whose alpha is at least one half. Rows with the same
  * runs share their rectangles. */
 static RGNDATA *dcomp_shape_region(struct wined3d_swapchain *swapchain, struct wined3d_context *context,
@@ -3021,23 +3161,32 @@ static RGNDATA *dcomp_shape_region(struct wined3d_swapchain *swapchain, struct w
     const struct wined3d_dcomp_target_scene *scene = &swapchain->target_scene;
     struct dcomp_sample_transform transforms[WINED3D_DCOMP_MAX_LAYERS];
     unsigned int count = 0, capacity = 64, row_start = 0, row_count = 0, prev_start = 0, prev_count = 0, i;
+    struct dcomp_gpu_layer layers[WINED3D_DCOMP_GPU_MAX_LAYERS];
+    unsigned int layer_count;
     RGNDATA *data;
     RECT *rects, *grown, bound;
     struct dcomp_color color;
+    float *alpha = NULL;
     BOOL soft_border, inside, same;
     int x, y, run;
 
     if (!scene->layer_count || !dcomp_prepare_layers(swapchain, scene, context, transforms, &soft_border)) return NULL;
     if (!(rects = malloc(capacity * sizeof(*rects)))) return NULL;
+    if (!dcomp_gpu_scene_layers(scene, layers, &layer_count)) alpha = malloc(client->right * sizeof(*alpha));
     SetRectEmpty(&bound);
     for (y = 0; y < client->bottom; ++y)
     {
         row_start = count;
         row_count = 0;
+        if (alpha) dcomp_row_alpha(layers, layer_count, y, client->right, alpha);
         for (x = 0, run = -1; x <= client->right; ++x)
         {
             inside = FALSE;
-            if (x < client->right)
+            if (x < client->right && alpha)
+            {
+                inside = alpha[x] >= 0.5f;
+            }
+            else if (x < client->right)
             {
                 color = (struct dcomp_color){0};
                 dcomp_render_pixel(scene, transforms, 0, x + 0.5f, y + 0.5f, x + 0.5f, y + 0.5f, 1.0f, &color);
@@ -3082,10 +3231,12 @@ static RGNDATA *dcomp_shape_region(struct wined3d_swapchain *swapchain, struct w
     data->rdh.nRgnSize = count * sizeof(RECT);
     data->rdh.rcBound = bound;
     memcpy(data->Buffer, rects, count * sizeof(RECT));
+    free(alpha);
     free(rects);
     return data;
 
 failed:
+    free(alpha);
     free(rects);
     return NULL;
 }
@@ -3112,6 +3263,19 @@ static void dcomp_update_shape(struct wined3d_swapchain *swapchain, struct wined
         if (!dcomp_has_opaque_cover(&swapchain->target_scene, &client)
                 && !(data = dcomp_shape_region(swapchain, context, &client, dx, dy)))
             return;
+        /* and a shape that is the whole window is none. Both forms can take turns from frame to frame (Copilot), and
+         * each change of the region makes the application draw another frame: that never ended. */
+        if (data && data->rdh.nCount == 1)
+        {
+            const RECT *r = (const RECT *)data->Buffer;
+
+            if (r->left <= 0 && r->top <= 0 && r->right >= window.right - window.left
+                    && r->bottom >= window.bottom - window.top)
+            {
+                free(data);
+                data = NULL;
+            }
+        }
     }
     /* dcomp hides a sheet until its first shape (an empty region): replaced here, or removed if there is none */
     if ((unshaped = !!GetPropW(root, WINE_DCOMP_UNSHAPED_PROP)))
@@ -3900,6 +4064,18 @@ done:
     return ret;
 }
 
+/* Another path presents now: the offscreen surface is the window's content again. */
+static void dcomp_leave_gdi_present(struct wined3d_swapchain *swapchain)
+{
+    if (!swapchain->dcomp_gdi_flagged) return;
+    RemovePropW(swapchain->win_handle, WINE_DCOMP_GDI_PRESENT_PROP);
+    swapchain->dcomp_gdi_flagged = FALSE;
+    EnterCriticalSection(&swapchain->dcomp_gdi_cs);
+    free(swapchain->dcomp_gdi_bits);
+    swapchain->dcomp_gdi_bits = NULL;
+    LeaveCriticalSection(&swapchain->dcomp_gdi_cs);
+}
+
 static BOOL swapchain_dcomp_present_gdi(struct wined3d_swapchain *swapchain, struct wined3d_context *context)
 {
     BITMAPINFO info = {{ sizeof(BITMAPINFOHEADER) }};
@@ -3907,6 +4083,9 @@ static BOOL swapchain_dcomp_present_gdi(struct wined3d_swapchain *swapchain, str
     BOOL ret;
     HDC dc;
 
+    /* before the first draw: its flush asks for a repaint at once */
+    if (!swapchain->dcomp_gdi_flagged && SetPropW(swapchain->win_handle, WINE_DCOMP_GDI_PRESENT_PROP, (HANDLE)1))
+        swapchain->dcomp_gdi_flagged = TRUE;
     if (!swapchain_composite_layers(swapchain, context)) return FALSE;
     width = swapchain->composite_texture->resource.width;
     height = swapchain->composite_texture->resource.height;
@@ -3973,6 +4152,13 @@ BOOL CDECL wined3d_swapchain_repaint_gdi(struct wined3d_swapchain *swapchain)
     return ret;
 }
 
+/* The picture shows what the application painted into the window, or its parent, under the scene: it is out of date when
+ * that changes. Any thread may ask. */
+BOOL CDECL wined3d_swapchain_composed_over_window(const struct wined3d_swapchain *swapchain)
+{
+    return ReadNoFence(&swapchain->dcomp_over_window);
+}
+
 static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         const RECT *src_rect, const RECT *dst_rect, unsigned int swap_interval, uint32_t flags)
 {
@@ -4005,6 +4191,7 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         RECT client;
         if (swapchain_gl_present_layers(swapchain, context_gl, swap_interval, flags))
         {
+            InterlockedExchange(&swapchain->dcomp_over_window, FALSE);
             /* removes a window region left by a composed scene; a layered scene computes none */
             dcomp_update_shape(swapchain, context);
             goto frame_done;
@@ -4016,22 +4203,10 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         dcomp_update_shape(swapchain, context);
         if (dcomp_alpha_window(swapchain))
         {
-            /* before the first draw: its flush asks the repaint sink at once */
-            if (!swapchain->dcomp_gdi_flagged && SetPropW(swapchain->win_handle, WINE_DCOMP_GDI_PRESENT_PROP, (HANDLE)1))
-                swapchain->dcomp_gdi_flagged = TRUE;
             if (!swapchain_dcomp_present_gdi(swapchain, context)) ERR("Failed to present transparent composition.\n");
             goto frame_done;
         }
-        if (swapchain->dcomp_gdi_flagged)
-        {
-            /* another path presents now: the offscreen surface is the window's content again */
-            RemovePropW(swapchain->win_handle, WINE_DCOMP_GDI_PRESENT_PROP);
-            swapchain->dcomp_gdi_flagged = FALSE;
-            EnterCriticalSection(&swapchain->dcomp_gdi_cs);
-            free(swapchain->dcomp_gdi_bits);
-            swapchain->dcomp_gdi_bits = NULL;
-            LeaveCriticalSection(&swapchain->dcomp_gdi_cs);
-        }
+        dcomp_leave_gdi_present(swapchain);
         if (swapchain_gl_composite_opaque(swapchain, context_gl))
         {
             swapchain_gl_set_swap_interval(swapchain, context_gl, swap_interval);
@@ -4784,11 +4959,19 @@ static void swapchain_vk_present(struct wined3d_swapchain *swapchain, const RECT
         if (!(flags & WINED3D_PRESENT_CLEAR_ONLY)) swapchain_capture_frame(swapchain, &context_vk->c, FALSE);
         /* as with GL: a glass window without a compositor is shaped from the frame's alpha */
         dcomp_update_shape(swapchain, &context_vk->c);
+        if (!swapchain_vk->vk_swapchain)
+        {
+            /* no Vulkan surface for the window: drawn through GDI in the way that a repaint knows, or each flush of what
+             * was drawn would ask for the next repaint. The kept copy does not follow what the application paints
+             * under a translucent scene. */
+            if (!swapchain_dcomp_present_gdi(swapchain, &context_vk->c)) ERR("Failed to present composition through GDI.\n");
+            goto frame_done;
+        }
+        dcomp_leave_gdi_present(swapchain);
         GetClientRect(swapchain->win_handle, &client);
         if (!swapchain_composite_layers(swapchain, &context_vk->c)) goto frame_done;
         if (!swapchain->composite_texture) goto frame_done;
-        if (swapchain_vk->vk_swapchain &&
-                (swapchain_vk->width != (unsigned int)client.right || swapchain_vk->height != (unsigned int)client.bottom))
+        if (swapchain_vk->width != (unsigned int)client.right || swapchain_vk->height != (unsigned int)client.bottom)
         {
             if (FAILED(hr = wined3d_swapchain_vk_recreate(swapchain_vk)))
             {

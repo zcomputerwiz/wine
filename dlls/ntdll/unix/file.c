@@ -43,6 +43,9 @@
 #endif
 #include <poll.h>
 #include <sys/stat.h>
+#ifdef HAVE_SYS_INOTIFY_H
+# include <sys/inotify.h>
+#endif
 #ifdef HAVE_SYS_STATVFS_H
 # include <sys/statvfs.h>
 #endif
@@ -2995,6 +2998,315 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 }
 
 
+#if defined(HAVE_SYS_INOTIFY_H) && defined(__linux__)
+
+/* The names in large folders that are searched again and again, for instance while thousands of files are copied into one: without them
+ * each file would have the whole folder read, several times. inotify keeps them right. The kernel queues an event before the call that
+ * made the change returns, whoever made it, so reading the queue first is enough. */
+
+#define DIR_NAMES_MAX         16      /* folders */
+#define DIR_NAMES_MIN_ENTRIES 128     /* smaller ones are read as fast */
+#define DIR_NAMES_MIN_SCANS   16      /* a user has few inotify instances: most processes never need one */
+#define DIR_NAMES_MAX_ENTRIES 200000
+
+struct known_name
+{
+    struct known_name *next;
+    unsigned int     len;        /* of the upper case name */
+    WCHAR           *upper;
+    char             name[1];    /* the upper case name comes after it */
+};
+
+struct dir_names
+{
+    dev_t             dev;
+    ino_t             ino;
+    int               scans;      /* times it was read; negative: not to be watched */
+    int               wd;         /* 0: only the readings are counted */
+    unsigned int      last_use;
+    unsigned int      count, size;
+    struct known_name **buckets;
+};
+
+static struct dir_names dir_names[DIR_NAMES_MAX];
+static unsigned int dir_names_clock;
+static int dir_names_inotify = -1;
+static pthread_mutex_t dir_names_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static struct known_name **get_dir_name_bucket( const struct dir_names *dir, const WCHAR *upper, unsigned int len )
+{
+    unsigned int hash = 0;
+
+    while (len--) hash = hash * 31 + *upper++;
+    return &dir->buckets[(hash ^ (hash >> 15)) & (dir->size - 1)];
+}
+
+static void free_dir_names( struct dir_names *dir )
+{
+    struct known_name *entry;
+    unsigned int i;
+
+    for (i = 0; i < dir->size; i++)
+    {
+        while ((entry = dir->buckets[i]))
+        {
+            dir->buckets[i] = entry->next;
+            free( entry );
+        }
+    }
+    free( dir->buckets );
+    dir->buckets = NULL;
+    dir->count = dir->size = 0;
+}
+
+static void forget_dir_names( struct dir_names *dir )
+{
+    if (dir->wd) inotify_rm_watch( dir_names_inotify, dir->wd );
+    free_dir_names( dir );
+    memset( dir, 0, sizeof(*dir) );
+}
+
+/* The newest goes last: of two names that differ only in case, the search takes the first that the folder has. */
+static BOOL add_dir_name( struct dir_names *dir, const char *name )
+{
+    WCHAR upper[MAX_DIR_ENTRY_LEN];
+    struct known_name *entry, **ptr;
+    size_t size = offsetof( struct known_name, name ) + strlen( name ) + 1;
+    int i, len = ntdll_umbstowcs( name, strlen(name), upper, MAX_DIR_ENTRY_LEN );
+
+    if (len <= 0 || len > MAX_DIR_ENTRY_LEN) return TRUE;   /* no search finds it */
+    for (i = 0; i < len; i++) upper[i] = ntdll_towupper( upper[i] );
+    for (ptr = get_dir_name_bucket( dir, upper, len ); *ptr; ptr = &(*ptr)->next)
+        if (!strcmp( (*ptr)->name, name )) return TRUE;
+    if (dir->count >= DIR_NAMES_MAX_ENTRIES) return FALSE;
+    size = (size + sizeof(WCHAR) - 1) & ~(sizeof(WCHAR) - 1);
+    if (!(entry = malloc( size + len * sizeof(WCHAR) ))) return FALSE;
+    entry->next = NULL;
+    entry->len = len;
+    entry->upper = (WCHAR *)((char *)entry + size);
+    strcpy( entry->name, name );
+    memcpy( entry->upper, upper, len * sizeof(WCHAR) );
+    *ptr = entry;
+    dir->count++;
+    return TRUE;
+}
+
+static void remove_dir_name( struct dir_names *dir, const char *name )
+{
+    WCHAR upper[MAX_DIR_ENTRY_LEN];
+    struct known_name *entry, **ptr;
+    int i, len = ntdll_umbstowcs( name, strlen(name), upper, MAX_DIR_ENTRY_LEN );
+
+    if (len <= 0 || len > MAX_DIR_ENTRY_LEN) return;
+    for (i = 0; i < len; i++) upper[i] = ntdll_towupper( upper[i] );
+    for (ptr = get_dir_name_bucket( dir, upper, len ); (entry = *ptr); ptr = &entry->next)
+    {
+        if (strcmp( entry->name, name )) continue;
+        *ptr = entry->next;
+        free( entry );
+        dir->count--;
+        return;
+    }
+}
+
+/* What has changed since the last search. */
+static void update_dir_names(void)
+{
+    char buffer[8192] __attribute__((aligned(8)));
+    const struct inotify_event *event;
+    ssize_t size;
+    char *ptr;
+    int i;
+
+    while ((size = read( dir_names_inotify, buffer, sizeof(buffer) )) > 0)
+    {
+        for (ptr = buffer; ptr < buffer + size; ptr += sizeof(*event) + event->len)
+        {
+            event = (const struct inotify_event *)ptr;
+            for (i = 0; i < DIR_NAMES_MAX; i++)
+            {
+                struct dir_names *dir = &dir_names[i];
+
+                if (!dir->wd) continue;
+                if (event->mask & IN_Q_OVERFLOW) forget_dir_names( dir );
+                if (dir->wd != event->wd) continue;
+                if (event->mask & IN_IGNORED)   /* the folder is gone, and the watch */
+                {
+                    dir->wd = 0;
+                    forget_dir_names( dir );
+                }
+                else if (event->mask & (IN_CREATE | IN_MOVED_TO))
+                {
+                    if (!add_dir_name( dir, event->name )) forget_dir_names( dir );
+                }
+                else if (event->mask & (IN_DELETE | IN_MOVED_FROM)) remove_dir_name( dir, event->name );
+                break;
+            }
+        }
+    }
+}
+
+/* Others change these file systems only by way of this kernel, so that it knows of it. (What is under an overlay must not change while it is
+ * mounted.) */
+static BOOL is_watched_file_system( int fd )
+{
+    struct statfs st;
+
+    if (fstatfs( fd, &st )) return FALSE;
+    switch ((unsigned int)st.f_type)
+    {
+    case 0xef53:       /* ext4 */
+    case 0x9123683e:   /* btrfs */
+    case 0x58465342:   /* xfs */
+    case 0xf2f52010:   /* f2fs */
+    case 0x01021994:   /* tmpfs */
+    case 0x794c7630:   /* overlayfs */
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Reads the names of a folder. It is watched first: a change in between is in both, which does no harm. */
+static BOOL read_dir_names( struct dir_names *dir, int root_fd, const char *unix_name )
+{
+    struct known_name *entry, *list = NULL, **tail = &list;
+    unsigned int count = 0;
+    char path[32];
+    struct dirent *de;
+    struct stat st;
+    BOOL ret = FALSE;
+    DIR *stream;
+    int fd;
+
+    if (dir_names_inotify == -1 && (dir_names_inotify = inotify_init1( IN_NONBLOCK | IN_CLOEXEC )) == -1) return FALSE;
+    if ((fd = openat( root_fd, unix_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return FALSE;
+    if (fstat( fd, &st ) || st.st_dev != dir->dev || st.st_ino != dir->ino || !is_watched_file_system( fd ) ||
+        !(stream = fdopendir( fd )))
+    {
+        close( fd );
+        return FALSE;
+    }
+    snprintf( path, sizeof(path), "/proc/self/fd/%d", fd );
+    if (!dir->wd)
+    {
+        int wd = inotify_add_watch( dir_names_inotify, path, IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ONLYDIR );
+        if (wd <= 0) goto done;
+        dir->wd = wd;
+    }
+    free_dir_names( dir );
+    while ((de = readdir( stream )))
+    {
+        if (++count > DIR_NAMES_MAX_ENTRIES) goto done;
+        if (!(entry = malloc( offsetof( struct known_name, name ) + strlen( de->d_name ) + 1 ))) goto done;
+        entry->next = NULL;
+        strcpy( entry->name, de->d_name );
+        *tail = entry;
+        tail = &entry->next;
+    }
+    for (dir->size = 256; dir->size < 2 * count; dir->size *= 2) ;
+    if (!(dir->buckets = calloc( dir->size, sizeof(*dir->buckets) )))
+    {
+        dir->size = 0;
+        goto done;
+    }
+    for (entry = list; entry; entry = entry->next) if (!add_dir_name( dir, entry->name )) goto done;
+    ret = TRUE;
+
+done:
+    while ((entry = list))
+    {
+        list = entry->next;
+        free( entry );
+    }
+    closedir( stream );
+    return ret;
+}
+
+/* Looks a name up without reading the folder; FALSE when its names are not at hand. */
+static BOOL find_in_dir_names( int root_fd, const char *unix_name, const struct stat *st, const WCHAR *name, int length,
+                               char *found, NTSTATUS *status )
+{
+    WCHAR upper[MAX_DIR_ENTRY_LEN];
+    struct dir_names *dir = NULL;
+    struct known_name *entry;
+    sigset_t sigset;
+    BOOL ret = FALSE;
+    int i;
+
+    if (length <= 0 || length > MAX_DIR_ENTRY_LEN) return FALSE;
+
+    server_enter_uninterrupted_section( &dir_names_mutex, &sigset );
+    if (dir_names_inotify != -1) update_dir_names();
+    for (i = 0; i < DIR_NAMES_MAX; i++)
+        if (dir_names[i].scans && dir_names[i].ino == st->st_ino && dir_names[i].dev == st->st_dev) dir = &dir_names[i];
+    if (!dir || dir->scans < DIR_NAMES_MIN_SCANS) goto done;
+    dir->last_use = ++dir_names_clock;
+    if ((!dir->wd || dir->count > 2 * dir->size) && !read_dir_names( dir, root_fd, unix_name ))
+    {
+        dev_t dev = dir->dev;
+        ino_t ino = dir->ino;
+
+        forget_dir_names( dir );
+        dir->dev = dev;
+        dir->ino = ino;
+        dir->scans = -1;
+        dir->last_use = dir_names_clock;
+        goto done;
+    }
+
+    for (i = 0; i < length; i++) upper[i] = ntdll_towupper( name[i] );
+    for (entry = *get_dir_name_bucket( dir, upper, length ); entry; entry = entry->next)
+        if (entry->len == length && !memcmp( entry->upper, upper, length * sizeof(WCHAR) )) break;
+    if (entry) strcpy( found, entry->name );
+    *status = entry ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+    ret = TRUE;
+
+done:
+    server_leave_uninterrupted_section( &dir_names_mutex, &sigset );
+    return ret;
+}
+
+/* A folder was read for a name. */
+static void count_dir_scan( const struct stat *st, unsigned int entries )
+{
+    struct dir_names *dir = &dir_names[0];
+    sigset_t sigset;
+    int i;
+
+    if (entries < DIR_NAMES_MIN_ENTRIES) return;
+    server_enter_uninterrupted_section( &dir_names_mutex, &sigset );
+    for (i = 0; i < DIR_NAMES_MAX; i++)
+    {
+        if (dir_names[i].scans && dir_names[i].ino == st->st_ino && dir_names[i].dev == st->st_dev) break;
+        if (dir_names[i].last_use < dir->last_use) dir = &dir_names[i];
+    }
+    if (i < DIR_NAMES_MAX) dir = &dir_names[i];
+    else
+    {
+        forget_dir_names( dir );
+        dir->dev = st->st_dev;
+        dir->ino = st->st_ino;
+    }
+    dir->last_use = ++dir_names_clock;
+    if (dir->scans >= 0) dir->scans++;
+    server_leave_uninterrupted_section( &dir_names_mutex, &sigset );
+}
+
+#else
+
+static BOOL find_in_dir_names( int root_fd, const char *unix_name, const struct stat *st, const WCHAR *name, int length,
+                               char *found, NTSTATUS *status )
+{
+    return FALSE;
+}
+
+static void count_dir_scan( const struct stat *st, unsigned int entries )
+{
+}
+
+#endif
+
+
 /***********************************************************************
  *           find_file_in_dir
  *
@@ -3009,6 +3321,8 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     BOOLEAN is_name_8_dot_3;
     DIR *dir;
     struct dirent *de;
+    unsigned int entries = 0;
+    NTSTATUS status;
     struct stat st;
     int fd, ret;
 
@@ -3032,6 +3346,16 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
 #ifndef VFAT_IOCTL_READDIR_BOTH
     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
 #endif
+
+    /* only a name with a tilde there can be one that hash_short_file_name made */
+    memset( &st, 0, sizeof(st) );
+    if (!(length >= 8 && name[4] == '~') && !fstatat( root_fd, unix_name, &st, 0 ) &&
+        find_in_dir_names( root_fd, unix_name, &st, name, length, unix_name + pos, &status ))
+    {
+        if (status) goto not_found;
+        unix_name[pos - 1] = '/';
+        return STATUS_SUCCESS;
+    }
 
     if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
 
@@ -3095,11 +3419,13 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     unix_name[pos - 1] = '/';
     while ((de = readdir( dir )))
     {
+        entries++;
         ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
         if (ret == length && !wcsnicmp( buffer, name, ret ))
         {
             strcpy( unix_name + pos, de->d_name );
             closedir( dir );
+            if (st.st_ino) count_dir_scan( &st, entries );
             return STATUS_SUCCESS;
         }
 
@@ -3118,6 +3444,7 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         }
     }
     closedir( dir );
+    if (st.st_ino) count_dir_scan( &st, entries );
 
 not_found:
     unix_name[pos - 1] = 0;
@@ -7333,6 +7660,109 @@ NTSTATUS WINAPI NtFlushBuffersFile( HANDLE handle, IO_STATUS_BLOCK *io )
 }
 
 
+/* copies at most length bytes; the kernel does it where it can, without the data coming here, and a file system that shares
+ * the blocks of a copy (btrfs, XFS) or a file server need not even do that */
+static ssize_t copy_file_chunk( int source, int dest, size_t length, off_t source_offset, off_t dest_offset )
+{
+    size_t done = 0;
+    char *buffer;
+    ssize_t ret = 0;
+    struct stat st1, st2;
+
+    /* parts of one file that overlap: Linux does not copy those, and the loop below would copy what it has written */
+    if (!fstat( source, &st1 ) && !fstat( dest, &st2 ) && st1.st_dev == st2.st_dev && st1.st_ino == st2.st_ino &&
+        source_offset < dest_offset + (off_t)length && dest_offset < source_offset + (off_t)length)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+
+#ifdef __linux__
+    while (done < length)
+    {
+        loff_t from = source_offset + done, to = dest_offset + done;
+
+        ret = syscall( __NR_copy_file_range, source, &from, dest, &to, length - done, 0 );
+        if (ret > 0) done += ret;
+        else if (ret == -1 && errno == EINTR) continue;
+        /* the end, two file systems, or none that can: the ordinary way finds out, and has the error */
+        else break;
+    }
+    if (done == length) return done;
+#endif
+
+    if (!(buffer = malloc( 65536 )))
+    {
+        errno = ENOMEM;
+        return -1;
+    }
+    while (done < length)
+    {
+        size_t part = min( length - done, 65536 ), written;
+
+        while ((ret = pread( source, buffer, part, source_offset + done )) == -1 && errno == EINTR) ;
+        if (ret <= 0) break;
+        part = ret;
+        for (written = 0; written < part; written += ret)
+        {
+            while ((ret = pwrite( dest, buffer + written, part - written, dest_offset + done + written )) == -1 && errno == EINTR) ;
+            if (ret == 0) errno = ENOSPC;
+            if (ret <= 0)
+            {
+                free( buffer );
+                return -1;
+            }
+        }
+        done += part;
+        ret = part;
+    }
+    free( buffer );
+    return ret == -1 ? -1 : done;
+}
+
+
+/******************************************************************************
+ *              NtCopyFileChunk   (NTDLL.@)
+ *
+ * What CopyFile uses on Windows 11. The keys of locked parts are not looked at, nor are locks by NtReadFile.
+ */
+NTSTATUS WINAPI NtCopyFileChunk( HANDLE source, HANDLE dest, HANDLE event, IO_STATUS_BLOCK *io, ULONG length,
+                                 LARGE_INTEGER *source_offset, LARGE_INTEGER *dest_offset,
+                                 ULONG *source_key, ULONG *dest_key, ULONG flags )
+{
+    enum server_fd_type source_type, dest_type;
+    int source_fd, dest_fd, source_close, dest_close;
+    unsigned int status;
+    ssize_t ret;
+
+    TRACE( "(%p,%p,%p,%p,0x%08x,%p,%p,%p,%p,0x%08x)\n", source, dest, event, io, length, source_offset, dest_offset,
+           source_key, dest_key, flags );
+
+    if (!io || !source_offset || !dest_offset || !virtual_check_buffer_for_write( io, sizeof(*io) )) return STATUS_ACCESS_VIOLATION;
+    if (source_offset->QuadPart < 0 || source_offset->QuadPart > (~(ULONGLONG)0 >> 1) - length ||
+        dest_offset->QuadPart < 0 || dest_offset->QuadPart > (~(ULONGLONG)0 >> 1) - length) return STATUS_INVALID_PARAMETER;
+    if (flags) FIXME( "flags 0x%08x ignored\n", flags );
+
+    if ((status = server_get_unix_fd( source, FILE_READ_DATA, &source_fd, &source_close, &source_type, NULL ))) return status;
+    if (!(status = server_get_unix_fd( dest, FILE_WRITE_DATA, &dest_fd, &dest_close, &dest_type, NULL )))
+    {
+        if (source_type != FD_TYPE_FILE || dest_type != FD_TYPE_FILE) status = STATUS_NOT_SUPPORTED;
+        else
+        {
+            ret = copy_file_chunk( source_fd, dest_fd, length, source_offset->QuadPart, dest_offset->QuadPart );
+            if (ret == -1) status = errno_to_status( errno );
+            else if (!ret && length) status = STATUS_END_OF_FILE;
+            io->Status = status;
+            io->Information = ret == -1 ? 0 : ret;
+            if (event && ret != -1) NtSetEvent( event, NULL );
+        }
+        if (dest_close) close( dest_fd );
+    }
+    if (source_close) close( source_fd );
+    return status;
+}
+
+
 /******************************************************************************
  *              NtFlushBuffersFileEx   (NTDLL.@)
  */
@@ -7981,6 +8411,7 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
         static const WCHAR ntfsW[] = {'N','T','F','S'};
         static const WCHAR cdfsW[] = {'C','D','F','S'};
         static const WCHAR udfW[] = {'U','D','F'};
+        static const WCHAR exfatW[] = {'e','x','F','A','T'};
 
         FILE_FS_ATTRIBUTE_INFORMATION *info = buffer;
         struct mountmgr_unix_drive drive;
@@ -8010,6 +8441,9 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
                     break;
                 case 0x4d44:
                     fs_type = MOUNTMGR_FS_TYPE_FAT32;
+                    break;
+                case 0x2011bab0:
+                    fs_type = MOUNTMGR_FS_TYPE_EXFAT;
                     break;
                 }
 #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
@@ -8050,6 +8484,12 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
             info->MaximumComponentNameLength = 255;
             info->FileSystemNameLength = min( sizeof(fat32W), length - offsetof( FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName ) );
             memcpy(info->FileSystemName, fat32W, info->FileSystemNameLength);
+            break;
+        case MOUNTMGR_FS_TYPE_EXFAT:
+            info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK;
+            info->MaximumComponentNameLength = 255;
+            info->FileSystemNameLength = min( sizeof(exfatW), length - offsetof( FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName ) );
+            memcpy(info->FileSystemName, exfatW, info->FileSystemNameLength);
             break;
         default:
             info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_PERSISTENT_ACLS |

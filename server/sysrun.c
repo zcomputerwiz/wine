@@ -1401,7 +1401,7 @@ static int remove_in_place( const struct place *place, int is_dir )
 /* The file of a handle that is removed when it is closed; the client may be gone. For one that was opened with the group, and
  * only while its name still leads to it. Returns 0 when this is not such a place: the user's rights decide then. In session 0
  * for every file, and nothing else is tried. */
-int sysrun_remove_closed( const char *path, int note, dev_t dev, ino_t ino )
+int sysrun_remove_closed( const char *path, int note, dev_t dev, ino_t ino, int link )
 {
     struct place place;
     struct stat st, st_target;
@@ -1427,7 +1427,7 @@ int sysrun_remove_closed( const char *path, int note, dev_t dev, ino_t ino )
         if (find_users_place( path, 0, &place )) return 0;
         if ((raised = user_can_change_folder( place.dir ) ? sysrun_raise() : 0) &&
             !fstatat( place.dir, place.leaf, &st, 0 ) && st.st_dev == dev && st.st_ino == ino)
-            unlinkat( place.dir, place.leaf, S_ISDIR( st.st_mode ) ? AT_REMOVEDIR : 0 );
+            unlinkat( place.dir, place.leaf, S_ISDIR( st.st_mode ) && !link ? AT_REMOVEDIR : 0 );
         sysrun_drop( raised );
         close_place( &place );
         return raised;
@@ -1440,9 +1440,35 @@ int sysrun_remove_closed( const char *path, int note, dev_t dev, ino_t ino )
     }
     /* (the name of a link stands for the link, the inode is that of what it leads to) */
     if (!fstatat( place.dir, place.leaf, &st, 0 ) && st.st_dev == dev && st.st_ino == ino)
-        remove_in_place( &place, S_ISDIR( st.st_mode ) );
+        remove_in_place( &place, S_ISDIR( st.st_mode ) && !link );
     drop_place( &place );
     return 1;
+}
+
+/* Whether sysrun_remove_closed may remove the file of an elevated program, by the rights on its folder. Where that says no, the
+ * user's rights decide. (An entry of root's in a sticky folder of the machine's counts as removable, and is not.) */
+int sysrun_can_remove( const char *path, int note )
+{
+    struct place place;
+    struct stat st;
+    int raised, ret;
+
+    if (note == SYSRUN_FD_USERS)
+    {
+        if (find_users_place( path, 0, &place )) return 0;
+        ret = !fstat( place.dir, &st ) && st.st_uid == user_uid;
+        close_place( &place );
+        return ret;
+    }
+    if (note != SYSRUN_FD_MACHINE || !(raised = sysrun_raise())) return 0;
+    if (find_place( path, 0, &place ))
+    {
+        sysrun_drop( raised );
+        return 0;
+    }
+    ret = !faccessat( place.dir, ".", W_OK | X_OK, AT_EACCESS );
+    drop_place( &place );
+    return ret;
 }
 
 /* rmdir or unlink of an entry that is not the machine root's */

@@ -38,6 +38,7 @@
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include "wlr-data-control-unstable-v1-client-protocol.h"
+#include "wlr-screencopy-unstable-v1-client-protocol.h"
 #include "xdg-toplevel-icon-v1-client-protocol.h"
 #include "pointer-warp-v1-client-protocol.h"
 #include "alpha-modifier-v1-client-protocol.h"
@@ -66,6 +67,7 @@
 
 extern char *process_name;
 extern struct wayland process_wayland;
+extern const struct user_driver_funcs waylanddrv_funcs;
 
 /**********************************************************************
  *          Definitions for wayland types
@@ -194,6 +196,7 @@ struct wayland
     struct zwp_relative_pointer_manager_v1 *zwp_relative_pointer_manager_v1;
     struct zwp_text_input_manager_v3 *zwp_text_input_manager_v3;
     struct zwlr_data_control_manager_v1 *zwlr_data_control_manager_v1;
+    struct zwlr_screencopy_manager_v1 *zwlr_screencopy_manager_v1;
     struct wl_data_device_manager *wl_data_device_manager;
     struct xdg_toplevel_icon_manager_v1 *xdg_toplevel_icon_manager_v1;
     struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1;
@@ -202,6 +205,7 @@ struct wayland
     struct wp_color_manager_v1 *wp_color_manager_v1;
     struct xx_zone_manager_v1 *zone_manager;
     struct wex_window_manager_v1 *wex_manager;
+    struct wex_window_manager_v1 *wex_pointer_manager;  /* bound at 25, for get_pointer_position only */
     uint32_t wex_manager_id, wex_manager_version;  /* its global, bound again at 17 for layer effects */
     struct xx_zone_v1 *zone;
     int zone_width, zone_height;
@@ -290,6 +294,7 @@ struct wayland_client_surface
     RECT wex_render_rect;
     struct wp_viewport *wp_viewport;
     struct wp_color_management_surface_v1 *color_management;
+    BOOL argb;                               /* its frames keep their alpha (dcomp_target_wants_argb) */
 };
 
 extern struct wayland_client_surface *impl_from_client_surface(struct client_surface *client);
@@ -454,6 +459,7 @@ BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct
 BOOL wayland_layer_query(void *layer, unsigned int attribute, int *value);
 void wayland_layer_destroy(void *layer);
 HWND wayland_keyboard_get_focused_hwnd(void);
+void wayland_keyboard_press_entered_modifiers(void);
 
 /**********************************************************************
  *          Wayland output
@@ -462,6 +468,19 @@ HWND wayland_keyboard_get_focused_hwnd(void);
 BOOL wayland_output_create(uint32_t id, uint32_t version);
 void wayland_output_destroy(struct wayland_output *output);
 void wayland_output_use_xdg_extension(struct wayland_output *output);
+
+/* a picture of an output (wayland_screen.c) */
+struct wayland_output_capture
+{
+    RECT monitor;  /* in Win32's physical pixels */
+    int transform;
+    struct zwlr_screencopy_frame_v1 *frame;
+    struct wayland_shm_buffer *buffer;
+    BOOL done, ready, y_invert;
+};
+unsigned int wayland_output_capture_rect(const RECT *rect, struct zwlr_screencopy_manager_v1 *manager,
+                                         const struct zwlr_screencopy_frame_v1_listener *listener,
+                                         struct wayland_output_capture *captures, unsigned int max);
 
 /**********************************************************************
  *          Wayland surface
@@ -491,6 +510,7 @@ POINT map_point_to_surface(struct wayland_surface *surface, POINT point);
 RECT map_rect_from_surface(struct wayland_surface *surface, RECT rect);
 POINT map_point_from_surface(struct wayland_surface *surface, POINT point);
 BOOL wayland_output_layout_map(POINT in, BOOL to_logical, double scale, POINT *out);
+BOOL wayland_output_point_from_layout(double x, double y, POINT *out);
 UINT wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *output_id, UINT *scale);
 void wayland_surface_update_scale(HWND hwnd);
 void wayland_surfaces_choose_scale(void);
@@ -619,6 +639,10 @@ RGNDATA *get_region_data(HRGN region);
  */
 
 LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+BOOL WAYLAND_CreateDC(PHYSDEV *pdev, LPCWSTR device, LPCWSTR output, const DEVMODEW *devmode);
+BOOL WAYLAND_DeleteDC(PHYSDEV dev);
+DWORD WAYLAND_GetImage(PHYSDEV dev, BITMAPINFO *info, struct gdi_image_bits *bits, struct bitblt_coords *src);
+BOOL WAYLAND_GetCursorPos(LPPOINT pos);
 BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset);
 LRESULT WAYLAND_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 void WAYLAND_DestroyWindow(HWND hwnd);
@@ -639,6 +663,7 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
 struct client_surface *WAYLAND_CreateClientSurface(HWND hwnd, int pixel_format, BOOL raw);
 BOOL WAYLAND_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface);
 UINT WAYLAND_VulkanInit(UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs);
+BOOL wayland_format_has_alpha(int format);
 UINT WAYLAND_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs);
 
 #endif /* __WINE_WAYLANDDRV_H */
