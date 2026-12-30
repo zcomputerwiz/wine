@@ -7233,6 +7233,95 @@ NTSTATUS WINAPI NtFlushBuffersFile( HANDLE handle, IO_STATUS_BLOCK *io )
 }
 
 
+/* copies at most length bytes; the kernel does it where it can, without the data coming here, and a file system that shares
+ * the blocks of a copy (btrfs, XFS) or a file server need not even do that */
+static ssize_t copy_file_chunk( int source, int dest, size_t length, off_t source_offset, off_t dest_offset )
+{
+    size_t done = 0;
+    char *buffer;
+    ssize_t ret;
+
+#ifdef __linux__
+    while (done < length)
+    {
+        loff_t from = source_offset + done, to = dest_offset + done;
+
+        ret = syscall( __NR_copy_file_range, source, &from, dest, &to, length - done, 0 );
+        if (ret > 0) done += ret;
+        else if (ret == -1 && errno == EINTR) continue;
+        /* the end, two file systems, or none that can: the ordinary way finds out, and has the error */
+        else break;
+    }
+    if (done == length) return done;
+#endif
+
+    if (!(buffer = malloc( 65536 ))) return -1;
+    while (done < length)
+    {
+        size_t part = min( length - done, 65536 ), written;
+
+        while ((ret = pread( source, buffer, part, source_offset + done )) == -1 && errno == EINTR) ;
+        if (ret <= 0) break;
+        part = ret;
+        for (written = 0; written < part; written += ret)
+        {
+            while ((ret = pwrite( dest, buffer + written, part - written, dest_offset + done + written )) == -1 && errno == EINTR) ;
+            if (ret == 0) errno = ENOSPC;
+            if (ret <= 0)
+            {
+                free( buffer );
+                return -1;
+            }
+        }
+        done += part;
+        ret = part;
+    }
+    free( buffer );
+    return ret == -1 ? -1 : done;
+}
+
+
+/******************************************************************************
+ *              NtCopyFileChunk   (NTDLL.@)
+ *
+ * What CopyFile uses on Windows 11. The keys of locked parts are not looked at, nor are locks by NtReadFile.
+ */
+NTSTATUS WINAPI NtCopyFileChunk( HANDLE source, HANDLE dest, HANDLE event, IO_STATUS_BLOCK *io, ULONG length,
+                                 LARGE_INTEGER *source_offset, LARGE_INTEGER *dest_offset,
+                                 ULONG *source_key, ULONG *dest_key, ULONG flags )
+{
+    enum server_fd_type source_type, dest_type;
+    int source_fd, dest_fd, source_close, dest_close;
+    unsigned int status;
+    ssize_t ret;
+
+    TRACE( "(%p,%p,%p,%p,0x%08x,%p,%p,%p,%p,0x%08x)\n", source, dest, event, io, length, source_offset, dest_offset,
+           source_key, dest_key, flags );
+
+    if (!io || !source_offset || !dest_offset) return STATUS_ACCESS_VIOLATION;
+    if (source_offset->QuadPart < 0 || dest_offset->QuadPart < 0) return STATUS_INVALID_PARAMETER;
+    if (flags) FIXME( "flags 0x%08x ignored\n", flags );
+
+    if ((status = server_get_unix_fd( source, FILE_READ_DATA, &source_fd, &source_close, &source_type, NULL ))) return status;
+    if (!(status = server_get_unix_fd( dest, FILE_WRITE_DATA, &dest_fd, &dest_close, &dest_type, NULL )))
+    {
+        if (source_type != FD_TYPE_FILE || dest_type != FD_TYPE_FILE) status = STATUS_NOT_SUPPORTED;
+        else
+        {
+            ret = copy_file_chunk( source_fd, dest_fd, length, source_offset->QuadPart, dest_offset->QuadPart );
+            if (ret == -1) status = errno_to_status( errno );
+            else if (!ret && length) status = STATUS_END_OF_FILE;
+            io->Status = status;
+            io->Information = ret == -1 ? 0 : ret;
+            if (event && !status) NtSetEvent( event, NULL );
+        }
+        if (dest_close) close( dest_fd );
+    }
+    if (source_close) close( source_fd );
+    return status;
+}
+
+
 /******************************************************************************
  *              NtFlushBuffersFileEx   (NTDLL.@)
  */

@@ -519,7 +519,8 @@ static BOOL copy_file( const WCHAR *source, const WCHAR *dest, COPYFILE2_EXTENDE
     FILE_BASIC_INFORMATION info;
     IO_STATUS_BLOCK io;
     DWORD count;
-    BOOL ret = FALSE;
+    BOOL ret = FALSE, by_system = TRUE;
+    NTSTATUS status;
     char *buffer;
 
     if (progress)
@@ -607,11 +608,26 @@ static BOOL copy_file( const WCHAR *source, const WCHAR *dest, COPYFILE2_EXTENDE
             goto done;
         }
         if (action == PROGRESS_QUIET) routine = NULL;
+        if (by_system)
+        {
+            status = NtCopyFileChunk( h1, h2, 0, &io, chunk_size, &done, &done, NULL, NULL, 0 );
+            if (status && status != STATUS_END_OF_FILE)
+            {
+                if (done.QuadPart)
+                {
+                    set_ntstatus( status );
+                    goto done;
+                }
+                by_system = FALSE;  /* not two files, or something that will be found out below */
+                continue;
+            }
+            count = status ? 0 : io.Information;
+        }
         /* a source that cannot be read to its end is no copy, and must not be deleted by a move */
-        if (!ReadFile( h1, buffer, buffer_size, &count, NULL ) && GetLastError() != ERROR_HANDLE_EOF) goto done;
+        else if (!ReadFile( h1, buffer, buffer_size, &count, NULL ) && GetLastError() != ERROR_HANDLE_EOF) goto done;
         done.QuadPart += count;
         error = count;
-        while (count != 0)
+        while (count != 0 && !by_system)
         {
             DWORD res;
             if (!WriteFile( h2, p, count, &res, NULL )) goto done;

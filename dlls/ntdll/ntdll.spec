@@ -187,6 +187,7 @@
 @ stdcall -syscall=0x0043 NtContinue(ptr long)
 @ stdcall -syscall NtContinueEx(ptr ptr)
 @ stdcall -syscall NtConvertBetweenAuxiliaryCounterAndPerformanceCounter(long ptr ptr ptr)
+@ stdcall -syscall NtCopyFileChunk(long long long ptr long ptr ptr ptr ptr long)
 @ stdcall -syscall=0x00a6 NtCreateDebugObject(ptr long ptr long)
 @ stdcall -syscall NtCreateDirectoryObject(ptr long ptr)
 @ stdcall -syscall=0x0048 NtCreateEvent(ptr long ptr long long)
@@ -1290,6 +1291,7 @@
 @ stdcall -private ZwContinue(ptr long) NtContinue
 @ stdcall -private ZwContinueEx(ptr ptr) NtContinueEx
 @ stdcall -private ZwConvertBetweenAuxiliaryCounterAndPerformanceCounter(long ptr ptr ptr) NtConvertBetweenAuxiliaryCounterAndPerformanceCounter
+@ stdcall -private ZwCopyFileChunk(long long long ptr long ptr ptr ptr ptr long) NtCopyFileChunk
 @ stdcall -private ZwCreateDebugObject(ptr long ptr long) NtCreateDebugObject
 @ stdcall -private ZwCreateDirectoryObject(ptr long ptr) NtCreateDirectoryObject
 @ stdcall -private ZwCreateEvent(ptr long ptr long long) NtCreateEvent
