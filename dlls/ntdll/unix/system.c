@@ -4470,6 +4470,7 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
     char s[16], path[64];
     BOOL found_ac = FALSE;
     LONG64 voltage; /* microvolts */
+    LONG power, rate = 0; /* milliwatts */
 
     bs->AcOnLine = TRUE;
     if (!d) return STATUS_SUCCESS;
@@ -4497,28 +4498,37 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
         else if (strcmp(s, "Battery\n") == 0)
         {
             if (!get_sys_str(path, "status", s)) continue;
-            if (bs->BatteryPresent)
+            bs->BatteryPresent = TRUE;
+            if (strcmp(s, "Charging\n") == 0) bs->Charging = TRUE;
+            if (strcmp(s, "Discharging\n") == 0) bs->Discharging = TRUE;
+            /* a driver has the energy in microwatt hours, or the charge in microampere hours */
+            if (get_sys_str(path, "energy_full", s))
             {
-                FIXME("Multiple batteries found, only reporting on the first\n");
+                bs->MaxCapacity += atoi(s) / 1000;
+                bs->RemainingCapacity += get_sys_int(path, "energy_now") / 1000;
+                power = get_sys_int(path, "power_now") / 1000;
             }
             else
             {
-                bs->Charging = (strcmp(s, "Charging\n") == 0);
-                bs->Discharging = (strcmp(s, "Discharging\n") == 0);
-                bs->BatteryPresent = TRUE;
                 voltage = get_sys_int(path, "voltage_now");
-                bs->MaxCapacity = get_sys_int(path, "charge_full") * voltage / 1e9;
-                bs->RemainingCapacity = get_sys_int(path, "charge_now") * voltage / 1e9;
-                bs->Rate = -get_sys_int(path, "current_now") * voltage / 1e9;
-                if (!bs->Charging && (LONG)bs->Rate < 0)
-                    bs->EstimatedTime = 3600 * bs->RemainingCapacity / -(LONG)bs->Rate;
-                else
-                    bs->EstimatedTime = ~0u;
+                bs->MaxCapacity += get_sys_int(path, "charge_full") * voltage / 1e9;
+                bs->RemainingCapacity += get_sys_int(path, "charge_now") * voltage / 1e9;
+                power = get_sys_int(path, "current_now") * voltage / 1e9;
             }
+            rate += abs(power);
         }
     }
 
     closedir(d);
+    /* a supply by USB-C is no "Mains" */
+    if (!found_ac && bs->Discharging) bs->AcOnLine = FALSE;
+    /* one may charge while the other waits, but none charges while another one feeds the computer */
+    if (bs->Discharging) bs->Charging = FALSE;
+    if (bs->BatteryPresent)
+    {
+        bs->Rate = bs->Charging ? rate : -rate;
+        bs->EstimatedTime = !bs->Charging && rate ? 3600 * (LONG64)bs->RemainingCapacity / rate : ~0u;
+    }
     return STATUS_SUCCESS;
 }
 
