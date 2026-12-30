@@ -36,8 +36,12 @@
 # include <SDL.h>
 #endif
 
+#include <poll.h>
 #include <pthread.h>
 #include <time.h>
+#ifdef HAVE_SYS_INOTIFY_H
+# include <sys/inotify.h>
+#endif
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -61,9 +65,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(hid);
 #ifdef SONAME_LIBSDL2
 
 static pthread_mutex_t sdl_cs = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t sdl_idle_cond;  /* wakes the idle wait of sdl_bus_wait; CLOCK_MONOTONIC, set up in sdl_bus_init */
-static BOOL sdl_idle_cond_ready;
-static BOOL sdl_stopping;
+static int sdl_wake_pipe[2] = {-1, -1};  /* wakes the idle wait of sdl_bus_wait */
+static int sdl_device_watch = -1;        /* tells of new device files, -1 if SDL has to be asked all the time */
+static LONGLONG sdl_look_from, sdl_look_until; /* a device file is new: SDL is asked for new devices then, CLOCK_MONOTONIC in ms */
 static const struct bus_options *options;
 
 static void *sdl_handle = NULL;
@@ -1078,6 +1082,62 @@ static void process_device_event(SDL_Event *event)
     pthread_mutex_unlock(&sdl_cs);
 }
 
+/* From the last change to a device file until SDL is asked, and for how long. udev's rules run first, and logind gives the user access. Without udev
+ * SDL opens a new file once, and does not try again. */
+#define SDL_LOOK_DELAY 500
+#define SDL_LOOK_TIME  5000
+
+static LONGLONG monotonic_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * (LONGLONG)1000 + now.tv_nsec / 1000000;
+}
+
+#if defined(HAVE_SYS_INOTIFY_H) && defined(__linux__)
+
+static void sdl_watch_devices(void)
+{
+    if (sdl_device_watch == -1) sdl_device_watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (sdl_device_watch == -1) return;
+    if (inotify_add_watch(sdl_device_watch, "/dev", IN_CREATE | IN_ATTRIB) == -1)
+    {
+        close(sdl_device_watch);
+        sdl_device_watch = -1;
+        return;
+    }
+    inotify_add_watch(sdl_device_watch, "/dev/input", IN_CREATE | IN_ATTRIB);  /* not there without any input device */
+}
+
+/* reads what has happened to device files; returns whether one of them may be a game controller */
+static BOOL sdl_devices_changed(void)
+{
+    char buffer[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    const struct inotify_event *event;
+    BOOL changed = FALSE;
+    ssize_t size, pos;
+
+    while ((size = read(sdl_device_watch, buffer, sizeof(buffer))) > 0)
+    {
+        for (pos = 0; pos < size; pos += sizeof(*event) + event->len)
+        {
+            event = (const struct inotify_event *)(buffer + pos);
+            if ((event->mask & IN_Q_OVERFLOW) || (event->len && (!strcmp(event->name, "input") || !strncmp(event->name, "event", 5) ||
+                                                                !strncmp(event->name, "js", 2) || !strncmp(event->name, "hidraw", 6))))
+                changed = TRUE;
+        }
+    }
+    if (changed) sdl_watch_devices();  /* the folder "input" may be new */
+    return changed;
+}
+
+#else
+
+static void sdl_watch_devices(void) {}
+static BOOL sdl_devices_changed(void) { return TRUE; }
+
+#endif
+
 NTSTATUS sdl_bus_init(void *args)
 {
     const char *mapping;
@@ -1170,19 +1230,22 @@ NTSTATUS sdl_bus_init(void *args)
         goto failed;
     }
 
-    pthread_mutex_lock(&sdl_cs);
-    if (!sdl_idle_cond_ready)
+    if (sdl_wake_pipe[0] == -1)
     {
-        pthread_condattr_t attr;
-        /* a deadline on the wall clock would wait out a backward step of it (the time is set after boot) */
-        pthread_condattr_init(&attr);
-        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-        pthread_cond_init(&sdl_idle_cond, &attr);
-        pthread_condattr_destroy(&attr);
-        sdl_idle_cond_ready = TRUE;
+        if (pipe(sdl_wake_pipe) == -1)
+        {
+            ERR("pipe failed: %s\n", strerror(errno));
+            goto failed;
+        }
+        for (i = 0; i < 2; i++)
+        {
+            fcntl(sdl_wake_pipe[i], F_SETFD, FD_CLOEXEC);
+            fcntl(sdl_wake_pipe[i], F_SETFL, O_NONBLOCK);
+        }
     }
-    sdl_stopping = FALSE;
-    pthread_mutex_unlock(&sdl_cs);
+    sdl_watch_devices();
+    sdl_look_from = 0;
+    sdl_look_until = monotonic_ms() + SDL_LOOK_TIME;
     pSDL_JoystickEventState(SDL_ENABLE);
     pSDL_GameControllerEventState(SDL_ENABLE);
 
@@ -1212,11 +1275,15 @@ failed:
 }
 
 /* SDL2 implements SDL_WaitEventTimeout() as a loop of 1 ms sleeps, about 1000 wakeups a second. That is only worth it
- * while a device is served (effects are checked every 10 ms); with no device in our own list the loop polls SDL (which
- * is where its hotplug events come from) every 100 ms instead, and sdl_bus_stop wakes it at once. */
+ * while a device is served (effects are checked every 10 ms). With no device in our own list the loop waits for a new device
+ * file, asks SDL every 100 ms for some seconds after that (SDL looks for devices only when it is asked), and waits again;
+ * sdl_bus_stop wakes it at once. Where the device files cannot be watched it asks every 100 ms for ever. */
 static int sdl_next_event(SDL_Event *event)
 {
-    struct timespec until;
+    struct pollfd fds[2] = {{sdl_wake_pipe[0], POLLIN}, {sdl_device_watch, POLLIN}};
+    LONGLONG now;
+    char buffer[16];
+    int timeout;
     BOOL idle;
 
     pthread_mutex_lock(&sdl_cs);
@@ -1224,13 +1291,24 @@ static int sdl_next_event(SDL_Event *event)
     pthread_mutex_unlock(&sdl_cs);
     if (!idle) return pSDL_WaitEventTimeout(event, 10);
 
-    if (pSDL_PollEvent(event)) return 1;
-    clock_gettime(CLOCK_MONOTONIC, &until);
-    until.tv_nsec += 100000000;
-    if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
-    pthread_mutex_lock(&sdl_cs);
-    if (!sdl_stopping) pthread_cond_timedwait(&sdl_idle_cond, &sdl_cs, &until);
-    pthread_mutex_unlock(&sdl_cs);
+    now = monotonic_ms();
+    if (now < sdl_look_from) timeout = sdl_look_from - now;
+    else
+    {
+        if (pSDL_PollEvent(event)) return 1;
+        timeout = sdl_device_watch == -1 || now < sdl_look_until ? 100 : -1;
+    }
+    poll(fds, ARRAY_SIZE(fds), timeout);
+    if (fds[0].revents & POLLIN)
+    {
+        while (read(sdl_wake_pipe[0], buffer, sizeof(buffer)) > 0) /* nothing */;
+        sdl_look_from = 0;
+    }
+    else if ((fds[1].revents & POLLIN) && sdl_devices_changed())
+    {
+        sdl_look_from = monotonic_ms() + SDL_LOOK_DELAY;
+        sdl_look_until = sdl_look_from + SDL_LOOK_TIME;
+    }
     return 0;
 }
 
@@ -1270,10 +1348,7 @@ NTSTATUS sdl_bus_stop(void *args)
         return STATUS_UNSUCCESSFUL;
     }
 
-    pthread_mutex_lock(&sdl_cs);
-    sdl_stopping = TRUE;
-    pthread_cond_broadcast(&sdl_idle_cond);
-    pthread_mutex_unlock(&sdl_cs);
+    if (write(sdl_wake_pipe[1], "", 1) == -1) WARN("write failed: %s\n", strerror(errno));
 
     return STATUS_SUCCESS;
 }
