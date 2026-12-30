@@ -73,7 +73,13 @@ void lock_order_acquire( enum wine_lock_kind lock, const char *func )
     int step;
 
     if (!TRACE_ON(lockorder)) return;
-    if (held_locks[lock].count++) return;
+    if (held_locks[lock].count++)
+    {
+        /* not recursive: it waits for itself, or a fault left it locked */
+        if (lock == WINE_LOCK_CLIENT_SURFACES || lock == WINE_LOCK_SURFACE_LIST)
+            ERR( "%s takes %s again, which the thread has already (by %s)\n", func, lock_names[lock], held_locks[lock].func );
+        return;
+    }
     held_locks[lock].func = func;
     for (i = 0; i < WINE_LOCK_COUNT; i++)
     {

@@ -1191,6 +1191,12 @@ void window_surface_set_shape( struct window_surface *surface, HRGN shape_region
  *           register_window_surface
  *
  * Register a window surface in the global list, possibly replacing another one.
+ *
+ * Two threads that change a window at once (SetWindowRgn, UpdateLayeredWindow) replace its surface one after the other, with the
+ * user lock held, but get here in any order: the user lock cannot be held here, as a flush takes it with the list's lock held. A
+ * surface can so be replaced before it is registered. The list has those that were registered more often than replaced: else one
+ * that is freed stayed in it, the next use of the list faulted with the lock held, and every window of the process stood still
+ * (B283, BGFX-38).
  */
 void register_window_surface( struct window_surface *old, struct window_surface *new )
 {
@@ -1198,30 +1204,8 @@ void register_window_surface( struct window_surface *old, struct window_surface 
     if (new == &dummy_surface) new = NULL;
     if (old == new) return;
     lock_surfaces( __func__ );
-    /* a list operation on a surface that is not in the right state would fault with surfaces_lock held, and then every
-     * flush and every registration waits for it for good (B283): check, and skip with a warning */
-    if (old || new)
-    {
-        struct window_surface *surface;
-        BOOL old_found = !old, new_found = FALSE;
-
-        LIST_FOR_EACH_ENTRY( surface, &window_surfaces, struct window_surface, entry )
-        {
-            if (surface == old) old_found = TRUE;
-            if (surface == new) new_found = TRUE;
-        }
-        if (!old_found || new_found)
-        {
-            static LONG once;
-            if (!InterlockedExchange( &once, 1 ))
-                WARN( "surface %p to remove is %sregistered, surface %p to add is %sregistered\n",
-                      old, old_found ? "" : "not ", new, new_found ? "" : "not " );
-            if (!old_found) old = NULL;
-            if (new_found) new = NULL;
-        }
-    }
-    if (old) list_remove( &old->entry );
-    if (new) list_add_tail( &window_surfaces, &new->entry );
+    if (old && !--old->registered) list_remove( &old->entry );
+    if (new && ++new->registered == 1) list_add_tail( &window_surfaces, &new->entry );
     unlock_surfaces();
 }
 

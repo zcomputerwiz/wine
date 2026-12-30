@@ -314,6 +314,7 @@ struct window_surface
 {
     const struct window_surface_funcs *funcs; /* driver-specific implementations  */
     struct list                        entry; /* entry in global list managed by user32 */
+    int                                registered; /* in that list when 1; with the list's lock (register_window_surface) */
     LONG                               ref;   /* reference count */
     HWND                               hwnd;  /* window the surface was created for */
     RECT                               rect;  /* constant, no locking needed */
