@@ -157,6 +157,17 @@ BOOL undo_run(HWND hwnd);
 
 int file_operation_on_items(SHFILEOPSTRUCTW *op);
 
+/* thumbnail.c */
+#define THUMBNAIL_SIZE 96
+struct thumbnail_client;
+BOOL is_thumbnail_picture(const WCHAR *path);
+BOOL draw_picture(HDC hdc, const WCHAR *path, const RECT *rc);
+HBITMAP make_thumbnail(const WCHAR *path, BOOL folder, HICON icon);
+struct thumbnail_client *create_thumbnail_client(HWND hwnd, UINT msg);
+void reset_thumbnail_client(struct thumbnail_client *client, BOOL destroy);
+void request_thumbnail(struct thumbnail_client *client, int index, const WCHAR *path, BOOL folder);
+HBITMAP get_thumbnail_result(struct thumbnail_client *client, LPARAM lparam, int *index);
+
 /* shfldr_mycomp.c */
 void drive_type_name(const WCHAR *root, WCHAR *name, UINT size);
 

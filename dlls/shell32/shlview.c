@@ -158,6 +158,7 @@ typedef struct
         HIMAGELIST      thumbnails;     /* the pictures of the Thumbnails view */
         BOOL            drive_groups;   /* My Computer: its items in groups by the kind of drive */
         struct thumbnail *thumbnail_map; /* item -> picture */
+        struct thumbnail_client *thumbnail_client;
         UINT            thumbnail_count;
         HWND            preview;        /* Filmstrip: the picture of the selection above the thumbnails */
         BOOL            single_click;   /* Folder Options: single-click to open */
@@ -228,6 +229,7 @@ static inline IShellViewImpl *impl_from_IShellFolderViewDual3(IShellFolderViewDu
 #define SHV_FOLDER_CHANGED WM_USER + 0x1112   /* the folder changed on disk (watch_folder) */
 #define SHV_SETTINGS_CHANGED (WM_USER + 0x1113)   /* read the folder again after a changed folder option */
 #define SHV_ICON_READY (WM_USER + 0x1114)         /* async icon worker delivered a result */
+#define SHV_THUMBNAIL_READY (WM_USER + 0x1115)    /* thumbnail.c has made a picture */
 
 /*windowsx.h */
 #define GET_WM_COMMAND_ID(wp, lp)               LOWORD(wp)
@@ -357,13 +359,13 @@ static DWORD ViewModeToListStyle(UINT ViewMode);
 #define FCIDM_SHVIEW_FILMSTRIP 0x7193   /* Windows XP: picture folders */
 #define HAS_THUMBNAILS(mode) ((mode) == FVM_THUMBNAIL || (mode) == FVM_THUMBSTRIP)
 
-#define THUMBNAIL_SIZE 96
 
 struct thumbnail
 {
     LPCITEMIDLIST pidl;   /* the item's data in the list, NULL when the picture's place is free */
     int index;            /* its picture */
     BOOL changed;         /* the item has other contents now: draw it again */
+    BOOL has_picture;   /* not the icon */
 };
 
 static void free_thumbnails(IShellViewImpl *This)
@@ -371,162 +373,37 @@ static void free_thumbnails(IShellViewImpl *This)
     free(This->thumbnail_map);
     This->thumbnail_map = NULL;
     This->thumbnail_count = 0;
+    reset_thumbnail_client(This->thumbnail_client, FALSE);
     if (This->thumbnails) ImageList_RemoveAll(This->thumbnails);
 }
 
-static BOOL is_picture(const WCHAR *path)
+/* until its own picture is there, or when it has none */
+static HBITMAP make_icon_thumbnail(IShellViewImpl *This, LPCITEMIDLIST pidl)
 {
-    static const WCHAR *exts[] = { L".bmp", L".dib", L".jpg", L".jpeg", L".jpe", L".gif", L".png", L".tif", L".tiff",
-                                   L".ico", L".emf", L".wmf" };
-    const WCHAR *ext = PathFindExtensionW(path);
-    UINT i;
-
-    for (i = 0; i < ARRAY_SIZE(exts); i++) if (!wcsicmp(ext, exts[i])) return TRUE;
-    return FALSE;
-}
-
-/* The picture of an item as Windows XP shows it in Thumbnails: an image scaled into a white square with a gray
- * frame, or the item's 48 pixel icon in that square. */
-/* a picture scaled into rc, smaller ones keeping their size */
-static BOOL draw_picture(HDC hdc, const WCHAR *path, const RECT *rc)
-{
-    GpImage *image;
-    GpGraphics *graphics;
-    UINT cx, cy, w, h, maxw = rc->right - rc->left, maxh = rc->bottom - rc->top;
-    BOOL drawn = FALSE;
-
-    if (GdipLoadImageFromFile(path, &image)) return FALSE;
-    if (!GdipGetImageWidth(image, &cx) && !GdipGetImageHeight(image, &cy) && cx && cy && !GdipCreateFromHDC(hdc, &graphics))
-    {
-        if (cx <= maxw && cy <= maxh) { w = cx; h = cy; }
-        else if ((ULONGLONG)cx * maxh >= (ULONGLONG)cy * maxw) { w = maxw; h = max(1, (UINT)((ULONGLONG)cy * maxw / cx)); }
-        else { h = maxh; w = max(1, (UINT)((ULONGLONG)cx * maxh / cy)); }
-        GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-        drawn = !GdipDrawImageRectI(graphics, image, rc->left + (maxw - w) / 2, rc->top + (maxh - h) / 2, w, h);
-        GdipDeleteGraphics(graphics);
-    }
-    GdipDisposeImage(image);
-    return drawn;
-}
-
-/* the folder icon as the shell shows folders: the one of Shell Icons (the genuine XP pack), else shell32's */
-static HICON folder_icon(int size)
-{
-    WCHAR value[MAX_PATH + 16] = {0}, *comma;
-    DWORD len = sizeof(value);
+    int index = icon_async_get_icon(This->icon_view, This->pSFParent, pidl);
+    IImageList *icons;
     HICON icon = NULL;
+    HBITMAP bitmap;
 
-    /* value 3: the index of the closed folder */
-    if (!RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Icons", L"3",
-                      RRF_RT_REG_SZ, NULL, value, &len) && (comma = wcsrchr(value, ',')))
+    if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, &IID_IImageList, (void **)&icons)))
     {
-        WCHAR file[MAX_PATH];
-        HMODULE module;
-        int id = _wtoi(comma + 1);
-
-        *comma = 0;
-        ExpandEnvironmentStringsW(value, file, ARRAY_SIZE(file));
-        if ((module = LoadLibraryExW(file, NULL, LOAD_LIBRARY_AS_DATAFILE)))
-        {
-            if (id < 0) icon = LoadImageW(module, MAKEINTRESOURCEW(-id), IMAGE_ICON, size, size, 0);
-            else PrivateExtractIconsW(file, id, size, size, &icon, NULL, 1, 0);
-            FreeLibrary(module);
-        }
+        IImageList_GetIcon(icons, index, ILD_TRANSPARENT, &icon);
+        IImageList_Release(icons);
     }
-    TRACE("Shell Icons folder: %s -> %p\n", debugstr_w(value), icon);
-    if (!icon) icon = LoadImageW(shell32_hInstance, MAKEINTRESOURCEW(IDI_SHELL_FOLDER), IMAGE_ICON, size, size, 0);
-    return icon;
-}
-
-/* Windows XP shows a folder in Thumbnails as a large folder holding small pictures of up to four of its pictures */
-static BOOL draw_folder_thumbnail(HDC hdc, const WCHAR *dir)
-{
-    WCHAR pattern[MAX_PATH], file[MAX_PATH];
-    WIN32_FIND_DATAW fd;
-    HANDLE find;
-    HICON icon;
-    int count = 0;
-
-    swprintf(pattern, ARRAY_SIZE(pattern), L"%s\\*", dir);
-    if ((find = FindFirstFileW(pattern, &fd)) == INVALID_HANDLE_VALUE) return FALSE;
-    /* the folder, as large as the thumbnail */
-    if ((icon = folder_icon(THUMBNAIL_SIZE - 8)))
-    {
-        DrawIconEx(hdc, 4, 4, icon, THUMBNAIL_SIZE - 8, THUMBNAIL_SIZE - 8, 0, NULL, DI_NORMAL);
-        DestroyIcon(icon);
-    }
-    do
-    {
-        RECT cell;
-        int col = count % 2, row = count / 2;
-
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !is_picture(fd.cFileName)) continue;
-        swprintf(file, ARRAY_SIZE(file), L"%s\\%s", dir, fd.cFileName);
-        /* two by two in the body of the folder */
-        SetRect(&cell, 18 + col * 31, 30 + row * 26, 18 + col * 31 + 29, 30 + row * 26 + 24);
-        if (draw_picture(hdc, file, &cell)) count++;
-    } while (count < 4 && FindNextFileW(find, &fd));
-    FindClose(find);
-    return TRUE;
-}
-
-static HBITMAP make_thumbnail(IShellViewImpl *This, LPCITEMIDLIST pidl)
-{
-    HDC screen = GetDC(NULL), hdc = CreateCompatibleDC(screen);
-    HBITMAP bitmap = CreateCompatibleBitmap(screen, THUMBNAIL_SIZE, THUMBNAIL_SIZE), old;
-    RECT rc = { 0, 0, THUMBNAIL_SIZE, THUMBNAIL_SIZE };
-    HBRUSH frame = CreateSolidBrush(RGB(0xd0, 0xd0, 0xbf));
-    WCHAR path[MAX_PATH] = {0};
-    BOOL drawn = FALSE;
-    STRRET str;
-
-    old = SelectObject(hdc, bitmap);
-    FillRect(hdc, &rc, GetStockObject(WHITE_BRUSH));
-    FrameRect(hdc, &rc, frame);
-    DeleteObject(frame);
-
-    if (SUCCEEDED(IShellFolder_GetDisplayNameOf(This->pSFParent, pidl, SHGDN_FORPARSING, &str)))
-        StrRetToBufW(&str, pidl, path, ARRAY_SIZE(path));
-    if (path[0] && !_ILIsFolder(pidl) && is_picture(path))
-    {
-        RECT inside = { 3, 3, THUMBNAIL_SIZE - 3, THUMBNAIL_SIZE - 3 };
-        drawn = draw_picture(hdc, path, &inside);
-    }
-    else if (path[0] && _ILIsFolder(pidl) && PathIsDirectoryW(path))
-    {
-        /* a folder shortcut such as My Pictures shows its target */
-        WCHAR target[MAX_PATH];
-        drawn = draw_folder_thumbnail(hdc, get_folder_shortcut_target(path, target) ? target : path);
-    }
-    if (!drawn)
-    {
-        IImageList *icons;
-        HICON icon = NULL;
-        int index = icon_async_get_icon(This->icon_view, This->pSFParent, pidl);
-
-        if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, &IID_IImageList, (void **)&icons)))
-        {
-            IImageList_GetIcon(icons, index, ILD_TRANSPARENT, &icon);
-            IImageList_Release(icons);
-        }
-        if (icon)
-        {
-            DrawIconEx(hdc, (THUMBNAIL_SIZE - 48) / 2, (THUMBNAIL_SIZE - 48) / 2, icon, 48, 48, 0, NULL, DI_NORMAL);
-            DestroyIcon(icon);
-        }
-    }
-    SelectObject(hdc, old);
-    DeleteDC(hdc);
-    ReleaseDC(NULL, screen);
+    bitmap = make_thumbnail(NULL, FALSE, icon);
+    if (icon) DestroyIcon(icon);
     return bitmap;
 }
 
-/* the index of an item's picture in the Thumbnails view, made when it is first shown */
-/* ponytail: linear search and made on the UI thread; a map and a worker thread when folders are large */
+/* The index of an item's picture in the Thumbnails view. A picture is asked for when the item is first shown, and made on another thread. */
+/* ponytail: linear search; a map when folders are large */
 static int thumbnail_index(IShellViewImpl *This, LPCITEMIDLIST pidl)
 {
     struct thumbnail *map;
+    WCHAR path[MAX_PATH] = {0};
     HBITMAP bitmap;
+    STRRET str;
+    BOOL folder;
     UINT i, place = This->thumbnail_count;
 
     for (i = 0; i < This->thumbnail_count; i++)
@@ -549,10 +426,17 @@ static int thumbnail_index(IShellViewImpl *This, LPCITEMIDLIST pidl)
     map = This->thumbnail_map + place;
     map->pidl = pidl;
     map->changed = FALSE;
-    bitmap = make_thumbnail(This, pidl);
-    if (map->index == -1) map->index = ImageList_Add(This->thumbnails, bitmap, NULL);
-    else ImageList_Replace(This->thumbnails, map->index, bitmap, NULL);
-    DeleteObject(bitmap);
+    if (map->index == -1)
+    {
+        map->has_picture = FALSE;
+        bitmap = make_icon_thumbnail(This, pidl);
+        map->index = ImageList_Add(This->thumbnails, bitmap, NULL);
+        DeleteObject(bitmap);
+    }
+    if (SUCCEEDED(IShellFolder_GetDisplayNameOf(This->pSFParent, pidl, SHGDN_FORPARSING, &str)))
+        StrRetToBufW(&str, pidl, path, ARRAY_SIZE(path));
+    folder = _ILIsFolder(pidl);
+    if (path[0] && (folder ? path[0] != ':' : is_thumbnail_picture(path))) request_thumbnail(This->thumbnail_client, map->index, path, folder);
     return map->index;
 }
 
@@ -585,13 +469,36 @@ static void refresh_item_thumbnail(void *ctx, LPCITEMIDLIST pidl, int row)
     {
         if (This->thumbnail_map[i].pidl == pidl)
         {
-            HBITMAP bitmap = make_thumbnail(This, pidl);
+            HBITMAP bitmap;
+
+            if (This->thumbnail_map[i].has_picture) return;
+            bitmap = make_icon_thumbnail(This, pidl);
             ImageList_Replace(This->thumbnails, This->thumbnail_map[i].index, bitmap, NULL);
             DeleteObject(bitmap);
             if (This->preview) InvalidateRect(This->preview, NULL, TRUE);
             return;
         }
     }
+}
+
+static int LV_FindItemByPidl(IShellViewImpl *This, LPCITEMIDLIST pidl);
+
+static void on_thumbnail_ready(IShellViewImpl *This, LPARAM lparam)
+{
+    HBITMAP bitmap;
+    int index, row;
+    UINT i;
+
+    if (!(bitmap = get_thumbnail_result(This->thumbnail_client, lparam, &index))) return;
+    for (i = 0; This->thumbnails && i < This->thumbnail_count; i++)
+    {
+        if (This->thumbnail_map[i].index != index || !This->thumbnail_map[i].pidl) continue;
+        ImageList_Replace(This->thumbnails, index, bitmap, NULL);
+        This->thumbnail_map[i].has_picture = TRUE;
+        if ((row = LV_FindItemByPidl(This, ILFindLastID(This->thumbnail_map[i].pidl))) != -1) SendMessageW(This->hWndList, LVM_REDRAWITEMS, row, row);
+        break;
+    }
+    DeleteObject(bitmap);
 }
 
 /* ---- Filmstrip ---- */
@@ -719,7 +626,7 @@ static void paint_preview(IShellViewImpl *This, HWND hwnd)
 
     GetClientRect(hwnd, &client);
     FillRect(hdc, &client, GetSysColorBrush(COLOR_WINDOW));
-    picture = preview_item(This, &index, path) && is_picture(path);
+    picture = preview_item(This, &index, path) && is_thumbnail_picture(path);
     SetRect(&area, 10, 10, client.right - 10, client.bottom - BUTTON_SIZE - 16);
     if (picture && area.right > area.left && area.bottom > area.top) draw_picture(hdc, path, &area);
     for (i = 0; i < BUTTON_COUNT; i++)
@@ -805,7 +712,7 @@ static LRESULT CALLBACK preview_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
                 SendMessageW(This->hWndList, LVM_SETITEMSTATE, next, (LPARAM)&item);
                 SendMessageW(This->hWndList, LVM_ENSUREVISIBLE, next, FALSE);
             }
-            else if (index >= 0 && is_picture(path)) rotate_picture(This, path, i == BUTTON_ROTATE_CW);
+            else if (index >= 0 && is_thumbnail_picture(path)) rotate_picture(This, path, i == BUTTON_ROTATE_CW);
             InvalidateRect(hwnd, NULL, TRUE);
         }
         return 0;
@@ -1625,6 +1532,7 @@ static LRESULT ShellView_OnCreate(IShellViewImpl *This)
 
     if (!This->icon_view)
         This->icon_view = icon_async_create_view(This->hWnd, SHV_ICON_READY);
+    if (!This->thumbnail_client) This->thumbnail_client = create_thumbnail_client(This->hWnd, SHV_THUMBNAIL_READY);
 
     if (ShellView_CreateList(This))
     {
@@ -2921,6 +2829,7 @@ static LRESULT CALLBACK ShellView_WndProc(HWND hWnd, UINT uMessage, WPARAM wPara
 				}
 				return 0;
 	  case SHV_SETTINGS_CHANGED: refresh_settings(pThis); return 0;
+	  case SHV_THUMBNAIL_READY: on_thumbnail_ready(pThis, lParam); return 0;
 	  case SHV_ICON_READY: icon_async_handle_ready(pThis->icon_view, pThis->hWndList, refresh_item_thumbnail, pThis); return 0;
 
 	  case WM_CONTEXTMENU:  ShellView_DoContextMenu(pThis, LOWORD(lParam), HIWORD(lParam), FALSE);
@@ -2941,6 +2850,8 @@ static LRESULT CALLBACK ShellView_WndProc(HWND hWnd, UINT uMessage, WPARAM wPara
 	  case WM_DESTROY:	
 				stop_watching(pThis);
 				icon_async_destroy_view(pThis->icon_view);
+				reset_thumbnail_client(pThis->thumbnail_client, TRUE);
+				pThis->thumbnail_client = NULL;
 				pThis->icon_view = NULL;
 				if (pThis->underline_font)
 				{

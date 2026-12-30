@@ -105,4 +105,5 @@ SOURCES = \
 	shlview.c \
 	shlview_cmenu.c \
 	shpolicy.c \
-	systray.c
+	systray.c \
+	thumbnail.c
