@@ -305,6 +305,7 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
         wayland_win_data_release(data_win);
     }
 
+    wayland_keyboard_press_entered_modifiers();
     NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
 }
 

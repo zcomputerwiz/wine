@@ -459,6 +459,7 @@ BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct
 BOOL wayland_layer_query(void *layer, unsigned int attribute, int *value);
 void wayland_layer_destroy(void *layer);
 HWND wayland_keyboard_get_focused_hwnd(void);
+void wayland_keyboard_press_entered_modifiers(void);
 
 /**********************************************************************
  *          Wayland output
