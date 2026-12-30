@@ -4449,6 +4449,7 @@ static LRESULT LISTVIEW_MouseMove(LISTVIEW_INFO *infoPtr, WORD fwKeys, INT x, IN
                     nmlv.iItem = ht.iItem;
                     nmlv.ptAction = infoPtr->ptClickPos;
 
+                    if (GetCapture() == infoPtr->hwndSelf) ReleaseCapture();
                     notify_listview(infoPtr, LVN_BEGINDRAG, &nmlv);
                     infoPtr->bDragging = TRUE;
                 }
@@ -10982,6 +10983,10 @@ static LRESULT LISTVIEW_LButtonDown(LISTVIEW_INFO *infoPtr, WORD wKey, INT x, IN
 
     if (infoPtr->dwLvExStyle & LVS_EX_ONECLICKACTIVATE)
         if(lvHitTestInfo.iItem != -1) notify_itemactivate(infoPtr,&lvHitTestInfo);
+
+    /* until it is known whether this is a click or a drag, which may leave the window with its first step (Windows waits in
+     * DragDetect meanwhile) */
+    if (GetFocus() == infoPtr->hwndSelf) SetCapture(infoPtr->hwndSelf);
   }
   else
   {
@@ -11016,6 +11021,7 @@ static LRESULT LISTVIEW_LButtonUp(LISTVIEW_INFO *infoPtr, WORD wKey, INT x, INT 
     TRACE("(key=%hu, X=%u, Y=%u)\n", wKey, x, y);
 
     if (!infoPtr->bLButtonDown) return 0;
+    if (!infoPtr->bMarqueeSelect && GetCapture() == infoPtr->hwndSelf) ReleaseCapture();
 
     lvHitTestInfo.pt.x = x;
     lvHitTestInfo.pt.y = y;
