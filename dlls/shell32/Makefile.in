@@ -22,6 +22,7 @@ SOURCES = \
 	debughlp.c \
 	dialogs.c \
 	dragdrophelper.c \
+	drive.c \
 	ebrowser.c \
 	enumidlist.c \
 	enumobjects.c \

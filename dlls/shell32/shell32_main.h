@@ -156,6 +156,14 @@ void undo_menu_text(WCHAR *text, UINT size);
 BOOL undo_run(HWND hwnd);
 
 int file_operation_on_items(SHFILEOPSTRUCTW *op);
+
+/* shfldr_mycomp.c */
+void drive_type_name(const WCHAR *root, WCHAR *name, UINT size);
+
+/* drive.c */
+BOOL is_external_drive(const WCHAR *root);
+void eject_drive(HWND hwnd, const WCHAR *root);
+void add_drive_pages(const WCHAR *root, LPFNADDPROPSHEETPAGE add_page, LPARAM lparam);
 void run_in_background(HWND hwnd, BOOL wait, void (*func)(void *), void *arg);
 int start_file_operation(const SHFILEOPSTRUCTW *op, IDataObject *source);
 BOOL restore_trashed_file(const WCHAR *path);

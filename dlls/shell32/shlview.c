@@ -2741,6 +2741,20 @@ static LPITEMIDLIST reparse_item(IShellViewImpl *This, LPCITEMIDLIST pidl)
     return ILClone(ILFindLastID(pidl));
 }
 
+/* My Computer */
+static BOOL shows_drives(IShellViewImpl *This)
+{
+    IPersist *persist;
+    CLSID clsid = {0};
+
+    if (SUCCEEDED(IShellFolder_QueryInterface(This->pSFParent, &IID_IPersist, (void **)&persist)))
+    {
+        IPersist_GetClassID(persist, &clsid);
+        IPersist_Release(persist);
+    }
+    return IsEqualGUID(&clsid, &CLSID_MyComputer);
+}
+
 /* whether two item lists are the same folder: the desktop has another one than its folder on the disk */
 static BOOL is_same_folder(LPCITEMIDLIST pidl1, LPCITEMIDLIST pidl2)
 {
@@ -2804,6 +2818,12 @@ static LRESULT ShellView_OnChange(IShellViewImpl * This, const LPCITEMIDLIST *pi
                     IPersistFolder2_Release(pf2);
                 }
             }
+            break;
+        case SHCNE_DRIVEADD:
+        case SHCNE_DRIVEREMOVED:
+        case SHCNE_MEDIAINSERTED:
+        case SHCNE_MEDIAREMOVED:
+            if (This->pSFParent && shows_drives(This)) refresh_settings(This);
             break;
         case SHCNE_UPDATEITEM:
 	    break;

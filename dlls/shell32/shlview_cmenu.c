@@ -51,7 +51,10 @@ WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
 /* Open With takes at most 32 programs, Choose Program and its submenu's own item: Open With and Send To are added
  * only when the caller's range reaches here */
-#define EXTRA_ID_END (OPENWITH_ID_OFFSET + 0x40)
+/* of a drive, in the space after them */
+#define EJECT_ID_OFFSET (OPENWITH_ID_OFFSET + 0x40)
+#define FORMAT_ID_OFFSET (EJECT_ID_OFFSET + 1)
+#define EXTRA_ID_END (FORMAT_ID_OFFSET + 1)
 
 enum send_to_kind { SEND_TO_SHORTCUT, SEND_TO_COPY, SEND_TO_PROGRAM };
 
@@ -259,6 +262,27 @@ static BOOL get_item_path(ContextMenu *This, WCHAR *path)
 }
 static void do_send_to(ContextMenu *This, HWND hwnd, UINT index, BOOL async);
 
+/* Format... and Eject come before Cut and Copy */
+static void add_drive_menu(HMENU hmenu, UINT first, const WCHAR *root)
+{
+    UINT type = GetDriveTypeW(root), flags = MF_BYCOMMAND | MF_STRING, before = first + FCIDM_SHVIEW_CUT - FCIDM_BASE;
+    WCHAR text[64];
+
+    if (type != DRIVE_REMOVABLE && type != DRIVE_FIXED && type != DRIVE_CDROM) return;
+    if (GetMenuState(hmenu, before, MF_BYCOMMAND) == ~0u) before = first + FCIDM_SHVIEW_COPY - FCIDM_BASE;
+    if (type != DRIVE_CDROM)
+    {
+        LoadStringW(shell32_hInstance, IDS_MENU_FORMAT, text, ARRAY_SIZE(text));
+        InsertMenuW(hmenu, before, flags | (is_external_drive(root) ? 0 : MF_GRAYED), first + FORMAT_ID_OFFSET, text);
+    }
+    if (type != DRIVE_FIXED || is_external_drive(root))
+    {
+        LoadStringW(shell32_hInstance, IDS_MENU_EJECT, text, ARRAY_SIZE(text));
+        InsertMenuW(hmenu, before, flags, first + EJECT_ID_OFFSET, text);
+    }
+    InsertMenuW(hmenu, before, MF_BYCOMMAND | MF_SEPARATOR, 0, NULL);
+}
+
 static HRESULT WINAPI ItemMenu_QueryContextMenu(
 	IContextMenu3 *iface,
 	HMENU hmenu,
@@ -320,6 +344,12 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
         if (extra) add_send_to_menu(This, hmenu, pos ? pos + 1 : 0, idCmdFirst);
         if (This->send_to_count)  /* its commands and its submenu's own item (add_send_to_menu) */
             uIDMax = max(uIDMax, idCmdFirst + SENDTO_ID_OFFSET + This->send_to_count + 1);
+
+        if (extra && This->cidl == 1 && _ILIsDrive(This->apidl[0]) && get_item_path(This, path))
+        {
+            add_drive_menu(hmenu, idCmdFirst, path);
+            uIDMax = max(uIDMax, idCmdFirst + EXTRA_ID_END);
+        }
 
         SetMenuDefaultItem(hmenu, 0, MF_BYPOSITION);
 
@@ -1713,6 +1743,7 @@ static void DoOpenProperties(ContextMenu *This, HWND hwnd)
 	LPDATAOBJECT lpDo;
 	WCHAR wszFiletype[MAX_PATH];
 	WCHAR wszFilename[MAX_PATH];
+	WCHAR path[MAX_PATH];
 	PROPSHEETHEADERW psh;
 	HPROPSHEETPAGE hpages[MAX_PROP_PAGES];
 	HPSXA hpsxa;
@@ -1756,6 +1787,9 @@ static void DoOpenProperties(ContextMenu *This, HWND hwnd)
 	    IShellFolder_Release(lpSF);
 	    IShellFolder_Release(lpDesktopSF);
 	}
+
+	if (This->cidl == 1 && _ILIsDrive(This->apidl[0]) && get_item_path(This, path))
+	    add_drive_pages(path, Properties_AddPropSheetCallback, (LPARAM)&psh);
 
 	if (SUCCEEDED(ret))
 	{
@@ -1811,6 +1845,16 @@ static HRESULT WINAPI ItemMenu_InvokeCommand(
         if (id >= SENDTO_ID_OFFSET && id - SENDTO_ID_OFFSET < This->send_to_count)
         {
             do_send_to(This, lpcmi->hwnd, id - SENDTO_ID_OFFSET, is_async(lpcmi));
+            return S_OK;
+        }
+
+        if ((id == EJECT_ID_OFFSET || id == FORMAT_ID_OFFSET) && _ILIsDrive(This->apidl[0]))
+        {
+            WCHAR path[MAX_PATH];
+
+            if (!get_item_path(This, path)) return E_FAIL;
+            if (id == EJECT_ID_OFFSET) eject_drive(lpcmi->hwnd, path);
+            else SHFormatDrive(lpcmi->hwnd, PathGetDriveNumberW(path), SHFMT_ID_DEFAULT, 0);
             return S_OK;
         }
 

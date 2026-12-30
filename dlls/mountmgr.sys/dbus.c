@@ -28,6 +28,8 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <dlfcn.h>
+#include <time.h>
+#include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -90,6 +92,19 @@ DBUS_FUNCS;
 
 static int udisks_timeout = -1;
 static BOOL automount;
+
+/* A disk that was ejected but not taken out may show up again at once, from a card reader for instance. Whoever ejected it does not want it
+ * mounted. */
+static char ejected_drive[256];
+static LONGLONG ejected_time;   /* set last */
+
+static LONGLONG get_milliseconds(void)
+{
+    struct timespec now;
+
+    clock_gettime( CLOCK_MONOTONIC, &now );
+    return now.tv_sec * 1000LL + now.tv_nsec / 1000000;
+}
 static DBusConnection *connection;
 
 static inline int starts_with( const char *str, const char *prefix )
@@ -475,7 +490,8 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
 
     /* the partitions of a disk have the letters, not the disk; and one that is a secret of the maker has none */
     if (partitions || ignore) return;
-    if (is_new && automount && auto_mount && filesystem && !mount_point) udisks2_mount( udi );
+    if (is_new && automount && auto_mount && filesystem && !mount_point &&
+        !(drive && ejected_time && get_milliseconds() - ejected_time < 1500 && !strcmp( drive, ejected_drive ))) udisks2_mount( udi );
 
     TRACE( "udi %s device %s mount point %s uuid %s type %s label %s removable %u\n",
            debugstr_a(udi), debugstr_a(device), debugstr_a(mount_point),
@@ -723,6 +739,17 @@ static NTSTATUS udisks2_call( DBusConnection *bus, const char *udi, const char *
     return status;
 }
 
+static NTSTATUS udisks2_unmount( DBusConnection *bus, const char *udi )
+{
+    NTSTATUS status;
+    int tries = 0;
+
+    /* the windows that have been told to leave the disk may still be about it */
+    while ((status = udisks2_call( bus, udi, "org.freedesktop.UDisks2.Filesystem", "Unmount", NULL, NULL )) == STATUS_DEVICE_BUSY && tries++ < 5)
+        usleep( 300000 );
+    return status;
+}
+
 /* After its volumes are unmounted: a USB disk is switched off, so that its light goes out and it can be pulled; from a card reader only the
  * card goes, the reader would not come back before it is plugged in again. */
 static NTSTATUS udisks2_eject_drive( DBusConnection *bus, DBusMessageIter *dict, const char *drive )
@@ -814,19 +841,25 @@ NTSTATUS drive_operation( void *args )
         status = STATUS_SUCCESS;
         if (!block.drive || !strcmp( block.drive, "/" ))
         {
-            if (block.mounted) status = udisks2_call( bus, block.udi, fs_iface, "Unmount", NULL, NULL );
+            if (block.mounted) status = udisks2_unmount( bus, block.udi );
             break;
         }
         p_dbus_message_iter_recurse( &dict, &iter );
         while (!status && udisks2_next_block( &iter, NULL, block.drive, &other ))
-            if (other.mounted) status = udisks2_call( bus, other.udi, fs_iface, "Unmount", NULL, NULL );
-        if (!status) status = udisks2_eject_drive( bus, &dict, block.drive );
+            if (other.mounted) status = udisks2_unmount( bus, other.udi );
+        if (!status)
+        {
+            snprintf( ejected_drive, sizeof(ejected_drive), "%s", block.drive );
+            ejected_time = get_milliseconds();
+            status = udisks2_eject_drive( bus, &dict, block.drive );
+            ejected_time = get_milliseconds();
+        }
         break;
 
     case MOUNTMGR_DRIVE_FORMAT:
         if (!strcmp( op->fs, "vfat" ) || !strcmp( op->fs, "exfat" ) || !strcmp( op->fs, "ntfs" ))
         {
-            status = block.mounted ? udisks2_call( bus, block.udi, fs_iface, "Unmount", NULL, NULL ) : STATUS_SUCCESS;
+            status = block.mounted ? udisks2_unmount( bus, block.udi ) : STATUS_SUCCESS;
             if (!status) status = udisks2_call( bus, block.udi, block_iface, "Format", op, NULL );
             if (!status) params->result = TRUE;
             udisks2_call( bus, block.udi, fs_iface, "Mount", NULL, NULL );
@@ -835,7 +868,7 @@ NTSTATUS drive_operation( void *args )
 
     case MOUNTMGR_DRIVE_CHECK:
     case MOUNTMGR_DRIVE_REPAIR:
-        status = block.mounted ? udisks2_call( bus, block.udi, fs_iface, "Unmount", NULL, NULL ) : STATUS_SUCCESS;
+        status = block.mounted ? udisks2_unmount( bus, block.udi ) : STATUS_SUCCESS;
         if (status) break;
         status = udisks2_call( bus, block.udi, fs_iface, op->operation == MOUNTMGR_DRIVE_CHECK ? "Check" : "Repair", NULL, &params->result );
         if (block.mounted) udisks2_call( bus, block.udi, fs_iface, "Mount", NULL, NULL );

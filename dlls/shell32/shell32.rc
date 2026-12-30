@@ -274,6 +274,26 @@ the folder?"
         IDS_PROGRESS_DELETE         "Deleting..."
         IDS_PROGRESS_FROM_TO        "From '%1' to '%2'"
         IDS_PROGRESS_FROM           "From '%1'"
+
+        IDS_MENU_EJECT               "E&ject"
+        IDS_MENU_FORMAT              "For&mat..."
+        IDS_EJECT_TITLE              "Problem Ejecting Drive"
+        IDS_EJECT_FAILED             "The device '%1' cannot be stopped right now. Close the programs and files that use it, then try again."
+        IDS_FORMAT_TITLE             "Format"
+        IDS_FORMAT_WARNING           "WARNING: Formatting will erase ALL data on this disk.\nTo format the disk, click OK. To quit, click Cancel."
+        IDS_FORMAT_COMPLETE          "Format Complete."
+        IDS_FORMAT_FAILED            "The format of %1 could not be completed."
+        IDS_FORMAT_DEFAULT_UNIT      "Default allocation size"
+        IDS_FORMAT_CAPACITY_UNKNOWN  "Unknown capacity"
+        IDS_CHECK_TITLE              "Check Disk"
+        IDS_CHECK_COMPLETE           "Disk Check Complete"
+        IDS_CHECK_ERRORS             "%1 has file system errors. Check it again with 'Automatically fix file system errors' selected."
+        IDS_CHECK_NOT_FIXED          "Some errors of %1 could not be fixed."
+        IDS_CHECK_FAILED             "%1 could not be checked."
+        IDS_DRIVE_IN_USE             "%1 is in use. Close the programs and files that use it, then try again."
+        IDS_DRIVE_NO_ACCESS          "You do not have permission to do this with %1."
+        IDS_DRIVE_NOT_SUPPORTED      "This cannot be done with the file system of %1."
+        IDS_DRIVE_BYTES              "bytes"
         IDS_NAME_STOPPED_AT         "'%s' has a character in its name that Windows programs cannot use (* or ?). The operation stopped there; what came before it is done. Give the file another name with a Linux program, then do the rest."
         IDS_OPEN_WITH               "Open Wit&h"
         IDS_OPEN_WITH_DOTS          "Open Wit&h..."
@@ -414,6 +434,89 @@ FONT 8, "MS Shell Dlg"
     PUSHBUTTON "Cancel", IDCANCEL, 220, 69, 53, 14, WS_GROUP | WS_TABSTOP
     ICON "", IDD_ICON, 10, 10, 16, 16
     LTEXT "", IDD_MESSAGE, 40, 10, 238, 52, 0
+}
+
+/* the four of a drive: from ReactOS */
+IDD_FORMAT_DRIVE DIALOGEX 50, 50, 184, 218
+STYLE DS_MODALFRAME | WS_POPUPWINDOW | WS_VISIBLE | WS_CAPTION
+CAPTION "Format"
+FONT 8, "MS Shell Dlg"
+{
+    LTEXT "Ca&pacity:", -1, 7, 6, 169, 9
+    COMBOBOX IDC_FORMAT_CAPACITY, 7, 17, 170, 200, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "&File system", -1, 7, 35, 170, 9
+    COMBOBOX IDC_FORMAT_FS, 7, 46, 170, 200, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "&Allocation unit size", -1, 7, 64, 170, 9
+    COMBOBOX IDC_FORMAT_UNIT, 7, 75, 170, 200, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_DISABLED
+    LTEXT "Volume &label", -1, 7, 93, 170, 9
+    EDITTEXT IDC_FORMAT_LABEL, 7, 103, 170, 13, ES_AUTOHSCROLL
+    GROUPBOX "Format &options", -1, 7, 121, 170, 49
+    AUTOCHECKBOX "&Quick Format", IDC_FORMAT_QUICK, 16, 135, 155, 10
+    AUTOCHECKBOX "&Enable Compression", IDC_FORMAT_COMPRESS, 16, 152, 155, 10, WS_DISABLED
+    CONTROL "", IDC_FORMAT_PROGRESS, "msctls_progress32", PBS_MARQUEE, 7, 181, 170, 8
+    DEFPUSHBUTTON "&Start", IDOK, 53, 198, 60, 14
+    PUSHBUTTON "&Close", IDCANCEL, 118, 198, 60, 14
+}
+
+IDD_CHECK_DISK DIALOGEX 50, 50, 194, 95
+STYLE DS_MODALFRAME | WS_POPUPWINDOW | WS_VISIBLE | WS_CAPTION
+CAPTION "Check Disk"
+FONT 8, "MS Shell Dlg"
+{
+    GROUPBOX "Check disk options", -1, 7, 6, 179, 42
+    AUTOCHECKBOX "&Automatically fix file system errors", IDC_CHECK_FIX, 13, 17, 165, 10
+    AUTOCHECKBOX "Scan for and attempt &recovery of bad sectors", IDC_CHECK_SCAN, 13, 31, 165, 10, WS_DISABLED
+    CONTROL "", IDC_CHECK_PROGRESS, "msctls_progress32", PBS_MARQUEE, 7, 55, 179, 8
+    DEFPUSHBUTTON "&Start", IDOK, 63, 74, 60, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 127, 74, 60, 14
+}
+
+IDD_DRIVE_PROPERTIES DIALOGEX 0, 0, 240, 205
+STYLE WS_CHILD | WS_CAPTION
+CAPTION "General"
+FONT 8, "MS Shell Dlg"
+{
+    ICON "", IDC_DRIVE_ICON, 10, 9, 21, 20
+    EDITTEXT IDC_DRIVE_LABEL, 40, 11, 190, 14, ES_LEFT | WS_GROUP | ES_AUTOHSCROLL | ES_READONLY
+    CONTROL "", -1, "Static", SS_ETCHEDHORZ, 8, 32, 223, 1
+    LTEXT "Type:", -1, 8, 38, 95, 10
+    EDITTEXT IDC_DRIVE_TYPE, 110, 38, 120, 10, ES_LEFT | ES_READONLY | NOT WS_BORDER | NOT WS_TABSTOP | ES_AUTOHSCROLL
+    LTEXT "File system:", -1, 8, 51, 95, 10
+    EDITTEXT IDC_DRIVE_FS, 110, 51, 120, 10, ES_LEFT | ES_READONLY | NOT WS_BORDER | NOT WS_TABSTOP
+    CONTROL "", -1, "Static", SS_ETCHEDHORZ, 8, 64, 223, 1
+    CONTROL "", IDC_DRIVE_USED_BOX, "Static", SS_SUNKEN | SS_OWNERDRAW, 8, 69, 10, 10
+    LTEXT "Used space:", -1, 25, 69, 70, 10
+    EDITTEXT IDC_DRIVE_USED, 95, 69, 95, 10, ES_RIGHT | ES_READONLY | NOT WS_BORDER | NOT WS_TABSTOP
+    EDITTEXT IDC_DRIVE_USED_SIZE, 192, 69, 39, 10, ES_RIGHT | ES_READONLY | NOT WS_BORDER | NOT WS_TABSTOP
+    CONTROL "", IDC_DRIVE_FREE_BOX, "Static", SS_SUNKEN | SS_OWNERDRAW, 8, 82, 10, 10
+    LTEXT "Free space:", -1, 25, 82, 70, 10
+    EDITTEXT IDC_DRIVE_FREE, 95, 82, 95, 10, ES_RIGHT | ES_READONLY | NOT WS_BORDER | NOT WS_TABSTOP
+    EDITTEXT IDC_DRIVE_FREE_SIZE, 192, 82, 39, 10, ES_RIGHT | ES_READONLY | NOT WS_BORDER | NOT WS_TABSTOP
+    CONTROL "", -1, "Static", SS_ETCHEDHORZ, 8, 97, 223, 1
+    LTEXT "Capacity:", -1, 25, 103, 70, 10
+    EDITTEXT IDC_DRIVE_TOTAL, 95, 103, 95, 10, ES_RIGHT | ES_READONLY | NOT WS_BORDER | NOT WS_TABSTOP
+    EDITTEXT IDC_DRIVE_TOTAL_SIZE, 192, 103, 39, 10, ES_RIGHT | ES_READONLY | NOT WS_BORDER | NOT WS_TABSTOP
+    CONTROL "", IDC_DRIVE_PIE, "Static", SS_OWNERDRAW, 70, 118, 100, 40
+    CTEXT "Drive %c", IDC_DRIVE_LETTER, 95, 162, 50, 10
+    PUSHBUTTON "&Disk Cleanup", IDC_DRIVE_CLEANUP, 160, 159, 70, 14, WS_DISABLED
+    CONTROL "", -1, "Static", SS_ETCHEDHORZ, 8, 178, 223, 1
+    AUTOCHECKBOX "&Compress drive to save disk space", -1, 8, 184, 222, 10, WS_DISABLED
+}
+
+IDD_DRIVE_TOOLS DIALOGEX 0, 0, 240, 205
+STYLE WS_CHILD | WS_CAPTION
+CAPTION "Tools"
+FONT 8, "MS Shell Dlg"
+{
+    GROUPBOX "Error-checking", -1, 5, 5, 230, 60
+    LTEXT "This option will check the volume for errors.", -1, 40, 25, 160, 20
+    PUSHBUTTON "&Check Now...", IDC_DRIVE_CHECK, 130, 45, 90, 14
+    GROUPBOX "Defragmentation", -1, 5, 70, 230, 60
+    LTEXT "This option will defragment files on the volume.", -1, 40, 90, 160, 20, WS_DISABLED
+    PUSHBUTTON "&Defragment Now...", IDC_DRIVE_DEFRAG, 130, 110, 90, 14, WS_DISABLED
+    GROUPBOX "Backup", -1, 5, 135, 230, 60
+    LTEXT "This option will back up files on the volume.", -1, 40, 155, 160, 20, WS_DISABLED
+    PUSHBUTTON "&Backup Now...", IDC_DRIVE_BACKUP, 130, 175, 90, 14, WS_DISABLED
 }
 
 IDD_FILEOP_ADMIN DIALOGEX 200, 100, 260, 76

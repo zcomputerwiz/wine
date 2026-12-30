@@ -95,6 +95,7 @@ enum mountmgr_drive_operation_type
     MOUNTMGR_DRIVE_FORMAT,
     MOUNTMGR_DRIVE_CHECK,    /* the output, a ULONG, is 0 when there are errors */
     MOUNTMGR_DRIVE_REPAIR,
+    MOUNTMGR_DRIVE_QUERY,    /* the output is 1 for a disk that somebody has plugged in: it can have the operations above */
 };
 
 struct mountmgr_drive_operation

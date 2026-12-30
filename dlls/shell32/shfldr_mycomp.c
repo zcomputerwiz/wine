@@ -83,7 +83,7 @@ static const shvheader mycomputer_header[] =
 };
 
 /* "Local Disk", "CD Drive" and so on, as Windows names a drive without a label and in the Type column */
-static void drive_type_name(const WCHAR *root, WCHAR *name, UINT size)
+void drive_type_name(const WCHAR *root, WCHAR *name, UINT size)
 {
     UINT id;
 

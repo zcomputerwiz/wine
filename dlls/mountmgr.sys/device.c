@@ -112,6 +112,7 @@ struct dos_drive
     struct volume        *volume;      /* volume for this drive */
     int                   drive;       /* drive letter (0 = A: etc.) */
     struct mount_point   *mount;       /* DosDevices mount point */
+    BOOL                  external;    /* somebody has plugged it in */
 };
 
 static struct list drives_list = LIST_INIT(drives_list);
@@ -405,6 +406,7 @@ static void VOLUME_GetSuperblockLabel( struct volume *volume, HANDLE handle, con
         label_len = 0;
         break;
     case FS_UNKNOWN:
+    case FS_EXFAT:
         get_filesystem_label( volume );
         return;
     case FS_FAT1216:
@@ -540,6 +542,7 @@ static void VOLUME_GetSuperblockSerial( struct volume *volume, HANDLE handle, co
     case FS_ERROR:
         break;
     case FS_UNKNOWN:
+    case FS_EXFAT:
         get_filesystem_serial( volume );
         break;
     case FS_FAT1216:
@@ -1308,7 +1311,7 @@ NTSTATUS add_dos_device( int letter, const char *udi, const char *unix_device,
     NTSTATUS status = STATUS_SUCCESS;
     struct dos_drive *drive, *next;
     struct volume *volume;
-    BOOL is_new = FALSE;
+    BOOL is_new = FALSE, external = letter == -1;
     int notify = 0;
     char dosdev[] = "a::";
 
@@ -1351,6 +1354,7 @@ NTSTATUS add_dos_device( int letter, const char *udi, const char *unix_device,
     is_new = TRUE;
 
 found:
+    drive->external = external;
     if (!guid && !volume) guid = get_default_uuid( letter );
     if (!volume) volume = grab_volume( drive->volume );
     set_drive_info( drive, letter, volume );
@@ -1430,7 +1434,7 @@ NTSTATUS remove_dos_device( int letter, const char *udi )
             RegCloseKey( hkey );
         }
 
-        if (udi && drive->volume->unix_mount) notify = drive->drive;
+        if (udi) notify = drive->drive;
 
         delete_dos_device( drive );
         status = STATUS_SUCCESS;
@@ -1732,6 +1736,13 @@ static NTSTATUS WINAPI disk_query_volume( DEVICE_OBJECT *device, IRP *irp )
         goto done;
     }
 
+    /* a stick or a card reader whose disk is not mounted: ejected, or without a file system that Linux knows */
+    if (dev->type == DEVICE_HARDDISK && !volume->unix_mount && info_class != FileFsDeviceInformation)
+    {
+        status = STATUS_DEVICE_NOT_READY;
+        goto done;
+    }
+
     switch(info_class)
     {
     case FileFsVolumeInformation:
@@ -1931,13 +1942,24 @@ NTSTATUS do_drive_operation( const struct mountmgr_drive_operation *op, BOOL *re
     int letter = towlower( op->letter ) - 'a';
     struct dos_drive *drive;
     char *device = NULL;
+    BOOL external = FALSE;
     NTSTATUS status;
 
     EnterCriticalSection( &device_section );
     LIST_FOR_EACH_ENTRY( drive, &drives_list, struct dos_drive, entry )
-        if (drive->drive == letter && drive->volume->device->unix_device) device = strdup( drive->volume->device->unix_device );
+    {
+        if (drive->drive != letter || !drive->volume->device->unix_device) continue;
+        device = strdup( drive->volume->device->unix_device );
+        external = drive->external;
+    }
     LeaveCriticalSection( &device_section );
     if (!device) return STATUS_NO_SUCH_DEVICE;
+    if (op->operation == MOUNTMGR_DRIVE_QUERY)
+    {
+        *result = external;
+        free( device );
+        return STATUS_SUCCESS;
+    }
 
     if (send_notify( letter, DBT_DEVICEQUERYREMOVE ))
     {

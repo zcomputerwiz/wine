@@ -2185,13 +2185,6 @@ HRESULT WINAPI SHStartNetConnectionDialog(HWND hwnd, LPCSTR pszRemoteName, DWORD
     return S_OK;
 }
 
-DWORD WINAPI SHFormatDrive(HWND hwnd, UINT drive, UINT fmtID, UINT options)
-{
-    FIXME("%p, 0x%08x, 0x%08x, 0x%08x - stub\n", hwnd, drive, fmtID, options);
-
-    return SHFMT_NOFORMAT;
-}
-
 /*************************************************************************
  *              SHRemoveLocalizedName (SHELL32.@)
  */
