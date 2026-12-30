@@ -1648,7 +1648,7 @@ static int delete_files(FILE_OPERATION *op, const FILE_LIST *flFrom)
         return ERROR_SUCCESS;
 
     /* Windows also checks only the first item */
-    bTrash = (lpFileOp->fFlags & FOF_ALLOWUNDO) && is_trash_available();
+    bTrash = (lpFileOp->fFlags & FOF_ALLOWUNDO) && is_trash_available(flFrom->feFiles[0].szFullPath);
 
     if (bTrash)
     {
@@ -1713,8 +1713,7 @@ static int delete_files(FILE_OPERATION *op, const FILE_LIST *flFrom)
         /* delete the file or directory */
         if (IsAttribFile(fileEntry->attributes))
         {
-            ret = DeleteFileW(fileEntry->szFullPath) ?
-                    ERROR_SUCCESS : GetLastError();
+            ret = SHNotifyDeleteFileW(op, fileEntry->szFullPath);   /* read-only ones too */
             op->done++;
         }
         else

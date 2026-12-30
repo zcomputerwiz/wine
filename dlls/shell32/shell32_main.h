@@ -160,6 +160,8 @@ int file_operation_on_items(SHFILEOPSTRUCTW *op);
 /* thumbnail.c */
 #define THUMBNAIL_SIZE 96
 struct thumbnail_client;
+char *get_real_unix_name(const WCHAR *path);
+PSECURITY_DESCRIPTOR get_private_descriptor(void);
 BOOL is_thumbnail_picture(const WCHAR *path);
 BOOL draw_picture(HDC hdc, const WCHAR *path, const RECT *rc);
 HBITMAP make_thumbnail(const WCHAR *path, BOOL folder, HICON icon);

@@ -65,8 +65,8 @@ void WINAPI MD5Final(MD5_CTX *);
 
 /* ---- the cache */
 
-/* where a drive really is: file managers do not go by Wine's links */
-static char *get_real_unix_name(const WCHAR *path)
+/* where a drive really is: file managers do not go by Wine's links; the caller frees it with HeapFree */
+char *get_real_unix_name(const WCHAR *path)
 {
     ULONGLONG buffer[128];
     struct mountmgr_unix_drive *drive = (struct mountmgr_unix_drive *)buffer;
@@ -217,8 +217,8 @@ static GpImage *load_from_memory(const BYTE *data, DWORD size)
     return image;
 }
 
-/* Pictures of private files: the standard wants the modes 0700 and 0600. */
-static PSECURITY_DESCRIPTOR get_private_descriptor(void)
+/* For what is only the user's, as pictures of private files are and what is in the Recycle Bin; the caller frees it with LocalFree */
+PSECURITY_DESCRIPTOR get_private_descriptor(void)
 {
     PSECURITY_DESCRIPTOR sd = NULL;
     BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];

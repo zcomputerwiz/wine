@@ -138,10 +138,193 @@ done:
     return TRUE;
 }
 
-BOOL is_trash_available(void)
+/* ---- the bins of other file systems: the freedesktop.org Trash specification 1.0
+ *
+ * A file goes into the bin of the file system that it is on, .Trash-UID at its mount point: nothing is copied, and folders can go there
+ * too. Linux' file managers show the same bins.
+ * ponytail: not .Trash/UID, which an administrator may have made: its sticky bit would have to be checked, which cannot be seen here. */
+
+struct trash_bin
+{
+    WCHAR files[MAX_PATH], info[MAX_PATH];
+    char top[MAX_PATH];   /* the mount point, "" for the bin in the home folder */
+};
+
+static char *read_unix_file( const WCHAR *name )
+{
+    DWORD size = 0, read, max = 0;
+    char *data = NULL, *new;
+    HANDLE file = CreateFileW( name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    do
+    {
+        if (size == max)
+        {
+            if (!(new = realloc( data, max + 4097 ))) break;
+            data = new;
+            max += 4096;
+        }
+        if (!ReadFile( file, data + size, max - size, &read, NULL )) read = 0;
+        size += read;
+    } while (read);
+    CloseHandle( file );
+    if (data) data[size] = 0;
+    return data;
+}
+
+/* The next mount point of a list as /proc/self/mounts has it; FALSE at its end. disk: of a device, not of the network or the system */
+static BOOL next_mount( char **pos, char **top, BOOL *disk )
+{
+    char *line, *end, *src, *dst;
+
+    while ((line = *pos) && *line)
+    {
+        if ((end = strchr( line, '\n' ))) *end++ = 0;
+        *pos = end;
+        *disk = !strncmp( line, "/dev/", 5 );
+        if (!(src = strchr( line, ' ' ))) continue;
+        *top = dst = ++src;
+        while (*src && *src != ' ')
+        {
+            if (src[0] == '\\' && src[1] >= '0' && src[1] <= '3' && src[2] && src[3])
+            {
+                *dst++ = ((src[1] - '0') << 6) | ((src[2] - '0') << 3) | (src[3] - '0');
+                src += 4;
+            }
+            else *dst++ = *src++;
+        }
+        *dst = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* the mount point of the file system that a file is on */
+static BOOL get_mount_point( const char *name, char top[MAX_PATH], BOOL *disk )
+{
+    char *mounts = read_unix_file( L"\\\\?\\unix\\proc\\self\\mounts" ), *pos = mounts, *dir;
+    size_t len, best = 0;
+    BOOL is_disk;
+
+    while (next_mount( &pos, &dir, &is_disk ))
+    {
+        len = strlen( dir );
+        if (len == 1) len = 0;   /* the root */
+        if (len >= MAX_PATH - 1 || len + 1 < best || strncmp( name, dir, len ) || (name[len] && name[len] != '/')) continue;
+        best = len + 1;
+        strcpy( top, dir );
+        *disk = is_disk;
+    }
+    free( mounts );
+    return best;
+}
+
+static BOOL unix_to_nt_name( const char *name, WCHAR *out, UINT size )
+{
+    static const WCHAR prefix[] = L"\\\\?\\unix";
+    WCHAR *p;
+
+    wcscpy( out, prefix );
+    if (!MultiByteToWideChar( CP_UNIXCP, 0, name, -1, out + wcslen( prefix ), size - wcslen( prefix ))) return FALSE;
+    for (p = out + wcslen( prefix ); *p; p++) if (*p == '/') *p = '\\';
+    return TRUE;
+}
+
+static BOOL is_own_folder( const WCHAR *dir )
+{
+    static const TOKEN_INFORMATION_CLASS classes[] = { TokenUser, TokenOwner };
+    BYTE buffer[sizeof(SECURITY_DESCRIPTOR) + 5 * SECURITY_MAX_SID_SIZE], sid[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD attr = GetFileAttributesW( dir ), size, i;
+    BOOL defaulted;
+    PSID owner;
+
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return FALSE;
+    if (!GetFileSecurityW( dir, OWNER_SECURITY_INFORMATION, buffer, sizeof(buffer), &size ) ||
+        !GetSecurityDescriptorOwner( buffer, &owner, &defaulted ) || !owner) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(classes); i++)   /* either begins with a pointer to the SID */
+        if (GetTokenInformation( GetCurrentProcessToken(), classes[i], sid, sizeof(sid), &size ) && EqualSid( *(PSID *)sid, owner )) return TRUE;
+    return FALSE;
+}
+
+/* the bin of the file system with this mount point; create: for a file that is to go there */
+static BOOL get_volume_bin( const char *top, BOOL create, struct trash_bin *bin )
+{
+    static unsigned int uid = ~0u;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa) };
+    WCHAR dir[MAX_PATH];
+    char name[MAX_PATH + 20], *status, *p;
+    BOOL ret;
+
+    if (uid == ~0u)
+    {
+        /* the server opens the files, so this is its user, as it has to be */
+        if ((status = read_unix_file( L"\\\\?\\unix\\proc\\self\\status" )) && (p = strstr( status, "\nUid:" ))) uid = strtoul( p + 5, NULL, 10 );
+        free( status );
+        if (uid == ~0u) return FALSE;
+    }
+    snprintf( name, sizeof(name), "%s/.Trash-%u", strcmp( top, "/" ) ? top : "", uid );
+    if (!unix_to_nt_name( name, dir, ARRAY_SIZE(dir) - 7 )) return FALSE;
+    if (create && GetFileAttributesW( dir ) == INVALID_FILE_ATTRIBUTES)
+    {
+        if (!(sa.lpSecurityDescriptor = get_private_descriptor())) return FALSE;
+        ret = CreateDirectoryW( dir, &sa );
+        LocalFree( sa.lpSecurityDescriptor );
+        if (!ret) return FALSE;
+    }
+    /* somebody else could have made it, to see what is thrown away, or to have something put back */
+    if (!is_own_folder( dir )) return FALSE;
+    swprintf( bin->files, ARRAY_SIZE(bin->files), L"%s\\files", dir );
+    swprintf( bin->info, ARRAY_SIZE(bin->info), L"%s\\info", dir );
+    strcpy( bin->top, top );
+    if (!create) return TRUE;
+    CreateDirectoryW( bin->files, NULL );
+    CreateDirectoryW( bin->info, NULL );
+    return PathIsDirectoryW( bin->files ) && PathIsDirectoryW( bin->info );
+}
+
+static BOOL get_home_bin( struct trash_bin *bin )
 {
     InitOnceExecuteOnce( &trash_dir_once, init_trash_dirs, NULL, NULL );
-    return trash_dir != NULL;
+    if (!trash_dir) return FALSE;
+    lstrcpynW( bin->files, trash_dir, ARRAY_SIZE(bin->files) );
+    lstrcpynW( bin->info, trash_info_dir ? trash_info_dir : L"", ARRAY_SIZE(bin->info) );
+    bin->top[0] = 0;
+    return TRUE;
+}
+
+/* The bin for a file. As on Windows there is none for sticks, discs and the network: what is deleted there is gone. */
+static BOOL get_file_bin( const WCHAR *path, BOOL create, struct trash_bin *bin )
+{
+    char *name, *home, top[MAX_PATH], home_top[MAX_PATH];
+    WCHAR root[] = { path[0], ':', '\\', 0 };
+    BOOL disk, home_disk, other;
+
+    if (path[0] && path[1] == ':')
+    {
+        UINT type = GetDriveTypeW( root );
+        if (type != DRIVE_FIXED && type != DRIVE_RAMDISK) return FALSE;
+    }
+    if (!get_home_bin( bin )) return FALSE;
+    if (is_macos() || !(name = get_real_unix_name( path ))) return TRUE;
+    if (!(home = wine_get_unix_file_name( bin->files )))
+    {
+        HeapFree( GetProcessHeap(), 0, name );
+        return TRUE;
+    }
+    other = get_mount_point( name, top, &disk ) && get_mount_point( home, home_top, &home_disk ) && disk && strcmp( top, home_top );
+    HeapFree( GetProcessHeap(), 0, name );
+    HeapFree( GetProcessHeap(), 0, home );
+    /* where the user may not make one it is the one in the home folder: a file is copied there */
+    if (other && !get_volume_bin( top, create, bin )) get_home_bin( bin );
+    return TRUE;
+}
+
+BOOL is_trash_available( const WCHAR *path )
+{
+    struct trash_bin bin;
+
+    return get_file_bin( path, FALSE, &bin );
 }
 
 static void encode( const char *src, char *dst )
@@ -193,17 +376,19 @@ static char *decode( char *buf )
     return buf;
 }
 
-static BOOL write_trashinfo_file( HANDLE handle, const WCHAR *orig_path )
+static BOOL write_trashinfo_file( HANDLE handle, const WCHAR *orig_path, const struct trash_bin *bin )
 {
-    char *path, *buffer;
+    char *path, *name, *buffer;
     SYSTEMTIME now;
 
-    if (!(path = wine_get_unix_file_name( orig_path ))) return FALSE;
+    if (!(path = name = get_real_unix_name( orig_path ))) return FALSE;
+    /* the disk may be somewhere else the next time */
+    if (bin->top[0]) name += strcmp( bin->top, "/" ) ? strlen( bin->top ) + 1 : 1;
     GetLocalTime( &now );
 
     buffer = malloc( strlen(path) * 3 + 128 );
     strcpy( buffer, "[Trash Info]\nPath=" );
-    encode( path, buffer + strlen(buffer) );
+    encode( name, buffer + strlen(buffer) );
     sprintf( buffer + strlen(buffer), "\nDeletionDate=%04u-%02u-%02uT%02u:%02u:%02u\n",
              now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
     WriteFile( handle, buffer, strlen(buffer), NULL, NULL );
@@ -212,11 +397,11 @@ static BOOL write_trashinfo_file( HANDLE handle, const WCHAR *orig_path )
     return TRUE;
 }
 
-static void read_trashinfo_file( HANDLE handle, WIN32_FIND_DATAW *data )
+static void read_trashinfo_file( HANDLE handle, const struct trash_bin *bin, WIN32_FIND_DATAW *data )
 {
     ULONG size;
     WCHAR *path;
-    char *buffer, *next, *p;
+    char *buffer, *next, *p, *full;
     int header = 0;
 
     size = GetFileSize( handle, NULL );
@@ -236,8 +421,14 @@ static void read_trashinfo_file( HANDLE handle, WIN32_FIND_DATAW *data )
         }
         if (header && !strncmp( p, "Path=", 5 ))
         {
-            p += 5;
-            if ((path = wine_get_dos_file_name( decode( p ))))
+            p = decode( p + 5 );
+            full = NULL;
+            if (*p != '/' && bin->top[0] && strncmp( p, "../", 3 ) && !strstr( p, "/../" ) &&
+                (full = malloc( strlen( bin->top ) + strlen( p ) + 2 )))
+                sprintf( full, "%s/%s", strcmp( bin->top, "/" ) ? bin->top : "", p );
+            path = full || *p == '/' ? wine_get_dos_file_name( full ? full : p ) : NULL;
+            free( full );
+            if (path)
             {
                 lstrcpynW( data->cFileName, path, MAX_PATH );
                 HeapFree( GetProcessHeap(), 0, path );
@@ -268,51 +459,74 @@ static void read_trashinfo_file( HANDLE handle, WIN32_FIND_DATAW *data )
 }
 
 
+/* the name of a file of a bin with a drive letter */
+static BOOL get_dos_name( const WCHAR *nt_name, WCHAR out[MAX_PATH] )
+{
+    char *unix_name = wine_get_unix_file_name( nt_name );
+    WCHAR *name = unix_name ? wine_get_dos_file_name( unix_name ) : NULL;
+    BOOL ret = name && wcslen( name ) < MAX_PATH;
+
+    if (ret) wcscpy( out, name );
+    HeapFree( GetProcessHeap(), 0, unix_name );
+    HeapFree( GetProcessHeap(), 0, name );
+    return ret;
+}
+
 BOOL trash_file( const WCHAR *path )
 {
     WCHAR *dest = NULL, *file = PathFindFileNameW( path );
     BOOL ret = TRUE;
     ULONG i, len;
+    struct trash_bin bin;
+    WCHAR full[MAX_PATH], inside[MAX_PATH];
 
-    InitOnceExecuteOnce( &trash_dir_once, init_trash_dirs, NULL, NULL );
-    if (!trash_dir) return FALSE;
+    if (!GetFullPathNameW( path, ARRAY_SIZE(full), full, NULL ) || !get_file_bin( full, TRUE, &bin )) return FALSE;
+    /* what is in the bin already is deleted for good */
+    if (get_dos_name( bin.files, inside ) && PathIsPrefixW( inside, full )) return FALSE;
 
-    len = lstrlenW(trash_dir) + lstrlenW(file) + 11;
+    len = lstrlenW(bin.files) + lstrlenW(file) + 11;
     dest = malloc( len * sizeof(WCHAR) );
 
-    if (trash_info_dir)
+    if (bin.info[0])
     {
         HANDLE handle;
-        ULONG infolen = lstrlenW(trash_info_dir) + lstrlenW(file) + 21;
+        ULONG infolen = lstrlenW(bin.info) + lstrlenW(file) + 21;
         WCHAR *info = malloc( infolen * sizeof(WCHAR) );
 
-        swprintf( info, infolen, L"%s\\%s.trashinfo", trash_info_dir, file );
+        swprintf( info, infolen, L"%s\\%s.trashinfo", bin.info, file );
         for (i = 0; i < 1000; i++)
         {
             handle = CreateFileW( info, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, 0 );
             if (handle != INVALID_HANDLE_VALUE) break;
-            swprintf( info, infolen, L"%s\\%s-%08x.trashinfo", trash_info_dir, file, RtlRandom( &random_seed ));
+            swprintf( info, infolen, L"%s\\%s-%08x.trashinfo", bin.info, file, RtlRandom( &random_seed ));
         }
-        if (handle != INVALID_HANDLE_VALUE)
+        if (handle == INVALID_HANDLE_VALUE) ret = FALSE;
+        else
         {
-            if ((ret = write_trashinfo_file( handle, path )))
+            if ((ret = write_trashinfo_file( handle, full, &bin )))
             {
-                ULONG namelen = lstrlenW(info) - lstrlenW(trash_info_dir) - 10 /* .trashinfo */;
-                swprintf( dest, len, L"%s%.*s", trash_dir, namelen, info + lstrlenW(trash_info_dir) );
-                ret = MoveFileW( path, dest );
+                ULONG namelen = lstrlenW(info) - lstrlenW(bin.info) - 10 /* .trashinfo */;
+                DWORD attr = GetFileAttributesW( path );
+
+                swprintf( dest, len, L"%s%.*s", bin.files, namelen, info + lstrlenW(bin.info) );
+                /* on a file system of its own nothing is copied; from another one a file that is marked as read-only could not be removed */
+                if (!bin.top[0] && (attr & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW( path, attr & ~FILE_ATTRIBUTE_READONLY );
+                ret = MoveFileExW( path, dest, bin.top[0] ? 0 : MOVEFILE_COPY_ALLOWED );
+                if (!bin.top[0] && (attr & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW( ret ? dest : path, attr );
             }
             CloseHandle( handle );
             if (!ret) DeleteFileW( info );
         }
+        free( info );
     }
     else
     {
-        swprintf( dest, len, L"%s\\%s", trash_dir, file );
+        swprintf( dest, len, L"%s\\%s", bin.files, file );
         for (i = 0; i < 1000; i++)
         {
             ret = MoveFileW( path, dest );
             if (ret || GetLastError() != ERROR_ALREADY_EXISTS) break;
-            swprintf( dest, len, L"%s\\%s-%08x", trash_dir, file, RtlRandom( &random_seed ));
+            swprintf( dest, len, L"%s\\%s-%08x", bin.files, file, RtlRandom( &random_seed ));
         }
     }
     if (ret) TRACE( "%s -> %s\n", debugstr_w(path), debugstr_w(dest) );
@@ -320,36 +534,43 @@ BOOL trash_file( const WCHAR *path )
     return ret;
 }
 
-static BOOL get_trash_item_info( const WCHAR *filename, WIN32_FIND_DATAW *data )
+/* the file with the information about a file of a bin, if there are such */
+static WCHAR *get_info_name( const WCHAR *file )
 {
-    if (!trash_info_dir)
-    {
-        return !!wcscmp( filename, L".DS_Store" );
-    }
-    else
-    {
-        HANDLE handle;
-        ULONG len = lstrlenW(trash_info_dir) + lstrlenW(filename) + 12;
-        WCHAR *info = malloc( len * sizeof(WCHAR) );
+    const WCHAR *name = PathFindFileNameW( file );
+    WCHAR *info;
+    ULONG len = lstrlenW(file) + 12, dir = name - file - 6;   /* "files\" */
 
-        swprintf( info, len, L"%s\\%s.trashinfo", trash_info_dir, filename );
-        handle = CreateFileW( info, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
-        free( info );
-        if (handle == INVALID_HANDLE_VALUE) return FALSE;
-        read_trashinfo_file( handle, data );
-        CloseHandle( handle );
-        return TRUE;
-    }
+    if (!trash_info_dir || !(info = malloc( len * sizeof(WCHAR) ))) return NULL;
+    swprintf( info, len, L"%.*sinfo\\%s.trashinfo", (int)dir, file, name );
+    return info;
 }
 
-static HRESULT add_trash_item( WIN32_FIND_DATAW *orig_data, LPITEMIDLIST **pidls,
+static BOOL get_trash_item_info( const WCHAR *file, const struct trash_bin *bin, WIN32_FIND_DATAW *data )
+{
+    WCHAR *info;
+    HANDLE handle;
+
+    if (!bin->info[0]) return !!wcscmp( data->cFileName, L".DS_Store" );
+    if (!(info = get_info_name( file ))) return FALSE;
+    handle = CreateFileW( info, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
+    free( info );
+    if (handle == INVALID_HANDLE_VALUE) return FALSE;
+    read_trashinfo_file( handle, bin, data );
+    CloseHandle( handle );
+    return TRUE;
+}
+
+static HRESULT add_trash_item( const struct trash_bin *bin, WIN32_FIND_DATAW *orig_data, LPITEMIDLIST **pidls,
                                ULONG *count, ULONG *size )
 {
     ITEMIDLIST *pidl;
     WIN32_FIND_DATAW *data;
-    const WCHAR *filename = orig_data->cFileName;
-    ULONG len = offsetof( ITEMIDLIST, mkid.abID[1 + sizeof(*data) + (lstrlenW(filename)+1) * sizeof(WCHAR)]);
+    WCHAR filename[2 * MAX_PATH];
+    ULONG len;
 
+    swprintf( filename, ARRAY_SIZE(filename), L"%s\\%s", bin->files, orig_data->cFileName );
+    len = offsetof( ITEMIDLIST, mkid.abID[1 + sizeof(*data) + (lstrlenW(filename)+1) * sizeof(WCHAR)]);
     if (!(pidl = SHAlloc( len + 2 ))) return E_OUTOFMEMORY;
     pidl->mkid.cb = len;
     pidl->mkid.abID[0] = 0;
@@ -358,7 +579,7 @@ static HRESULT add_trash_item( WIN32_FIND_DATAW *orig_data, LPITEMIDLIST **pidls
     lstrcpyW( (WCHAR *)(data + 1), filename );
     *(USHORT *)((char *)pidl + len) = 0;
 
-    if (get_trash_item_info( filename, data ))
+    if (get_trash_item_info( filename, bin, data ))
     {
         if (*count == *size)
         {
@@ -379,35 +600,58 @@ static HRESULT add_trash_item( WIN32_FIND_DATAW *orig_data, LPITEMIDLIST **pidls
     return S_OK;
 }
 
-static HRESULT enum_trash_items( LPITEMIDLIST **pidls, int *ret_count )
+static HRESULT enum_bin( const struct trash_bin *bin, LPITEMIDLIST **pidls, ULONG *count, ULONG *size )
 {
-    HANDLE handle;
-    WCHAR *file;
+    WCHAR pattern[MAX_PATH + 2];
     WIN32_FIND_DATAW data;
+    HRESULT hr = S_OK;
+    HANDLE handle;
+
+    swprintf( pattern, ARRAY_SIZE(pattern), L"%s\\*", bin->files );
+    if ((handle = FindFirstFileW( pattern, &data )) == INVALID_HANDLE_VALUE) return S_OK;
+    do
+    {
+        if (!wcscmp( data.cFileName, L"." )) continue;
+        if (!wcscmp( data.cFileName, L".." )) continue;
+        hr = add_trash_item( bin, &data, pidls, count, size );
+    } while (hr == S_OK && FindNextFileW( handle, &data ));
+    FindClose( handle );
+    return hr;
+}
+
+/* root: only the bin of this drive; NULL or "" for all of them, those that Linux programs have made on a stick too */
+static HRESULT enum_trash_items( const WCHAR *root, LPITEMIDLIST **pidls, int *ret_count )
+{
+    char *mounts, *pos, *top, *home, home_top[MAX_PATH];
     LPITEMIDLIST *ret = NULL;
     ULONG count = 0, size = 0;
+    struct trash_bin bin;
     HRESULT hr = S_OK;
-
-    InitOnceExecuteOnce( &trash_dir_once, init_trash_dirs, NULL, NULL );
-    if (!trash_dir) return E_FAIL;
+    BOOL disk;
 
     *pidls = NULL;
-    file = malloc( (wcslen(trash_dir) + ARRAY_SIZE(L"\\*")) * sizeof(WCHAR) );
-    lstrcpyW( file, trash_dir );
-    lstrcatW( file, L"\\*" );
-    handle = FindFirstFileW( file, &data );
-    if (handle != INVALID_HANDLE_VALUE)
+    *ret_count = 0;
+    if (root && root[0])
     {
-        do
+        if (get_file_bin( root, FALSE, &bin )) hr = enum_bin( &bin, &ret, &count, &size );
+    }
+    else
+    {
+        if (!get_home_bin( &bin )) return E_FAIL;
+        home = wine_get_unix_file_name( bin.files );
+        hr = enum_bin( &bin, &ret, &count, &size );
+        if (!is_macos() && home && get_mount_point( home, home_top, &disk ))
         {
-            if (!wcscmp( data.cFileName, L"." )) continue;
-            if (!wcscmp( data.cFileName, L".." )) continue;
-            hr = add_trash_item( &data, &ret, &count, &size );
-        } while (hr == S_OK && FindNextFileW( handle, &data ));
-        FindClose( handle );
+            pos = mounts = read_unix_file( L"\\\\?\\unix\\proc\\self\\mounts" );
+            while (hr == S_OK && next_mount( &pos, &top, &disk ))
+                if (disk && strlen( top ) < MAX_PATH - 1 && strcmp( top, home_top ) && get_volume_bin( top, FALSE, &bin ))
+                    hr = enum_bin( &bin, &ret, &count, &size );
+            free( mounts );
+        }
+        HeapFree( GetProcessHeap(), 0, home );
     }
 
-    if (FAILED(hr)) while (count) SHFree( &ret[--count] );
+    if (FAILED(hr)) while (count) SHFree( ret[--count] );
     else if (count)
     {
         *pidls = SHAlloc( count * sizeof(**pidls) );
@@ -418,36 +662,34 @@ static HRESULT enum_trash_items( LPITEMIDLIST **pidls, int *ret_count )
     return hr;
 }
 
-static void remove_trashinfo( const WCHAR *filename )
+static void remove_trashinfo( const WCHAR *file )
 {
-    WCHAR *info;
-    ULONG len;
+    WCHAR *info = get_info_name( file );
 
-    if (!trash_info_dir) return;
-    len = lstrlenW(trash_info_dir) + lstrlenW(filename) + 12;
-    info = malloc( len * sizeof(WCHAR) );
-    swprintf( info, len, L"%s\\%s.trashinfo", trash_info_dir, filename );
-    DeleteFileW( info );
+    if (info) DeleteFileW( info );
     free( info );
 }
 
 static HRESULT restore_trash_item( LPCITEMIDLIST pidl )
 {
     const WIN32_FIND_DATAW *data = get_trash_item_data( pidl );
-    WCHAR *from, *filename = (WCHAR *)(data + 1);
-    ULONG len;
+    const WCHAR *from = (const WCHAR *)(data + 1);
+    WCHAR dir[MAX_PATH];
 
     if (!wcschr( data->cFileName, '\\' ))
     {
         FIXME( "original name for %s not available\n", debugstr_w(data->cFileName) );
         return E_NOTIMPL;
     }
-    len = lstrlenW(trash_dir) + lstrlenW(filename) + 2;
-    from = malloc( len * sizeof(WCHAR) );
-    swprintf( from, len, L"%s\\%s", trash_dir, filename );
-    if (MoveFileW( from, data->cFileName )) remove_trashinfo( filename );
-    else WARN( "failed to restore %s to %s\n", debugstr_w(from), debugstr_w(data->cFileName) );
-    free( from );
+    lstrcpynW( dir, data->cFileName, ARRAY_SIZE(dir) );
+    PathRemoveFileSpecW( dir );
+    SHCreateDirectoryExW( NULL, dir, NULL );   /* its folder may be gone too */
+    if (!MoveFileW( from, data->cFileName ))
+    {
+        WARN( "failed to restore %s to %s\n", debugstr_w(from), debugstr_w(data->cFileName) );
+        return HRESULT_FROM_WIN32( GetLastError() );
+    }
+    remove_trashinfo( from );
     return S_OK;
 }
 
@@ -459,7 +701,7 @@ BOOL restore_trashed_file( const WCHAR *path )
     int i, count;
     BOOL ret = FALSE;
 
-    if (FAILED(enum_trash_items( &pidls, &count ))) return FALSE;
+    if (FAILED(enum_trash_items( NULL, &pidls, &count ))) return FALSE;
     for (i = 0; i < count; i++)
     {
         const WIN32_FIND_DATAW *data = get_trash_item_data( pidls[i] );
@@ -479,14 +721,13 @@ BOOL restore_trashed_file( const WCHAR *path )
 
 static HRESULT erase_trash_item( LPCITEMIDLIST pidl )
 {
-    const WIN32_FIND_DATAW *data = get_trash_item_data( pidl );
-    WCHAR *from, *filename = (WCHAR *)(data + 1);
-    ULONG len = lstrlenW(trash_dir) + lstrlenW(filename) + 2;
+    const WCHAR *file = (const WCHAR *)(get_trash_item_data( pidl ) + 1);
+    WCHAR name[MAX_PATH + 1] = {0};
+    SHFILEOPSTRUCTW op = { NULL, FO_DELETE, name, NULL, FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI };
 
-    from = malloc( len * sizeof(WCHAR) );
-    swprintf( from, len, L"%s\\%s", trash_dir, filename );
-    if (DeleteFileW( from )) remove_trashinfo( filename );
-    free( from );
+    /* folders, and what is marked as read-only */
+    if (!DeleteFileW( file ) && (!get_dos_name( file, name ) || SHFileOperationW( &op ) || op.fAnyOperationsAborted)) return E_FAIL;
+    remove_trashinfo( file );
     return S_OK;
 }
 
@@ -834,7 +1075,7 @@ static HRESULT WINAPI RecycleBin_EnumObjects(IShellFolder2 *iface, HWND hwnd, SH
 
     if (grfFlags & SHCONTF_NONFOLDERS)
     {
-        if (FAILED(ret = enum_trash_items(&pidls, &pidls_count)))
+        if (FAILED(ret = enum_trash_items(NULL, &pidls, &pidls_count)))
             goto failed;
         for (i=0; i<pidls_count; i++)
             if (!AddToEnumList(list, pidls[i]))
@@ -1239,6 +1480,7 @@ static const ISFHelperVtbl sfhelperVtbl =
 HRESULT WINAPI SHQueryRecycleBinA(LPCSTR pszRootPath, LPSHQUERYRBINFO pSHQueryRBInfo)
 {
     WCHAR wszRootPath[MAX_PATH];
+    if (!pszRootPath) return SHQueryRecycleBinW(NULL, pSHQueryRBInfo);
     MultiByteToWideChar(CP_ACP, 0, pszRootPath, -1, wszRootPath, MAX_PATH);
     return SHQueryRecycleBinW(wszRootPath, pSHQueryRBInfo);
 }
@@ -1252,7 +1494,7 @@ HRESULT WINAPI SHQueryRecycleBinW(LPCWSTR pszRootPath, LPSHQUERYRBINFO pSHQueryR
 
     TRACE("(%s, %p)\n", debugstr_w(pszRootPath), pSHQueryRBInfo);
 
-    hr = enum_trash_items(&apidl, &cidl);
+    hr = enum_trash_items(pszRootPath, &apidl, &cidl);
     if (FAILED(hr))
         return hr;
     pSHQueryRBInfo->i64NumItems = cidl;
@@ -1270,6 +1512,7 @@ HRESULT WINAPI SHQueryRecycleBinW(LPCWSTR pszRootPath, LPSHQUERYRBINFO pSHQueryR
 HRESULT WINAPI SHEmptyRecycleBinA(HWND hwnd, LPCSTR pszRootPath, DWORD dwFlags)
 {
     WCHAR wszRootPath[MAX_PATH];
+    if (!pszRootPath) return SHEmptyRecycleBinW(hwnd, NULL, dwFlags);
     MultiByteToWideChar(CP_ACP, 0, pszRootPath, -1, wszRootPath, MAX_PATH);
     return SHEmptyRecycleBinW(hwnd, wszRootPath, dwFlags);
 }
@@ -1283,7 +1526,7 @@ HRESULT WINAPI SHEmptyRecycleBinW(HWND hwnd, LPCWSTR pszRootPath, DWORD dwFlags)
 
     TRACE("(%p, %s, 0x%08lx)\n", hwnd, debugstr_w(pszRootPath) , dwFlags);
 
-    ret = enum_trash_items(&apidl, &cidl);
+    ret = enum_trash_items(pszRootPath, &apidl, &cidl);
     if (FAILED(ret))
         return ret;
 
