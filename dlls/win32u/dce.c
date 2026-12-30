@@ -53,6 +53,12 @@ struct dce
 
 static struct list dce_list = LIST_INIT(dce_list);
 
+/* the window whose composition is drawn with the device context, 0 when it is an application's */
+HWND get_dce_composer( const struct dce *dce )
+{
+    return dce && (dce->flags & DCX_WINE_COMPOSITION) ? dce->hwnd : 0;
+}
+
 #define DCE_CACHE_SIZE 64
 
 static struct list window_surfaces = LIST_INIT( window_surfaces );
@@ -717,6 +723,13 @@ static void *window_surface_get_color( struct window_surface *surface, BITMAPINF
     return gdi_bits.ptr;
 }
 
+/* not by a composition alone, which would ask for no repaint of the DirectComposition targets */
+static void window_surface_all_dirty( struct window_surface *surface )
+{
+    surface->bounds = surface->rect;
+    surface->composer = 0;
+}
+
 struct window_surface *window_surface_create( const struct window_surface_funcs *funcs, HWND hwnd,
                                               const RECT *rect, BITMAPINFO *info, HBITMAP bitmap )
 {
@@ -762,7 +775,7 @@ void window_surface_copy_bits( struct window_surface *surface, struct window_sur
     if (surface == previous || surface == &dummy_surface || previous == &dummy_surface) return;
     if (surface->clear && !previous->clear)  /* the window has become glass: it does not keep what was opaque, nor does the driver */
     {
-        surface->bounds = surface->rect;
+        window_surface_all_dirty( surface );
         return;
     }
     if (surface->alpha_mask || previous->alpha_mask) return;  /* the application gives all of a layered window's picture */
@@ -991,14 +1004,16 @@ static void apply_dwm_backdrop( struct window_surface *surface, const struct dwm
     }
 }
 
-/* Ask for the DirectComposition targets in a window whose surface was flushed. The receiver's process may have ended
- * before others that have targets there: the sink of one of those takes its place. */
-static void request_dcomp_repaint( HWND hwnd, HWND receiver )
+/* Ask for the DirectComposition targets in a window whose surface was flushed; for those in the composer, if there are any,
+ * when its composition is all that was flushed. The receiver's process may have ended before others that have targets
+ * there: the sink of one of those takes its place. */
+static void request_dcomp_repaint( HWND hwnd, HWND composer, HWND receiver )
 {
-    HWND *list, sink = 0;
+    HWND *list, sink = 0, window = composer ? composer : hwnd;
     int i;
 
-    if (NtUserPostMessage( receiver, WM_WINE_DCOMP_REPAINT, (WPARAM)hwnd, 0 ) || is_window( receiver )) return;
+    if (composer && !NtUserGetWindowRelative( composer, GW_CHILD )) return;
+    if (NtUserPostMessage( receiver, WM_WINE_DCOMP_REPAINT, (WPARAM)window, !!composer ) || is_window( receiver )) return;
 
     if (!is_window( (sink = NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP )) ) && (list = list_window_children( hwnd )))
     {
@@ -1010,8 +1025,16 @@ static void request_dcomp_repaint( HWND hwnd, HWND receiver )
     else
     {
         NtUserSetProp( hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP, sink );
-        NtUserPostMessage( sink, WM_WINE_DCOMP_REPAINT, (WPARAM)hwnd, 0 );
+        NtUserPostMessage( sink, WM_WINE_DCOMP_REPAINT, (WPARAM)window, !!composer );
     }
+}
+
+/* The window has another surface: a composition that was drawn into the previous one meanwhile is not in it. */
+void window_surface_replaced( HWND hwnd )
+{
+    HWND receiver = NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP );
+
+    if (receiver) request_dcomp_repaint( hwnd, 0, receiver );
 }
 
 void window_surface_flush( struct window_surface *surface )
@@ -1022,7 +1045,7 @@ void window_surface_flush( struct window_surface *surface )
     BITMAPINFO *shape_info = (BITMAPINFO *)shape_buf;
     RECT dirty = surface->rect, bounds;
     void *color_bits;
-    HWND repaint_receiver = 0;
+    HWND repaint_receiver = 0, composer = 0;
     struct dwm_backdrop backdrop;
 
     get_dwm_backdrop( surface == &dummy_surface ? 0 : surface->hwnd, &backdrop );
@@ -1052,6 +1075,8 @@ void window_surface_flush( struct window_surface *surface )
                                    shape_changed, shape_info, shape_bits ))
         {
             reset_bounds( &surface->bounds );
+            /* the picture of a target that is not presented through GDI is not in the surface, whose flush covers it */
+            if ((composer = surface->composer) && !NtUserGetProp( composer, WINE_DCOMP_GDI_PRESENT_PROP )) composer = 0;
             repaint_receiver = NtUserGetProp(surface->hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP);
         }
     }
@@ -1059,9 +1084,7 @@ void window_surface_flush( struct window_surface *surface )
     window_surface_unlock( surface );
     /* Asynchronous: never enter a renderer while holding the backing lock.
      * Only actual dirty flushes notify; idle windows schedule no work. */
-    /* not when this flush comes from the repaint itself (it would retrigger itself, B197) */
-    if (repaint_receiver && HandleToULong( NtUserGetProp( surface->hwnd, WINE_DCOMP_REPAINTING_PROP ) ) != GetCurrentThreadId())
-        request_dcomp_repaint( surface->hwnd, repaint_receiver );
+    if (repaint_receiver) request_dcomp_repaint( surface->hwnd, composer, repaint_receiver );
 }
 
 void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask )
@@ -1077,17 +1100,17 @@ void window_surface_set_layered( struct window_surface *surface, COLORREF color_
         if (color_key != surface->color_key)
         {
             surface->color_key = color_key;
-            surface->bounds = surface->rect;
+            window_surface_all_dirty( surface );
         }
         if (alpha_bits != surface->alpha_bits)
         {
             surface->alpha_bits = alpha_bits;
-            surface->bounds = surface->rect;
+            window_surface_all_dirty( surface );
         }
         if (alpha_mask != surface->alpha_mask)
         {
             surface->alpha_mask = alpha_mask;
-            surface->bounds = surface->rect;
+            window_surface_all_dirty( surface );
         }
     }
     window_surface_unlock( surface );
@@ -1136,13 +1159,13 @@ void window_surface_set_shape( struct window_surface *surface, HRGN shape_region
     {
         NtGdiDeleteObjectApp( surface->shape_region );
         surface->shape_region = 0;
-        surface->bounds = surface->rect;
+        window_surface_all_dirty( surface );
     }
     else if (shape_region && !NtGdiEqualRgn( shape_region, surface->shape_region ))
     {
         if (!surface->shape_region) surface->shape_region = NtGdiCreateRectRgn( 0, 0, 0, 0 );
         NtGdiCombineRgn( surface->shape_region, shape_region, 0, RGN_COPY );
-        surface->bounds = surface->rect;
+        window_surface_all_dirty( surface );
     }
 
     window_surface_unlock( surface );

@@ -20,18 +20,13 @@ static const WCHAR wine_dcomp_repaint_sinkW[] =
 #define WM_WINE_DCOMP_REPAINT (WM_USER + 0x103)
 /* The repaint sink above is a target's: WM_WINE_DCOMP_REPAINT asks it for that target's picture. A top-level window with
  * targets in it, or a target itself, names a receiver besides, a window of dxgi that lives as long as its process: each
- * flush of the window's surface sends it WM_WINE_DCOMP_REPAINT with the top-level window in wparam, and it looks up the
- * targets that are there then, those of other processes too. So nothing has to be handed on when a target is made or
+ * flush of the window's surface sends it WM_WINE_DCOMP_REPAINT with the top-level window in wparam (or with a target whose
+ * composition is all that was flushed, and lparam 1: only the targets in that one), and it looks up the targets that are there then, those of other processes too. So nothing has to be handed on when a target is made or
  * goes; SetParent gives it to a new top-level window. The property stays until the window goes. When the receiver's
  * process has ended, the flush names a sink that is left: every sink can be the receiver. */
 static const WCHAR wine_dcomp_repaint_receiverW[] =
         {'_','_','w','i','n','e','_','d','c','o','m','p','_','r','e','p','a','i','n','t','_','r','e','c','e','i','v','e','r',0};
 #define WINE_DCOMP_REPAINT_RECEIVER_PROP wine_dcomp_repaint_receiverW
-/* Set by dxgi on a top-level window while a thread draws a target's picture into its surface through GDI (the value is
- * the thread id): the flush of the surface on that thread does not ask for another repaint. */
-static const WCHAR wine_dcomp_repaintingW[] =
-        {'_','_','w','i','n','e','_','d','c','o','m','p','_','r','e','p','a','i','n','t','i','n','g',0};
-#define WINE_DCOMP_REPAINTING_PROP wine_dcomp_repaintingW
 /* Set by dcomp, with an empty window region, on a top-level glass sheet that wined3d shapes from its target's alpha
  * (no DwmAlpha): on Windows such a window shows nothing before its first composed frame. wined3d replaces the region
  * with the first shape (or removes it if the window is not shaped after all) and removes the prop. */

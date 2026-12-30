@@ -515,13 +515,8 @@ static BOOL present_client_surfaces( HWND hwnd )
     BOOL ret = FALSE;
     HDC hdc;
 
-    /* the content is presented through GDI: the offscreen surface was never rendered to and would erase it, and the
-     * window surface must reach the screen where a pixel format would cut it out (BNPAD-31) */
-    if (NtUserGetProp( hwnd, WINE_DCOMP_GDI_PRESENT_PROP ))
-    {
-        update_surface_region( hwnd );
-        return FALSE;
-    }
+    /* the content is presented through GDI: the offscreen surface was never rendered to and would erase it (BNPAD-31) */
+    if (NtUserGetProp( hwnd, WINE_DCOMP_GDI_PRESENT_PROP )) return FALSE;
 
     pthread_mutex_lock( &surfaces_lock );
     LIST_FOR_EACH_ENTRY( surface, &client_surfaces, struct client_surface, entry )
@@ -1969,10 +1964,12 @@ static BOOL is_layered_dcomp_child_target( HWND hwnd )
            (NtUserGetProp( hwnd, WINE_DCOMP_UNDERLAY_TOP_PROP ) || NtUserGetProp( hwnd, WINE_DCOMP_UNDERLAY_BOTTOM_PROP ));
 }
 
-/* a target comes or goes: such a child gives up its layered surface, or may get one again */
+/* A target comes or goes: such a child gives up its layered surface, or may get one again. A window begins or ends to be presented
+ * through GDI: what its pixel format cut out of the surface is to be seen from the first composition on (BNPAD-31). */
 static void dcomp_target_prop_changed( HWND hwnd, const WCHAR *str )
 {
     if (IS_INTRESOURCE(str)) return;
+    if (!wcscmp( str, WINE_DCOMP_GDI_PRESENT_PROP )) update_surface_region( hwnd );
     if (wcscmp( str, WINE_DCOMP_UNDERLAY_TOP_PROP ) && wcscmp( str, WINE_DCOMP_UNDERLAY_BOTTOM_PROP )) return;
     if (is_layered_child_without_redirection( hwnd )) update_window_state( hwnd );
 }
@@ -2295,6 +2292,8 @@ static NTSTATUS get_window_region( HWND hwnd, BOOL surface, HRGN *region, RECT *
  * applies after its own release_win_ptr. The surface's own lock covers the shape and clip. */
 struct surface_region
 {
+    HWND hwnd;
+    BOOL gdi_present;               /* has WINE_DCOMP_GDI_PRESENT_PROP */
     struct window_surface *surface;  /* a reference, NULL: nothing to apply */
     HRGN shape;
     HRGN clip;
@@ -2359,7 +2358,8 @@ static void get_surface_region( HWND hwnd, struct surface_region *sr )
 
     /* a window whose content is presented through GDI (BNPAD-31): its pixel format would cut the client area out of
      * the surface, and there is no drawable of the pixel format to show there */
-    if (NtUserGetProp( hwnd, WINE_DCOMP_GDI_PRESENT_PROP ))
+    sr->hwnd = hwnd;
+    if ((sr->gdi_present = !!NtUserGetProp( hwnd, WINE_DCOMP_GDI_PRESENT_PROP )))
     {
         sr->has_clip = sr->clip_is_shape = TRUE;
         goto done;
@@ -2387,6 +2387,8 @@ done:
  */
 static void apply_surface_region( struct surface_region *sr )
 {
+    HWND changed = 0;
+
     if (sr->surface)
     {
         window_surface_set_content_size( sr->surface, sr->size.cx, sr->size.cy );
@@ -2394,10 +2396,14 @@ static void apply_surface_region( struct surface_region *sr )
         if (sr->has_clip) window_surface_set_clip( sr->surface, sr->clip_is_shape ? sr->shape : sr->clip );
         window_surface_set_shape( sr->surface, sr->shape );
         window_surface_release( sr->surface );
+        /* a renderer's thread may have changed that since it was read, and applied its region before this one */
+        if ((sr->clip || sr->gdi_present) && !!NtUserGetProp( sr->hwnd, WINE_DCOMP_GDI_PRESENT_PROP ) != sr->gdi_present)
+            changed = sr->hwnd;
     }
     if (sr->shape) NtGdiDeleteObjectApp( sr->shape );
     if (sr->clip) NtGdiDeleteObjectApp( sr->clip );
     memset( sr, 0, sizeof(*sr) );
+    if (changed) update_surface_region( changed );
 }
 
 /***********************************************************************
@@ -2843,6 +2849,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
                                         get_driver_window_surface( new_surface, scale ) );
         invalidate_opengl_swapchains( toplevel, hwnd );
         update_client_surfaces( toplevel );
+        if (new_surface != old_surface && new_surface && new_surface != &dummy_surface) window_surface_replaced( hwnd );
     }
 
     return ret;
@@ -2874,6 +2881,7 @@ static BOOL expose_window_surface( HWND hwnd, UINT flags, const RECT *rect )
     }
 
     window_surface_lock( surface );
+    surface->composer = 0;
     if (!rect) add_bounds_rect( &surface->bounds, &surface->rect );
     else
     {
@@ -3158,6 +3166,7 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
                                hdc_src, src_rect.left, src_rect.top, src_rect.right - src_rect.left, src_rect.bottom - src_rect.top,
                                *(DWORD *)&src_blend, 0 );
         if (ret) add_bounds_rect( &surface->bounds, &rect );
+        surface->composer = 0;
 
         NtGdiDeleteObjectApp( hdc );
         window_surface_unlock( surface );

@@ -4167,6 +4167,11 @@ struct wined3d_swapchain
     struct wined3d_dcomp_target_scene app_scene;
     BOOL app_has_scene;
     BOOL app_layered;           /* the published scene's target was layered when it was published */
+    /* What the last composition queued for app_scene showed, see dcomp_scene_shown */
+    BOOL app_scene_shown;
+    BOOL app_scene_visible;     /* the target was visible at the last Commit */
+    unsigned int app_scene_route;
+    UINT64 app_scene_content;
     struct wined3d_texture *app_surface;
     struct wined3d_dcomp_background *app_background;
     /* Scene updates queued to the CS or retired by it and not yet collected; the CS appends retired ones under the
@@ -4205,6 +4210,9 @@ struct wined3d_swapchain
     BOOL dcomp_drawable_used;   /* a composed scene was swapped to the window's drawable */
     LONG dcomp_over_window;     /* the last composition shows pixels of the window (or its parent) under the scene */
     LONG dcomp_repaint_queued;  /* a repaint (WINED3D_PRESENT_TRY_WAIT) waits on the CS */
+    LONG dcomp_redraws_queued;  /* compositions without a new frame (a Commit, a repaint) that wait on the CS */
+    BOOL dcomp_skipped;         /* CS: the last composition was left to the next one, dcomp_superseded */
+    unsigned int dcomp_skipped_interval;
     BOOL dcomp_gdi_flagged;     /* the window has WINE_DCOMP_GDI_PRESENT_PROP: its composition goes through GDI */
     /* the last composition presented through GDI, kept for repaints from other threads (BNPAD-31); dcomp_gdi_cs
      * protects the copy and the use of the window DC with it */

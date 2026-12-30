@@ -707,6 +707,7 @@ static void wined3d_cs_exec_present(struct wined3d_cs *cs, const void *data)
     desc = &swapchain->state.desc;
     back_buffer = swapchain->back_buffers[0];
     InterlockedExchange(&swapchain->dcomp_repaint_queued, FALSE);
+    if (op->flags & WINED3D_PRESENT_CLEAR_ONLY) InterlockedDecrement(&swapchain->dcomp_redraws_queued);
     wined3d_swapchain_set_window(swapchain, op->dst_window_override);
 
     if ((logo_texture = swapchain->device->logo_texture))
@@ -818,6 +819,7 @@ HRESULT wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain 
     op->dst_rect = *dst_rect;
     op->swap_interval = swap_interval;
     op->flags = flags;
+    if (flags & WINED3D_PRESENT_CLEAR_ONLY) InterlockedIncrement(&swapchain->dcomp_redraws_queued);
 
     wined3d_resource_reference(&swapchain->front_buffer->resource);
     for (i = 0; i < swapchain->state.desc.backbuffer_count; ++i)
