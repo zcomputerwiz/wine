@@ -526,7 +526,7 @@ static DBusHandlerResult udisks_filter( DBusConnection *ctx, DBusMessage *msg, v
     {
         const char *udi = p_dbus_message_get_path( msg );
         TRACE( "changed %s\n", wine_dbgstr_a(udi) );
-        udisks2_add_devices( udi );
+        if (udi && starts_with( udi, "/org/freedesktop/UDisks2/block_devices/" )) udisks2_add_devices( udi );
     }
     else TRACE( "ignoring message type=%d path=%s interface=%s method=%s\n",
                 p_dbus_message_get_type( msg ), p_dbus_message_get_path( msg ),
@@ -544,7 +544,10 @@ void run_dbus_loop(void)
     static const char udisks2_match_interfaces[] = "type='signal',"
                                                    "interface='org.freedesktop.DBus.ObjectManager',"
                                                    "path='/org/freedesktop/UDisks2'";
+    /* every service of the system has properties that change */
     static const char udisks2_match_properties[] = "type='signal',"
+                                                   "sender='org.freedesktop.UDisks2',"
+                                                   "path_namespace='/org/freedesktop/UDisks2/block_devices',"
                                                    "interface='org.freedesktop.DBus.Properties'";
 
 
