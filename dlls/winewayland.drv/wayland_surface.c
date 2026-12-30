@@ -1147,8 +1147,10 @@ static BOOL wayland_surface_reconfigure_xdg(struct wayland_surface *surface, REC
     }
     /* If this is the initial configure, and we have a compatible requested
      * config, use that, in order to draw windows that don't go through the
-     * message loop (e.g., some splash screens). */
-    else if (!surface->current.serial && surface->requested.serial &&
+     * message loop (e.g., some splash screens). Not while the window's thread
+     * processes an earlier one: that would be acknowledged after this one,
+     * which is a protocol error and ends the program. */
+    else if (!surface->current.serial && !surface->processing.serial && surface->requested.serial &&
              wayland_surface_config_is_compatible(&surface->requested, rect,
                                                   window->state))
     {
