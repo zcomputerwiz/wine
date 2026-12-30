@@ -1835,8 +1835,8 @@ ISFDropTarget_Drop (IDropTarget * iface, IDataObject * pDataObject,
     TRACE("(%p)->(%p %ld {.x=%ld, .y=%ld} %p)\n", This, pDataObject, dwKeyState, pt.x, pt.y, pdwEffect);
 
     if (!pdwEffect || !pDataObject) return E_INVALIDARG;
-    /* OLE gives the keys of the moment the button went up, without the button */
-    if (!(*pdwEffect &= This->drop_effects_mask) || !(paths = drop_paths(pDataObject)))
+    /* OLE gives the keys of the moment the button went up, without the button, and all effects that the source allows */
+    if (!(*pdwEffect &= drop_effect(This, dwKeyState)) || !(paths = drop_paths(pDataObject)))
     {
         *pdwEffect = DROPEFFECT_NONE;
         return S_OK;
