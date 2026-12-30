@@ -128,14 +128,14 @@ static void update_dialog(ProgressDialog *This, DWORD dwUpdate)
         ULONGLONG ullTotal = This->ullTotal;
         ULONGLONG ullCompleted = This->ullCompleted;
 
-        /* progress bar requires 32-bit coordinates */
-        while (ullTotal >> 32)
+        /* progress bar requires 32-bit coordinates, signed ones */
+        while (ullTotal >> 31)
         {
             ullTotal >>= 1;
             ullCompleted >>= 1;
         }
 
-        SendDlgItemMessageW(This->hwnd, IDC_PROGRESS_BAR, PBM_SETRANGE32, 0, (DWORD)ullTotal);
+        SendDlgItemMessageW(This->hwnd, IDC_PROGRESS_BAR, PBM_SETRANGE32, 0, (LONG)ullTotal);
         SendDlgItemMessageW(This->hwnd, IDC_PROGRESS_BAR, PBM_SETPOS, (DWORD)ullCompleted, 0);
     }
 }

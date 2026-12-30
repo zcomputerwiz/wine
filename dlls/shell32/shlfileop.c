@@ -696,7 +696,7 @@ static DWORD SHNotifyMoveFileW(FILE_OPERATION *op, LPCWSTR src, LPCWSTR dest)
         {
             err = GetLastError();
             /* MOVEFILE_REPLACE_EXISTING fails with dirs, so try MoveFile */
-            if (IsAttribDir(GetFileAttributesW(src)))
+            if (err != ERROR_REQUEST_ABORTED && IsAttribDir(GetFileAttributesW(src)))
             {
                 ret = MoveFileW(src, dest);
                 err = GetLastError();
@@ -1350,6 +1350,14 @@ static IProgressDialog *create_progress_dialog(void)
     return dialog;
 }
 
+/* what other threads send to this one's windows, the progress window first, and painting; no input, no timers */
+static void look_after_windows(void)
+{
+    MSG msg;
+
+    while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE | PM_QS_PAINT | PM_QS_SENDMESSAGE)) DispatchMessageW(&msg);
+}
+
 /* Adds what is to be done with the files of a name or pattern to the total, as the operation goes through them. */
 static void count_files(FILE_OPERATION *op, const WCHAR *pattern)
 {
@@ -1361,6 +1369,11 @@ static void count_files(FILE_OPERATION *op, const WCHAR *pattern)
     do
     {
         if (IsDotDir(data.cFileName)) continue;
+        if (GetTickCount() - op->last_update >= PROGRESS_INTERVAL)
+        {
+            look_after_windows();
+            op->last_update = GetTickCount();
+        }
         if (op->req->wFunc == FO_DELETE) op->total++;
         else op->total += ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
         if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
@@ -1374,7 +1387,7 @@ static void count_files(FILE_OPERATION *op, const WCHAR *pattern)
 
 static void show_progress(FILE_OPERATION *op)
 {
-    HWND owner = op->req->hwnd;
+    HWND owner = op->req->hwnd ? GetAncestor(op->req->hwnd, GA_ROOT) : NULL;
     WCHAR title[64];
     DWORD i;
 
@@ -1396,7 +1409,7 @@ static void show_progress(FILE_OPERATION *op)
 static void end_progress(FILE_OPERATION *op)
 {
     if (!op->progress) return;
-    if (op->owner_disabled) EnableWindow(op->req->hwnd, TRUE);   /* first, or another window would become active */
+    if (op->owner_disabled) EnableWindow(GetAncestor(op->req->hwnd, GA_ROOT), TRUE);   /* first, or another window would become active */
     IProgressDialog_StopProgressDialog(op->progress);
     IProgressDialog_Release(op->progress);
     op->progress = NULL;
@@ -1410,7 +1423,6 @@ static BOOL update_progress(FILE_OPERATION *op)
     DWORD now = GetTickCount();
     DWORD_PTR args[2];
     ULONGLONG done;
-    MSG msg;
 
     if (op->no_progress || (!op->progress && now - op->start < PROGRESS_DELAY)) return TRUE;
     if (!op->progress) show_progress(op);
@@ -1418,8 +1430,7 @@ static BOOL update_progress(FILE_OPERATION *op)
     if (!op->progress) return TRUE;
     op->last_update = now;
 
-    /* what other threads send, and painting; no input, no timers */
-    while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE | PM_QS_PAINT | PM_QS_SENDMESSAGE)) DispatchMessageW(&msg);
+    look_after_windows();
 
     if ((op->req->fFlags & FOF_SIMPLEPROGRESS) && op->req->lpszProgressTitle)
         IProgressDialog_SetLine(op->progress, 1, op->req->lpszProgressTitle, FALSE, NULL);
@@ -1671,6 +1682,7 @@ static int delete_files(FILE_OPERATION *op, const FILE_LIST *flFrom)
             if (trash_file(fileEntry->szFullPath))
             {
                 undo_add(fileEntry->szFullPath, NULL);
+                op->done++;
                 continue;
             }
 
@@ -1679,6 +1691,7 @@ static int delete_files(FILE_OPERATION *op, const FILE_LIST *flFrom)
                 bDelete = SHELL_ConfirmDialogW(lpFileOp->hwnd, ASK_CANT_TRASH_ITEM, fileEntry->szFullPath, NULL);
             else
                 bDelete = TRUE;
+            if (!op->progress) op->start = GetTickCount();
 
             if (!bDelete)
             {

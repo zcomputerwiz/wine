@@ -652,12 +652,12 @@ done:
     error = GetLastError();
     /* Maintain the timestamp of source file to destination file and read-only attribute */
     info.FileAttributes &= FILE_ATTRIBUTE_READONLY;
-    NtSetInformationFile( h2, &io, &info, sizeof(info), FileBasicInformation );
+    if (ret) NtSetInformationFile( h2, &io, &info, sizeof(info), FileBasicInformation );
     HeapFree( GetProcessHeap(), 0, buffer );
     if (!ret)  /* no part of a file stays, as on Windows */
     {
-        FILE_DISPOSITION_INFORMATION disposition = { TRUE };
-        NtSetInformationFile( h2, &io, &disposition, sizeof(disposition), FileDispositionInformation );
+        ULONG disposition = FILE_DISPOSITION_DELETE | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
+        NtSetInformationFile( h2, &io, &disposition, sizeof(disposition), FileDispositionInformationEx );
     }
     CloseHandle( h1 );
     CloseHandle( h2 );

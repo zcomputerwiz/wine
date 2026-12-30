@@ -2778,6 +2778,15 @@ static LPITEMIDLIST reparse_item(IShellViewImpl *This, LPCITEMIDLIST pidl)
     return ILClone(ILFindLastID(pidl));
 }
 
+/* whether two item lists are the same folder: the desktop has another one than its folder on the disk */
+static BOOL is_same_folder(LPCITEMIDLIST pidl1, LPCITEMIDLIST pidl2)
+{
+    WCHAR path1[MAX_PATH], path2[MAX_PATH];
+
+    return ILIsEqual(pidl1, pidl2) ||
+           (SHGetPathFromIDListW(pidl1, path1) && SHGetPathFromIDListW(pidl2, path2) && !wcsicmp(path1, path2));
+}
+
 static LRESULT ShellView_OnChange(IShellViewImpl * This, const LPCITEMIDLIST *pidls, LONG event)
 {
     LPITEMIDLIST pidl;
@@ -2826,7 +2835,7 @@ static LRESULT ShellView_OnChange(IShellViewImpl * This, const LPCITEMIDLIST *pi
 
                 if (SUCCEEDED(IShellFolder_QueryInterface(This->pSFParent, &IID_IPersistFolder2, (void **)&pf2)))
                 {
-                    if (SUCCEEDED(IPersistFolder2_GetCurFolder(pf2, &cur)) && cur && ILIsEqual(cur, pidls[0]))
+                    if (SUCCEEDED(IPersistFolder2_GetCurFolder(pf2, &cur)) && cur && is_same_folder(cur, pidls[0]))
                         refresh_settings(This);
                     ILFree(cur);
                     IPersistFolder2_Release(pf2);

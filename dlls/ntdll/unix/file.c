@@ -7239,7 +7239,16 @@ static ssize_t copy_file_chunk( int source, int dest, size_t length, off_t sourc
 {
     size_t done = 0;
     char *buffer;
-    ssize_t ret;
+    ssize_t ret = 0;
+    struct stat st1, st2;
+
+    /* parts of one file that overlap: Linux does not copy those, and the loop below would copy what it has written */
+    if (!fstat( source, &st1 ) && !fstat( dest, &st2 ) && st1.st_dev == st2.st_dev && st1.st_ino == st2.st_ino &&
+        source_offset < dest_offset + (off_t)length && dest_offset < source_offset + (off_t)length)
+    {
+        errno = EINVAL;
+        return -1;
+    }
 
 #ifdef __linux__
     while (done < length)
@@ -7255,7 +7264,11 @@ static ssize_t copy_file_chunk( int source, int dest, size_t length, off_t sourc
     if (done == length) return done;
 #endif
 
-    if (!(buffer = malloc( 65536 ))) return -1;
+    if (!(buffer = malloc( 65536 )))
+    {
+        errno = ENOMEM;
+        return -1;
+    }
     while (done < length)
     {
         size_t part = min( length - done, 65536 ), written;
@@ -7298,8 +7311,9 @@ NTSTATUS WINAPI NtCopyFileChunk( HANDLE source, HANDLE dest, HANDLE event, IO_ST
     TRACE( "(%p,%p,%p,%p,0x%08x,%p,%p,%p,%p,0x%08x)\n", source, dest, event, io, length, source_offset, dest_offset,
            source_key, dest_key, flags );
 
-    if (!io || !source_offset || !dest_offset) return STATUS_ACCESS_VIOLATION;
-    if (source_offset->QuadPart < 0 || dest_offset->QuadPart < 0) return STATUS_INVALID_PARAMETER;
+    if (!io || !source_offset || !dest_offset || !virtual_check_buffer_for_write( io, sizeof(*io) )) return STATUS_ACCESS_VIOLATION;
+    if (source_offset->QuadPart < 0 || source_offset->QuadPart > (~(ULONGLONG)0 >> 1) - length ||
+        dest_offset->QuadPart < 0 || dest_offset->QuadPart > (~(ULONGLONG)0 >> 1) - length) return STATUS_INVALID_PARAMETER;
     if (flags) FIXME( "flags 0x%08x ignored\n", flags );
 
     if ((status = server_get_unix_fd( source, FILE_READ_DATA, &source_fd, &source_close, &source_type, NULL ))) return status;
@@ -7313,7 +7327,7 @@ NTSTATUS WINAPI NtCopyFileChunk( HANDLE source, HANDLE dest, HANDLE event, IO_ST
             else if (!ret && length) status = STATUS_END_OF_FILE;
             io->Status = status;
             io->Information = ret == -1 ? 0 : ret;
-            if (event && !status) NtSetEvent( event, NULL );
+            if (event && ret != -1) NtSetEvent( event, NULL );
         }
         if (dest_close) close( dest_fd );
     }
