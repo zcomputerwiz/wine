@@ -10745,6 +10745,10 @@ msgstr "&Створити Посилання"
 msgid "&Rename"
 msgstr "Пере&йменувати"
 
+#: dlls/shell32/shell32.rc:100
+msgid "Rena&me"
+msgstr "Пере&йменувати"
+
 #: dlls/shell32/shell32.rc:114 programs/notepad/notepad.rc:39
 #: programs/oleview/oleview.rc:38 programs/regedit/regedit.rc:41
 #: programs/view/view.rc:34 programs/winefile/winefile.rc:40

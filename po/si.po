@@ -10662,6 +10662,10 @@ msgstr "සබැඳියක් හදන්න (&L)"
 msgid "&Rename"
 msgstr "නම වෙනස් කරන්න (&R)"
 
+#: dlls/shell32/shell32.rc:100
+msgid "Rena&me"
+msgstr "නම වෙනස් කරන්න (&R)"
+
 #: dlls/shell32/shell32.rc:114 programs/notepad/notepad.rc:39
 #: programs/oleview/oleview.rc:38 programs/regedit/regedit.rc:41
 #: programs/view/view.rc:34 programs/winefile/winefile.rc:40
