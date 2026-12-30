@@ -377,11 +377,20 @@ static const struct window_surface_funcs scaled_surface_funcs =
     .destroy = scaled_surface_destroy
 };
 
+/* Any thread may be flushing the surface into its target, with the surface's lock held: the target changes only under that
+ * lock. Without it the flush went on in a target that was freed; it faulted, and what it had locked stayed so for good
+ * (BGFX-36). Only the window's own thread changes it, and may read it without the lock. */
 static void scaled_surface_set_target( struct scaled_surface *surface, struct window_surface *target, struct ratio scale )
 {
-    if (surface->target_surface) window_surface_release( surface->target_surface );
-    window_surface_add_ref( (surface->target_surface = target) );
+    struct window_surface *previous;
+
+    window_surface_add_ref( target );
+    window_surface_lock( &surface->header );
+    previous = surface->target_surface;
+    surface->target_surface = target;
     surface->scale = scale;
+    window_surface_unlock( &surface->header );
+    if (previous) window_surface_release( previous );
 }
 
 static struct window_surface *scaled_surface_create( HWND hwnd, const RECT *surface_rect, UINT dpi, struct ratio scale,
