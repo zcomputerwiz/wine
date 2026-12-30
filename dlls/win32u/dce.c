@@ -53,10 +53,28 @@ struct dce
 
 static struct list dce_list = LIST_INIT(dce_list);
 
+/* the window whose composition is drawn with the device context, 0 when it is an application's */
+HWND get_dce_composer( const struct dce *dce )
+{
+    return dce && (dce->flags & DCX_WINE_COMPOSITION) ? dce->hwnd : 0;
+}
+
 #define DCE_CACHE_SIZE 64
 
 static struct list window_surfaces = LIST_INIT( window_surfaces );
 static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void lock_surfaces( const char *func )
+{
+    lock_order_acquire( WINE_LOCK_SURFACE_LIST, func );
+    pthread_mutex_lock( &surfaces_lock );
+}
+
+static void unlock_surfaces(void)
+{
+    pthread_mutex_unlock( &surfaces_lock );
+    lock_order_release( WINE_LOCK_SURFACE_LIST );
+}
 
 /*******************************************************************
  * Dummy window surface for windows that shouldn't get painted.
@@ -717,6 +735,13 @@ static void *window_surface_get_color( struct window_surface *surface, BITMAPINF
     return gdi_bits.ptr;
 }
 
+/* not by a composition alone, which would ask for no repaint of the DirectComposition targets */
+static void window_surface_all_dirty( struct window_surface *surface )
+{
+    surface->bounds = surface->rect;
+    surface->composer = 0;
+}
+
 struct window_surface *window_surface_create( const struct window_surface_funcs *funcs, HWND hwnd,
                                               const RECT *rect, BITMAPINFO *info, HBITMAP bitmap )
 {
@@ -762,7 +787,7 @@ void window_surface_copy_bits( struct window_surface *surface, struct window_sur
     if (surface == previous || surface == &dummy_surface || previous == &dummy_surface) return;
     if (surface->clear && !previous->clear)  /* the window has become glass: it does not keep what was opaque, nor does the driver */
     {
-        surface->bounds = surface->rect;
+        window_surface_all_dirty( surface );
         return;
     }
     if (surface->alpha_mask || previous->alpha_mask) return;  /* the application gives all of a layered window's picture */
@@ -878,6 +903,7 @@ void window_surface_lock_diag( struct window_surface *surface, const char *func 
     struct timespec ts;
 
     if (surface == &dummy_surface) return;
+    lock_order_acquire( WINE_LOCK_WINDOW_SURFACE, func );
     if (pthread_mutex_trylock( &surface->mutex ))
     {
         clock_gettime( CLOCK_REALTIME, &ts );
@@ -915,6 +941,7 @@ void window_surface_unlock( struct window_surface *surface )
     if (surface == &dummy_surface) return;
     surface_held_remove( surface );
     pthread_mutex_unlock( &surface->mutex );
+    lock_order_release( WINE_LOCK_WINDOW_SURFACE );
 }
 
 /* The backdrop of a window's extended frame where nothing composes alpha (see include/wine/dcomp_underlay.h): black
@@ -991,14 +1018,16 @@ static void apply_dwm_backdrop( struct window_surface *surface, const struct dwm
     }
 }
 
-/* Ask for the DirectComposition targets in a window whose surface was flushed. The receiver's process may have ended
- * before others that have targets there: the sink of one of those takes its place. */
-static void request_dcomp_repaint( HWND hwnd, HWND receiver )
+/* Ask for the DirectComposition targets in a window whose surface was flushed; for those in the composer, if there are any,
+ * when its composition is all that was flushed. The receiver's process may have ended before others that have targets
+ * there: the sink of one of those takes its place. */
+static void request_dcomp_repaint( HWND hwnd, HWND composer, HWND receiver )
 {
-    HWND *list, sink = 0;
+    HWND *list, sink = 0, window = composer ? composer : hwnd;
     int i;
 
-    if (NtUserPostMessage( receiver, WM_WINE_DCOMP_REPAINT, (WPARAM)hwnd, 0 ) || is_window( receiver )) return;
+    if (composer && !NtUserGetWindowRelative( composer, GW_CHILD )) return;
+    if (NtUserPostMessage( receiver, WM_WINE_DCOMP_REPAINT, (WPARAM)window, !!composer ) || is_window( receiver )) return;
 
     if (!is_window( (sink = NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP )) ) && (list = list_window_children( hwnd )))
     {
@@ -1010,8 +1039,16 @@ static void request_dcomp_repaint( HWND hwnd, HWND receiver )
     else
     {
         NtUserSetProp( hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP, sink );
-        NtUserPostMessage( sink, WM_WINE_DCOMP_REPAINT, (WPARAM)hwnd, 0 );
+        NtUserPostMessage( sink, WM_WINE_DCOMP_REPAINT, (WPARAM)window, !!composer );
     }
+}
+
+/* The window has another surface: a composition that was drawn into the previous one meanwhile is not in it. */
+void window_surface_replaced( HWND hwnd )
+{
+    HWND receiver = NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP );
+
+    if (receiver) request_dcomp_repaint( hwnd, 0, receiver );
 }
 
 void window_surface_flush( struct window_surface *surface )
@@ -1022,7 +1059,7 @@ void window_surface_flush( struct window_surface *surface )
     BITMAPINFO *shape_info = (BITMAPINFO *)shape_buf;
     RECT dirty = surface->rect, bounds;
     void *color_bits;
-    HWND repaint_receiver = 0;
+    HWND repaint_receiver = 0, composer = 0;
     struct dwm_backdrop backdrop;
 
     get_dwm_backdrop( surface == &dummy_surface ? 0 : surface->hwnd, &backdrop );
@@ -1052,6 +1089,8 @@ void window_surface_flush( struct window_surface *surface )
                                    shape_changed, shape_info, shape_bits ))
         {
             reset_bounds( &surface->bounds );
+            /* the picture of a target that is not presented through GDI is not in the surface, whose flush covers it */
+            if ((composer = surface->composer) && !NtUserGetProp( composer, WINE_DCOMP_GDI_PRESENT_PROP )) composer = 0;
             repaint_receiver = NtUserGetProp(surface->hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP);
         }
     }
@@ -1059,9 +1098,7 @@ void window_surface_flush( struct window_surface *surface )
     window_surface_unlock( surface );
     /* Asynchronous: never enter a renderer while holding the backing lock.
      * Only actual dirty flushes notify; idle windows schedule no work. */
-    /* not when this flush comes from the repaint itself (it would retrigger itself, B197) */
-    if (repaint_receiver && HandleToULong( NtUserGetProp( surface->hwnd, WINE_DCOMP_REPAINTING_PROP ) ) != GetCurrentThreadId())
-        request_dcomp_repaint( surface->hwnd, repaint_receiver );
+    if (repaint_receiver) request_dcomp_repaint( surface->hwnd, composer, repaint_receiver );
 }
 
 void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask )
@@ -1077,17 +1114,17 @@ void window_surface_set_layered( struct window_surface *surface, COLORREF color_
         if (color_key != surface->color_key)
         {
             surface->color_key = color_key;
-            surface->bounds = surface->rect;
+            window_surface_all_dirty( surface );
         }
         if (alpha_bits != surface->alpha_bits)
         {
             surface->alpha_bits = alpha_bits;
-            surface->bounds = surface->rect;
+            window_surface_all_dirty( surface );
         }
         if (alpha_mask != surface->alpha_mask)
         {
             surface->alpha_mask = alpha_mask;
-            surface->bounds = surface->rect;
+            window_surface_all_dirty( surface );
         }
     }
     window_surface_unlock( surface );
@@ -1136,13 +1173,13 @@ void window_surface_set_shape( struct window_surface *surface, HRGN shape_region
     {
         NtGdiDeleteObjectApp( surface->shape_region );
         surface->shape_region = 0;
-        surface->bounds = surface->rect;
+        window_surface_all_dirty( surface );
     }
     else if (shape_region && !NtGdiEqualRgn( shape_region, surface->shape_region ))
     {
         if (!surface->shape_region) surface->shape_region = NtGdiCreateRectRgn( 0, 0, 0, 0 );
         NtGdiCombineRgn( surface->shape_region, shape_region, 0, RGN_COPY );
-        surface->bounds = surface->rect;
+        window_surface_all_dirty( surface );
     }
 
     window_surface_unlock( surface );
@@ -1154,38 +1191,22 @@ void window_surface_set_shape( struct window_surface *surface, HRGN shape_region
  *           register_window_surface
  *
  * Register a window surface in the global list, possibly replacing another one.
+ *
+ * Two threads that change a window at once (SetWindowRgn, UpdateLayeredWindow) replace its surface one after the other, with the
+ * user lock held, but get here in any order: the user lock cannot be held here, as a flush takes it with the list's lock held. A
+ * surface can so be replaced before it is registered. The list has those that were registered more often than replaced: else one
+ * that is freed stayed in it, the next use of the list faulted with the lock held, and every window of the process stood still
+ * (B283, BGFX-38).
  */
 void register_window_surface( struct window_surface *old, struct window_surface *new )
 {
     if (old == &dummy_surface) old = NULL;
     if (new == &dummy_surface) new = NULL;
     if (old == new) return;
-    pthread_mutex_lock( &surfaces_lock );
-    /* a list operation on a surface that is not in the right state would fault with surfaces_lock held, and then every
-     * flush and every registration waits for it for good (B283): check, and skip with a warning */
-    if (old || new)
-    {
-        struct window_surface *surface;
-        BOOL old_found = !old, new_found = FALSE;
-
-        LIST_FOR_EACH_ENTRY( surface, &window_surfaces, struct window_surface, entry )
-        {
-            if (surface == old) old_found = TRUE;
-            if (surface == new) new_found = TRUE;
-        }
-        if (!old_found || new_found)
-        {
-            static LONG once;
-            if (!InterlockedExchange( &once, 1 ))
-                WARN( "surface %p to remove is %sregistered, surface %p to add is %sregistered\n",
-                      old, old_found ? "" : "not ", new, new_found ? "" : "not " );
-            if (!old_found) old = NULL;
-            if (new_found) new = NULL;
-        }
-    }
-    if (old) list_remove( &old->entry );
-    if (new) list_add_tail( &window_surfaces, &new->entry );
-    pthread_mutex_unlock( &surfaces_lock );
+    lock_surfaces( __func__ );
+    if (old && !--old->registered) list_remove( &old->entry );
+    if (new && ++new->registered == 1) list_add_tail( &window_surfaces, &new->entry );
+    unlock_surfaces();
 }
 
 /*******************************************************************
@@ -1199,7 +1220,7 @@ void flush_window_surfaces( BOOL idle )
     DWORD now;
     struct window_surface *surface;
 
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
     now = NtGetTickCount();
     if (idle) last_idle = now;
     /* if not idle, we only flush if there's evidence that the app never goes idle */
@@ -1208,7 +1229,7 @@ void flush_window_surfaces( BOOL idle )
     LIST_FOR_EACH_ENTRY( surface, &window_surfaces, struct window_surface, entry )
         window_surface_flush( surface );
 done:
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 }
 
 /***********************************************************************

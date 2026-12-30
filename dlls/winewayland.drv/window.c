@@ -80,6 +80,7 @@ static BOOL win_data_lock_wait(const char *func, HWND hwnd, unsigned int ms)
 {
     struct timespec ts;
 
+    lock_order_acquire(WINE_LOCK_WIN_DATA, func);
     if (pthread_mutex_trylock(&win_data_mutex))
     {
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -92,6 +93,7 @@ static BOOL win_data_lock_wait(const char *func, HWND hwnd, unsigned int ms)
             WARN("win_data_mutex busy for %u ms, thread %04x in %s (window %p) not flushing window %p now, held by thread %04x in %s (window %p)\n",
                  ms, (unsigned int)HandleToULong(NtCurrentTeb()->ClientId.UniqueThread), func, hwnd, hwnd,
                  (unsigned int)win_data_owner.tid, win_data_owner.func ? win_data_owner.func : "?", win_data_owner.hwnd);
+            lock_order_release(WINE_LOCK_WIN_DATA);
             return FALSE;
         }
     }
@@ -109,6 +111,7 @@ static void win_data_lock(const char *func, HWND hwnd)
     DWORD tid = HandleToULong(NtCurrentTeb()->ClientId.UniqueThread);
     struct timespec ts;
 
+    lock_order_acquire(WINE_LOCK_WIN_DATA, func);
     if (pthread_mutex_trylock(&win_data_mutex))
     {
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -145,6 +148,7 @@ static void win_data_unlock(void)
         win_data_owner.hwnd = NULL;
     }
     pthread_mutex_unlock(&win_data_mutex);
+    lock_order_release(WINE_LOCK_WIN_DATA);
 }
 
 void wayland_zones_reposition(void)
@@ -715,6 +719,8 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 
     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
 
+    wayland_stack_changed();   /* SetParent, ShowWindow and the changes of the z-order all come here */
+
     /* Get the managed state with win_data unlocked, as is_window_managed
      * may need to query win_data information about other HWNDs and thus
      * acquire the lock itself internally. */
@@ -1203,6 +1209,8 @@ void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWO
 
     if ((surface = data->wayland_surface))
         wayland_surface_set_opacity(surface, alpha, flags);
+    if (data->client_surface && data->client_surface->client.toplevel == hwnd)
+        wayland_client_surface_set_opacity(data->client_surface, alpha, flags);
     data->layered_attribs_set = TRUE;
 
     wayland_win_data_release(data);
@@ -1267,6 +1275,8 @@ void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
     {
         if ((surface = data->wayland_surface))
             wayland_surface_set_opacity(surface, 0, 0);
+        if (data->client_surface && data->client_surface->client.toplevel == hwnd)
+            wayland_client_surface_set_opacity(data->client_surface, 0, 0);
         data->layered_attribs_set = FALSE;
     }
 
@@ -1390,8 +1400,15 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
         if ((old_client = data->client_surface))
             wayland_client_surface_attach(old_client, NULL, NULL);
 
+        wayland_stack_changed();
         if ((data->client_surface = new_client))
         {
+            COLORREF key;
+            DWORD flags;
+            BYTE alpha;
+
+            if (toplevel == hwnd && NtUserGetLayeredWindowAttributes(hwnd, &key, &alpha, &flags))
+                wayland_client_surface_set_opacity(new_client, alpha, flags);
             if (toplevel && visible)
                 wayland_client_surface_attach(new_client, toplevel, &rect);
             else

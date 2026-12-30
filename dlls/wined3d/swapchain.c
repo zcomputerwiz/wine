@@ -36,6 +36,7 @@ WINE_DECLARE_DEBUG_CHANNEL(dcomplayers);
 struct wined3d_dcomp_frame
 {
     unsigned int refcount, width, height;
+    UINT64 presents;                    /* how often its swapchain has presented, under wined3d_mutex */
     uint32_t *pixels;
     struct wined3d_texture *gpu_texture;
     BOOL gpu_valid;
@@ -416,8 +417,10 @@ static BOOL dcomp_window_layered(HWND hwnd, DWORD ex_style)
     if (!(ex_style & WS_EX_LAYERED)) return FALSE;
     if (!(ex_style & WS_EX_NOREDIRECTIONBITMAP)) return TRUE;
     if (!GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) return FALSE;
-    /* a child's alpha alone is applied to the tree (dcomp_child_window_alpha): it is drawn as plain */
-    if ((flags & (LWA_ALPHA | LWA_COLORKEY)) == LWA_ALPHA && (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD)) return FALSE;
+    /* a child's alpha alone is applied to the tree (dcomp_child_window_alpha), that of a glass window by the compositor: both
+     * are drawn as plain */
+    if ((flags & (LWA_ALPHA | LWA_COLORKEY)) == LWA_ALPHA
+            && ((GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) || GetPropW(hwnd, WINE_DCOMP_ARGB_PROP))) return FALSE;
     return (flags & LWA_COLORKEY) || ((flags & LWA_ALPHA) && alpha != 0xff);
 }
 
@@ -462,19 +465,12 @@ static void dcomp_scene_apply_window_alpha(struct wined3d_dcomp_target_scene *sc
     scene->layer_count = count + 1;
 }
 
-/* Under wined3d_mutex, after dcomp_scene_reserve. Takes over the references in scene, surface and background, and
- * queues them to the CS; update is a preallocated object. */
-static void dcomp_scene_publish(struct wined3d_swapchain *swapchain, struct wined3d_dcomp_scene_update *update,
-        const struct wined3d_dcomp_target_scene *scene, struct wined3d_texture *surface,
-        struct wined3d_dcomp_background *background, BOOL has_scene)
+/* The scene as the CS gets it; the references in it stay the caller's until dcomp_scene_publish. */
+static void dcomp_scene_fill(struct wined3d_dcomp_scene_update *update, const struct wined3d_dcomp_target_scene *scene)
 {
-    update->swapchain = swapchain;
     update->scene.target_hwnd = scene->target_hwnd;
     update->scene.layer_count = scene->layer_count;
     memcpy(update->scene.layers, scene->layers, scene->layer_count * sizeof(*scene->layers));
-    update->surface = surface;
-    update->background = background;
-    update->has_scene = has_scene;
     /* read here, once per Commit, so the CS's GPU scene route makes no win32u call per present; so is a child's
      * window alpha, which the tree takes (BNPAD-20) */
     if (scene->target_hwnd)
@@ -485,11 +481,64 @@ static void dcomp_scene_publish(struct wined3d_swapchain *swapchain, struct wine
         dcomp_scene_apply_window_alpha(&update->scene, dcomp_child_window_alpha(scene->target_hwnd, ex_style));
     }
     else update->layered = FALSE;
+}
+
+/* How many frames the swapchains in the scene have presented. */
+static UINT64 dcomp_scene_content(const struct wined3d_dcomp_target_scene *scene)
+{
+    UINT64 count = 0;
+    unsigned int i;
+
+    for (i = 0; i < scene->layer_count; ++i)
+        if (scene->layers[i].frame) count += scene->layers[i].frame->presents;
+    return count;
+}
+
+/* What decides, besides the scene, how a composition reaches the target's window. */
+static unsigned int dcomp_scene_route(HWND target)
+{
+    HWND root = GetAncestor(target, GA_ROOT);
+
+    return (GetPropW(root, WINE_DWM_ALPHA_PROP) ? 1 : 0) | (GetPropW(root, WINE_DWM_SHEET_PROP) ? 2 : 0)
+            | (GetPropW(root, WINE_DWM_BACKDROP_PROP) ? 4 : 0) | HandleToULong(GetPropW(target, WINE_DCOMP_ARGB_PROP)) << 3;
+}
+
+/* Under wined3d_mutex. Whether the target shows the scene in update already: an application commits after each Present, mostly
+ * without a change, and on Windows that costs nothing. The frames of app_scene are alive, its scene is the newest one the CS has
+ * or gets. A composition surface gets another frame with each change; a swapchain keeps its frame and counts. What the
+ * application paints under the scene asks for its own repaint (win32u, window_surface_flush). */
+static BOOL dcomp_scene_shown(struct wined3d_swapchain *swapchain, const struct wined3d_dcomp_scene_update *update,
+        const struct wined3d_texture *surface, const struct wined3d_dcomp_background *background)
+{
+    const struct wined3d_dcomp_target_scene *scene = &update->scene, *shown = &swapchain->app_scene;
+    BOOL visible = IsWindowVisible(scene->target_hwnd), was_visible = swapchain->app_scene_visible;
+    unsigned int route = dcomp_scene_route(scene->target_hwnd), old_route = swapchain->app_scene_route;
+
+    swapchain->app_scene_visible = visible;
+    swapchain->app_scene_route = route;
+    return swapchain->app_has_scene && swapchain->app_scene_shown && visible && was_visible && route == old_route
+            && surface && surface == swapchain->app_surface && background == swapchain->app_background
+            && update->layered == swapchain->app_layered && swapchain->win_handle == scene->target_hwnd
+            && scene->target_hwnd == shown->target_hwnd && scene->layer_count == shown->layer_count
+            && !memcmp(scene->layers, shown->layers, scene->layer_count * sizeof(*scene->layers))
+            && dcomp_scene_content(scene) == swapchain->app_scene_content;
+}
+
+/* Under wined3d_mutex, after dcomp_scene_fill and dcomp_scene_reserve. Takes over the references in the scene, surface and
+ * background, and queues them to the CS; update is a preallocated object. */
+static void dcomp_scene_publish(struct wined3d_swapchain *swapchain, struct wined3d_dcomp_scene_update *update,
+        struct wined3d_texture *surface, struct wined3d_dcomp_background *background, BOOL has_scene)
+{
+    update->swapchain = swapchain;
+    update->surface = surface;
+    update->background = background;
+    update->has_scene = has_scene;
 
     /* the application side's view: geometry only, its own references to the surface and background */
+    swapchain->app_scene_shown = FALSE;
     swapchain->app_scene.target_hwnd = update->scene.target_hwnd;
     swapchain->app_scene.layer_count = update->scene.layer_count;
-    memcpy(swapchain->app_scene.layers, update->scene.layers, update->scene.layer_count * sizeof(*scene->layers));
+    memcpy(swapchain->app_scene.layers, update->scene.layers, update->scene.layer_count * sizeof(*update->scene.layers));
     swapchain->app_has_scene = has_scene;
     swapchain->app_layered = update->layered;
     if (surface) wined3d_texture_incref(surface);
@@ -1102,6 +1151,12 @@ static HRESULT swapchain_target_scene(struct wined3d_swapchain *swapchain, enum 
         swapchain->prepared_surface = NULL;
         swapchain->prepared_background = NULL;
         swapchain->has_prepared_scene = FALSE;
+        dcomp_scene_fill(update, &snapshot);
+        if (dcomp_scene_shown(swapchain, update, surface, background))
+        {
+            hr = S_FALSE;
+            goto failed;
+        }
         goto publish;
     }
     if (prepare && scene)
@@ -1198,15 +1253,17 @@ static HRESULT swapchain_target_scene(struct wined3d_swapchain *swapchain, enum 
         wined3d_texture_incref(swapchain->app_surface);
         if (swapchain->app_background) ++swapchain->app_background->refcount;
         dcomp_scene_reserve(swapchain);
-        dcomp_scene_publish(swapchain, revoke, &empty, swapchain->app_surface, swapchain->app_background, TRUE);
+        dcomp_scene_fill(revoke, &empty);
+        dcomp_scene_publish(swapchain, revoke, swapchain->app_surface, swapchain->app_background, TRUE);
         revoke = NULL;
         hr = wined3d_swapchain_present(swapchain, NULL, NULL, swapchain->win_handle,
                 0, WINED3D_PRESENT_CLEAR_ONLY);
     }
 publish:
     /* All allocations succeeded before the visual tree transaction was applied. */
+    if (op != DCOMP_SCENE_ACTIVATE) dcomp_scene_fill(update, &snapshot);
     dcomp_scene_reserve(swapchain);
-    dcomp_scene_publish(swapchain, update, &snapshot, surface, background, op == DCOMP_SCENE_ACTIVATE);
+    dcomp_scene_publish(swapchain, update, surface, background, op == DCOMP_SCENE_ACTIVATE);
     update = NULL;
     goto done;
 
@@ -1246,6 +1303,7 @@ HRESULT CDECL wined3d_swapchain_prepare_target_scene(struct wined3d_swapchain *s
     return swapchain_target_scene(swapchain, DCOMP_SCENE_PREPARE, scene);
 }
 
+/* S_FALSE: the target shows this scene already, there is nothing to present. */
 HRESULT CDECL wined3d_swapchain_activate_target_scene(struct wined3d_swapchain *swapchain)
 {
     TRACE("swapchain %p.\n", swapchain);
@@ -1460,6 +1518,12 @@ gpu_frame_done:
     if (repaint) InterlockedExchange(&swapchain->dcomp_repaint_queued, TRUE);
     hr = wined3d_cs_emit_present(swapchain->device->cs, swapchain, src_rect,
             dst_rect, dst_window_override, swap_interval, flags);
+    if (!(flags & WINED3D_PRESENT_CLEAR_ONLY) && swapchain->dcomp_frame) ++swapchain->dcomp_frame->presents;
+    if (swapchain->app_has_scene && !(flags & WINED3D_PRESENT_CAPTURE_ONLY))
+    {
+        swapchain->app_scene_shown = hr == WINED3D_OK;
+        swapchain->app_scene_content = dcomp_scene_content(&swapchain->app_scene);
+    }
     if (repaint && hr != WINED3D_OK) InterlockedExchange(&swapchain->dcomp_repaint_queued, FALSE);
     /* No drain after a clear-only present (C): the scene it composes is the CS's own, released only after the CS
      * hands it back. WINE_DCOMP_DRAIN=1 restores the drain. */
@@ -2431,16 +2495,16 @@ static void dcomp_aa_row_mask(const struct wined3d_dcomp_target_scene *scene,
     }
 }
 
-/* A target whose client surface the driver made 32-bit (a DirectComposition target in a glass window, DwmAlpha; on
- * Wayland in any sheet of glass): its frame keeps its alpha on the way to the compositor, which blends it, soft shadows
+/* A target whose client surface the driver made 32-bit (a DirectComposition target in a glass window or a glass window itself,
+ * DwmAlpha; on Wayland in any sheet of glass): its frame keeps its alpha on the way to the compositor, which blends it, soft shadows
  * and all. */
 static BOOL dcomp_argb_target(HWND hwnd)
 {
     HWND root = GetAncestor(hwnd, GA_ROOT);
     ULONG_PTR argb;
 
-    if (!root || root == hwnd || !(argb = (ULONG_PTR)GetPropW(hwnd, WINE_DCOMP_ARGB_PROP))) return FALSE;
-    return argb == 2 || GetPropW(root, WINE_DWM_ALPHA_PROP);
+    if (!root || !(argb = (ULONG_PTR)GetPropW(hwnd, WINE_DCOMP_ARGB_PROP))) return FALSE;
+    return (argb == 2 && root != hwnd) || GetPropW(root, WINE_DWM_ALPHA_PROP);
 }
 
 /* The pixels to compose over, for the CS thread. None below a target that keeps its alpha: what is there is the
@@ -2635,17 +2699,22 @@ static BOOL swapchain_composite_layers(struct wined3d_swapchain *swapchain, stru
     return TRUE;
 }
 
-/* In a 32-bit drawable, an opaque layer (DXGI_ALPHA_MODE_IGNORE) must not carry the alpha it was drawn with. */
-static void dcomp_gl_make_opaque(struct wined3d_context_gl *context_gl, const RECT *rect, LONG height)
+/* Parts of a 32-bit drawable: opaque with the colours they have, or clear. */
+static void dcomp_gl_set_alpha(struct wined3d_context_gl *context_gl, const RECT *rects, unsigned int count, LONG height, BOOL opaque)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int i;
 
     wined3d_context_gl_apply_fbo_state_explicit(context_gl, GL_FRAMEBUFFER, NULL, 0, NULL, 0, WINED3D_LOCATION_DRAWABLE);
     gl_info->gl_ops.gl.p_glEnable(GL_SCISSOR_TEST);
-    gl_info->gl_ops.gl.p_glScissor(rect->left, height - rect->bottom, rect->right - rect->left, rect->bottom - rect->top);
-    gl_info->gl_ops.gl.p_glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
-    gl_info->gl_ops.gl.p_glClearColor(0, 0, 0, 1);
-    gl_info->gl_ops.gl.p_glClear(GL_COLOR_BUFFER_BIT);
+    gl_info->gl_ops.gl.p_glColorMask(!opaque, !opaque, !opaque, GL_TRUE);
+    gl_info->gl_ops.gl.p_glClearColor(0, 0, 0, opaque);
+    for (i = 0; i < count; ++i)
+    {
+        gl_info->gl_ops.gl.p_glScissor(rects[i].left, height - rects[i].bottom, rects[i].right - rects[i].left,
+                rects[i].bottom - rects[i].top);
+        gl_info->gl_ops.gl.p_glClear(GL_COLOR_BUFFER_BIT);
+    }
     gl_info->gl_ops.gl.p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     gl_info->gl_ops.gl.p_glDisable(GL_SCISSOR_TEST);
     context_invalidate_state(&context_gl->c, STATE_RASTERIZER);
@@ -3007,7 +3076,8 @@ static BOOL swapchain_gl_composite_opaque(struct wined3d_swapchain *swapchain,
                     WINED3D_BLIT_OP_COLOR_BLIT, context, frame->gpu_texture, 0, WINED3D_LOCATION_TEXTURE_RGB,
                     &src, back_buffer, 0, WINED3D_LOCATION_DRAWABLE, &dst, NULL, WINED3D_TEXF_POINT, NULL);
             wined3d_texture_invalidate_location(back_buffer, 0, WINED3D_LOCATION_DRAWABLE);
-            if (argb && layer->ignore_alpha) dcomp_gl_make_opaque(context_gl, &dst, client.bottom);
+            /* DXGI_ALPHA_MODE_IGNORE: without the alpha it was drawn with */
+            if (argb && layer->ignore_alpha) dcomp_gl_set_alpha(context_gl, &dst, 1, client.bottom, TRUE);
         }
     }
     ++swapchain->dcomp_gpu_compositions;
@@ -3015,11 +3085,13 @@ static BOOL swapchain_gl_composite_opaque(struct wined3d_swapchain *swapchain,
 }
 
 /* A target window with per-pixel alpha (WineExplorer's DwmAlpha, set by dcomp for windows without a redirection
- * bitmap): the GL drawable is opaque, so the CPU composition, premultiplied, goes to the window's ARGB surface
- * through GDI. Only without an underlay, which would otherwise read this output back. */
+ * bitmap) whose drawable is opaque (dcomp_argb_target: it became glass after it had the drawable, or there is no 32-bit one):
+ * the CPU composition, premultiplied, goes to the window's ARGB surface through GDI. Only without an underlay, which would
+ * otherwise read this output back. */
 static BOOL dcomp_alpha_window(const struct wined3d_swapchain *swapchain)
 {
-    return !swapchain->dcomp_background && GetPropW(swapchain->win_handle, L"__wine_dwm_alpha");
+    return !swapchain->dcomp_background && GetPropW(swapchain->win_handle, WINE_DWM_ALPHA_PROP)
+            && !dcomp_argb_target(swapchain->win_handle);
 }
 
 /* A target in a glass sheet (a top-level window given DwmExtendFrameIntoClientArea with a negative margin, which dwmapi
@@ -4159,6 +4231,61 @@ BOOL CDECL wined3d_swapchain_composed_over_window(const struct wined3d_swapchain
     return ReadNoFence(&swapchain->dcomp_over_window);
 }
 
+/* On the CS, with the new frame kept: the window is composed once for a Present and the Commit after it, by the later one when
+ * that waits already. Never twice in a row, or an application that is faster than the CS would show nothing. */
+static BOOL dcomp_superseded(struct wined3d_swapchain *swapchain, unsigned int *swap_interval)
+{
+    if (!swapchain->dcomp_skipped && ReadNoFence(&swapchain->dcomp_redraws_queued) > 0)
+    {
+        swapchain->dcomp_skipped = TRUE;
+        swapchain->dcomp_skipped_interval = *swap_interval;
+        return TRUE;
+    }
+    if (swapchain->dcomp_skipped) *swap_interval = max(*swap_interval, swapchain->dcomp_skipped_interval);
+    swapchain->dcomp_skipped = FALSE;
+    return FALSE;
+}
+
+/* On Wayland the frame of a glass window is a surface of its own above the window's: what the window does to its own surface has to
+ * be done to the frame. Glass that was switched off is opaque, and the window's region cuts the frame. */
+static void dcomp_gl_fit_window(struct wined3d_swapchain *swapchain, struct wined3d_context_gl *context_gl)
+{
+    HWND hwnd = swapchain->win_handle;
+    HRGN region, outside;
+    POINT origin = {0, 0};
+    RECT client, window;
+    RGNDATA *data;
+    DWORD size;
+
+    if (HandleToULong(GetPropW(hwnd, WINE_DCOMP_ARGB_PROP)) != 2 || GetAncestor(hwnd, GA_ROOT) != hwnd) return;
+    if (!GetClientRect(hwnd, &client)) return;
+    if (!GetPropW(hwnd, WINE_DWM_ALPHA_PROP)) dcomp_gl_set_alpha(context_gl, &client, 1, client.bottom, TRUE);
+    region = CreateRectRgn(0, 0, 0, 0);
+    if (GetWindowRgn(hwnd, region) != ERROR && GetWindowRect(hwnd, &window) && ClientToScreen(hwnd, &origin))
+    {
+        OffsetRgn(region, window.left - origin.x, window.top - origin.y);
+        outside = CreateRectRgnIndirect(&client);
+        if (CombineRgn(outside, outside, region, RGN_DIFF) > NULLREGION && (size = GetRegionData(outside, 0, NULL))
+                && (data = malloc(size)))
+        {
+            if (GetRegionData(outside, size, data))
+                dcomp_gl_set_alpha(context_gl, (const RECT *)data->Buffer, data->rdh.nCount, client.bottom, FALSE);
+            free(data);
+        }
+        DeleteObject(outside);
+    }
+    DeleteObject(region);
+}
+
+static void swapchain_gl_show_scene(struct wined3d_swapchain *swapchain, struct wined3d_context_gl *context_gl,
+        unsigned int swap_interval)
+{
+    dcomp_gl_fit_window(swapchain, context_gl);
+    swapchain_gl_set_swap_interval(swapchain, context_gl, swap_interval);
+    context_gl->gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
+    swapchain->dcomp_drawable_used = TRUE;
+}
+
 static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         const RECT *src_rect, const RECT *dst_rect, unsigned int swap_interval, uint32_t flags)
 {
@@ -4199,6 +4326,7 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         /* CPU reference composition, followed by Wine's normal drawable blit.
          * The drawable belongs to the real swapchain, NOT the scratch texture. */
         if (!(flags & WINED3D_PRESENT_CLEAR_ONLY)) swapchain_capture_frame(swapchain, context, FALSE);
+        if (dcomp_superseded(swapchain, &swap_interval)) goto frame_done;
         /* also at a Commit, which redraws the retained frames */
         dcomp_update_shape(swapchain, context);
         if (dcomp_alpha_window(swapchain))
@@ -4207,18 +4335,9 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
             goto frame_done;
         }
         dcomp_leave_gdi_present(swapchain);
-        if (swapchain_gl_composite_opaque(swapchain, context_gl))
+        if (swapchain_gl_composite_opaque(swapchain, context_gl) || swapchain_gl_composite_scene(swapchain, context_gl))
         {
-            swapchain_gl_set_swap_interval(swapchain, context_gl, swap_interval);
-            context_gl->gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
-            swapchain->dcomp_drawable_used = TRUE;
-            goto frame_done;
-        }
-        if (swapchain_gl_composite_scene(swapchain, context_gl))
-        {
-            swapchain_gl_set_swap_interval(swapchain, context_gl, swap_interval);
-            context_gl->gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
-            swapchain->dcomp_drawable_used = TRUE;
+            swapchain_gl_show_scene(swapchain, context_gl, swap_interval);
             goto frame_done;
         }
         GetClientRect(swapchain->win_handle, &client);
@@ -4241,9 +4360,7 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
                     back_buffer, 0, WINED3D_LOCATION_DRAWABLE, &client,
                     NULL, WINED3D_TEXF_NONE, NULL);
             wined3d_texture_invalidate_location(back_buffer, 0, WINED3D_LOCATION_DRAWABLE);
-            swapchain_gl_set_swap_interval(swapchain, context_gl, swap_interval);
-            gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
-            swapchain->dcomp_drawable_used = TRUE;
+            swapchain_gl_show_scene(swapchain, context_gl, swap_interval);
             /* D-GPU 1a: a program the route waits for is compiled after the frame is out, one per present */
             dcomp_gpu_scene_after_present(swapchain, context_gl);
         }
@@ -4957,6 +5074,7 @@ static void swapchain_vk_present(struct wined3d_swapchain *swapchain, const RECT
     if (swapchain->has_target_scene)
     {
         if (!(flags & WINED3D_PRESENT_CLEAR_ONLY)) swapchain_capture_frame(swapchain, &context_vk->c, FALSE);
+        if (dcomp_superseded(swapchain, &swap_interval)) goto frame_done;
         /* as with GL: a glass window without a compositor is shaped from the frame's alpha */
         dcomp_update_shape(swapchain, &context_vk->c);
         if (!swapchain_vk->vk_swapchain)

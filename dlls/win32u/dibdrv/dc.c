@@ -520,7 +520,12 @@ static inline void lock_surface( struct windrv_physdev *dev )
 
     if (!dev->lock_count++)
     {
+        HWND composer = get_dce_composer( get_physdev_dc( &dev->dev )->dce );
+
         window_surface_lock( surface );
+        /* two targets: the outer one, below whose picture the other's is, or either */
+        if (!composer || IsRectEmpty( &surface->bounds ) ||
+            (surface->composer && surface->composer != surface->hwnd)) surface->composer = composer;
         if (IsRectEmpty( dev->dibdrv->bounds ) || !surface->draw_start_ticks)
             surface->draw_start_ticks = NtGetTickCount();
     }

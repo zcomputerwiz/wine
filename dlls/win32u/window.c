@@ -293,6 +293,18 @@ void *free_user_handle( HANDLE handle, unsigned short type )
 }
 
 static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void lock_surfaces( const char *func )
+{
+    lock_order_acquire( WINE_LOCK_CLIENT_SURFACES, func );
+    pthread_mutex_lock( &surfaces_lock );
+}
+
+static void unlock_surfaces(void)
+{
+    pthread_mutex_unlock( &surfaces_lock );
+    lock_order_release( WINE_LOCK_CLIENT_SURFACES );
+}
 static struct list client_surfaces = LIST_INIT( client_surfaces ); /* non-owning used client surfaces */
 static struct list unused_surfaces = LIST_INIT( unused_surfaces ); /* owning unused client surfaces */
 static UINT64 present_count;    /* for client_surface.presented, with surfaces_lock held */
@@ -324,14 +336,14 @@ void detach_client_surfaces( HWND hwnd )
 {
     struct client_surface *surface, *next;
 
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
 
     LIST_FOR_EACH_ENTRY_SAFE( surface, next, &client_surfaces, struct client_surface, entry )
         if (surface->hwnd == hwnd) client_surface_detach_locked( surface );
     LIST_FOR_EACH_ENTRY_SAFE( surface, next, &unused_surfaces, struct client_surface, entry )
         if (surface->hwnd == hwnd) client_surface_release_locked( surface );
 
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 }
 
 static RECT get_client_surface_rects( HWND toplevel, HWND hwnd, RECT *monitor_rect )
@@ -405,9 +417,9 @@ static BOOL client_surface_update_locked( struct client_surface *surface )
 /* The last frame is not right for the surface's size. */
 void client_surface_drop_frame( struct client_surface *surface )
 {
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
     surface->presented = 0;
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 }
 
 void update_client_surfaces( HWND hwnd )
@@ -415,7 +427,7 @@ void update_client_surfaces( HWND hwnd )
     struct client_surface *surface, *next;
     UINT count = 0;
 
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
 
     LIST_FOR_EACH_ENTRY_SAFE( surface, next, &client_surfaces, struct client_surface, entry )
     {
@@ -427,7 +439,7 @@ void update_client_surfaces( HWND hwnd )
     LIST_FOR_EACH_ENTRY_SAFE( surface, next, &unused_surfaces, struct client_surface, entry )
         if (surface->hwnd == hwnd && count++) client_surface_release_locked( surface );
 
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 }
 
 void *client_surface_create( const struct client_surface_funcs *funcs, HWND hwnd, int format, BOOL raw )
@@ -458,9 +470,9 @@ void client_surface_add_ref( struct client_surface *surface )
 
 void client_surface_release( struct client_surface *surface )
 {
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
     client_surface_release_locked( surface );
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 }
 
 /* The window's own client surface (a swap chain or GL window) is presented to the window through its DC: not what the
@@ -471,7 +483,7 @@ void client_surface_present( struct client_surface *surface )
     HDC hdc = 0;
     HWND hwnd;
 
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
     if ((hwnd = surface->hwnd))
     {
         if (!client_surface_update_locked( surface )) surface->presented = ++present_count;
@@ -479,7 +491,7 @@ void client_surface_present( struct client_surface *surface )
         surface->funcs->present( surface, hdc );
         if (hdc) NtUserReleaseDC( hwnd, hdc );
     }
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 }
 
 static void update_surface_region( HWND hwnd );
@@ -515,15 +527,10 @@ static BOOL present_client_surfaces( HWND hwnd )
     BOOL ret = FALSE;
     HDC hdc;
 
-    /* the content is presented through GDI: the offscreen surface was never rendered to and would erase it, and the
-     * window surface must reach the screen where a pixel format would cut it out (BNPAD-31) */
-    if (NtUserGetProp( hwnd, WINE_DCOMP_GDI_PRESENT_PROP ))
-    {
-        update_surface_region( hwnd );
-        return FALSE;
-    }
+    /* the content is presented through GDI: the offscreen surface was never rendered to and would erase it (BNPAD-31) */
+    if (NtUserGetProp( hwnd, WINE_DCOMP_GDI_PRESENT_PROP )) return FALSE;
 
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
     LIST_FOR_EACH_ENTRY( surface, &client_surfaces, struct client_surface, entry )
     {
         if (surface->hwnd != hwnd || !surface->offscreen) continue;
@@ -537,31 +544,31 @@ static BOOL present_client_surfaces( HWND hwnd )
         NtUserReleaseDC( hwnd, hdc );
         ret = TRUE;
     }
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
     TRACE( "hwnd %p, presented %u\n", hwnd, ret );
     return ret;
 }
 
 void client_surface_update( struct client_surface *surface, SIZE *size )
 {
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
     if (surface->hwnd) client_surface_update_locked( surface );
     if (size)
     {
         size->cx = max( 1, surface->virtual_rect.right - surface->virtual_rect.left );
         size->cy = max( 1, surface->virtual_rect.bottom - surface->virtual_rect.top );
     }
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 }
 
 BOOL client_surface_set_color_space( struct client_surface *surface, VkColorSpaceKHR color_space )
 {
     BOOL ret;
 
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
     if (!surface->hwnd || !surface->funcs->set_color_space) ret = FALSE;
     else ret = surface->funcs->set_color_space( surface, color_space );
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 
     return ret;
 }
@@ -570,7 +577,7 @@ BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size
 {
     BOOL updated;
 
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
 
     virtual_size->cx = max( 1, surface->virtual_rect.right - surface->virtual_rect.left );
     virtual_size->cy = max( 1, surface->virtual_rect.bottom - surface->virtual_rect.top );
@@ -579,7 +586,7 @@ BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size
     updated = surface->updated;
     surface->updated = FALSE;
 
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 
     return updated;
 }
@@ -603,7 +610,7 @@ void use_window_client_surface( struct client_surface *surface, BOOL use )
 {
     TRACE( "surface %s, use %u\n", debugstr_client_surface( surface ), use );
 
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
 
     if (!surface->hwnd)
         WARN( "surface %s has been detached already, ignoring.\n", debugstr_client_surface( surface ) );
@@ -620,14 +627,14 @@ void use_window_client_surface( struct client_surface *surface, BOOL use )
         client_surface_add_ref( surface );
     }
 
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 }
 
 struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL raw )
 {
     struct client_surface *surface;
 
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
 
     LIST_FOR_EACH_ENTRY( surface, &unused_surfaces, struct client_surface, entry )
     {
@@ -639,7 +646,7 @@ struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL ra
     }
     if (&surface->entry == &unused_surfaces) surface = NULL;
 
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 
     if (surface) TRACE( "Reusing surface %s\n", debugstr_client_surface( surface ) );
     return surface ? surface : user_driver->pCreateClientSurface( hwnd, format, raw );
@@ -650,9 +657,9 @@ HWND get_client_surface_window( struct client_surface *surface )
     HWND ret;
 
     if (!surface) return FALSE;
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
     ret = surface->hwnd;
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 
     return ret;
 }
@@ -1969,10 +1976,12 @@ static BOOL is_layered_dcomp_child_target( HWND hwnd )
            (NtUserGetProp( hwnd, WINE_DCOMP_UNDERLAY_TOP_PROP ) || NtUserGetProp( hwnd, WINE_DCOMP_UNDERLAY_BOTTOM_PROP ));
 }
 
-/* a target comes or goes: such a child gives up its layered surface, or may get one again */
+/* A target comes or goes: such a child gives up its layered surface, or may get one again. A window begins or ends to be presented
+ * through GDI: what its pixel format cut out of the surface is to be seen from the first composition on (BNPAD-31). */
 static void dcomp_target_prop_changed( HWND hwnd, const WCHAR *str )
 {
     if (IS_INTRESOURCE(str)) return;
+    if (!wcscmp( str, WINE_DCOMP_GDI_PRESENT_PROP )) update_surface_region( hwnd );
     if (wcscmp( str, WINE_DCOMP_UNDERLAY_TOP_PROP ) && wcscmp( str, WINE_DCOMP_UNDERLAY_BOTTOM_PROP )) return;
     if (is_layered_child_without_redirection( hwnd )) update_window_state( hwnd );
 }
@@ -2295,6 +2304,8 @@ static NTSTATUS get_window_region( HWND hwnd, BOOL surface, HRGN *region, RECT *
  * applies after its own release_win_ptr. The surface's own lock covers the shape and clip. */
 struct surface_region
 {
+    HWND hwnd;
+    BOOL gdi_present;               /* has WINE_DCOMP_GDI_PRESENT_PROP */
     struct window_surface *surface;  /* a reference, NULL: nothing to apply */
     HRGN shape;
     HRGN clip;
@@ -2369,7 +2380,8 @@ static void get_surface_region( HWND hwnd, struct surface_region *sr )
 
     /* a window whose content is presented through GDI (BNPAD-31): its pixel format would cut the client area out of
      * the surface, and there is no drawable of the pixel format to show there */
-    if (NtUserGetProp( hwnd, WINE_DCOMP_GDI_PRESENT_PROP ))
+    sr->hwnd = hwnd;
+    if ((sr->gdi_present = !!NtUserGetProp( hwnd, WINE_DCOMP_GDI_PRESENT_PROP )))
     {
         sr->has_clip = sr->clip_is_shape = TRUE;
         goto done;
@@ -2397,6 +2409,8 @@ done:
  */
 static void apply_surface_region( struct surface_region *sr )
 {
+    HWND changed = 0;
+
     if (sr->surface)
     {
         window_surface_set_content_size( sr->surface, sr->size.cx, sr->size.cy );
@@ -2404,10 +2418,14 @@ static void apply_surface_region( struct surface_region *sr )
         if (sr->has_clip) window_surface_set_clip( sr->surface, sr->clip_is_shape ? sr->shape : sr->clip );
         window_surface_set_shape( sr->surface, sr->shape );
         window_surface_release( sr->surface );
+        /* a renderer's thread may have changed that since it was read, and applied its region before this one */
+        if ((sr->clip || sr->gdi_present) && !!NtUserGetProp( sr->hwnd, WINE_DCOMP_GDI_PRESENT_PROP ) != sr->gdi_present)
+            changed = sr->hwnd;
     }
     if (sr->shape) NtGdiDeleteObjectApp( sr->shape );
     if (sr->clip) NtGdiDeleteObjectApp( sr->clip );
     memset( sr, 0, sizeof(*sr) );
+    if (changed) update_surface_region( changed );
 }
 
 /***********************************************************************
@@ -2853,6 +2871,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
                                         get_driver_window_surface( new_surface, scale ) );
         invalidate_opengl_swapchains( toplevel, hwnd );
         update_client_surfaces( toplevel );
+        if (new_surface != old_surface && new_surface && new_surface != &dummy_surface) window_surface_replaced( hwnd );
     }
 
     return ret;
@@ -2884,6 +2903,7 @@ static BOOL expose_window_surface( HWND hwnd, UINT flags, const RECT *rect )
     }
 
     window_surface_lock( surface );
+    surface->composer = 0;
     if (!rect) add_bounds_rect( &surface->bounds, &surface->rect );
     else
     {
@@ -3168,6 +3188,7 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
                                hdc_src, src_rect.left, src_rect.top, src_rect.right - src_rect.left, src_rect.bottom - src_rect.top,
                                *(DWORD *)&src_blend, 0 );
         if (ret) add_bounds_rect( &surface->bounds, &rect );
+        surface->composer = 0;
 
         NtGdiDeleteObjectApp( hdc );
         window_surface_unlock( surface );

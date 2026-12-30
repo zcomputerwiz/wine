@@ -339,11 +339,10 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
     return refcount;
 }
 
-/* Returns whether the repaint drew through GDI. */
-BOOL dcomp_swapchain_repaint(HWND window)
+void dcomp_swapchain_repaint(HWND window)
 {
-    HWND target, marked = NULL;
     BOOL copied, gdi = FALSE;
+    HWND target;
     struct d3d11_swapchain *swapchain;
     IDXGISwapChain4 *iface;
     RECT empty = {0};
@@ -352,18 +351,12 @@ BOOL dcomp_swapchain_repaint(HWND window)
     iface = GetPropW(window, L"__wine_dcomp_swapchain");
     if (iface) IDXGISwapChain4_AddRef(iface);
     ReleaseSRWLockShared(&dcomp_notification_lock);
-    if (!iface) return FALSE;
+    if (!iface) return;
     swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
     TRACE("window %p, swapchain %p, target %p.\n", window, swapchain, swapchain->target_hwnd);
     AcquireSRWLockShared(&dcomp_binding_lock);
     if ((target = swapchain->target_hwnd) && GetPropW(target, WINE_DCOMP_REPAINT_SINK_PROP) == window)
     {
-        /* Drawing through GDI (wined3d_swapchain_repaint_gdi) leaves the surface of the top-level window dirty until some
-         * thread's next idle flush, which would ask for another repaint, for ever (BINT-16, B197): that window's own
-         * surface, and no other, is flushed below while the window is marked. What this thread did not draw is not
-         * flushed so: the flush of the application's painting must ask for the repaint that shows it (BGFX-34). */
-        if (GetPropW(target, WINE_DCOMP_GDI_PRESENT_PROP) && (marked = GetAncestor(target, GA_ROOT)))
-            SetPropW(marked, WINE_DCOMP_REPAINTING_PROP, ULongToHandle(GetCurrentThreadId()));
         /* The last frame of an offscreen target is kept: copying it to the window again needs no renderer. Otherwise
          * the retained frames are drawn again, on whatever thread the repaint arrives on, dxgi's own included: the
          * present is a clear-only present, which takes the wined3d mutex and hands the composition to the command
@@ -392,10 +385,9 @@ BOOL dcomp_swapchain_repaint(HWND window)
         }
     }
     ReleaseSRWLockShared(&dcomp_binding_lock);
+    /* at once, not at some thread's next idle flush */
     if (gdi) NtUserCallHwnd(target, NtUserCallHwnd_FlushWindowSurface);
-    if (marked) RemovePropW(marked, WINE_DCOMP_REPAINTING_PROP);
     IDXGISwapChain4_Release(iface);
-    return gdi;
 }
 
 /* IDXGIObject methods */
@@ -807,7 +799,12 @@ static HRESULT STDMETHODCALLTYPE dcomp_binding_activate_scene(IWineDCompSwapChai
     if (!target) return E_INVALIDARG;
 
     AcquireSRWLockExclusive(&dcomp_binding_lock);
-    if (SUCCEEDED(hr = wined3d_swapchain_activate_target_scene(swapchain->wined3d_swapchain)))
+    hr = wined3d_swapchain_activate_target_scene(swapchain->wined3d_swapchain);
+    /* nothing has changed, and no other swapchain has shown its picture in the window since */
+    if (hr == S_FALSE && swapchain->target_hwnd == target
+            && GetPropW(target, WINE_DCOMP_REPAINT_SINK_PROP) == swapchain->sink_wnd)
+        hr = S_OK;
+    else if (SUCCEEDED(hr))
     {
         if (swapchain->target_hwnd && swapchain->target_hwnd != target)
             dcomp_remove_repaint_sink(swapchain->target_hwnd, swapchain->sink_wnd);

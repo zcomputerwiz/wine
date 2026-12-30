@@ -28,6 +28,7 @@
 #include <stdlib.h>
 
 #include "waylanddrv.h"
+#include "wine/dcomp_underlay.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
@@ -586,7 +587,9 @@ BOOL WAYLAND_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_re
     if ((previous = *surface) && previous->funcs == &wayland_window_surface_funcs)
     {
         struct wayland_window_surface *prev_wws = wayland_window_surface_cast(previous);
-        if (prev_wws->layered == layered && prev_wws->dwm_alpha == dwm_alpha)
+        /* nor a surface that is not clear (window_surface_create) for a window that has become a sheet of glass */
+        if (prev_wws->layered == layered && prev_wws->dwm_alpha == dwm_alpha &&
+            (previous->clear || !dwm_alpha || !NtUserGetProp(hwnd, WINE_DWM_SHEET_PROP)))
             return TRUE;
     }
     if (!(data = wayland_win_data_get(hwnd))) return TRUE; /* use default surface */

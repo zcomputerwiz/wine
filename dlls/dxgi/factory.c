@@ -502,38 +502,21 @@ void dcomp_swapchain_clear_target(struct d3d11_swapchain *swapchain)
     wined3d_mutex_unlock();
 }
 
-/* Requests for the sink's own target only; one for a window whose receiver it is (wparam) is put back by the caller. */
-static HWND dcomp_drop_repaints(HWND hwnd)
+/* Coalesces a bounded burst of requests for the sink's own target (one for a window whose receiver it is, with a wparam, is put
+ * back), then renders the current retained state, never a stale target or a caller-owned packet. */
+static void dcomp_handle_repaint(HWND hwnd)
 {
     unsigned int count;
-    HWND top = NULL;
     MSG pending;
 
-    for (count = 0; count < 64 && !top; ++count)
+    for (count = 0; count < 64; ++count)
     {
         if (!PeekMessageW(&pending, hwnd, WM_WINE_DCOMP_REPAINT, WM_WINE_DCOMP_REPAINT, PM_REMOVE)) break;
-        top = (HWND)pending.wParam;
+        if (!pending.wParam) continue;
+        PostMessageW(hwnd, WM_WINE_DCOMP_REPAINT, pending.wParam, pending.lParam);
+        break;
     }
-    return top;
-}
-
-/* Coalesces a bounded burst, then renders the current retained state, never a stale target or a caller-owned packet. */
-/* One settle repaint after a GDI repaint, and only for the flush the repaint itself swallowed: the sink's flush can carry the
- * application's own paint (it lands on the same window surface while the repaint runs) and a flush cannot tell the two
- * apart, so no repaint is requested for it. Any later paint of the application is flushed by its own thread, which requests
- * its repaint as usual (dcomp test_dwm_alpha_toplevel paints again at 100 ms). The delay is not a bound on when the
- * application paints: do not raise it to catch later paints. */
-#define DCOMP_SETTLE_TIMER 0x31
-#define DCOMP_SETTLE_MS 25
-
-static void dcomp_handle_repaint(HWND hwnd, BOOL settle)
-{
-    HWND top = dcomp_drop_repaints(hwnd);
-
-    if (top) PostMessageW(hwnd, WM_WINE_DCOMP_REPAINT, (WPARAM)top, 0);
-    /* The window's own painting may have written to the surface while this repaint ran, and its flush is the one
-     * flush the mark swallowed: draw once more when it has settled (BNPAD-31). */
-    if (dcomp_swapchain_repaint(hwnd) && settle) SetTimer(hwnd, DCOMP_SETTLE_TIMER, DCOMP_SETTLE_MS, NULL);
+    dcomp_swapchain_repaint(hwnd);
 }
 
 static BOOL CALLBACK dcomp_repaint_target_of(HWND hwnd, LPARAM lparam)
@@ -543,30 +526,34 @@ static BOOL CALLBACK dcomp_repaint_target_of(HWND hwnd, LPARAM lparam)
 
     if (!sink) return TRUE;
     GetWindowThreadProcessId(sink, &pid);
-    if (pid == GetCurrentProcessId()) dcomp_handle_repaint(sink, TRUE);
+    if (pid == GetCurrentProcessId()) dcomp_handle_repaint(sink);
     else PostMessageW(sink, WM_WINE_DCOMP_REPAINT, 0, 0);
     return TRUE;
 }
 
-/* The receiver of the top-level windows with targets in them (dcomp_set_repaint_sink): the surface of top was flushed.
- * All its targets, wherever it has changed; the flush could send its rectangle if that costs too much. */
-static void dcomp_repaint_window(HWND receiver, HWND top)
+/* The receiver of the top-level windows with targets in them (dcomp_set_repaint_sink): the surface of a top-level window was
+ * flushed. window is that one, for all its targets, wherever it has changed (the flush could send its rectangle if that
+ * costs too much); or, with below, the target whose composition alone was flushed: its picture is there, the ones of the
+ * targets in it may be covered. */
+static void dcomp_repaint_window(HWND receiver, HWND window, BOOL below)
 {
     unsigned int i, count = 1, messages;
-    HWND tops[16] = {top};
+    HWND windows[16] = {window};
+    BOOL self[16] = {!below};
     MSG msg;
 
-    for (messages = 0; messages < 64 && count < ARRAY_SIZE(tops); ++messages)
+    for (messages = 0; messages < 64 && count < ARRAY_SIZE(windows); ++messages)
     {
         if (!PeekMessageW(&msg, receiver, WM_WINE_DCOMP_REPAINT, WM_WINE_DCOMP_REPAINT, PM_REMOVE)) break;
         if (!msg.wParam) continue;   /* a sink's own target is among those of the window */
-        for (i = 0; i < count && tops[i] != (HWND)msg.wParam; ++i) {}
-        if (i == count) tops[count++] = (HWND)msg.wParam;
+        for (i = 0; i < count && windows[i] != (HWND)msg.wParam; ++i) {}
+        if (i == count) windows[count++] = (HWND)msg.wParam;
+        self[i] |= !msg.lParam;
     }
     for (i = 0; i < count; ++i)
     {
-        dcomp_repaint_target_of(tops[i], 0);
-        EnumChildWindows(tops[i], dcomp_repaint_target_of, 0);
+        if (self[i]) dcomp_repaint_target_of(windows[i], 0);
+        EnumChildWindows(windows[i], dcomp_repaint_target_of, 0);
     }
 }
 
@@ -575,13 +562,8 @@ static LRESULT CALLBACK dcomp_swapchain_wndproc(HWND hwnd, UINT msg, WPARAM wpar
     switch (msg)
     {
         case WM_WINE_DCOMP_REPAINT:
-            if (wparam) dcomp_repaint_window(hwnd, (HWND)wparam);
-            else dcomp_handle_repaint(hwnd, TRUE);
-            return 0;
-        case WM_TIMER:
-            if (wparam != DCOMP_SETTLE_TIMER) break;
-            KillTimer(hwnd, DCOMP_SETTLE_TIMER);
-            dcomp_handle_repaint(hwnd, FALSE);
+            if (wparam) dcomp_repaint_window(hwnd, (HWND)wparam, lparam);
+            else dcomp_handle_repaint(hwnd);
             return 0;
         case WM_ERASEBKGND:
             return 1;
@@ -638,14 +620,8 @@ static LRESULT CALLBACK dcomp_sink_wndproc(HWND hwnd, UINT msg, WPARAM wparam, L
 {
     if (msg == WM_WINE_DCOMP_REPAINT)
     {
-        if (wparam) dcomp_repaint_window(hwnd, (HWND)wparam);
-        else dcomp_handle_repaint(hwnd, TRUE);
-        return 0;
-    }
-    if (msg == WM_TIMER && wparam == DCOMP_SETTLE_TIMER)
-    {
-        KillTimer(hwnd, DCOMP_SETTLE_TIMER);
-        dcomp_handle_repaint(hwnd, FALSE);
+        if (wparam) dcomp_repaint_window(hwnd, (HWND)wparam, lparam);
+        else dcomp_handle_repaint(hwnd);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -658,7 +634,7 @@ static LRESULT CALLBACK dcomp_helper_wndproc(HWND hwnd, UINT msg, WPARAM wparam,
                 GetModuleHandleW(NULL), NULL);
     if (msg == WM_WINE_DCOMP_REPAINT)
     {
-        dcomp_repaint_window(hwnd, (HWND)wparam);
+        dcomp_repaint_window(hwnd, (HWND)wparam, lparam);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);

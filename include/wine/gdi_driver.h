@@ -224,7 +224,7 @@ struct gdi_dc_funcs
 };
 
 /* increment this when you change the DC function table */
-#define WINE_GDI_DRIVER_VERSION 112
+#define WINE_GDI_DRIVER_VERSION 113
 
 #define GDI_PRIORITY_NULL_DRV        0  /* null driver */
 #define GDI_PRIORITY_FONT_DRV      100  /* any font driver */
@@ -314,12 +314,14 @@ struct window_surface
 {
     const struct window_surface_funcs *funcs; /* driver-specific implementations  */
     struct list                        entry; /* entry in global list managed by user32 */
+    int                                registered; /* in that list when 1; with the list's lock (register_window_surface) */
     LONG                               ref;   /* reference count */
     HWND                               hwnd;  /* window the surface was created for */
     RECT                               rect;  /* constant, no locking needed */
 
     pthread_mutex_t                    mutex;        /* mutex needed for any field below */
     RECT                               bounds;       /* dirty area rectangle */
+    HWND                               composer;     /* what is dirty is only this window's composition (DCX_WINE_COMPOSITION), else 0 */
     HRGN                               clip_region;  /* visible region of the surface, fully visible if 0 */
     DWORD                              draw_start_ticks; /* start ticks of fresh draw */
     COLORREF                           color_key;    /* layered window surface color key, invalid if CLR_INVALID */
@@ -331,6 +333,20 @@ struct window_surface
     BOOL                               clear;        /* its colors were transparent at first (a sheet of glass), not white; constant */
     /* driver-specific fields here */
 };
+
+/* The order of the locks (win32u's lock_order.c, WINEDEBUG=trace+lockorder): acquire goes before the lock is taken. */
+enum wine_lock_kind
+{
+    WINE_LOCK_USER,             /* user_lock */
+    WINE_LOCK_CLIENT_SURFACES,
+    WINE_LOCK_SURFACE_LIST,
+    WINE_LOCK_WINDOW_SURFACE,   /* any of them: a scaled one is flushed into the driver's */
+    WINE_LOCK_WIN_DATA,         /* the driver's data of the windows */
+    WINE_LOCK_LAYERS,
+    WINE_LOCK_COUNT
+};
+W32KAPI void lock_order_acquire( enum wine_lock_kind lock, const char *func );
+W32KAPI void lock_order_release( enum wine_lock_kind lock );
 
 W32KAPI struct window_surface *window_surface_create( const struct window_surface_funcs *funcs, HWND hwnd,
                                                       const RECT *rect, BITMAPINFO *info, HBITMAP bitmap );

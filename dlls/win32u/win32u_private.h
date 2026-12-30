@@ -61,6 +61,10 @@ extern void window_surface_lock_diag( struct window_surface *surface, const char
 #define window_surface_lock( surface ) window_surface_lock_diag( (surface), __func__ )
 extern void window_surface_unlock( struct window_surface *surface );
 extern void window_surface_flush( struct window_surface *surface );
+extern void window_surface_replaced( HWND hwnd );
+
+/* lock_order.c */
+extern void lock_order_check_none( const char *func );
 extern void window_surface_set_clip( struct window_surface *surface, HRGN clip_region );
 extern void window_surface_set_content_size( struct window_surface *surface, int cx, int cy );
 extern void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask );
