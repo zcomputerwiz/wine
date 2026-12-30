@@ -35,6 +35,8 @@
 #include "shellapi.h"
 #include "wingdi.h"
 #include "winuser.h"
+#include "winternl.h"
+#include "commctrl.h"
 #include "shlobj.h"
 #include "shresdef.h"
 #define NO_SHLWAPI_STREAM
@@ -87,6 +89,7 @@ typedef struct
     BOOL bCancelled;
     WCHAR failed[MAX_PATH];      /* the item the operation stopped at */
     WCHAR failed_dir[MAX_PATH];  /* the folder it was to go to */
+    DWORD failed_index;          /* in the list of sources */
 } FILE_OPERATION;
 
 /* Confirm dialogs with an optional "Yes To All" as used in file operations confirmations
@@ -1339,7 +1342,10 @@ static DWORD copy_move_files(FILE_OPERATION *op, const FILE_LIST *from, FILE_LIS
 
         /* Do copy operation. */
         if ((ret = do_copy_move(op, &from->feFiles[i], target, append_file_name)) != ERROR_SUCCESS)
+        {
+            op->failed_index = i;
             break;
+        }
     }
 
     file_entry_destroy(&current);
@@ -1445,6 +1451,7 @@ static int delete_files(FILE_OPERATION *op, const FILE_LIST *flFrom)
         if (ret)
         {
             lstrcpynW(op->failed, fileEntry->szFullPath, ARRAY_SIZE(op->failed));
+            op->failed_index = i;
             return ret;
         }
     }
@@ -1464,9 +1471,195 @@ static BOOL can_write_to(const WCHAR *dir)
     return file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_ACCESS_DENIED;
 }
 
+/* ---- going on as administrator ----
+ *
+ * An elevated program has the machine's own folders under the same names as everybody, and may change them. The user's folder it has
+ * under another name: C:\users\NAME is the machine's copy there (BXSRV-34), so what is the user's is named by its Unix place. The
+ * operation is handed to wexfileop.exe (WineExplorer), by its command line and nothing else: that is what the consent prompt shows,
+ * and no other program of the user can change it afterwards. */
+
+/* one of the machine's folders, which administrators may change: on the system drive, outside the users' profiles */
+static BOOL is_machine_path(const WCHAR *path)
+{
+    WCHAR system[MAX_PATH], public[MAX_PATH], profiles[MAX_PATH];
+
+    if (!GetWindowsDirectoryW(system, ARRAY_SIZE(system)) || path[1] != ':' || towupper(path[0]) != towupper(system[0])) return FALSE;
+    if (!GetEnvironmentVariableW(L"PUBLIC", public, ARRAY_SIZE(public))) return FALSE;
+    lstrcpyW(profiles, public);
+    PathRemoveFileSpecW(profiles);
+    return PathIsPrefixW(public, path) || !PathIsPrefixW(profiles, path);
+}
+
+/* the name of a file for an elevated program */
+static BOOL get_admin_path(const WCHAR *path, WCHAR *out)
+{
+    char *unix_name;
+    WCHAR *p;
+    int len;
+
+    if (wcslen(path) >= MAX_PATH) return FALSE;
+    if (is_machine_path(path))
+    {
+        wcscpy(out, path);
+        return TRUE;
+    }
+    if (!(unix_name = wine_get_unix_file_name(path))) return FALSE;
+    wcscpy(out, L"Z:");
+    len = MultiByteToWideChar(CP_UNIXCP, 0, unix_name, -1, out + 2, MAX_PATH - 2);
+    HeapFree(GetProcessHeap(), 0, unix_name);
+    for (p = out; len && *p; p++) if (*p == '/') *p = '\\';
+    return len != 0;
+}
+
+static BOOL is_limited_administrator(void)
+{
+    TOKEN_ELEVATION_TYPE type;
+    DWORD size;
+
+    return __wine_elevation_enforced() &&
+           GetTokenInformation(GetCurrentThreadEffectiveToken(), TokenElevationType, &type, sizeof(type), &size) &&
+           type == TokenElevationTypeLimited;
+}
+
+static BOOL append_admin_argument(WCHAR *line, size_t size, const WCHAR *path)
+{
+    WCHAR name[MAX_PATH];
+    size_t len = wcslen(line);
+
+    if (!get_admin_path(path, name) || len + wcslen(name) + 5 > size) return FALSE;
+    wcscat(line, L" \"");
+    wcscat(line, name);
+    if (name[wcslen(name) - 1] == '\\') wcscat(line, L"\\");   /* or it would quote the quotation mark */
+    wcscat(line, L"\"");
+    return TRUE;
+}
+
+/* What is left of the operation as arguments of wexfileop.exe, NULL when that cannot do it. */
+static WCHAR *get_admin_arguments(const FILE_OPERATION *op, const FILE_LIST *from, const FILE_LIST *to)
+{
+    static const WCHAR *const names[] = {L"move", L"copy", L"delete", L"rename"};
+    static const FILEOP_FLAGS flags = FOF_FILESONLY | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NORECURSION | FOF_RENAMEONCOLLISION;
+    const size_t size = 32000;   /* a command line has at most 32767 characters */
+    WCHAR *line;
+    DWORD i;
+
+    if ((op->req->fFlags & FOF_MULTIDESTFILES) || from->bAnyFromWildcard) return NULL;
+    if (op->req->wFunc != FO_DELETE && to->dwNumFiles != 1) return NULL;
+    if (!(line = malloc(size * sizeof(*line)))) return NULL;
+    swprintf(line, size, L"%s %x", names[op->req->wFunc - FO_MOVE], op->req->fFlags & flags);
+    if (op->req->wFunc != FO_DELETE && !append_admin_argument(line, size, to->feFiles[0].szFullPath)) goto failed;
+    for (i = op->failed_index; i < from->dwNumFiles; i++)
+        if (!append_admin_argument(line, size, from->feFiles[i].szFullPath)) goto failed;
+    return line;
+
+failed:
+    free(line);
+    return NULL;
+}
+
+struct admin_question
+{
+    const WCHAR *title;
+    const WCHAR *text;
+};
+
+static INT_PTR CALLBACK admin_question_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    const struct admin_question *question = (const struct admin_question *)lparam;
+
+    switch (msg)
+    {
+    case WM_INITDIALOG:
+        SetWindowTextW(hwnd, question->title);
+        SetDlgItemTextW(hwnd, IDD_MESSAGE, question->text);
+        SendDlgItemMessageW(hwnd, IDD_ICON, STM_SETICON, (WPARAM)LoadIconW(0, (const WCHAR *)IDI_WARNING), 0);
+        SendDlgItemMessageW(hwnd, IDOK, BCM_SETSHIELD, 0, TRUE);
+        return TRUE;
+    case WM_COMMAND:
+        if (LOWORD(wparam) != IDOK && LOWORD(wparam) != IDCANCEL) break;
+        EndDialog(hwnd, LOWORD(wparam));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Runs the operation elevated and waits for its end, while the caller's windows are painted. ERROR_CANCELLED also for what the
+ * program has said itself. */
+static DWORD run_as_administrator(HWND owner, const WCHAR *arguments)
+{
+    SHELLEXECUTEINFOW info = {sizeof(info)};
+    WCHAR program[MAX_PATH];
+    BOOL enabled;
+    DWORD ret;
+    MSG msg;
+
+    GetSystemDirectoryW(program, ARRAY_SIZE(program));
+    PathAppendW(program, L"wexfileop.exe");
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    info.hwnd = owner;
+    info.lpVerb = L"runas";
+    info.lpFile = program;
+    info.lpParameters = arguments;
+    info.nShow = SW_SHOWNORMAL;
+    enabled = owner && !EnableWindow(owner, FALSE);
+    if (!ShellExecuteExW(&info)) ret = GetLastError();
+    else if (!info.hProcess) ret = ERROR_SUCCESS;
+    else
+    {
+        while (MsgWaitForMultipleObjects(1, &info.hProcess, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
+        {
+            while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE))
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if (!GetExitCodeProcess(info.hProcess, &ret) || ret) ret = ERROR_CANCELLED;
+        CloseHandle(info.hProcess);
+    }
+    if (enabled)
+    {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    return ret;
+}
+
+/* Asks an administrator whether to go on with administrator rights, and does so. FALSE: it is no question of that, *err stays. */
+static BOOL continue_as_administrator(FILE_OPERATION *op, const FILE_LIST *from, const FILE_LIST *to, const WCHAR *denied_dir,
+                                      const WCHAR *title, DWORD *err)
+{
+    WCHAR format[256], text[256 + MAX_PATH], dir[MAX_PATH], *arguments;
+    struct admin_question question = {title, text};
+    DWORD_PTR args[1];
+    DWORD ret;
+
+    lstrcpynW(dir, op->failed, ARRAY_SIZE(dir));
+    if (!denied_dir) PathRemoveFileSpecW(dir);
+    if (!is_machine_path(denied_dir ? denied_dir : dir) || !is_limited_administrator()) return FALSE;
+    if (!(arguments = get_admin_arguments(op, from, to))) return FALSE;
+
+    LoadStringW(shell32_hInstance, denied_dir ? IDS_FILEOP_ADMIN : IDS_FILEOP_ADMIN_ITEM, format, ARRAY_SIZE(format));
+    args[0] = (DWORD_PTR)(denied_dir ? denied_dir : op->failed);
+    FormatMessageW(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, format, 0, 0, text, ARRAY_SIZE(text), (va_list *)args);
+    if (DialogBoxParamW(shell32_hInstance, MAKEINTRESOURCEW(IDD_FILEOP_ADMIN), op->req->hwnd, admin_question_proc,
+                        (LPARAM)&question) != IDOK) ret = ERROR_CANCELLED;
+    else ret = run_as_administrator(op->req->hwnd, arguments);
+    free(arguments);
+
+    TRACE("ret %lu\n", ret);
+    if (ret && ret != ERROR_CANCELLED) return FALSE;   /* it could not be started: the plain message */
+    op->req->fAnyOperationsAborted = ret != ERROR_SUCCESS;
+    *err = ret;
+    /* the program's own notifications name the user's files otherwise */
+    if (denied_dir) SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, denied_dir, NULL);
+    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, dir, NULL);
+    return TRUE;
+}
+
 /* What stopped the operation is said by the shell, not by its callers, as on Windows; they are told that it was cancelled then. A
  * source that does not exist and a wrong use of the function are the caller's to report. Returns the operation's result. */
-static DWORD show_operation_error(FILE_OPERATION *op, DWORD err)
+static DWORD show_operation_error(FILE_OPERATION *op, const FILE_LIST *from, const FILE_LIST *to, DWORD err)
 {
     WCHAR format[256], reason[512] = {0}, text[1024], title[64];
     UINT func = op->req->wFunc, id = 0;
@@ -1502,6 +1695,10 @@ static DWORD show_operation_error(FILE_OPERATION *op, DWORD err)
     }
     if (op->req->fAnyOperationsAborted || (op->req->fFlags & FOF_NOERRORUI)) return err;
 
+    LoadStringW(shell32_hInstance, IDS_FILEOP_MOVE_TITLE + func - FO_MOVE, title, ARRAY_SIZE(title));
+    if (err == ERROR_ACCESS_DENIED &&
+        continue_as_administrator(op, from, to, id == IDS_FILEOP_NO_ACCESS_TO ? op->failed_dir : NULL, title, &err)) return err;
+
     if (id)
     {
         LoadStringW(shell32_hInstance, id, format, ARRAY_SIZE(format));
@@ -1512,7 +1709,6 @@ static DWORD show_operation_error(FILE_OPERATION *op, DWORD err)
     else FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, 0, reason, ARRAY_SIZE(reason), NULL);
 
     LoadStringW(shell32_hInstance, IDS_FILEOP_MOVE_TEXT + func - FO_MOVE, format, ARRAY_SIZE(format));
-    LoadStringW(shell32_hInstance, IDS_FILEOP_MOVE_TITLE + func - FO_MOVE, title, ARRAY_SIZE(title));
     args[0] = (DWORD_PTR)PathFindFileNameW(op->failed);
     args[1] = (DWORD_PTR)reason;
     FormatMessageW(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, format, 0, 0, text, ARRAY_SIZE(text), (va_list *)args);
@@ -1637,7 +1833,7 @@ int WINAPI SHFileOperationW(LPSHFILEOPSTRUCTW lpFileOp)
     }
 
     if (lpFileOp->fFlags & FOF_ALLOWUNDO) undo_end();
-    ret = show_operation_error(&op, ret);
+    ret = show_operation_error(&op, &flFrom, &flTo, ret);
     file_list_destroy(&flFrom);
     file_list_destroy(&flTo);
 

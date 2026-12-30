@@ -267,6 +267,8 @@ the folder?"
         IDS_FILEOP_SAME             "The source and destination file names are the same."
         IDS_FILEOP_SUBTREE          "The destination folder is a subfolder of the source folder."
         IDS_FILEOP_OTHER_KIND       "There is already a file or folder with the same name."
+        IDS_FILEOP_ADMIN            "Only an administrator can change the folder '%1'.\n\nClick Continue to go on with administrator permission."
+        IDS_FILEOP_ADMIN_ITEM       "Only an administrator can change '%1'.\n\nClick Continue to go on with administrator permission."
         IDS_NAME_STOPPED_AT         "'%s' has a character in its name that Windows programs cannot use (* or ?). The operation stopped there; what came before it is done. Give the file another name with a Linux program, then do the rest."
         IDS_OPEN_WITH               "Open Wit&h"
         IDS_OPEN_WITH_DOTS          "Open Wit&h..."
@@ -407,6 +409,17 @@ FONT 8, "MS Shell Dlg"
     PUSHBUTTON "Cancel", IDCANCEL, 220, 69, 53, 14, WS_GROUP | WS_TABSTOP
     ICON "", IDD_ICON, 10, 10, 16, 16
     LTEXT "", IDD_MESSAGE, 40, 10, 238, 52, 0
+}
+
+IDD_FILEOP_ADMIN DIALOGEX 200, 100, 260, 76
+STYLE DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION ""
+FONT 8, "MS Shell Dlg"
+{
+    ICON "", IDD_ICON, 10, 10, 21, 20
+    LTEXT "", IDD_MESSAGE, 42, 10, 208, 36, SS_NOPREFIX
+    DEFPUSHBUTTON "&Continue", IDOK, 128, 55, 60, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 193, 55, 60, 14
 }
 
 SHELL_ABOUT_MSGBOX DIALOG 15, 40, 225, 152

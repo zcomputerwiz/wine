@@ -164,6 +164,8 @@
 #define IDS_FILEOP_SAME             217
 #define IDS_FILEOP_SUBTREE          218
 #define IDS_FILEOP_OTHER_KIND       219
+#define IDS_FILEOP_ADMIN            220
+#define IDS_FILEOP_ADMIN_ITEM       221
 #define IDS_OPEN_WITH               188
 #define IDS_OPEN_WITH_DOTS          189
 #define IDS_OPEN_WITH_CHOOSE        190
@@ -199,6 +201,7 @@
 #define IDD_FOLDER_OPTIONS_VIEW      12
 #define IDD_FOLDER_OPTIONS_FILETYPES 13
 #define IDD_RECYCLE_BIN_PROPERTIES   14
+#define IDD_FILEOP_ADMIN             15
 
 #define IDC_FOPT_TASKICON            14100
 #define IDC_FOPT_COMMONTASKS         14101
