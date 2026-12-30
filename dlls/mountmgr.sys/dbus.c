@@ -440,6 +440,19 @@ static void udisks2_mount( const char *udi )
     p_dbus_message_unref( request );
 }
 
+/* A disk inside the computer that is mounted as one for data: Windows gives it a letter that stays, so its link in dosdevices has the name of
+ * the file system instead of the device's, which changes with the order of the disks. The computer's own file systems have none. */
+static const char *get_fixed_disk( const char *uuid, const char *mount_point, char *buffer, size_t size )
+{
+    static const char *const places[] = { "/media/", "/run/media/", "/mnt/" };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(places); i++) if (mount_point && starts_with( mount_point, places[i] )) break;
+    if (i == ARRAY_SIZE(places) || !uuid || !uuid[0] || strchr( uuid, '/' )) return NULL;
+    if (snprintf( buffer, size, "/dev/disk/by-uuid/%s", uuid ) >= size || access( buffer, F_OK )) return NULL;
+    return buffer;
+}
+
 /* is_new: it may be mounted. Later it is not: the user may have unmounted it. */
 static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMessageIter *block, BOOL is_new )
 {
@@ -452,6 +465,8 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
     const char *drive = NULL;
     const char *id = NULL;
     const char *label = NULL;
+    const char *fs_uuid = NULL, *fixed;
+    char fixed_name[300];
     GUID guid, *guid_ptr = NULL;
     const char *iface, *name;
     int removable = FALSE;
@@ -503,6 +518,7 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
                     else
                         p_dbus_message_iter_get_basic( &variant, &uuid_str );
                     guid_ptr = parse_uuid( &guid, uuid_str );
+                    fs_uuid = uuid_str;
                 }
             }
         }
@@ -532,6 +548,9 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
     if (device)
     {
         if (removable) queue_device_op( ADD_DOS_DEVICE, udi, device, mount_point, drive_type, guid_ptr, id, label, NULL );
+        else if ((fixed = get_fixed_disk( fs_uuid, mount_point, fixed_name, sizeof(fixed_name) )))
+            queue_device_op( ADD_DOS_DEVICE, udi, fixed, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, id, label, NULL );
+        else if (filesystem && !mount_point) queue_device_op( REMOVE_DEVICE, udi, NULL, NULL, 0, NULL, NULL, NULL, NULL );
         else if (guid_ptr) queue_device_op( ADD_VOLUME, udi, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, id, label, NULL );
     }
 }

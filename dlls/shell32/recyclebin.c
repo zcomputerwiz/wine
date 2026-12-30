@@ -173,8 +173,15 @@ static char *read_unix_file( const WCHAR *name )
     return data;
 }
 
-/* The next mount point of a list as /proc/self/mounts has it; FALSE at its end. disk: of a device, not of the network or the system */
-static BOOL next_mount( char **pos, char **top, BOOL *disk )
+enum mount_kind
+{
+    MOUNT_OTHER,        /* the network, or something of the system */
+    MOUNT_DISK,
+    MOUNT_NO_OWNERS,    /* a disk with a file system of Windows: whoever may use it may read everything on it */
+};
+
+/* The next mount point of a list as /proc/self/mounts has it; FALSE at its end. */
+static BOOL next_mount( char **pos, char **top, enum mount_kind *kind )
 {
     char *line, *end, *src, *dst;
 
@@ -182,7 +189,7 @@ static BOOL next_mount( char **pos, char **top, BOOL *disk )
     {
         if ((end = strchr( line, '\n' ))) *end++ = 0;
         *pos = end;
-        *disk = !strncmp( line, "/dev/", 5 );
+        *kind = strncmp( line, "/dev/", 5 ) ? MOUNT_OTHER : MOUNT_DISK;
         if (!(src = strchr( line, ' ' ))) continue;
         *top = dst = ++src;
         while (*src && *src != ' ')
@@ -194,6 +201,8 @@ static BOOL next_mount( char **pos, char **top, BOOL *disk )
             }
             else *dst++ = *src++;
         }
+        if (*kind == MOUNT_DISK && (!strncmp( src, " vfat ", 6 ) || !strncmp( src, " exfat ", 7 ) || !strncmp( src, " ntfs3 ", 7 ) || !strncmp( src, " fuseblk ", 9 )))
+            *kind = MOUNT_NO_OWNERS;
         *dst = 0;
         return TRUE;
     }
@@ -201,20 +210,20 @@ static BOOL next_mount( char **pos, char **top, BOOL *disk )
 }
 
 /* the mount point of the file system that a file is on */
-static BOOL get_mount_point( const char *name, char top[MAX_PATH], BOOL *disk )
+static BOOL get_mount_point( const char *name, char top[MAX_PATH], enum mount_kind *kind )
 {
     char *mounts = read_unix_file( L"\\\\?\\unix\\proc\\self\\mounts" ), *pos = mounts, *dir;
     size_t len, best = 0;
-    BOOL is_disk;
+    enum mount_kind this_kind;
 
-    while (next_mount( &pos, &dir, &is_disk ))
+    while (next_mount( &pos, &dir, &this_kind ))
     {
         len = strlen( dir );
         if (len == 1) len = 0;   /* the root */
         if (len >= MAX_PATH - 1 || len + 1 < best || strncmp( name, dir, len ) || (name[len] && name[len] != '/')) continue;
         best = len + 1;
         strcpy( top, dir );
-        *disk = is_disk;
+        *kind = this_kind;
     }
     free( mounts );
     return best;
@@ -231,7 +240,7 @@ static BOOL unix_to_nt_name( const char *name, WCHAR *out, UINT size )
     return TRUE;
 }
 
-static BOOL is_own_folder( const WCHAR *dir )
+static BOOL is_own_folder( const WCHAR *dir, enum mount_kind kind )
 {
     static const TOKEN_INFORMATION_CLASS classes[] = { TokenUser, TokenOwner };
     BYTE buffer[sizeof(SECURITY_DESCRIPTOR) + 5 * SECURITY_MAX_SID_SIZE], sid[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
@@ -240,6 +249,7 @@ static BOOL is_own_folder( const WCHAR *dir )
     PSID owner;
 
     if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return FALSE;
+    if (kind == MOUNT_NO_OWNERS) return TRUE;
     if (!GetFileSecurityW( dir, OWNER_SECURITY_INFORMATION, buffer, sizeof(buffer), &size ) ||
         !GetSecurityDescriptorOwner( buffer, &owner, &defaulted ) || !owner) return FALSE;
     for (i = 0; i < ARRAY_SIZE(classes); i++)   /* either begins with a pointer to the SID */
@@ -248,7 +258,7 @@ static BOOL is_own_folder( const WCHAR *dir )
 }
 
 /* the bin of the file system with this mount point; create: for a file that is to go there */
-static BOOL get_volume_bin( const char *top, BOOL create, struct trash_bin *bin )
+static BOOL get_volume_bin( const char *top, enum mount_kind kind, BOOL create, struct trash_bin *bin )
 {
     static unsigned int uid = ~0u;
     SECURITY_ATTRIBUTES sa = { sizeof(sa) };
@@ -276,13 +286,13 @@ static BOOL get_volume_bin( const char *top, BOOL create, struct trash_bin *bin 
     swprintf( bin->info, ARRAY_SIZE(bin->info), L"%s\\info", dir );
     strcpy( bin->top, top );
     /* somebody else could have made it, to see what is thrown away, or to have something put back */
-    if (!is_own_folder( dir )) return FALSE;
+    if (!is_own_folder( dir, kind )) return FALSE;
     if (create)
     {
         CreateDirectoryW( bin->files, NULL );
         CreateDirectoryW( bin->info, NULL );
     }
-    return is_own_folder( bin->files ) && is_own_folder( bin->info );
+    return is_own_folder( bin->files, kind ) && is_own_folder( bin->info, kind );
 }
 
 static BOOL get_home_bin( struct trash_bin *bin )
@@ -301,7 +311,8 @@ static BOOL get_file_bin( const WCHAR *path, BOOL create, BOOL home_too, struct 
 {
     char *name, *home, top[MAX_PATH], home_top[MAX_PATH];
     WCHAR root[] = { path[0], ':', '\\', 0 };
-    BOOL disk, home_disk, other;
+    enum mount_kind kind, home_kind;
+    BOOL other;
 
     if (path[0] && path[1] == ':')
     {
@@ -316,10 +327,10 @@ static BOOL get_file_bin( const WCHAR *path, BOOL create, BOOL home_too, struct 
         HeapFree( GetProcessHeap(), 0, name );
         return TRUE;
     }
-    other = get_mount_point( name, top, &disk ) && get_mount_point( home, home_top, &home_disk ) && disk && strcmp( top, home_top );
+    other = get_mount_point( name, top, &kind ) && get_mount_point( home, home_top, &home_kind ) && kind && strcmp( top, home_top );
     HeapFree( GetProcessHeap(), 0, name );
     HeapFree( GetProcessHeap(), 0, home );
-    return !other || get_volume_bin( top, create, bin ) || (home_too && get_home_bin( bin ));
+    return !other || get_volume_bin( top, kind, create, bin ) || (home_too && get_home_bin( bin ));
 }
 
 BOOL is_trash_available( const WCHAR *path )
@@ -647,7 +658,7 @@ static HRESULT enum_trash_items( const WCHAR *root, LPITEMIDLIST **pidls, int *r
     ULONG count = 0, size = 0;
     struct trash_bin bin;
     HRESULT hr = S_OK;
-    BOOL disk;
+    enum mount_kind kind;
 
     *pidls = NULL;
     *ret_count = 0;
@@ -660,11 +671,11 @@ static HRESULT enum_trash_items( const WCHAR *root, LPITEMIDLIST **pidls, int *r
         if (!get_home_bin( &bin )) return E_FAIL;
         home = wine_get_unix_file_name( bin.files );
         hr = enum_bin( &bin, &ret, &count, &size );
-        if (!is_macos() && home && get_mount_point( home, home_top, &disk ))
+        if (!is_macos() && home && get_mount_point( home, home_top, &kind ))
         {
             pos = mounts = read_unix_file( L"\\\\?\\unix\\proc\\self\\mounts" );
-            while (hr == S_OK && next_mount( &pos, &top, &disk ))
-                if (disk && strlen( top ) < MAX_PATH - 1 && strcmp( top, home_top ) && get_volume_bin( top, FALSE, &bin ))
+            while (hr == S_OK && next_mount( &pos, &top, &kind ))
+                if (kind && strlen( top ) < MAX_PATH - 1 && strcmp( top, home_top ) && get_volume_bin( top, kind, FALSE, &bin ))
                     hr = enum_bin( &bin, &ret, &count, &size );
             free( mounts );
         }

@@ -226,6 +226,18 @@ static NTSTATUS add_drive( void *args )
 
     memset( in_use, 0, sizeof(in_use) );
 
+    /* the letter that it has had */
+    for (drive = 2; drive < 26; drive++)
+    {
+        char link[300];
+        ssize_t len;
+
+        *p = 'a' + drive;
+        if ((len = readlink( path, link, sizeof(link) - 1 )) <= 0) continue;
+        link[len] = 0;
+        if (!strncmp( link, "/dev/disk/by-uuid/", 18 ) && !strcmp( link, params->device )) goto done;
+    }
+
     switch (params->type)
     {
     case DEVICE_FLOPPY:
@@ -268,7 +280,16 @@ static NTSTATUS add_drive( void *args )
             {
                 in_use[drive] = 1;
                 if (!is_valid_device( &drive_st )) continue;
-                if (dev_st.st_rdev == drive_st.st_rdev) goto done;
+                if (dev_st.st_rdev == drive_st.st_rdev)
+                {
+                    /* a stick had the device's name before */
+                    if (!strncmp( params->device, "/dev/disk/by-uuid/", 18 ))
+                    {
+                        unlink( path );
+                        if (symlink( params->device, path ) == -1) break;
+                    }
+                    goto done;
+                }
             }
         }
         if (avail != -1)

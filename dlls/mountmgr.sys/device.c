@@ -1130,6 +1130,8 @@ static void create_drive_devices(void)
         params.dest = unix_dev;
         params.size = sizeof(unix_dev);
         if (!MOUNTMGR_CALL( get_dosdev_symlink, &params )) unix_device = unix_dev;
+        /* the letter is kept for this disk; UDisks says whether it is there */
+        if (unix_device && !strncmp( unix_device, "/dev/disk/by-uuid/", 18 )) continue;
 
         drive_type = i < 2 ? DEVICE_FLOPPY : DEVICE_HARDDISK_VOL;
         if (drives_key)
@@ -1312,7 +1314,7 @@ NTSTATUS add_dos_device( int letter, const char *udi, const char *unix_device,
     NTSTATUS status = STATUS_SUCCESS;
     struct dos_drive *drive, *next;
     struct volume *volume;
-    BOOL is_new = FALSE, external = letter == -1;
+    BOOL is_new = FALSE, external = letter == -1 && type != DEVICE_HARDDISK_VOL;
     int notify = 0;
     char dosdev[] = "a::";
 
