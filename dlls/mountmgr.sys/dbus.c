@@ -54,8 +54,12 @@ WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
     DO_FUNC(dbus_bus_remove_match); \
     DO_FUNC(dbus_connection_add_filter); \
     DO_FUNC(dbus_connection_read_write_dispatch); \
+    DO_FUNC(dbus_connection_close); \
     DO_FUNC(dbus_connection_remove_filter); \
+    DO_FUNC(dbus_connection_send); \
     DO_FUNC(dbus_connection_send_with_reply_and_block); \
+    DO_FUNC(dbus_connection_set_exit_on_disconnect); \
+    DO_FUNC(dbus_connection_unref); \
     DO_FUNC(dbus_error_free); \
     DO_FUNC(dbus_error_init); \
     DO_FUNC(dbus_error_is_set); \
@@ -68,12 +72,14 @@ WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
     DO_FUNC(dbus_message_get_type); \
     DO_FUNC(dbus_message_is_signal); \
     DO_FUNC(dbus_message_iter_append_basic); \
+    DO_FUNC(dbus_message_iter_close_container); \
     DO_FUNC(dbus_message_iter_get_arg_type); \
     DO_FUNC(dbus_message_iter_get_basic); \
     DO_FUNC(dbus_message_iter_get_fixed_array); \
     DO_FUNC(dbus_message_iter_init); \
     DO_FUNC(dbus_message_iter_init_append); \
     DO_FUNC(dbus_message_iter_next); \
+    DO_FUNC(dbus_message_iter_open_container); \
     DO_FUNC(dbus_message_iter_recurse); \
     DO_FUNC(dbus_message_new_method_call); \
     DO_FUNC(dbus_message_unref)
@@ -83,6 +89,7 @@ DBUS_FUNCS;
 #undef DO_FUNC
 
 static int udisks_timeout = -1;
+static BOOL automount;
 static DBusConnection *connection;
 
 static inline int starts_with( const char *str, const char *prefix )
@@ -339,6 +346,7 @@ static const char *udisks2_string_from_array( DBusMessageIter *iter )
 static void udisks2_get_drive_info( const char *drive_name, DBusMessageIter *dict,
                                     enum device_type *drive_type, int *removable, const char **serial )
 {
+    dbus_bool_t media_removable = FALSE;
     DBusMessageIter iter, drive, variant;
     const char *name;
 
@@ -355,15 +363,53 @@ static void udisks2_get_drive_info( const char *drive_name, DBusMessageIter *dic
                     p_dbus_message_iter_get_basic( &variant, removable );
                 else if (!strcmp( name, "MediaCompatibility" ))
                     *drive_type = udisks_parse_media_compatibility( &variant );
+                else if (!strcmp( name, "MediaRemovable" ))
+                    p_dbus_message_iter_get_basic( &variant, &media_removable );
                 else if (!strcmp( name, "Id" ))
                     p_dbus_message_iter_get_basic( &variant, serial );
             }
+            /* a USB stick or a card; a hard disk with a USB plug is a fixed one, on Windows too */
+            if (*drive_type == DEVICE_UNKNOWN && media_removable) *drive_type = DEVICE_HARDDISK;
         }
     }
 }
 
-static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMessageIter *block )
+static void udisks2_append_option( DBusMessageIter *options, const char *name, int type, const void *value )
 {
+    const char signature[2] = { type };
+    DBusMessageIter entry, variant;
+
+    p_dbus_message_iter_open_container( options, DBUS_TYPE_DICT_ENTRY, NULL, &entry );
+    p_dbus_message_iter_append_basic( &entry, DBUS_TYPE_STRING, &name );
+    p_dbus_message_iter_open_container( &entry, DBUS_TYPE_VARIANT, signature, &variant );
+    p_dbus_message_iter_append_basic( &variant, type, value );
+    p_dbus_message_iter_close_container( &entry, &variant );
+    p_dbus_message_iter_close_container( options, &entry );
+}
+
+/* Linux mounts nothing by itself, the desktop asks for it. The answer is the change of the mount points; that it may not, or that another
+ * one was faster, matters to nobody. */
+static void udisks2_mount( const char *udi )
+{
+    dbus_bool_t no_question = TRUE;
+    DBusMessageIter iter, options;
+    DBusMessage *request;
+
+    if (!(request = p_dbus_message_new_method_call( "org.freedesktop.UDisks2", udi, "org.freedesktop.UDisks2.Filesystem", "Mount" ))) return;
+    p_dbus_message_iter_init_append( request, &iter );
+    p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &options );
+    udisks2_append_option( &options, "auth.no_user_interaction", DBUS_TYPE_BOOLEAN, &no_question );
+    p_dbus_message_iter_close_container( &iter, &options );
+    TRACE( "%s\n", debugstr_a(udi) );
+    p_dbus_connection_send( connection, request, NULL );
+    p_dbus_message_unref( request );
+}
+
+/* is_new: it may be mounted. Later it is not: the user may have unmounted it. */
+static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMessageIter *block, BOOL is_new )
+{
+    dbus_bool_t auto_mount = FALSE, ignore = FALSE;
+    BOOL partitions = FALSE, filesystem = FALSE;
     DBusMessageIter iter, variant, paths, string;
     const char *device = NULL;
     const char *mount_point = NULL;
@@ -378,8 +424,10 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
 
     while ((iface = udisks_next_dict_entry( block, &iter )))
     {
+        if (!strcmp( iface, "org.freedesktop.UDisks2.PartitionTable" )) partitions = TRUE;
         if (!strcmp( iface, "org.freedesktop.UDisks2.Filesystem" ))
         {
+            filesystem = TRUE;
             while ((name = udisks_next_dict_entry( &iter, &variant )))
             {
                 if (!strcmp( name, "MountPoints" ))
@@ -403,6 +451,10 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
                     p_dbus_message_iter_get_basic( &variant, &type );
                 else if (!strcmp( name, "IdLabel" ))
                     p_dbus_message_iter_get_basic( &variant, &label );
+                else if (!strcmp( name, "HintAuto" ))
+                    p_dbus_message_iter_get_basic( &variant, &auto_mount );
+                else if (!strcmp( name, "HintIgnore" ))
+                    p_dbus_message_iter_get_basic( &variant, &ignore );
                 else if (!strcmp( name, "Drive" ))
                 {
                     p_dbus_message_iter_get_basic( &variant, &drive );
@@ -420,6 +472,10 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
             }
         }
     }
+
+    /* the partitions of a disk have the letters, not the disk; and one that is a secret of the maker has none */
+    if (partitions || ignore) return;
+    if (is_new && automount && auto_mount && filesystem && !mount_point) udisks2_mount( udi );
 
     TRACE( "udi %s device %s mount point %s uuid %s type %s label %s removable %u\n",
            debugstr_a(udi), debugstr_a(device), debugstr_a(mount_point),
@@ -448,7 +504,7 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
 /* UDisks2 is almost, but not quite, entirely unlike UDisks.
  * It would have been easy to make it backwards compatible, but where would be the fun in that?
  */
-static BOOL udisks2_add_devices( const char *changed )
+static BOOL udisks2_add_devices( const char *changed, BOOL is_new )
 {
     DBusMessage *request, *reply;
     DBusMessageIter dict, iter, block;
@@ -478,13 +534,29 @@ static BOOL udisks2_add_devices( const char *changed )
         {
             if (!starts_with( udi, "/org/freedesktop/UDisks2/block_devices/" )) continue;
             if (changed && strcmp( changed, udi )) continue;
-            udisks2_add_device( udi, &dict, &block );
+            udisks2_add_device( udi, &dict, &block, is_new );
         }
     }
     else WARN( "unexpected args in GetManagedObjects reply\n" );
 
     p_dbus_message_unref( reply );
     return TRUE;
+}
+
+static BOOL udisks2_is_device_removed( DBusMessage *msg )
+{
+    DBusMessageIter iter, names;
+    const char *name;
+
+    p_dbus_message_iter_init( msg, &iter );
+    p_dbus_message_iter_next( &iter );
+    if (p_dbus_message_iter_get_arg_type( &iter ) != DBUS_TYPE_ARRAY) return TRUE;
+    for (p_dbus_message_iter_recurse( &iter, &names ); p_dbus_message_iter_get_arg_type( &names ) == DBUS_TYPE_STRING; p_dbus_message_iter_next( &names ))
+    {
+        p_dbus_message_iter_get_basic( &names, &name );
+        if (!strcmp( name, "org.freedesktop.UDisks2.Block" )) return TRUE;
+    }
+    return FALSE;
 }
 
 static DBusHandlerResult udisks_filter( DBusConnection *ctx, DBusMessage *msg, void *user_data )
@@ -515,18 +587,19 @@ static DBusHandlerResult udisks_filter( DBusConnection *ctx, DBusMessage *msg, v
              p_dbus_message_get_args( msg, &error, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID ))
     {
         TRACE( "added %s\n", wine_dbgstr_a(path) );
-        udisks2_add_devices( path );
+        udisks2_add_devices( path, TRUE );
     }
     else if (p_dbus_message_is_signal( msg, "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved" ) &&
              p_dbus_message_get_args( msg, &error, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID ))
     {
-        udisks_removed_device( path );
+        /* while a disk is formatted only its file system goes */
+        if (udisks2_is_device_removed( msg )) udisks_removed_device( path );
     }
     else if (p_dbus_message_is_signal( msg, "org.freedesktop.DBus.Properties", "PropertiesChanged" ))
     {
         const char *udi = p_dbus_message_get_path( msg );
         TRACE( "changed %s\n", wine_dbgstr_a(udi) );
-        if (udi && starts_with( udi, "/org/freedesktop/UDisks2/block_devices/" )) udisks2_add_devices( udi );
+        if (udi && starts_with( udi, "/org/freedesktop/UDisks2/block_devices/" )) udisks2_add_devices( udi, FALSE );
     }
     else TRACE( "ignoring message type=%d path=%s interface=%s method=%s\n",
                 p_dbus_message_get_type( msg ), p_dbus_message_get_path( msg ),
@@ -536,8 +609,250 @@ static DBusHandlerResult udisks_filter( DBusConnection *ctx, DBusMessage *msg, v
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
 
-void run_dbus_loop(void)
+/* the parts of a disk that matter to an operation */
+struct udisks2_block
 {
+    const char *udi, *drive;
+    BOOL mounted, system;
+};
+
+static BOOL udisks2_next_block( DBusMessageIter *iter, const char *device, const char *drive, struct udisks2_block *ret )
+{
+    DBusMessageIter block, props, variant, paths;
+    const char *udi, *iface, *name, *path;
+    dbus_bool_t system;
+
+    while ((udi = udisks_next_dict_entry( iter, &block )))
+    {
+        BOOL found = FALSE;
+
+        if (!starts_with( udi, "/org/freedesktop/UDisks2/block_devices/" )) continue;
+        memset( ret, 0, sizeof(*ret) );
+        ret->udi = udi;
+        while ((iface = udisks_next_dict_entry( &block, &props )))
+        {
+            while ((name = udisks_next_dict_entry( &props, &variant )))
+            {
+                if (!strcmp( iface, "org.freedesktop.UDisks2.Filesystem" ) && !strcmp( name, "MountPoints" ))
+                {
+                    p_dbus_message_iter_recurse( &variant, &paths );
+                    ret->mounted = p_dbus_message_iter_get_arg_type( &paths ) == DBUS_TYPE_ARRAY;
+                }
+                if (strcmp( iface, "org.freedesktop.UDisks2.Block" )) continue;
+                if (!strcmp( name, "Drive" ))
+                {
+                    p_dbus_message_iter_get_basic( &variant, &ret->drive );
+                    if (drive && !strcmp( drive, ret->drive )) found = TRUE;
+                }
+                else if (!strcmp( name, "HintSystem" ))
+                {
+                    p_dbus_message_iter_get_basic( &variant, &system );
+                    ret->system = system;
+                }
+                else if (device && !strcmp( name, "Device" ))
+                {
+                    path = udisks2_string_from_array( &variant );
+                    if (path && !strcmp( path, device )) found = TRUE;
+                }
+            }
+        }
+        if (found) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Calls a method that has options, and a type before them when it is to format. */
+static NTSTATUS udisks2_call( DBusConnection *bus, const char *udi, const char *iface, const char *method,
+                              const struct mountmgr_drive_operation *format, BOOL *result )
+{
+    static const struct { const char *name; NTSTATUS status; } errors[] =
+    {
+        { "org.freedesktop.UDisks2.Error.DeviceBusy", STATUS_DEVICE_BUSY },
+        { "org.freedesktop.UDisks2.Error.NotAuthorized", STATUS_ACCESS_DENIED },
+        { "org.freedesktop.UDisks2.Error.NotAuthorizedCanObtain", STATUS_ACCESS_DENIED },
+        { "org.freedesktop.UDisks2.Error.NotAuthorizedDismissed", STATUS_CANCELLED },
+        { "org.freedesktop.UDisks2.Error.NotSupported", STATUS_NOT_SUPPORTED },
+        { "org.freedesktop.UDisks2.Error.OptionNotPermitted", STATUS_NOT_SUPPORTED },
+        { "org.freedesktop.UDisks2.Error.NotMounted", STATUS_SUCCESS },
+        { "org.freedesktop.UDisks2.Error.AlreadyMounted", STATUS_SUCCESS },
+    };
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    DBusMessageIter iter, options;
+    DBusMessage *request, *reply;
+    dbus_bool_t yes = TRUE, value;
+    DBusError error;
+    unsigned int i;
+
+    if (!(request = p_dbus_message_new_method_call( "org.freedesktop.UDisks2", udi, iface, method ))) return STATUS_NO_MEMORY;
+    p_dbus_message_iter_init_append( request, &iter );
+    if (format)
+    {
+        const char *str = format->fs;
+        p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &str );
+    }
+    p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &options );
+    if (format)
+    {
+        const char *label = format->label, *zero = "zero";
+        if (label[0]) udisks2_append_option( &options, "label", DBUS_TYPE_STRING, &label );
+        if (!format->quick) udisks2_append_option( &options, "erase", DBUS_TYPE_STRING, &zero );
+        udisks2_append_option( &options, "update-partition-type", DBUS_TYPE_BOOLEAN, &yes );
+    }
+    p_dbus_message_iter_close_container( &iter, &options );
+
+    p_dbus_error_init( &error );
+    /* it takes as long as it takes: what was copied is written before the disk is unmounted */
+    reply = p_dbus_connection_send_with_reply_and_block( bus, request, DBUS_TIMEOUT_INFINITE, &error );
+    p_dbus_message_unref( request );
+    if (reply)
+    {
+        if (result && p_dbus_message_iter_init( reply, &iter ) && p_dbus_message_iter_get_arg_type( &iter ) == DBUS_TYPE_BOOLEAN)
+        {
+            p_dbus_message_iter_get_basic( &iter, &value );
+            *result = value;
+        }
+        p_dbus_message_unref( reply );
+        status = STATUS_SUCCESS;
+    }
+    else
+    {
+        WARN( "%s of %s: %s: %s\n", method, debugstr_a(udi), debugstr_a(error.name), debugstr_a(error.message) );
+        for (i = 0; i < ARRAY_SIZE(errors); i++) if (!strcmp( error.name, errors[i].name )) status = errors[i].status;
+    }
+    p_dbus_error_free( &error );
+    return status;
+}
+
+/* After its volumes are unmounted: a USB disk is switched off, so that its light goes out and it can be pulled; from a card reader only the
+ * card goes, the reader would not come back before it is plugged in again. */
+static NTSTATUS udisks2_eject_drive( DBusConnection *bus, DBusMessageIter *dict, const char *drive )
+{
+    static const char drive_iface[] = "org.freedesktop.UDisks2.Drive";
+    dbus_bool_t can_power_off = FALSE, ejectable = FALSE;
+    DBusMessageIter iter, props, variant, media;
+    const char *name, *str;
+    BOOL card = FALSE;
+    NTSTATUS status;
+
+    p_dbus_message_iter_recurse( dict, &iter );
+    while ((name = udisks_next_dict_entry( &iter, &props )))
+    {
+        DBusMessageIter values;
+
+        if (strcmp( name, drive )) continue;
+        while ((name = udisks_next_dict_entry( &props, &values )))
+        {
+            if (strcmp( name, drive_iface )) continue;
+            while ((name = udisks_next_dict_entry( &values, &variant )))
+            {
+                if (!strcmp( name, "CanPowerOff" )) p_dbus_message_iter_get_basic( &variant, &can_power_off );
+                else if (!strcmp( name, "Ejectable" )) p_dbus_message_iter_get_basic( &variant, &ejectable );
+                else if (!strcmp( name, "MediaCompatibility" ))
+                {
+                    for (p_dbus_message_iter_recurse( &variant, &media ); p_dbus_message_iter_get_arg_type( &media ) == DBUS_TYPE_STRING;
+                         p_dbus_message_iter_next( &media ))
+                    {
+                        p_dbus_message_iter_get_basic( &media, &str );
+                        if (starts_with( str, "flash" ) || starts_with( str, "optical" )) card = TRUE;
+                    }
+                }
+            }
+        }
+    }
+    if (can_power_off && !card) return udisks2_call( bus, drive, drive_iface, "PowerOff", NULL, NULL );
+    if (!ejectable) return STATUS_SUCCESS;
+    status = udisks2_call( bus, drive, drive_iface, "Eject", NULL, NULL );
+    return status == STATUS_NOT_SUPPORTED ? STATUS_SUCCESS : status;
+}
+
+NTSTATUS drive_operation( void *args )
+{
+    static const char block_iface[] = "org.freedesktop.UDisks2.Block", fs_iface[] = "org.freedesktop.UDisks2.Filesystem";
+    struct drive_operation_params *params = args;
+    const struct mountmgr_drive_operation *op = params->op;
+    struct udisks2_block block, other;
+    DBusMessage *request, *reply = NULL;
+    DBusMessageIter dict, iter;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    DBusConnection *bus;
+    DBusError error;
+
+    params->result = FALSE;
+    if (!connection) return STATUS_NOT_SUPPORTED;   /* libdbus is not there */
+    p_dbus_error_init( &error );
+    if (!(bus = p_dbus_bus_get_private( DBUS_BUS_SYSTEM, &error )))
+    {
+        p_dbus_error_free( &error );
+        return STATUS_NOT_SUPPORTED;
+    }
+    p_dbus_connection_set_exit_on_disconnect( bus, FALSE );
+    if ((request = p_dbus_message_new_method_call( "org.freedesktop.UDisks2", "/org/freedesktop/UDisks2",
+                                                   "org.freedesktop.DBus.ObjectManager", "GetManagedObjects" )))
+    {
+        reply = p_dbus_connection_send_with_reply_and_block( bus, request, udisks_timeout, &error );
+        p_dbus_message_unref( request );
+    }
+    p_dbus_error_free( &error );
+    if (!reply || !p_dbus_message_iter_init( reply, &dict ) || p_dbus_message_iter_get_arg_type( &dict ) != DBUS_TYPE_ARRAY) goto done;
+
+    p_dbus_message_iter_recurse( &dict, &iter );
+    if (!udisks2_next_block( &iter, params->device, NULL, &block ))
+    {
+        status = STATUS_NO_SUCH_DEVICE;
+        goto done;
+    }
+    /* never a disk of the computer itself, whatever the user may do */
+    if (block.system)
+    {
+        status = STATUS_ACCESS_DENIED;
+        goto done;
+    }
+
+    switch (op->operation)
+    {
+    case MOUNTMGR_DRIVE_EJECT:
+        status = STATUS_SUCCESS;
+        if (!block.drive || !strcmp( block.drive, "/" ))
+        {
+            if (block.mounted) status = udisks2_call( bus, block.udi, fs_iface, "Unmount", NULL, NULL );
+            break;
+        }
+        p_dbus_message_iter_recurse( &dict, &iter );
+        while (!status && udisks2_next_block( &iter, NULL, block.drive, &other ))
+            if (other.mounted) status = udisks2_call( bus, other.udi, fs_iface, "Unmount", NULL, NULL );
+        if (!status) status = udisks2_eject_drive( bus, &dict, block.drive );
+        break;
+
+    case MOUNTMGR_DRIVE_FORMAT:
+        if (!strcmp( op->fs, "vfat" ) || !strcmp( op->fs, "exfat" ) || !strcmp( op->fs, "ntfs" ))
+        {
+            status = block.mounted ? udisks2_call( bus, block.udi, fs_iface, "Unmount", NULL, NULL ) : STATUS_SUCCESS;
+            if (!status) status = udisks2_call( bus, block.udi, block_iface, "Format", op, NULL );
+            if (!status) params->result = TRUE;
+            udisks2_call( bus, block.udi, fs_iface, "Mount", NULL, NULL );
+        }
+        break;
+
+    case MOUNTMGR_DRIVE_CHECK:
+    case MOUNTMGR_DRIVE_REPAIR:
+        status = block.mounted ? udisks2_call( bus, block.udi, fs_iface, "Unmount", NULL, NULL ) : STATUS_SUCCESS;
+        if (status) break;
+        status = udisks2_call( bus, block.udi, fs_iface, op->operation == MOUNTMGR_DRIVE_CHECK ? "Check" : "Repair", NULL, &params->result );
+        if (block.mounted) udisks2_call( bus, block.udi, fs_iface, "Mount", NULL, NULL );
+        break;
+    }
+
+done:
+    if (reply) p_dbus_message_unref( reply );
+    p_dbus_connection_close( bus );
+    p_dbus_connection_unref( bus );
+    return status;
+}
+
+void run_dbus_loop( BOOL do_automount )
+{
+    const char *session = getenv( "XDG_SESSION_CLASS" );
+
     static const char udisks_match[] = "type='signal',"
                                        "interface='org.freedesktop.UDisks',"
                                        "sender='org.freedesktop.UDisks'";
@@ -564,12 +879,15 @@ void run_dbus_loop(void)
         return;
     }
 
+    /* what the logon screen mounts would belong to it, not to the user */
+    automount = do_automount && !(session && !strcmp( session, "greeter" ));
+
     /* first try UDisks2 */
 
     p_dbus_connection_add_filter( connection, udisks_filter, NULL, NULL );
     p_dbus_bus_add_match( connection, udisks2_match_interfaces, &error );
     p_dbus_bus_add_match( connection, udisks2_match_properties, &error );
-    if (udisks2_add_devices( NULL )) goto found;
+    if (udisks2_add_devices( NULL, TRUE )) goto found;
     p_dbus_bus_remove_match( connection, udisks2_match_interfaces, &error );
     p_dbus_bus_remove_match( connection, udisks2_match_properties, &error );
 
@@ -842,7 +1160,12 @@ NTSTATUS dhcp_request( void *args )
 
 #else  /* SONAME_LIBDBUS_1 */
 
-void run_dbus_loop(void)
+NTSTATUS drive_operation( void *args )
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
+void run_dbus_loop( BOOL do_automount )
 {
     TRACE( "Skipping, DBUS support not compiled in\n" );
 }

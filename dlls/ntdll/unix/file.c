@@ -8311,6 +8311,7 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
         static const WCHAR ntfsW[] = {'N','T','F','S'};
         static const WCHAR cdfsW[] = {'C','D','F','S'};
         static const WCHAR udfW[] = {'U','D','F'};
+        static const WCHAR exfatW[] = {'e','x','F','A','T'};
 
         FILE_FS_ATTRIBUTE_INFORMATION *info = buffer;
         struct mountmgr_unix_drive drive;
@@ -8340,6 +8341,9 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
                     break;
                 case 0x4d44:
                     fs_type = MOUNTMGR_FS_TYPE_FAT32;
+                    break;
+                case 0x2011bab0:
+                    fs_type = MOUNTMGR_FS_TYPE_EXFAT;
                     break;
                 }
 #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
@@ -8380,6 +8384,12 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
             info->MaximumComponentNameLength = 255;
             info->FileSystemNameLength = min( sizeof(fat32W), length - offsetof( FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName ) );
             memcpy(info->FileSystemName, fat32W, info->FileSystemNameLength);
+            break;
+        case MOUNTMGR_FS_TYPE_EXFAT:
+            info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK;
+            info->MaximumComponentNameLength = 255;
+            info->FileSystemNameLength = min( sizeof(exfatW), length - offsetof( FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName ) );
+            memcpy(info->FileSystemName, exfatW, info->FileSystemNameLength);
             break;
         default:
             info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_PERSISTENT_ACLS |

@@ -186,7 +186,7 @@ static NTSTATUS run_loop( void *args )
 
     run_loop_params = *params;
     run_diskarbitration_loop();
-    run_dbus_loop();
+    run_dbus_loop( params->automount );
     return STATUS_SUCCESS;
 }
 
@@ -410,6 +410,7 @@ static NTSTATUS get_volume_size_info( void *args )
         goto done;
     }
     bsize = stfs.f_bsize;
+    info->fs_magic = stfs.f_type;
 #endif
 
 #ifdef __APPLE__
@@ -651,6 +652,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     cdrom_read,
     cdrom_ioctl,
     dismount,
+    drive_operation,
     detect_serial_ports,
     detect_parallel_ports,
     set_shell_folder,

@@ -48,6 +48,7 @@ struct device_info
 
 struct run_loop_params
 {
+    BOOL       automount;
     HANDLE     op_thread;
     PNTAPCFUNC op_apc;
 };
@@ -72,6 +73,7 @@ struct size_info
     LONGLONG actual_available_allocation_units;
     ULONG sectors_per_allocation_unit;
     ULONG bytes_per_sector;
+    ULONG fs_magic;   /* Linux' number of the file system */
 };
 
 struct get_volume_size_info_params
@@ -146,6 +148,13 @@ struct dismount_params
     char *unix_mount;
 };
 
+struct drive_operation_params
+{
+    const char *device;
+    const struct mountmgr_drive_operation *op;
+    BOOL result;
+};
+
 struct detect_ports_params
 {
     char *names;
@@ -201,6 +210,7 @@ enum mountmgr_funcs
     unix_cdrom_read,
     unix_cdrom_ioctl,
     unix_dismount,
+    unix_drive_operation,
     unix_detect_serial_ports,
     unix_detect_parallel_ports,
     unix_set_shell_folder,
@@ -221,7 +231,8 @@ extern void queue_device_op( enum device_op op, const char *udi, const char *dev
                              const char *mount_point, enum device_type type, const GUID *guid,
                              const char *disk_serial, const char *label,
                              const struct scsi_info *info );
-extern void run_dbus_loop(void);
+extern void run_dbus_loop( BOOL automount );
+extern NTSTATUS drive_operation( void *args );
 extern void run_diskarbitration_loop(void);
 
 extern NTSTATUS cdrom_open( void *args );

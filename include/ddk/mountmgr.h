@@ -63,6 +63,7 @@ enum mountmgr_fs_type
     MOUNTMGR_FS_TYPE_FAT32,
     MOUNTMGR_FS_TYPE_ISO9660,
     MOUNTMGR_FS_TYPE_UDF,
+    MOUNTMGR_FS_TYPE_EXFAT,
 };
 
 struct mountmgr_unix_drive
@@ -84,6 +85,25 @@ struct mountmgr_shell_folder
     ULONG    folder_offset;
     ULONG    folder_size;
     ULONG    symlink_offset;
+};
+
+#define IOCTL_MOUNTMGR_DRIVE_OPERATION     CTL_CODE(MOUNTMGRCONTROLTYPE, 36, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+enum mountmgr_drive_operation_type
+{
+    MOUNTMGR_DRIVE_EJECT,    /* unmount all volumes of the disk; a USB disk can be pulled out then */
+    MOUNTMGR_DRIVE_FORMAT,
+    MOUNTMGR_DRIVE_CHECK,    /* the output, a ULONG, is 0 when there are errors */
+    MOUNTMGR_DRIVE_REPAIR,
+};
+
+struct mountmgr_drive_operation
+{
+    ULONG operation;
+    BOOL  quick;             /* format: do not overwrite what was there */
+    WCHAR letter;
+    char  fs[14];            /* format: the file system, as mkfs calls it */
+    char  label[64];         /* format: in UTF-8 */
 };
 
 #define IOCTL_MOUNTMGR_READ_CREDENTIAL       CTL_CODE(MOUNTMGRCONTROLTYPE, 48, METHOD_BUFFERED, FILE_READ_ACCESS)

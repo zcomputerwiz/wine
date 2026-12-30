@@ -58,7 +58,8 @@ enum fs_type
     FS_FAT1216,
     FS_FAT32,
     FS_ISO9660,
-    FS_UDF       /* For reference [E] = Ecma-167.pdf, [U] = udf260.pdf */
+    FS_UDF,      /* For reference [E] = Ecma-167.pdf, [U] = udf260.pdf */
+    FS_EXFAT
 };
 
 /* struct disk_device represents any drive or filesystem (partition).
@@ -87,6 +88,8 @@ struct disk_device
     char                 *unix_device; /* unix device path */
     char                 *disk_serial; /* disk serial number */
     struct volume        *volume;      /* associated volume */
+    BOOL                  ejecting;    /* a program waits for the answer to its eject */
+    BOOL                  deleted;     /* and the disk has gone meanwhile */
 };
 
 struct volume
@@ -135,8 +138,8 @@ static const GUID *get_default_uuid( int letter )
     return &guid;
 }
 
-/* send notification about a change to a given drive */
-static void send_notify( int drive, int code )
+/* send notification about a change to a given drive; FALSE when a program denies what it is asked for */
+static BOOL send_notify( int drive, int code )
 {
     DEV_BROADCAST_VOLUME info;
 
@@ -145,8 +148,8 @@ static void send_notify( int drive, int code )
     info.dbcv_reserved   = 0;
     info.dbcv_unitmask   = 1 << drive;
     info.dbcv_flags      = DBTF_MEDIA;
-    BroadcastSystemMessageW( BSF_FORCEIFHUNG|BSF_QUERY, NULL,
-                             WM_DEVICECHANGE, code, (LPARAM)&info );
+    return BroadcastSystemMessageW( BSF_FORCEIFHUNG|BSF_QUERY, NULL,
+                                    WM_DEVICECHANGE, code, (LPARAM)&info ) != 0;
 }
 
 #define BLOCK_SIZE 2048
@@ -731,6 +734,11 @@ static NTSTATUS create_disk_device( enum device_type type, struct disk_device **
 /* delete the disk device for a given drive */
 static void delete_disk_device( struct disk_device *device )
 {
+    if (device->ejecting)
+    {
+        device->deleted = TRUE;
+        return;
+    }
     TRACE( "deleting device %s\n", debugstr_w(device->name.Buffer) );
     if (device->symlink.Buffer)
     {
@@ -969,6 +977,25 @@ static void set_dos_devices_disk_serial( struct volume *volume )
     }
 }
 
+/* a user may not read the disk itself, but Linux knows what it has mounted */
+static enum fs_type get_mounted_fs_type( struct volume *volume )
+{
+    struct size_info info = { 0 };
+    struct get_volume_size_info_params params = { volume->unix_mount, &info };
+
+    if (volume->unix_mount && !MOUNTMGR_CALL( get_volume_size_info, &params ))
+    {
+        switch (info.fs_magic)
+        {
+        case 0x4d44:     return FS_FAT32;
+        case 0x2011bab0: return FS_EXFAT;
+        case 0x9660:     return FS_ISO9660;
+        case 0x15013346: return FS_UDF;
+        }
+    }
+    return FS_UNKNOWN;
+}
+
 /* change the information for an existing volume */
 static NTSTATUS set_volume_info( struct volume *volume, struct dos_drive *drive, const char *unix_device,
                                  const char *mount_point, enum device_type type, const GUID *guid,
@@ -1015,7 +1042,7 @@ static NTSTATUS set_volume_info( struct volume *volume, struct dos_drive *drive,
         else if (volume->device->type == DEVICE_DVD)
             volume->fs_type = FS_UDF;
         else
-            volume->fs_type = FS_UNKNOWN;
+            volume->fs_type = get_mounted_fs_type( volume );
 
         get_filesystem_label( volume );
         get_filesystem_serial( volume );
@@ -1281,7 +1308,8 @@ NTSTATUS add_dos_device( int letter, const char *udi, const char *unix_device,
     NTSTATUS status = STATUS_SUCCESS;
     struct dos_drive *drive, *next;
     struct volume *volume;
-    int notify = -1;
+    BOOL is_new = FALSE;
+    int notify = 0;
     char dosdev[] = "a::";
 
     EnterCriticalSection( &device_section );
@@ -1320,6 +1348,7 @@ NTSTATUS add_dos_device( int letter, const char *udi, const char *unix_device,
     }
 
     if ((status = create_dos_device( volume, udi, letter, type, &drive ))) goto done;
+    is_new = TRUE;
 
 found:
     if (!guid && !volume) guid = get_default_uuid( letter );
@@ -1327,6 +1356,9 @@ found:
     set_drive_info( drive, letter, volume );
     dosdev[0] = 'a' + drive->drive;
     dosdev[2] = 0;
+    /* the service tells of many changes that are nothing to a program */
+    if (udi && (is_new || (mount_point && (!volume->unix_mount || strcmp( mount_point, volume->unix_mount ))))) notify = DBT_DEVICEARRIVAL;
+    else if (udi && !mount_point && volume->unix_mount) notify = DBT_DEVICEREMOVECOMPLETE;
     if (!mount_point || !volume->unix_mount || strcmp( mount_point, volume->unix_mount ))
     {
         struct set_dosdev_symlink_params params = { dosdev, mount_point };
@@ -1354,13 +1386,13 @@ found:
         RegCloseKey( hkey );
     }
 
-    if (udi) notify = drive->drive;
+    letter = drive->drive;
     if (scsi_info) create_scsi_entry( volume, scsi_info );
 
 done:
     if (volume) release_volume( volume );
     LeaveCriticalSection( &device_section );
-    if (notify != -1) send_notify( notify, DBT_DEVICEARRIVAL );
+    if (notify) send_notify( letter, notify );
     return status;
 }
 
@@ -1417,6 +1449,7 @@ static enum mountmgr_fs_type get_mountmgr_fs_type(enum fs_type fs_type)
     case FS_UDF:     return MOUNTMGR_FS_TYPE_UDF;
     case FS_FAT1216: return MOUNTMGR_FS_TYPE_FAT;
     case FS_FAT32:   return MOUNTMGR_FS_TYPE_FAT32;
+    case FS_EXFAT:   return MOUNTMGR_FS_TYPE_EXFAT;
     default:         return MOUNTMGR_FS_TYPE_NTFS;
     }
 }
@@ -1726,7 +1759,7 @@ static NTSTATUS WINAPI disk_query_volume( DEVICE_OBJECT *device, IRP *irp )
     case FileFsSizeInformation:
     {
         FILE_FS_SIZE_INFORMATION *info = irp->AssociatedIrp.SystemBuffer;
-        struct size_info size_info = { 0, 0, 0, 0, 0 };
+        struct size_info size_info = { 0 };
         struct get_volume_size_info_params params = { volume->unix_mount, &size_info };
 
         if (length < sizeof(FILE_FS_SIZE_INFORMATION))
@@ -1781,6 +1814,11 @@ static NTSTATUS WINAPI disk_query_volume( DEVICE_OBJECT *device, IRP *irp )
             info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES; /* FIXME */
             info->MaximumComponentNameLength = 255;
             break;
+        case MOUNTMGR_FS_TYPE_EXFAT:
+            fsname = L"exFAT";
+            info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK;
+            info->MaximumComponentNameLength = 255;
+            break;
         default:
             fsname = L"NTFS";
             info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_PERSISTENT_ACLS |
@@ -1797,7 +1835,7 @@ static NTSTATUS WINAPI disk_query_volume( DEVICE_OBJECT *device, IRP *irp )
     case FileFsFullSizeInformation:
     {
         FILE_FS_FULL_SIZE_INFORMATION *info = irp->AssociatedIrp.SystemBuffer;
-        struct size_info size_info = { 0, 0, 0, 0, 0 };
+        struct size_info size_info = { 0 };
         struct get_volume_size_info_params params = { volume->unix_mount, &size_info };
 
         if (length < sizeof(FILE_FS_FULL_SIZE_INFORMATION))
@@ -1867,6 +1905,76 @@ done:
     return status;
 }
 
+/* A sandboxed program gets nowhere near a disk. */
+BOOL is_trusted_caller( IRP *irp )
+{
+    DWORD size, container = 1;
+    HANDLE process, token = NULL;
+    BYTE buffer[64];
+    const TOKEN_MANDATORY_LABEL *label = (const TOKEN_MANDATORY_LABEL *)buffer;
+    BOOL ret = FALSE;
+
+    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, HandleToUlong( PsGetCurrentProcessId() ) ))) return FALSE;
+    if (OpenProcessToken( process, TOKEN_QUERY, &token ) &&
+        GetTokenInformation( token, TokenIsAppContainer, &container, sizeof(container), &size ) && !container &&
+        GetTokenInformation( token, TokenIntegrityLevel, buffer, sizeof(buffer), &size ))
+        ret = *GetSidSubAuthority( label->Label.Sid, *GetSidSubAuthorityCount( label->Label.Sid ) - 1 ) >= SECURITY_MANDATORY_MEDIUM_RID;
+    if (token) CloseHandle( token );
+    CloseHandle( process );
+    return ret;
+}
+
+/* Eject, format or check the disk of a drive. The programs are asked to let go of it first. */
+NTSTATUS do_drive_operation( const struct mountmgr_drive_operation *op, BOOL *result )
+{
+    struct drive_operation_params params = { .op = op };
+    int letter = towlower( op->letter ) - 'a';
+    struct dos_drive *drive;
+    char *device = NULL;
+    NTSTATUS status;
+
+    EnterCriticalSection( &device_section );
+    LIST_FOR_EACH_ENTRY( drive, &drives_list, struct dos_drive, entry )
+        if (drive->drive == letter && drive->volume->device->unix_device) device = strdup( drive->volume->device->unix_device );
+    LeaveCriticalSection( &device_section );
+    if (!device) return STATUS_NO_SUCH_DEVICE;
+
+    if (send_notify( letter, DBT_DEVICEQUERYREMOVE ))
+    {
+        params.device = device;
+        status = MOUNTMGR_CALL( drive_operation, &params );
+        *result = params.result;
+    }
+    else status = STATUS_DEVICE_BUSY;
+    TRACE( "operation %lu on %c: %s: %#lx, result %d\n", op->operation, 'a' + letter, debugstr_a(device), status, params.result );
+    if (status || op->operation != MOUNTMGR_DRIVE_EJECT) send_notify( letter, DBT_DEVICEQUERYREMOVEFAILED );
+    free( device );
+    return status;
+}
+
+static void WINAPI eject_callback( TP_CALLBACK_INSTANCE *instance, void *context )
+{
+    IRP *irp = context;
+    struct disk_device *dev = irp->Tail.Overlay.DriverContext[0];
+    struct mountmgr_drive_operation op = { MOUNTMGR_DRIVE_EJECT };
+    struct dos_drive *drive;
+    BOOL result;
+
+    TpCallbackMayRunLong( instance );
+    EnterCriticalSection( &device_section );
+    LIST_FOR_EACH_ENTRY( drive, &drives_list, struct dos_drive, entry )
+        if (drive->volume->device == dev) op.letter = 'A' + drive->drive;
+    LeaveCriticalSection( &device_section );
+    irp->IoStatus.Information = 0;
+    irp->IoStatus.Status = do_drive_operation( &op, &result );
+    IoCompleteRequest( irp, IO_NO_INCREMENT );
+
+    EnterCriticalSection( &device_section );
+    dev->ejecting = FALSE;
+    if (dev->deleted) delete_disk_device( dev );
+    LeaveCriticalSection( &device_section );
+}
+
 static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
 {
     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
@@ -1877,6 +1985,28 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
            irpsp->Parameters.DeviceIoControl.IoControlCode,
            irpsp->Parameters.DeviceIoControl.InputBufferLength,
            irpsp->Parameters.DeviceIoControl.OutputBufferLength );
+
+    /* a disc that is not mounted is the CD-ROM driver's own business */
+    if ((irpsp->Parameters.DeviceIoControl.IoControlCode == IOCTL_STORAGE_EJECT_MEDIA ||
+         irpsp->Parameters.DeviceIoControl.IoControlCode == IOCTL_DISK_EJECT_MEDIA) &&
+        ((dev->type != DEVICE_CDROM && dev->type != DEVICE_DVD) || (dev->volume && dev->volume->unix_mount)))
+    {
+        irp->Tail.Overlay.DriverContext[0] = dev;
+        EnterCriticalSection( &device_section );
+        if (!is_trusted_caller( irp )) status = STATUS_ACCESS_DENIED;
+        else if (dev->ejecting) status = STATUS_DEVICE_BUSY;
+        else if (!TrySubmitThreadpoolCallback( eject_callback, irp, NULL )) status = STATUS_NO_MEMORY;
+        else
+        {
+            dev->ejecting = TRUE;
+            irp->IoStatus.Status = status = STATUS_PENDING;
+        }
+        LeaveCriticalSection( &device_section );
+        if (status == STATUS_PENDING) return status;
+        irp->IoStatus.Status = status;
+        IoCompleteRequest( irp, IO_NO_INCREMENT );
+        return status;
+    }
 
     EnterCriticalSection( &device_section );
 
@@ -1928,7 +2058,7 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
     }
     case IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS:
     {
-        struct size_info size_info = { 0, 0, 0, 0, 0 };
+        struct size_info size_info = { 0 };
         struct get_volume_size_info_params params;
         VOLUME_DISK_EXTENTS info = { 0 };
 
