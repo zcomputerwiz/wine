@@ -982,6 +982,29 @@ static void apply_dwm_backdrop( struct window_surface *surface, const struct dwm
     }
 }
 
+/* Ask for the DirectComposition targets in a window whose surface was flushed. The receiver's process may have ended
+ * before others that have targets there: the sink of one of those takes its place. */
+static void request_dcomp_repaint( HWND hwnd, HWND receiver )
+{
+    HWND *list, sink = 0;
+    int i;
+
+    if (NtUserPostMessage( receiver, WM_WINE_DCOMP_REPAINT, (WPARAM)hwnd, 0 ) || is_window( receiver )) return;
+
+    if (!is_window( (sink = NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP )) ) && (list = list_window_children( hwnd )))
+    {
+        for (i = 0; list[i]; i++) if (is_window( (sink = NtUserGetProp( list[i], WINE_DCOMP_REPAINT_SINK_PROP )) )) break;
+        if (!list[i]) sink = 0;
+        free( list );
+    }
+    if (!is_window( sink )) NtUserRemoveProp( hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP );
+    else
+    {
+        NtUserSetProp( hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP, sink );
+        NtUserPostMessage( sink, WM_WINE_DCOMP_REPAINT, (WPARAM)hwnd, 0 );
+    }
+}
+
 void window_surface_flush( struct window_surface *surface )
 {
     char color_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
@@ -990,7 +1013,7 @@ void window_surface_flush( struct window_surface *surface )
     BITMAPINFO *shape_info = (BITMAPINFO *)shape_buf;
     RECT dirty = surface->rect, bounds;
     void *color_bits;
-    HWND repaint_sink = 0;
+    HWND repaint_receiver = 0;
     struct dwm_backdrop backdrop;
 
     get_dwm_backdrop( surface == &dummy_surface ? 0 : surface->hwnd, &backdrop );
@@ -1020,16 +1043,16 @@ void window_surface_flush( struct window_surface *surface )
                                    shape_changed, shape_info, shape_bits ))
         {
             reset_bounds( &surface->bounds );
-            repaint_sink = NtUserGetProp(surface->hwnd, WINE_DCOMP_REPAINT_SINK_PROP);
+            repaint_receiver = NtUserGetProp(surface->hwnd, WINE_DCOMP_REPAINT_RECEIVER_PROP);
         }
     }
 
     window_surface_unlock( surface );
     /* Asynchronous: never enter a renderer while holding the backing lock.
      * Only actual dirty flushes notify; idle windows schedule no work. */
-    /* not when this flush comes from the sink's own repaint (it would retrigger itself, B197) */
-    if (repaint_sink && HandleToULong( NtUserGetProp( repaint_sink, WINE_DCOMP_REPAINTING_PROP ) ) != GetCurrentThreadId())
-        NtUserPostMessage(repaint_sink, WM_WINE_DCOMP_REPAINT, 0, 0);
+    /* not when this flush comes from the repaint itself (it would retrigger itself, B197) */
+    if (repaint_receiver && HandleToULong( NtUserGetProp( surface->hwnd, WINE_DCOMP_REPAINTING_PROP ) ) != GetCurrentThreadId())
+        request_dcomp_repaint( surface->hwnd, repaint_receiver );
 }
 
 void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask )

@@ -268,25 +268,25 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_AddRef(IDXGISwapChain4 *iface)
     return refcount;
 }
 
-/* The window surface a target is drawn into may be its top-level window's (a child target, as Chromium's): that
- * surface's flushes (an expose when a window above goes away, a region change) must ask for the retained frames
- * again too, so the top-level window gets the same repaint sink. The newest target bound in it wins: a sink left by
- * a target that has since moved to another top-level window (Chromium reparents them) would repaint the wrong one. */
+/* The window surface a target is drawn into may be its top-level window's (a child target, as Chromium's), and a target
+ * can show that window's pixels under its own: that surface's flushes (the application's painting, an expose when a
+ * window above goes away, a region change) must ask for the retained frames of every target in the window again, so the
+ * top-level window names a receiver for them (WINE_DCOMP_REPAINT_RECEIVER_PROP). The process of the window goes before
+ * others with a target in it: a receiver there lives as long as the window. */
 static void dcomp_set_repaint_sink(HWND target, HWND sink)
 {
-    HWND root = GetAncestor(target, GA_ROOT);
+    HWND root = GetAncestor(target, GA_ROOT), receiver = dcomp_repaint_receiver(sink), current;
+    DWORD pid = 0;
 
     SetPropW(target, WINE_DCOMP_REPAINT_SINK_PROP, sink);
-    if (root && root != target) SetPropW(root, WINE_DCOMP_REPAINT_SINK_PROP, sink);
+    if (!root || (current = GetPropW(root, WINE_DCOMP_REPAINT_RECEIVER_PROP)) == receiver) return;
+    GetWindowThreadProcessId(root, &pid);
+    if (pid == GetCurrentProcessId() || !IsWindow(current)) SetPropW(root, WINE_DCOMP_REPAINT_RECEIVER_PROP, receiver);
 }
 
 static void dcomp_remove_repaint_sink(HWND target, HWND sink)
 {
-    HWND root = GetAncestor(target, GA_ROOT);
-
     if (GetPropW(target, WINE_DCOMP_REPAINT_SINK_PROP) == sink) RemovePropW(target, WINE_DCOMP_REPAINT_SINK_PROP);
-    if (root && root != target && GetPropW(root, WINE_DCOMP_REPAINT_SINK_PROP) == sink)
-        RemovePropW(root, WINE_DCOMP_REPAINT_SINK_PROP);
 }
 
 static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
@@ -339,10 +339,11 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
     return refcount;
 }
 
-/* Returns whether the repaint drew through GDI, and then sets gdi_target to the window it drew into. */
-BOOL dcomp_swapchain_repaint(HWND window, HWND *gdi_target)
+/* Returns whether the repaint drew through GDI. */
+BOOL dcomp_swapchain_repaint(HWND window)
 {
-    BOOL gdi = FALSE;
+    HWND target, marked = NULL;
+    BOOL copied, gdi = FALSE;
     struct d3d11_swapchain *swapchain;
     IDXGISwapChain4 *iface;
     RECT empty = {0};
@@ -355,8 +356,14 @@ BOOL dcomp_swapchain_repaint(HWND window, HWND *gdi_target)
     swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
     TRACE("window %p, swapchain %p, target %p.\n", window, swapchain, swapchain->target_hwnd);
     AcquireSRWLockShared(&dcomp_binding_lock);
-    if (swapchain->target_hwnd && GetPropW(swapchain->target_hwnd, WINE_DCOMP_REPAINT_SINK_PROP) == window)
+    if ((target = swapchain->target_hwnd) && GetPropW(target, WINE_DCOMP_REPAINT_SINK_PROP) == window)
     {
+        /* Drawing through GDI (wined3d_swapchain_repaint_gdi) leaves the surface of the top-level window dirty until some
+         * thread's next idle flush, which would ask for another repaint, for ever (BINT-16, B197): that window's own
+         * surface, and no other, is flushed below while the window is marked. What this thread did not draw is not
+         * flushed so: the flush of the application's painting must ask for the repaint that shows it (BGFX-34). */
+        if (GetPropW(target, WINE_DCOMP_GDI_PRESENT_PROP) && (marked = GetAncestor(target, GA_ROOT)))
+            SetPropW(marked, WINE_DCOMP_REPAINTING_PROP, ULongToHandle(GetCurrentThreadId()));
         /* The last frame of an offscreen target is kept: copying it to the window again needs no renderer. Otherwise
          * the retained frames are drawn again, on whatever thread the repaint arrives on, dxgi's own included: the
          * present is a clear-only present, which takes the wined3d mutex and hands the composition to the command
@@ -370,20 +377,23 @@ BOOL dcomp_swapchain_repaint(HWND window, HWND *gdi_target)
          * bound: when no slot of the frame latency frees up in WINED3D_PRESENT_TRY_WAIT_MS, nothing was submitted
          * (WINED3DOK_PRESENT_BUSY) and the repaint is requested again, the burst of requests coalesced as for any
          * other. A request is never dropped. */
-        /* A window whose composition is presented through GDI draws its kept last composition again (the
+        /* The kept frame is out of date where it was composed over the window's own pixels, which are what changed:
+         * shown at once all the same, and composed anew (BGFX-34).
+         * A window whose composition is presented through GDI draws its kept last composition again (the
          * application's own painting of the window covered it); it has no rendered offscreen surface to copy. */
-        if (!NtUserCallHwnd(swapchain->target_hwnd, NtUserCallHwnd_PresentClientSurfaces)
+        copied = NtUserCallHwnd(target, NtUserCallHwnd_PresentClientSurfaces);
+        if ((!copied || wined3d_swapchain_composed_over_window(swapchain->wined3d_swapchain))
                 && !(gdi = wined3d_swapchain_repaint_gdi(swapchain->wined3d_swapchain))
-                && wined3d_swapchain_present(swapchain->wined3d_swapchain, &empty, &empty, swapchain->target_hwnd,
+                && wined3d_swapchain_present(swapchain->wined3d_swapchain, &empty, &empty, target,
                         0, WINED3D_PRESENT_CLEAR_ONLY | WINED3D_PRESENT_TRY_WAIT) == WINED3DOK_PRESENT_BUSY)
         {
             TRACE("The frame latency has no free slot, the repaint of %p is requested again.\n", window);
             PostMessageW(window, WM_WINE_DCOMP_REPAINT, 0, 0);
         }
-        /* only when the GDI path drew: the present above runs only when it did not */
-        if (gdi && gdi_target) *gdi_target = swapchain->target_hwnd;
     }
     ReleaseSRWLockShared(&dcomp_binding_lock);
+    if (gdi) NtUserCallHwnd(target, NtUserCallHwnd_FlushWindowSurface);
+    if (marked) RemovePropW(marked, WINE_DCOMP_REPAINTING_PROP);
     IDXGISwapChain4_Release(iface);
     return gdi;
 }

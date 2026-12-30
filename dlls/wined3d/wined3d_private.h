@@ -4203,6 +4203,8 @@ struct wined3d_swapchain
     BOOL has_prepared_scene;
     BOOL dcomp_layered;         /* the target scene is shown as compositor layers (WINE_EXPERIMENTAL=dcomplayers) */
     BOOL dcomp_drawable_used;   /* a composed scene was swapped to the window's drawable */
+    LONG dcomp_over_window;     /* the last composition shows pixels of the window (or its parent) under the scene */
+    LONG dcomp_repaint_queued;  /* a repaint (WINED3D_PRESENT_TRY_WAIT) waits on the CS */
     BOOL dcomp_gdi_flagged;     /* the window has WINE_DCOMP_GDI_PRESENT_PROP: its composition goes through GDI */
     /* the last composition presented through GDI, kept for repaints from other threads (BNPAD-31); dcomp_gdi_cs
      * protects the copy and the use of the window DC with it */

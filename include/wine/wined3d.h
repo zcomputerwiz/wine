@@ -2991,6 +2991,7 @@ HRESULT __cdecl wined3d_swapchain_prepare_target_scene(struct wined3d_swapchain 
 HRESULT __cdecl wined3d_swapchain_activate_target_scene(struct wined3d_swapchain *swapchain);
 HRESULT __cdecl wined3d_swapchain_revoke_target_scene(struct wined3d_swapchain *swapchain, BOOL replaced);
 BOOL __cdecl wined3d_swapchain_repaint_gdi(struct wined3d_swapchain *swapchain);
+BOOL __cdecl wined3d_swapchain_composed_over_window(const struct wined3d_swapchain *swapchain);
 
 /* Private diagnostic counters, not public presentation/scanout statistics. */
 struct wined3d_dcomp_stats

@@ -1002,6 +1002,8 @@ void * CDECL wined3d_swapchain_get_parent(const struct wined3d_swapchain *swapch
     return swapchain->parent;
 }
 
+static void dcomp_leave_gdi_present(struct wined3d_swapchain *swapchain);
+
 void CDECL wined3d_swapchain_set_window(struct wined3d_swapchain *swapchain, HWND window)
 {
     if (!window)
@@ -1017,6 +1019,7 @@ void CDECL wined3d_swapchain_set_window(struct wined3d_swapchain *swapchain, HWN
     if (swapchain->dc)
         wined3d_release_dc(swapchain->win_handle, swapchain->dc);
 
+    dcomp_leave_gdi_present(swapchain);
     swapchain->win_handle = window;
 
     if (!(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE | DCX_WINE_COMPOSITION)))
@@ -1299,6 +1302,7 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
     struct wined3d_texture *surface;
     struct wined3d_dcomp_background *background = NULL;
     RECT client;
+    BOOL repaint;
     HRESULT hr;
 
     TRACE("swapchain %p, src_rect %s, dst_rect %s, dst_window_override %p, swap_interval %u, flags %#x.\n",
@@ -1319,6 +1323,10 @@ HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
     if (flags & ~(WINED3D_PRESENT_CLEAR | WINED3D_PRESENT_CLEAR_ONLY | WINED3D_PRESENT_CAPTURE_ONLY
             | WINED3D_PRESENT_TRY_WAIT))
         FIXME("Ignoring flags %#x.\n", flags);
+
+    /* a repaint that the CS has not begun yet reads the window's pixels later than this request */
+    if ((repaint = flags & WINED3D_PRESENT_TRY_WAIT) && InterlockedOr(&swapchain->dcomp_repaint_queued, 0))
+        return WINED3D_OK;
 
     if (!(swapchain->state.desc.flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT))
     {
@@ -1449,8 +1457,10 @@ gpu_frame_done:
         dst_rect = &d;
     }
 
+    if (repaint) InterlockedExchange(&swapchain->dcomp_repaint_queued, TRUE);
     hr = wined3d_cs_emit_present(swapchain->device->cs, swapchain, src_rect,
             dst_rect, dst_window_override, swap_interval, flags);
+    if (repaint && hr != WINED3D_OK) InterlockedExchange(&swapchain->dcomp_repaint_queued, FALSE);
     /* No drain after a clear-only present (C): the scene it composes is the CS's own, released only after the CS
      * hands it back. WINE_DCOMP_DRAIN=1 restores the drain. */
     if (swapchain->app_has_scene && (flags & WINED3D_PRESENT_CLEAR_ONLY) && dcomp_drain_mode())
@@ -2484,6 +2494,8 @@ static BOOL dcomp_capture_background(struct wined3d_swapchain *swapchain, struct
     uint32_t *row;
     BOOL success = FALSE;
 
+    /* before the pixels are read: a repaint that misses the flag then has its pixels read here */
+    InterlockedExchange(&swapchain->dcomp_over_window, background && required);
     if (background && required)
     {
         if (background->width != width || background->height != height) return FALSE;
@@ -2841,7 +2853,8 @@ static BOOL swapchain_gl_composite_scene(struct wined3d_swapchain *swapchain, st
 
     /* the CPU compositor's start: the GDI underlay unless an opaque layer covers it, else transparent black */
     underlay = dcomp_underlay(swapchain) && !dcomp_has_opaque_cover(scene, &client);
-    if (underlay)
+    if (!underlay) InterlockedExchange(&swapchain->dcomp_over_window, FALSE);
+    else
     {
         if (!dcomp_capture_background(swapchain, context, TRUE)) return FALSE;
         if (!wined3d_texture_load_location(swapchain->composite_texture, 0, context, WINED3D_LOCATION_TEXTURE_RGB))
@@ -2951,7 +2964,8 @@ static BOOL swapchain_gl_composite_opaque(struct wined3d_swapchain *swapchain,
     }
     /* A full opaque covering leaf makes the underlay irrelevant. Otherwise
      * upload current GDI backing pixels, without reading GPU producer images. */
-    if (background_required)
+    if (!background_required) InterlockedExchange(&swapchain->dcomp_over_window, FALSE);
+    else
     {
         if (!dcomp_capture_background(swapchain, context, TRUE)) return FALSE;
         if (!wined3d_texture_load_location(swapchain->composite_texture, 0,
@@ -3066,7 +3080,7 @@ static DWORD WINAPI dcomp_shape_worker(void *arg)
         TRACE("Window %p, target %p, region %p.\n", request->hwnd, request->target, request->region);
         /* Without a redraw, which would paint the window over the composed content. The window's surface is
          * flushed again all the same, and a static target presents no more: the target's retained frames are asked
-         * for (dxgi gives the top-level window the target's repaint sink, so its later flushes do the same). */
+         * for (later flushes of the top-level window do the same). */
         if (SetWindowRgn(request->hwnd, request->region, FALSE))
         {
             HWND sink = GetPropW(request->target, WINE_DCOMP_REPAINT_SINK_PROP);
@@ -4050,6 +4064,18 @@ done:
     return ret;
 }
 
+/* Another path presents now: the offscreen surface is the window's content again. */
+static void dcomp_leave_gdi_present(struct wined3d_swapchain *swapchain)
+{
+    if (!swapchain->dcomp_gdi_flagged) return;
+    RemovePropW(swapchain->win_handle, WINE_DCOMP_GDI_PRESENT_PROP);
+    swapchain->dcomp_gdi_flagged = FALSE;
+    EnterCriticalSection(&swapchain->dcomp_gdi_cs);
+    free(swapchain->dcomp_gdi_bits);
+    swapchain->dcomp_gdi_bits = NULL;
+    LeaveCriticalSection(&swapchain->dcomp_gdi_cs);
+}
+
 static BOOL swapchain_dcomp_present_gdi(struct wined3d_swapchain *swapchain, struct wined3d_context *context)
 {
     BITMAPINFO info = {{ sizeof(BITMAPINFOHEADER) }};
@@ -4057,6 +4083,9 @@ static BOOL swapchain_dcomp_present_gdi(struct wined3d_swapchain *swapchain, str
     BOOL ret;
     HDC dc;
 
+    /* before the first draw: its flush asks for a repaint at once */
+    if (!swapchain->dcomp_gdi_flagged && SetPropW(swapchain->win_handle, WINE_DCOMP_GDI_PRESENT_PROP, (HANDLE)1))
+        swapchain->dcomp_gdi_flagged = TRUE;
     if (!swapchain_composite_layers(swapchain, context)) return FALSE;
     width = swapchain->composite_texture->resource.width;
     height = swapchain->composite_texture->resource.height;
@@ -4123,6 +4152,13 @@ BOOL CDECL wined3d_swapchain_repaint_gdi(struct wined3d_swapchain *swapchain)
     return ret;
 }
 
+/* The picture shows what the application painted into the window, or its parent, under the scene: it is out of date when
+ * that changes. Any thread may ask. */
+BOOL CDECL wined3d_swapchain_composed_over_window(const struct wined3d_swapchain *swapchain)
+{
+    return ReadNoFence(&swapchain->dcomp_over_window);
+}
+
 static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         const RECT *src_rect, const RECT *dst_rect, unsigned int swap_interval, uint32_t flags)
 {
@@ -4155,6 +4191,7 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         RECT client;
         if (swapchain_gl_present_layers(swapchain, context_gl, swap_interval, flags))
         {
+            InterlockedExchange(&swapchain->dcomp_over_window, FALSE);
             /* removes a window region left by a composed scene; a layered scene computes none */
             dcomp_update_shape(swapchain, context);
             goto frame_done;
@@ -4166,22 +4203,10 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         dcomp_update_shape(swapchain, context);
         if (dcomp_alpha_window(swapchain))
         {
-            /* before the first draw: its flush asks the repaint sink at once */
-            if (!swapchain->dcomp_gdi_flagged && SetPropW(swapchain->win_handle, WINE_DCOMP_GDI_PRESENT_PROP, (HANDLE)1))
-                swapchain->dcomp_gdi_flagged = TRUE;
             if (!swapchain_dcomp_present_gdi(swapchain, context)) ERR("Failed to present transparent composition.\n");
             goto frame_done;
         }
-        if (swapchain->dcomp_gdi_flagged)
-        {
-            /* another path presents now: the offscreen surface is the window's content again */
-            RemovePropW(swapchain->win_handle, WINE_DCOMP_GDI_PRESENT_PROP);
-            swapchain->dcomp_gdi_flagged = FALSE;
-            EnterCriticalSection(&swapchain->dcomp_gdi_cs);
-            free(swapchain->dcomp_gdi_bits);
-            swapchain->dcomp_gdi_bits = NULL;
-            LeaveCriticalSection(&swapchain->dcomp_gdi_cs);
-        }
+        dcomp_leave_gdi_present(swapchain);
         if (swapchain_gl_composite_opaque(swapchain, context_gl))
         {
             swapchain_gl_set_swap_interval(swapchain, context_gl, swap_interval);
@@ -4934,11 +4959,19 @@ static void swapchain_vk_present(struct wined3d_swapchain *swapchain, const RECT
         if (!(flags & WINED3D_PRESENT_CLEAR_ONLY)) swapchain_capture_frame(swapchain, &context_vk->c, FALSE);
         /* as with GL: a glass window without a compositor is shaped from the frame's alpha */
         dcomp_update_shape(swapchain, &context_vk->c);
+        if (!swapchain_vk->vk_swapchain)
+        {
+            /* no Vulkan surface for the window: drawn through GDI in the way that a repaint knows, or each flush of what
+             * was drawn would ask for the next repaint. The kept copy does not follow what the application paints
+             * under a translucent scene. */
+            if (!swapchain_dcomp_present_gdi(swapchain, &context_vk->c)) ERR("Failed to present composition through GDI.\n");
+            goto frame_done;
+        }
+        dcomp_leave_gdi_present(swapchain);
         GetClientRect(swapchain->win_handle, &client);
         if (!swapchain_composite_layers(swapchain, &context_vk->c)) goto frame_done;
         if (!swapchain->composite_texture) goto frame_done;
-        if (swapchain_vk->vk_swapchain &&
-                (swapchain_vk->width != (unsigned int)client.right || swapchain_vk->height != (unsigned int)client.bottom))
+        if (swapchain_vk->width != (unsigned int)client.right || swapchain_vk->height != (unsigned int)client.bottom)
         {
             if (FAILED(hr = wined3d_swapchain_vk_recreate(swapchain_vk)))
             {

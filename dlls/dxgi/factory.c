@@ -502,19 +502,22 @@ void dcomp_swapchain_clear_target(struct d3d11_swapchain *swapchain)
     wined3d_mutex_unlock();
 }
 
-static void dcomp_drop_repaints(HWND hwnd)
+/* Requests for the sink's own target only; one for a window whose receiver it is (wparam) is put back by the caller. */
+static HWND dcomp_drop_repaints(HWND hwnd)
 {
     unsigned int count;
+    HWND top = NULL;
     MSG pending;
 
-    for (count = 0; count < 64; ++count)
+    for (count = 0; count < 64 && !top; ++count)
+    {
         if (!PeekMessageW(&pending, hwnd, WM_WINE_DCOMP_REPAINT, WM_WINE_DCOMP_REPAINT, PM_REMOVE)) break;
+        top = (HWND)pending.wParam;
+    }
+    return top;
 }
 
-/* Coalesces a bounded burst, then renders the current retained state, never a stale target or a caller-owned packet.
- * The repaint flushes the target's window surface, and that flush would ask the same sink for a repaint again (it
- * retriggered itself, B197): while the sink's thread repaints, the window marks it, and the flushes of this thread
- * post nothing. Requests from other threads meanwhile still arrive. */
+/* Coalesces a bounded burst, then renders the current retained state, never a stale target or a caller-owned packet. */
 /* One settle repaint after a GDI repaint, and only for the flush the repaint itself swallowed: the sink's flush can carry the
  * application's own paint (it lands on the same window surface while the repaint runs) and a flush cannot tell the two
  * apart, so no repaint is requested for it. Any later paint of the application is flushed by its own thread, which requests
@@ -525,24 +528,46 @@ static void dcomp_drop_repaints(HWND hwnd)
 
 static void dcomp_handle_repaint(HWND hwnd, BOOL settle)
 {
-    MSG pending;
-    HWND target = NULL;
-    BOOL gdi;
+    HWND top = dcomp_drop_repaints(hwnd);
 
-    dcomp_drop_repaints(hwnd);
-    SetPropW(hwnd, WINE_DCOMP_REPAINTING_PROP, ULongToHandle(GetCurrentThreadId()));
-    gdi = dcomp_swapchain_repaint(hwnd, &target);
-    /* Drawing through GDI (wined3d_swapchain_repaint_gdi) leaves the window surface dirty until the thread's next idle
-     * flush, which would come after the mark is gone and ask for another repaint, for ever (BINT-16, B197): this
-     * thread is idle between two repaints, and a message peek flushes only when 50 ms have passed since the last
-     * idle (flush_window_surfaces), so the peek that stood here flushed nothing. The window's own surface is flushed
-     * now, while the mark is set, and no other. */
-    if (gdi && target) NtUserCallHwnd(target, NtUserCallHwnd_FlushWindowSurface);
-    else PeekMessageW(&pending, hwnd, WM_NULL, WM_NULL, PM_NOREMOVE);
-    RemovePropW(hwnd, WINE_DCOMP_REPAINTING_PROP);
+    if (top) PostMessageW(hwnd, WM_WINE_DCOMP_REPAINT, (WPARAM)top, 0);
     /* The window's own painting may have written to the surface while this repaint ran, and its flush is the one
      * flush the mark swallowed: draw once more when it has settled (BNPAD-31). */
-    if (gdi && settle) SetTimer(hwnd, DCOMP_SETTLE_TIMER, DCOMP_SETTLE_MS, NULL);
+    if (dcomp_swapchain_repaint(hwnd) && settle) SetTimer(hwnd, DCOMP_SETTLE_TIMER, DCOMP_SETTLE_MS, NULL);
+}
+
+static BOOL CALLBACK dcomp_repaint_target_of(HWND hwnd, LPARAM lparam)
+{
+    HWND sink = GetPropW(hwnd, WINE_DCOMP_REPAINT_SINK_PROP);
+    DWORD pid = 0;
+
+    if (!sink) return TRUE;
+    GetWindowThreadProcessId(sink, &pid);
+    if (pid == GetCurrentProcessId()) dcomp_handle_repaint(sink, TRUE);
+    else PostMessageW(sink, WM_WINE_DCOMP_REPAINT, 0, 0);
+    return TRUE;
+}
+
+/* The receiver of the top-level windows with targets in them (dcomp_set_repaint_sink): the surface of top was flushed.
+ * All its targets, wherever it has changed; the flush could send its rectangle if that costs too much. */
+static void dcomp_repaint_window(HWND receiver, HWND top)
+{
+    unsigned int i, count = 1, messages;
+    HWND tops[16] = {top};
+    MSG msg;
+
+    for (messages = 0; messages < 64 && count < ARRAY_SIZE(tops); ++messages)
+    {
+        if (!PeekMessageW(&msg, receiver, WM_WINE_DCOMP_REPAINT, WM_WINE_DCOMP_REPAINT, PM_REMOVE)) break;
+        if (!msg.wParam) continue;   /* a sink's own target is among those of the window */
+        for (i = 0; i < count && tops[i] != (HWND)msg.wParam; ++i) {}
+        if (i == count) tops[count++] = (HWND)msg.wParam;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        dcomp_repaint_target_of(tops[i], 0);
+        EnumChildWindows(tops[i], dcomp_repaint_target_of, 0);
+    }
 }
 
 static LRESULT CALLBACK dcomp_swapchain_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -550,7 +575,8 @@ static LRESULT CALLBACK dcomp_swapchain_wndproc(HWND hwnd, UINT msg, WPARAM wpar
     switch (msg)
     {
         case WM_WINE_DCOMP_REPAINT:
-            dcomp_handle_repaint(hwnd, TRUE);
+            if (wparam) dcomp_repaint_window(hwnd, (HWND)wparam);
+            else dcomp_handle_repaint(hwnd, TRUE);
             return 0;
         case WM_TIMER:
             if (wparam != DCOMP_SETTLE_TIMER) break;
@@ -612,7 +638,8 @@ static LRESULT CALLBACK dcomp_sink_wndproc(HWND hwnd, UINT msg, WPARAM wparam, L
 {
     if (msg == WM_WINE_DCOMP_REPAINT)
     {
-        dcomp_handle_repaint(hwnd, TRUE);
+        if (wparam) dcomp_repaint_window(hwnd, (HWND)wparam);
+        else dcomp_handle_repaint(hwnd, TRUE);
         return 0;
     }
     if (msg == WM_TIMER && wparam == DCOMP_SETTLE_TIMER)
@@ -629,6 +656,11 @@ static LRESULT CALLBACK dcomp_helper_wndproc(HWND hwnd, UINT msg, WPARAM wparam,
     if (msg == WM_DCOMP_HELPER_CREATE_SINK)
         return (LRESULT)CreateWindowExW(0, L"WineDCompRepaintSink", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL,
                 GetModuleHandleW(NULL), NULL);
+    if (msg == WM_WINE_DCOMP_REPAINT)
+    {
+        dcomp_repaint_window(hwnd, (HWND)wparam);
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
@@ -691,6 +723,12 @@ HWND dcomp_create_repaint_sink(void)
         return NULL;
     }
     return (HWND)sink;
+}
+
+/* The window that a top-level window's flushes go to; without dxgi's thread the composition window, its own sink. */
+HWND dcomp_repaint_receiver(HWND fallback)
+{
+    return dcomp_helper ? dcomp_helper : fallback;
 }
 
 /* Only the window's own thread can destroy it, so another thread posts it WM_CLOSE and does not wait. Waiting in
