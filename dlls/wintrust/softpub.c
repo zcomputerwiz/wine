@@ -942,7 +942,8 @@ static DWORD WINTRUST_VerifySigner(CRYPT_PROVIDER_DATA *data, DWORD signerIdx)
 
             if (!CryptMsgControl(data->hMsg, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX,
              &para))
-                err = TRUST_E_CERT_SIGNATURE;
+                /* a signature that was made for something else is none */
+                err = GetLastError() == CRYPT_E_HASH_VALUE ? TRUST_E_NOSIGNATURE : TRUST_E_CERT_SIGNATURE;
             else
             {
                 data->psPfns->pfnAddCert2Chain(data, signerIdx, FALSE, 0,
@@ -1209,13 +1210,18 @@ static void WINTRUST_CreateChainPolicyCreateInfo(
  const CRYPT_PROVIDER_DATA *data, PWTD_GENERIC_CHAIN_POLICY_CREATE_INFO info,
  PCERT_CHAIN_PARA chainPara)
 {
+    static char code_signing[] = szOID_PKIX_KP_CODE_SIGNING;
+    static char *usages[] = { code_signing };
+
     chainPara->cbSize = sizeof(CERT_CHAIN_PARA);
     if (data->pRequestUsage)
         chainPara->RequestedUsage = *data->pRequestUsage;
     else
     {
-        chainPara->RequestedUsage.dwType = 0;
-        chainPara->RequestedUsage.Usage.cUsageIdentifier = 0;
+        /* as on Windows: a certificate for web servers signs no programs */
+        chainPara->RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+        chainPara->RequestedUsage.Usage.cUsageIdentifier = ARRAY_SIZE(usages);
+        chainPara->RequestedUsage.Usage.rgpszUsageIdentifier = usages;
     }
     info->cbSize = sizeof(WTD_GENERIC_CHAIN_POLICY_CREATE_INFO);
     info->hChainEngine = NULL;

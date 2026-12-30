@@ -4019,8 +4019,8 @@ static void test_verify_unsorted_authenticated_attributes(void)
 {
     HCRYPTMSG msg;
     PCCERT_CONTEXT cert;
-    BYTE *certBlob;
-    DWORD size;
+    BYTE *certBlob, content[64], *changed;
+    DWORD size, i;
     BOOL ret;
 
     msg = CryptMsgOpenToDecode(PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, NULL);
@@ -4046,6 +4046,24 @@ static void test_verify_unsorted_authenticated_attributes(void)
     ok(ret, "CMSG_CTRL_VERIFY_SIGNATURE failed on a message whose "
      "authenticated attributes are not in DER order: %08lx\n",
      GetLastError());
+
+    /* the same signature does not hold for another content */
+    size = sizeof(content);
+    ret = CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, content, &size);
+    ok(ret && size, "CMSG_CONTENT_PARAM failed: %08lx\n", GetLastError());
+    CryptMsgClose(msg);
+    changed = HeapAlloc(GetProcessHeap(), 0, sizeof(msgWithUnsortedAuthAttrs));
+    memcpy(changed, msgWithUnsortedAuthAttrs, sizeof(msgWithUnsortedAuthAttrs));
+    for (i = 0; i + size < sizeof(msgWithUnsortedAuthAttrs); i++) if (!memcmp(changed + i, content, size)) break;
+    ok(i + size < sizeof(msgWithUnsortedAuthAttrs), "The content was not found.\n");
+    changed[i] ^= 1;
+    msg = CryptMsgOpenToDecode(PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, NULL);
+    ret = CryptMsgUpdate(msg, changed, sizeof(msgWithUnsortedAuthAttrs), TRUE);
+    ok(ret, "CryptMsgUpdate failed: %08lx\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ret = CryptMsgControl(msg, 0, CMSG_CTRL_VERIFY_SIGNATURE, cert->pCertInfo);
+    ok(!ret && GetLastError() == CRYPT_E_HASH_VALUE, "Got %d, error %08lx for a changed content.\n", ret, GetLastError());
+    HeapFree(GetProcessHeap(), 0, changed);
 
     CertFreeCertificateContext(cert);
     HeapFree(GetProcessHeap(), 0, certBlob);

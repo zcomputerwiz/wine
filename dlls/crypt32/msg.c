@@ -2451,6 +2451,26 @@ static BOOL CDecodeMsg_FinalizeEnvelopedContent(CDecodeMsg *msg,
     return CRYPT_ConstructBlob(&msg->u.enveloped_data.content, content);
 }
 
+/* The value of a DER element, without its tag and length. FALSE when it is not one element of a definite length. */
+static BOOL get_der_value(const CRYPT_DATA_BLOB *element, CRYPT_DATA_BLOB *value)
+{
+    DWORD len, count, i;
+
+    if (element->cbData < 2 || (element->pbData[0] & 0x1f) == 0x1f) return FALSE;
+    value->pbData = element->pbData + 2;
+    value->cbData = element->cbData - 2;
+    len = element->pbData[1];
+    if (len & 0x80)
+    {
+        count = len & 0x7f;
+        if (!count || count > sizeof(len) || count > value->cbData) return FALSE;
+        for (i = len = 0; i < count; i++) len = (len << 8) | value->pbData[i];
+        value->pbData += count;
+        value->cbData -= count;
+    }
+    return len == value->cbData;
+}
+
 static BOOL CDecodeMsg_FinalizeSignedContent(CDecodeMsg *msg,
  CRYPT_DER_BLOB *blob)
 {
@@ -2496,8 +2516,14 @@ static BOOL CDecodeMsg_FinalizeSignedContent(CDecodeMsg *msg,
                 }
             }
             else
+            {
+                CRYPT_DATA_BLOB value;
+
+                /* the digest is that of the content's value (PKCS #7, 9.3) */
+                if ((msg->base.open_flags & CMSG_DETACHED_FLAG) || !get_der_value(content, &value)) value = *content;
                 ret = CSignedMsgData_Update(&msg->u.signed_data,
-                 content->pbData, content->cbData, TRUE, Verify);
+                 value.pbData, value.cbData, TRUE, Verify);
+            }
         }
     }
     return ret;
@@ -3449,6 +3475,35 @@ done:
     return ret;
 }
 
+/* A signature with authenticated attributes is made for the attributes, and one of them has the digest of the content: without the
+ * comparison the signature would hold for any content. */
+static BOOL verify_message_digest(CDecodeMsg *msg, DWORD index)
+{
+    const CRYPT_ATTRIBUTES *attrs = &msg->u.signed_data.info->rgSignerInfo[index].AuthAttrs;
+    CRYPT_HASH_BLOB hash;
+    CRYPT_DATA_BLOB *digest;
+    BOOL ret = FALSE;
+    DWORD i, size;
+
+    for (i = 0; i < attrs->cAttr; i++)
+        if (!strcmp(attrs->rgAttr[i].pszObjId, szOID_RSA_messageDigest)) break;
+    if (i == attrs->cAttr || attrs->rgAttr[i].cValue != 1)
+    {
+        SetLastError(CRYPT_E_AUTH_ATTR_MISSING);
+        return FALSE;
+    }
+    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_OCTET_STRING, attrs->rgAttr[i].rgValue[0].pbData,
+                             attrs->rgAttr[i].rgValue[0].cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &digest, &size)) return FALSE;
+    if (extract_hash(msg->u.signed_data.signerHandles[index].contentHash, &hash.pbData, &hash.cbData))
+    {
+        ret = hash.cbData == digest->cbData && !memcmp(hash.pbData, digest->pbData, hash.cbData);
+        CryptMemFree(hash.pbData);
+        if (!ret) SetLastError(CRYPT_E_HASH_VALUE);
+    }
+    LocalFree(digest);
+    return ret;
+}
+
 static BOOL CDecodeSignedMsg_VerifySignatureWithKey(CDecodeMsg *msg,
  HCRYPTPROV prov, DWORD signerIndex, PCERT_PUBLIC_KEY_INFO keyInfo)
 {
@@ -3458,7 +3513,10 @@ static BOOL CDecodeSignedMsg_VerifySignatureWithKey(CDecodeMsg *msg,
     ALG_ID alg_id = 0;
 
     if (msg->u.signed_data.info->rgSignerInfo[signerIndex].AuthAttrs.cAttr)
+    {
+        if (!verify_message_digest(msg, signerIndex)) return FALSE;
         hash = msg->u.signed_data.signerHandles[signerIndex].authAttrHash;
+    }
     else
         hash = msg->u.signed_data.signerHandles[signerIndex].contentHash;
 
