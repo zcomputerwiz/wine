@@ -1895,6 +1895,9 @@ static void do_error_dialog( UINT_PTR retval, HWND hwnd, const WCHAR *file )
     WCHAR msg[2048];
     int error_code=GetLastError();
 
+    /* the user has refused the prompt for administrator rights, and knows it: Windows says nothing either */
+    if (error_code == ERROR_CANCELLED) return;
+
     if (error_code == WEXELEVATE_E_NO_IMAGE_LEASE)
     {
         /* The broker refused the image: its file system gives no read leases (UDF). Say what the user can do, in
