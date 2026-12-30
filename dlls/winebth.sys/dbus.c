@@ -31,7 +31,10 @@
 #include <pthread.h>
 #include <semaphore.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <string.h>
+#include <unistd.h>
 #include <inttypes.h>
 
 #ifdef SONAME_LIBDBUS_1
@@ -1250,12 +1253,39 @@ struct bluez_auth_agent_ctx
     DBusConnection *connection;
 };
 
+/* The thread in bluez_dbus_loop waits outside of libdbus, for the connection's file descriptor and for this pipe. A thread that waits in libdbus
+ * holds the connection: what other threads want to send would stay where it is until something is received. */
+static int wake_pipe[2] = { -1, -1 };
+
+static void wake_dbus_loop( void *data )
+{
+    char c = 0;
+    if (write( wake_pipe[1], &c, 1 ) == -1 && errno != EAGAIN) ERR_(dbus)( "write failed: %s\n", strerror( errno ) );
+}
+
+/* called when another thread has read messages that the loop is to dispatch, as well as in the loop's own thread */
+static void dispatch_status_changed( DBusConnection *connection, DBusDispatchStatus status, void *data )
+{
+    if (status != DBUS_DISPATCH_COMPLETE) wake_dbus_loop( NULL );
+}
+
 void *bluez_dbus_init( void )
 {
     DBusError error;
     DBusConnection *connection;
+    int i;
 
     if (!load_dbus_functions()) return NULL;
+
+    if (wake_pipe[0] == -1)
+    {
+        if (pipe( wake_pipe ) == -1) return NULL;
+        for (i = 0; i < 2; i++)
+        {
+            fcntl( wake_pipe[i], F_SETFD, FD_CLOEXEC );
+            fcntl( wake_pipe[i], F_SETFL, O_NONBLOCK );
+        }
+    }
 
     p_dbus_threads_init_default();
     p_dbus_error_init ( &error );
@@ -1268,6 +1298,10 @@ void *bluez_dbus_init( void )
         return NULL;
     }
 
+    /* or libdbus ends this process, with all the drivers in it, when the bus is started again */
+    p_dbus_connection_set_exit_on_disconnect( connection, FALSE );
+    p_dbus_connection_set_dispatch_status_function( connection, dispatch_status_changed, NULL, NULL );
+    p_dbus_connection_set_wakeup_main_function( connection, wake_dbus_loop, NULL, NULL );
     return connection;
 }
 
@@ -1360,6 +1394,7 @@ void bluez_dbus_close( void *connection )
 
     p_dbus_connection_flush( connection );
     p_dbus_connection_close( connection );
+    wake_dbus_loop( NULL );
 }
 
 void bluez_dbus_free( void *connection )
@@ -2692,6 +2727,24 @@ static BOOL bluez_auth_agent_ctx_have_event( struct bluez_auth_agent_ctx *ctx,
     return have_event;
 }
 
+/* Dispatches one message, or waits until there is something to do. Returns FALSE when the connection is closed and all has been dispatched. */
+static BOOL bluez_dbus_process( DBusConnection *connection )
+{
+    BOOL dispatched = p_dbus_connection_get_dispatch_status( connection ) != DBUS_DISPATCH_COMPLETE;
+    struct pollfd fds[2] = { { wake_pipe[0], POLLIN }, { -1, POLLIN } };
+    char buffer[64];
+
+    if (!p_dbus_connection_read_write_dispatch( connection, 0 )) return FALSE;
+    /* the message may have made an event, which the caller has to look for first */
+    if (dispatched || p_dbus_connection_get_dispatch_status( connection ) != DBUS_DISPATCH_COMPLETE) return TRUE;
+
+    if (!p_dbus_connection_get_unix_fd( connection, &fds[1].fd )) fds[1].fd = -1;
+    if (p_dbus_connection_has_messages_to_send( connection )) fds[1].events |= POLLOUT;
+    while (poll( fds, ARRAY_SIZE( fds ), -1 ) == -1 && errno == EINTR) /* nothing */;
+    while (read( wake_pipe[0], buffer, sizeof(buffer) ) > 0) /* nothing */;
+    return TRUE;
+}
+
 NTSTATUS bluez_dbus_loop( void *c, void *watcher, void *auth_agent,
                           struct winebluetooth_event *result )
 {
@@ -2718,7 +2771,7 @@ NTSTATUS bluez_dbus_loop( void *c, void *watcher, void *auth_agent,
             bluez_auth_agent_ctx_decref( auth_agent );
             return STATUS_PENDING;
         }
-        else if (!p_dbus_connection_read_write_dispatch( connection, 100 ))
+        else if (!bluez_dbus_process( connection ))
         {
             bluez_watcher_free( watcher_ctx );
             bluez_auth_agent_ctx_decref( auth_agent );
