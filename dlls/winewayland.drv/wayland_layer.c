@@ -219,7 +219,11 @@ static void layer_destroy_buffers(struct wayland_layer *layer)
 
 static void layer_detach(struct wayland_layer *layer)
 {
-    if (layer->wl_subsurface) wl_subsurface_destroy(layer->wl_subsurface);
+    if (layer->wl_subsurface)
+    {
+        wl_subsurface_destroy(layer->wl_subsurface);
+        wayland_stack_changed();
+    }
     layer->wl_subsurface = NULL;
     layer->parent = NULL;
     if (layer->attached != -1) layer->attached = LAYER_STALE;
@@ -631,7 +635,9 @@ BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct
                                                                          layer->wl_surface, surface->wl_surface)))
                 continue;
             layer->parent = surface->wl_surface;
+            wayland_stack_changed();
         }
+        if (layer->order != i) wayland_stack_changed();
         layer->order = i;
         layer_apply(layer, surface, states + i, below);
     }

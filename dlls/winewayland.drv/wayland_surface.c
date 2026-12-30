@@ -648,6 +648,7 @@ void wayland_surface_make_subsurface(struct wayland_surface *surface,
     surface->role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
     surface->owner_hwnd = owner->hwnd;
     owner->sub_stack_count = 0;   /* a new subsurface starts on top: place the stack again */
+    wayland_stack_changed();
 
     /* Present contents independently of the owner surface. */
     wl_subsurface_set_desync(surface->wl_subsurface);
@@ -722,6 +723,7 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
         {
             wl_subsurface_destroy(surface->wl_subsurface);
             surface->wl_subsurface = NULL;
+            wayland_stack_changed();
         }
 
         surface->owner_hwnd = NULL;
@@ -1038,6 +1040,16 @@ static void subsurface_stack_add_children(struct subsurface_stack *stack, HWND p
     free(list);
 }
 
+/* Counts what can change the order or the set of the subsurfaces of any window of the process: a window that is placed,
+ * shown, given another parent or destroyed, and a subsurface that is made or goes. A frame that finds the number it has seen
+ * need not ask the wineserver for the windows and their order: that was 40 requests for each present. */
+static LONG stack_generation = 1;
+
+void wayland_stack_changed(void)
+{
+    InterlockedIncrement(&stack_generation);
+}
+
 /**********************************************************************
  *          wayland_surface_restack_subsurfaces
  *
@@ -1052,8 +1064,12 @@ void wayland_surface_restack_subsurfaces(struct wayland_surface *surface)
 {
     struct subsurface_stack stack = {.toplevel = surface->hwnd, .parent = surface->wl_surface};
     struct wl_surface *prev;
+    LONG generation = ReadAcquire(&stack_generation);   /* before the windows are read */
     HWND *list;
     UINT i, count;
+
+    if (surface->sub_stack_generation == generation) return;
+    surface->sub_stack_generation = generation;
 
     subsurface_stack_add_client(&stack, surface->hwnd);
     subsurface_stack_add_children(&stack, surface->hwnd);
@@ -1801,6 +1817,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         {
             wl_subsurface_destroy(client->wl_subsurface);
             client->wl_subsurface = NULL;
+            wayland_stack_changed();
         }
 
         client->toplevel = 0;
@@ -1824,6 +1841,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         {
             wl_subsurface_destroy(client->wl_subsurface);
             client->wl_subsurface = NULL;
+            wayland_stack_changed();
         }
         if (!client->wex_render_surface)
         {
@@ -1867,6 +1885,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         if (!client->wl_subsurface) goto done;
         client->had_subsurface = TRUE;
         surface->sub_stack_count = 0;   /* a new subsurface starts on top: place the stack again */
+        wayland_stack_changed();
 
         /* Present contents independently of the parent surface. */
         wl_subsurface_set_desync(client->wl_subsurface);

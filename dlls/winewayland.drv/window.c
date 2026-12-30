@@ -715,6 +715,8 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 
     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
 
+    wayland_stack_changed();   /* SetParent, ShowWindow and the changes of the z-order all come here */
+
     /* Get the managed state with win_data unlocked, as is_window_managed
      * may need to query win_data information about other HWNDs and thus
      * acquire the lock itself internally. */
@@ -1390,6 +1392,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
         if ((old_client = data->client_surface))
             wayland_client_surface_attach(old_client, NULL, NULL);
 
+        wayland_stack_changed();
         if ((data->client_surface = new_client))
         {
             if (toplevel && visible)

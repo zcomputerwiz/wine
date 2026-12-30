@@ -350,6 +350,7 @@ struct wayland_surface
      * compositor, bottom first (wayland_surface_restack_subsurfaces) */
     struct wayland_subsurface_entry *sub_stack;
     UINT sub_stack_count;
+    LONG sub_stack_generation; /* wayland_stack_changed() when the stack was last looked at */
     RECT zone_frame;
     POINT window_geometry_offset;
     /* a toplevel's scale follows the output it is on by Windows' rule (wayland_output_scale_for_rect), not the
@@ -514,6 +515,7 @@ UINT wayland_output_scale_for_rect(const RECT *rect, BOOL rechoose, uint32_t *ou
 void wayland_surface_update_scale(HWND hwnd);
 void wayland_surfaces_choose_scale(void);
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect);
+void wayland_stack_changed(void);
 void wayland_surface_restack_subsurfaces(struct wayland_surface *surface);
 void wayland_surface_ensure_contents(struct wayland_surface *surface);
 void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);
