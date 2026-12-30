@@ -1289,6 +1289,27 @@ static DWORD copy_move_wildcard(FILE_OPERATION *op, const FILE_ENTRY *from, cons
     return ret;
 }
 
+/* A folder that was moved as it is: undo wants to know all that came with it, or it could not tell it from what is put there later. */
+static void undo_add_folder(const WCHAR *from, const WCHAR *to)
+{
+    WCHAR from_path[MAX_PATH], to_path[MAX_PATH];
+    WIN32_FIND_DATAW data;
+    HANDLE find;
+
+    if (PathCombineW(to_path, to, L"*") && (find = FindFirstFileW(to_path, &data)) != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (IsDotDir(data.cFileName) || !PathCombineW(from_path, from, data.cFileName) || !PathCombineW(to_path, to, data.cFileName)) continue;
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                undo_add_folder(from_path, to_path);
+            else undo_add(from_path, to_path);
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    undo_add(from, to);
+}
+
 static DWORD copy_move_dir(FILE_OPERATION *op, const WCHAR *dir, const WCHAR *target, BOOL merge)
 {
     WCHAR buffer[MAX_PATH];
@@ -1302,6 +1323,7 @@ static DWORD copy_move_dir(FILE_OPERATION *op, const WCHAR *dir, const WCHAR *ta
     /* on the same drive a folder moves as it is, with the links in it */
     if (op->req->wFunc == FO_MOVE && !PathFileExistsW(target) && MoveFileExW(dir, target, 0))
     {
+        if (op->req->fFlags & FOF_ALLOWUNDO) undo_add_folder(dir, target);
         SHChangeNotify(SHCNE_RENAMEFOLDER, SHCNF_PATHW, dir, target);
         return ERROR_SUCCESS;
     }
