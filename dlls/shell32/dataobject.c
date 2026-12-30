@@ -26,6 +26,7 @@
 #include "wingdi.h"
 #include "pidl.h"
 #include "winerror.h"
+#include "shldisp.h"
 #include "shell32_main.h"
 #include "wine/debug.h"
 
@@ -196,7 +197,10 @@ struct data
 typedef struct
 {
     IDataObject IDataObject_iface;
+    IAsyncOperation IAsyncOperation_iface;
     LONG ref;
+    BOOL async;          /* the source allows a drop to return before the files are copied */
+    BOOL in_operation;
 
     struct data *data;
     size_t data_count;
@@ -221,6 +225,10 @@ static HRESULT WINAPI IDataObject_fnQueryInterface(IDataObject *iface, REFIID ri
            IsEqualIID(riid, &IID_IDataObject))
 	{
 	  *ppvObj = &This->IDataObject_iface;
+	}
+	else if(IsEqualIID(riid, &IID_IAsyncOperation))
+	{
+	  *ppvObj = &This->IAsyncOperation_iface;
 	}
 
 	if(*ppvObj)
@@ -445,6 +453,72 @@ static const IDataObjectVtbl dtovt =
 	IDataObject_fnEnumDAdvise
 };
 
+
+static inline IDataObjectImpl *impl_from_IAsyncOperation(IAsyncOperation *iface)
+{
+    return CONTAINING_RECORD(iface, IDataObjectImpl, IAsyncOperation_iface);
+}
+
+static HRESULT WINAPI async_operation_QueryInterface(IAsyncOperation *iface, REFIID iid, void **out)
+{
+    return IDataObject_QueryInterface(&impl_from_IAsyncOperation(iface)->IDataObject_iface, iid, out);
+}
+
+static ULONG WINAPI async_operation_AddRef(IAsyncOperation *iface)
+{
+    return IDataObject_AddRef(&impl_from_IAsyncOperation(iface)->IDataObject_iface);
+}
+
+static ULONG WINAPI async_operation_Release(IAsyncOperation *iface)
+{
+    return IDataObject_Release(&impl_from_IAsyncOperation(iface)->IDataObject_iface);
+}
+
+static HRESULT WINAPI async_operation_SetAsyncMode(IAsyncOperation *iface, BOOL async)
+{
+    TRACE("iface %p, async %d.\n", iface, async);
+    impl_from_IAsyncOperation(iface)->async = async;
+    return S_OK;
+}
+
+static HRESULT WINAPI async_operation_GetAsyncMode(IAsyncOperation *iface, BOOL *async)
+{
+    *async = impl_from_IAsyncOperation(iface)->async;
+    return S_OK;
+}
+
+static HRESULT WINAPI async_operation_StartOperation(IAsyncOperation *iface, IBindCtx *ctx)
+{
+    TRACE("iface %p.\n", iface);
+    impl_from_IAsyncOperation(iface)->in_operation = TRUE;
+    return S_OK;
+}
+
+static HRESULT WINAPI async_operation_InOperation(IAsyncOperation *iface, BOOL *in_operation)
+{
+    *in_operation = impl_from_IAsyncOperation(iface)->in_operation;
+    return S_OK;
+}
+
+static HRESULT WINAPI async_operation_EndOperation(IAsyncOperation *iface, HRESULT hr, IBindCtx *ctx, DWORD effects)
+{
+    TRACE("iface %p, hr %#lx, effects %#lx.\n", iface, hr, effects);
+    impl_from_IAsyncOperation(iface)->in_operation = FALSE;
+    return S_OK;
+}
+
+static const IAsyncOperationVtbl async_operation_vtbl =
+{
+    async_operation_QueryInterface,
+    async_operation_AddRef,
+    async_operation_Release,
+    async_operation_SetAsyncMode,
+    async_operation_GetAsyncMode,
+    async_operation_StartOperation,
+    async_operation_InOperation,
+    async_operation_EndOperation,
+};
+
 /**************************************************************************
 *  IDataObject_Constructor
 */
@@ -458,6 +532,7 @@ IDataObject *IDataObject_Constructor(HWND hwnd, const ITEMIDLIST *root_pidl,
 
     obj->ref = 1;
     obj->IDataObject_iface.lpVtbl = &dtovt;
+    obj->IAsyncOperation_iface.lpVtbl = &async_operation_vtbl;
     obj->data = calloc(4, sizeof(*obj->data));
     obj->data[0].cf = RegisterClipboardFormatW(CFSTR_SHELLIDLISTW);
     obj->data[0].global = RenderSHELLIDLIST(root_pidl, pidls, pidl_count);

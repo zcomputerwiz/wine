@@ -38,6 +38,7 @@
 #include "winternl.h"
 #include "commctrl.h"
 #include "shlobj.h"
+#include "shldisp.h"
 #include "shresdef.h"
 #define NO_SHLWAPI_STREAM
 #include "shlwapi.h"
@@ -83,6 +84,7 @@ typedef struct
     DWORD dwYesToAllMask;
     BOOL bManyItems;
     int nested;   /* inside a folder that is copied or moved: its items are not recorded for undo */
+    struct undo_op undo;
     BOOL bCancelled;
     WCHAR failed[MAX_PATH];      /* the item the operation stopped at */
     WCHAR failed_dir[MAX_PATH];  /* the folder it was to go to */
@@ -258,6 +260,12 @@ static INT_PTR CALLBACK ConfirmMsgBoxProc(HWND hDlg, UINT uMsg, WPARAM wParam, L
     return FALSE;
 }
 
+/* The window of an operation in the background may be closed before it asks something. */
+static HWND dialog_owner(HWND hwnd)
+{
+    return IsWindow(hwnd) ? hwnd : NULL;
+}
+
 static int SHELL_ConfirmMsgBox(HWND hWnd, LPWSTR lpszText, LPWSTR lpszCaption, HICON hIcon, BOOL bYesToAll)
 {
     struct confirm_msg_info info;
@@ -266,7 +274,7 @@ static int SHELL_ConfirmMsgBox(HWND hWnd, LPWSTR lpszText, LPWSTR lpszCaption, H
     info.lpszCaption = lpszCaption;
     info.hIcon = hIcon;
     info.bYesToAll = bYesToAll;
-    return DialogBoxParamW(shell32_hInstance, L"SHELL_YESTOALL_MSGBOX", hWnd, ConfirmMsgBoxProc, (LPARAM)&info);
+    return DialogBoxParamW(shell32_hInstance, L"SHELL_YESTOALL_MSGBOX", dialog_owner(hWnd), ConfirmMsgBoxProc, (LPARAM)&info);
 }
 
 /* confirmation dialogs content */
@@ -1255,7 +1263,7 @@ static DWORD name_not_usable(SHFILEOPSTRUCTW *op, const WCHAR *path, BOOL stoppe
         LoadStringW(shell32_hInstance, stopped ? IDS_NAME_STOPPED_AT : IDS_NAME_NOT_USABLE, format, ARRAY_SIZE(format));
         LoadStringW(shell32_hInstance, IDS_NAME_NOT_USABLE_TITLE, title, ARRAY_SIZE(title));
         swprintf(text, ARRAY_SIZE(text), format, !stopped && has_wildcard(name) ? name : path);
-        MessageBoxW(op->hwnd, text, title, MB_OK | MB_ICONEXCLAMATION);
+        MessageBoxW(dialog_owner(op->hwnd), text, title, MB_OK | MB_ICONEXCLAMATION);
     }
     return ERROR_INVALID_NAME;
 }
@@ -1398,8 +1406,9 @@ static void show_progress(FILE_OPERATION *op)
     }
     LoadStringW(shell32_hInstance, IDS_PROGRESS_MOVE + op->req->wFunc - FO_MOVE, title, ARRAY_SIZE(title));
     IProgressDialog_SetTitle(op->progress, title);
-    /* a window of this thread stands still anyway */
-    if (owner && GetWindowThreadProcessId(owner, NULL) == GetCurrentThreadId()) op->owner_disabled = !EnableWindow(owner, FALSE);
+    /* A window of this thread stands still anyway. One of another thread goes on, and may be closed before this one. */
+    if (owner && GetWindowThreadProcessId(owner, NULL) != GetCurrentThreadId()) owner = NULL;
+    if (owner) op->owner_disabled = !EnableWindow(owner, FALSE);
     if (FAILED(IProgressDialog_StartProgressDialog(op->progress, owner, NULL, PROGDLG_AUTOTIME, NULL)))
         WARN("no progress window\n");
     for (i = 0; i < op->from->dwNumFiles; i++) count_files(op, op->from->feFiles[i].szFullPath);
@@ -1539,7 +1548,7 @@ static DWORD copy_move_item(FILE_OPERATION *op, const FILE_ENTRY *from, const FI
         return ERROR_CANCELLED;
     }
 
-    if (!ret && !op->nested) undo_add(from->szFullPath, target);
+    if (!ret && !op->nested) undo_add(&op->undo, from->szFullPath, target);
     if (ret && !op->failed_dir[0]) wcscpy(op->failed_dir, target_dir);
     return ret;
 }
@@ -1681,7 +1690,7 @@ static int delete_files(FILE_OPERATION *op, const FILE_LIST *flFrom)
             BOOL bDelete;
             if (trash_file(fileEntry->szFullPath))
             {
-                undo_add(fileEntry->szFullPath, NULL);
+                undo_add(&op->undo, fileEntry->szFullPath, NULL);
                 op->done++;
                 continue;
             }
@@ -1921,9 +1930,9 @@ static BOOL continue_as_administrator(FILE_OPERATION *op, const FILE_LIST *from,
     LoadStringW(shell32_hInstance, denied_dir ? IDS_FILEOP_ADMIN : IDS_FILEOP_ADMIN_ITEM, format, ARRAY_SIZE(format));
     args[0] = (DWORD_PTR)(denied_dir ? denied_dir : op->failed);
     FormatMessageW(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, format, 0, 0, text, ARRAY_SIZE(text), (va_list *)args);
-    if (DialogBoxParamW(shell32_hInstance, MAKEINTRESOURCEW(IDD_FILEOP_ADMIN), op->req->hwnd, admin_question_proc,
+    if (DialogBoxParamW(shell32_hInstance, MAKEINTRESOURCEW(IDD_FILEOP_ADMIN), dialog_owner(op->req->hwnd), admin_question_proc,
                         (LPARAM)&question) != IDOK) ret = ERROR_CANCELLED;
-    else started = run_as_administrator(op->req->hwnd, arguments, &ret);
+    else started = run_as_administrator(dialog_owner(op->req->hwnd), arguments, &ret);
     free(arguments);
 
     TRACE("started %d, ret %lu\n", started, ret);
@@ -1990,7 +1999,7 @@ static DWORD show_operation_error(FILE_OPERATION *op, const FILE_LIST *from, con
     args[0] = (DWORD_PTR)PathFindFileNameW(op->failed);
     args[1] = (DWORD_PTR)reason;
     FormatMessageW(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, format, 0, 0, text, ARRAY_SIZE(text), (va_list *)args);
-    MessageBoxW(op->req->hwnd, text, title, MB_OK | MB_ICONERROR);
+    MessageBoxW(dialog_owner(op->req->hwnd), text, title, MB_OK | MB_ICONERROR);
     op->req->fAnyOperationsAborted = TRUE;
     return ERROR_CANCELLED;
 }
@@ -2021,7 +2030,7 @@ static DWORD rename_files(FILE_OPERATION *op, const FILE_LIST *from, const FILE_
         return IsAttribDir(entry_to->attributes) ? DE_FILEDESTISFLD : DE_FLDDESTISFILE;
 
     ret = SHNotifyMoveFileW(op, entry_from->szFullPath, entry_to->szFullPath);
-    if (!ret) undo_add(entry_from->szFullPath, entry_to->szFullPath);
+    if (!ret) undo_add(&op->undo, entry_from->szFullPath, entry_to->szFullPath);
     return ret;
 }
 
@@ -2046,6 +2055,189 @@ int file_operation_on_items(SHFILEOPSTRUCTW *op)
         if (has_wildcard(wcsncmp(path, L"\\\\?\\", 4) ? path : path + 4)) return name_not_usable(op, path, FALSE);
     }
     return SHFileOperationW(op);
+}
+
+/* ---- work in the background ----
+ *
+ * A folder window goes on while its files are copied, as on Windows. That takes a process that waits for its threads before it ends: it
+ * says so by SHSetInstanceExplorer, as the desktop and the folder windows do. */
+
+HRESULT WINAPI _SHGetInstanceExplorer(IUnknown **);
+
+struct background
+{
+    void (*func)(void *);
+    void *arg;
+    DWORD thread;   /* whose window it is for */
+    HANDLE done;    /* it is waited for */
+};
+
+static DWORD CALLBACK background_thread(void *arg)
+{
+    struct background background = *(struct background *)arg;
+
+    if (!background.done) free(arg);   /* else it is the waiting thread's */
+    /* a question gets the keyboard, as if the window itself had asked */
+    AttachThreadInput(GetCurrentThreadId(), background.thread, TRUE);
+    background.func(background.arg);
+    AttachThreadInput(GetCurrentThreadId(), background.thread, FALSE);
+    if (background.done) SetEvent(background.done);
+    return 0;
+}
+
+/* Calls func on a thread of its own, or here when the process would not wait for one. With wait it returns when func has: the window is
+ * painted meanwhile and, after a second, disabled, so that the thread's other windows can be used. */
+void run_in_background(HWND hwnd, BOOL wait, void (*func)(void *), void *arg)
+{
+    struct background *background;
+    BOOL disabled = FALSE, enable = FALSE, quit = FALSE;
+    DWORD start = GetTickCount(), ret, code = 0;
+    IUnknown *process;
+    MSG msg;
+
+    if (FAILED(_SHGetInstanceExplorer(&process)) || !(background = calloc(1, sizeof(*background))))
+    {
+        func(arg);
+        return;
+    }
+    background->func = func;
+    background->arg = arg;
+    background->thread = GetCurrentThreadId();
+    hwnd = hwnd ? GetAncestor(hwnd, GA_ROOT) : NULL;
+    if ((wait && !(background->done = CreateEventW(NULL, TRUE, FALSE, NULL))) ||
+        !SHCreateThread(background_thread, background, CTF_COINIT | CTF_PROCESS_REF, NULL))
+    {
+        if (background->done) CloseHandle(background->done);
+        free(background);
+        func(arg);
+        IUnknown_Release(process);
+        return;
+    }
+    IUnknown_Release(process);
+    if (!wait) return;
+
+    do
+    {
+        ret = MsgWaitForMultipleObjects(1, &background->done, FALSE, disabled ? INFINITE : 1000 - min(GetTickCount() - start, 1000),
+                                        disabled ? QS_ALLINPUT : QS_SENDMESSAGE | QS_PAINT);
+        if (!disabled && ret == WAIT_TIMEOUT)
+        {
+            enable = hwnd && !EnableWindow(hwnd, FALSE);
+            disabled = TRUE;
+        }
+        if (!disabled) look_after_windows();
+        else while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+        {
+            if (msg.message == WM_QUIT)
+            {
+                quit = TRUE;
+                code = msg.wParam;
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    } while (ret != WAIT_OBJECT_0 && ret != WAIT_FAILED);
+    if (ret == WAIT_FAILED) WaitForSingleObject(background->done, INFINITE);
+
+    if (enable) EnableWindow(hwnd, TRUE);
+    if (quit) PostQuitMessage(code);
+    CloseHandle(background->done);
+    free(background);
+}
+
+struct file_work
+{
+    SHFILEOPSTRUCTW op;
+    IStream *source;   /* the IAsyncOperation of the data that was dropped, for this thread; nobody waits then */
+    int ret;
+};
+
+static void do_file_work(void *arg)
+{
+    struct file_work *work = arg;
+    IAsyncOperation *source;
+
+    work->ret = file_operation_on_items(&work->op);
+    if (!work->ret && work->op.fAnyOperationsAborted) work->ret = ERROR_CANCELLED;
+    if (!work->source) return;
+    if (SUCCEEDED(CoGetInterfaceAndReleaseStream(work->source, &IID_IAsyncOperation, (void **)&source)))
+    {
+        IAsyncOperation_EndOperation(source, HRESULT_FROM_WIN32(work->ret), NULL,
+                                     work->ret ? DROPEFFECT_NONE : work->op.wFunc == FO_MOVE ? DROPEFFECT_MOVE : DROPEFFECT_COPY);
+        IAsyncOperation_Release(source);
+    }
+}
+
+static void free_file_work(struct file_work *work)
+{
+    free((void *)work->op.pFrom);
+    free((void *)work->op.pTo);
+    free(work);
+}
+
+static void do_file_work_alone(void *arg)
+{
+    do_file_work(arg);
+    free_file_work(arg);
+}
+
+static WCHAR *copy_path_list(const WCHAR *list)
+{
+    const WCHAR *p = list;
+    WCHAR *ret;
+
+    while (*p) p += wcslen(p) + 1;
+    if ((ret = calloc(p - list + 2, sizeof(WCHAR)))) memcpy(ret, list, (p - list) * sizeof(WCHAR));
+    return ret;
+}
+
+/* file_operation_on_items in the background. source: the data that was dropped, or NULL. A program may remove its files as soon as the
+ * drop returns, unless it has said that it waits for EndOperation: only then the drop does not wait for the files.
+ * Returns 0 also when the operation goes on. */
+int start_file_operation(const SHFILEOPSTRUCTW *op, IDataObject *source)
+{
+    IAsyncOperation *async = NULL;
+    BOOL wait = FALSE, is_async;
+    struct file_work *work;
+    int ret = 0;
+
+    if (!(work = calloc(1, sizeof(*work)))) return ERROR_OUTOFMEMORY;
+    work->op = *op;
+    work->op.pFrom = copy_path_list(op->pFrom);
+    work->op.pTo = op->pTo ? copy_path_list(op->pTo) : NULL;
+    if (!work->op.pFrom || (op->pTo && !work->op.pTo))
+    {
+        free_file_work(work);
+        return ERROR_OUTOFMEMORY;
+    }
+    if (source)
+    {
+        wait = TRUE;
+        if (SUCCEEDED(IDataObject_QueryInterface(source, &IID_IAsyncOperation, (void **)&async)))
+        {
+            if (SUCCEEDED(IAsyncOperation_GetAsyncMode(async, &is_async)) && is_async &&
+                SUCCEEDED(CoMarshalInterThreadInterfaceInStream(&IID_IAsyncOperation, (IUnknown *)async, &work->source)))
+            {
+                if (SUCCEEDED(IAsyncOperation_StartOperation(async, NULL))) wait = FALSE;
+                else
+                {
+                    CoReleaseMarshalData(work->source);
+                    IStream_Release(work->source);
+                    work->source = NULL;
+                }
+            }
+            IAsyncOperation_Release(async);
+        }
+    }
+    if (!wait) run_in_background(op->hwnd, FALSE, do_file_work_alone, work);
+    else
+    {
+        run_in_background(op->hwnd, TRUE, do_file_work, work);
+        ret = work->ret;
+        free_file_work(work);
+    }
+    return ret;
 }
 
 /*************************************************************************
@@ -2093,7 +2285,7 @@ int WINAPI SHFileOperationW(LPSHFILEOPSTRUCTW lpFileOp)
     if (lpFileOp->fFlags & FOF_ALLOWUNDO)
     {
         static const enum undo_kind kinds[] = { UNDO_NONE, UNDO_MOVE, UNDO_COPY, UNDO_DELETE, UNDO_RENAME };
-        undo_begin(kinds[lpFileOp->wFunc]);
+        op.undo.kind = kinds[lpFileOp->wFunc];
     }
 
     switch (lpFileOp->wFunc)
@@ -2116,7 +2308,7 @@ int WINAPI SHFileOperationW(LPSHFILEOPSTRUCTW lpFileOp)
     end_progress(&op);
     notify_folder(&op, 0, NULL);
     notify_folder(&op, 1, NULL);
-    if (lpFileOp->fFlags & FOF_ALLOWUNDO) undo_end();
+    undo_push(&op.undo);
     ret = show_operation_error(&op, &flFrom, &flTo, ret);
     file_list_destroy(&flFrom);
     file_list_destroy(&flTo);

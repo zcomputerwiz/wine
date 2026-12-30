@@ -141,14 +141,23 @@ HRESULT create_shortcut(const WCHAR *target, const WCHAR *dir);   /* "Shortcut t
 
 /* undo.c: Edit > Undo of the shell's file operations */
 enum undo_kind { UNDO_NONE, UNDO_RENAME, UNDO_MOVE, UNDO_COPY, UNDO_DELETE };
-void undo_begin(enum undo_kind kind);
-void undo_add(const WCHAR *from, const WCHAR *to);
-void undo_end(void);
+/* One operation: the items as (where it was, where it is now) pairs; for a delete, where it is now is the Recycle Bin and only the
+ * first is kept. */
+struct undo_op
+{
+    enum undo_kind kind;
+    WCHAR **from, **to;
+    UINT count;
+};
+void undo_add(struct undo_op *op, const WCHAR *from, const WCHAR *to);
+void undo_push(struct undo_op *op);
 enum undo_kind undo_top(void);
 void undo_menu_text(WCHAR *text, UINT size);
 BOOL undo_run(HWND hwnd);
 
 int file_operation_on_items(SHFILEOPSTRUCTW *op);
+void run_in_background(HWND hwnd, BOOL wait, void (*func)(void *), void *arg);
+int start_file_operation(const SHFILEOPSTRUCTW *op, IDataObject *source);
 BOOL restore_trashed_file(const WCHAR *path);
 struct open_with_menu;
 HRESULT open_with_choose(HWND parent, const WCHAR *file);

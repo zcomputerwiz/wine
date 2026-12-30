@@ -1004,11 +1004,11 @@ static HRESULT WINAPI IShellFolder_fnSetNameOf (IShellFolder2 * iface,
     TRACE ("src=%s dest=%s\n", debugstr_w(szSrc), debugstr_w(szDest));
 
     if (MoveFileW (szSrc, szDest)) {
+        struct undo_op undo = { UNDO_RENAME };
         HRESULT hr = S_OK;
 
-        undo_begin(UNDO_RENAME);
-        undo_add(szSrc, szDest);
-        undo_end();
+        undo_add(&undo, szSrc, szDest);
+        undo_push(&undo);
 
         if (pPidlOut)
             hr = _ILCreateFromPathW(szDest, pPidlOut);
@@ -1828,6 +1828,7 @@ ISFDropTarget_Drop (IDropTarget * iface, IDataObject * pDataObject,
 {
     IGenericSFImpl *This = impl_from_IDropTarget(iface);
     SHFILEOPSTRUCTW op = { NULL };
+    POINT point = { pt.x, pt.y };
     WCHAR *paths, *p, *target;
     HRESULT hr = S_OK;
     size_t len;
@@ -1856,9 +1857,11 @@ ISFDropTarget_Drop (IDropTarget * iface, IDataObject * pDataObject,
         op.wFunc = *pdwEffect == DROPEFFECT_MOVE ? FO_MOVE : FO_COPY;
         op.pFrom = paths;
         op.pTo = target;
+        /* the window it was dropped on asks the questions */
+        if ((op.hwnd = WindowFromPoint(point)) && GetWindowThreadProcessId(op.hwnd, NULL) != GetCurrentThreadId()) op.hwnd = NULL;
         /* a copy into the folder the items are in makes "Copy of" them */
         op.fFlags = FOF_ALLOWUNDO | (op.wFunc == FO_COPY && !(This->drop_effects_mask & DROPEFFECT_MOVE) ? FOF_RENAMEONCOLLISION : 0);
-        if (file_operation_on_items(&op) || op.fAnyOperationsAborted) *pdwEffect = DROPEFFECT_NONE;
+        if (start_file_operation(&op, pDataObject)) *pdwEffect = DROPEFFECT_NONE;
         free(target);
     }
     free(paths);

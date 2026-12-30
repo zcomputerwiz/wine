@@ -34,22 +34,11 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
-/* One operation: the items as (where it was, where it is now) pairs; for a delete, where it is now is the
- * Recycle Bin and only the first is kept.  The process keeps the last operations, the newest on top. */
-struct undo_op
-{
-    enum undo_kind kind;
-    WCHAR **from, **to;
-    UINT count;
-};
-
 #define MAX_UNDO 10
 
 static struct undo_op stack[MAX_UNDO];
-static UINT depth;
-static struct undo_op recording;
-static int recording_level;   /* SHFileOperation calls itself for directories */
-static BOOL undoing;          /* the undo's own operations are not recorded */
+static UINT depth;            /* the process keeps the last operations, the newest on top */
+static BOOL undoing;
 
 static CRITICAL_SECTION undo_cs;
 static CRITICAL_SECTION_DEBUG undo_cs_debug =
@@ -74,53 +63,38 @@ static void free_op(struct undo_op *op)
     memset(op, 0, sizeof(*op));
 }
 
-void undo_begin(enum undo_kind kind)
-{
-    EnterCriticalSection(&undo_cs);
-    if (!undoing && !recording_level++)
-    {
-        free_op(&recording);
-        recording.kind = kind;
-    }
-    LeaveCriticalSection(&undo_cs);
-}
-
-void undo_add(const WCHAR *from, const WCHAR *to)
+/* Only the operation's own thread has the record until undo_push. */
+void undo_add(struct undo_op *op, const WCHAR *from, const WCHAR *to)
 {
     WCHAR **new_from, **new_to;
 
-    EnterCriticalSection(&undo_cs);
-    if (!undoing && recording_level == 1 && recording.kind != UNDO_NONE &&
-        (new_from = realloc(recording.from, (recording.count + 1) * sizeof(WCHAR *))))
-    {
-        recording.from = new_from;
-        if ((new_to = realloc(recording.to, (recording.count + 1) * sizeof(WCHAR *))))
-        {
-            recording.to = new_to;
-            recording.from[recording.count] = wcsdup(from);
-            recording.to[recording.count] = to ? wcsdup(to) : NULL;
-            recording.count++;
-        }
-    }
-    LeaveCriticalSection(&undo_cs);
+    if (op->kind == UNDO_NONE || !(new_from = realloc(op->from, (op->count + 1) * sizeof(WCHAR *)))) return;
+    op->from = new_from;
+    if (!(new_to = realloc(op->to, (op->count + 1) * sizeof(WCHAR *)))) return;
+    op->to = new_to;
+    op->from[op->count] = wcsdup(from);
+    op->to[op->count] = to ? wcsdup(to) : NULL;
+    op->count++;
 }
 
-void undo_end(void)
+/* Takes over what op holds. */
+void undo_push(struct undo_op *op)
 {
-    EnterCriticalSection(&undo_cs);
-    if (!undoing && recording_level && !--recording_level && recording.count)
+    if (!op->count)
     {
-        if (depth == MAX_UNDO)
-        {
-            free_op(&stack[0]);
-            memmove(stack, stack + 1, (MAX_UNDO - 1) * sizeof(*stack));
-            memset(&stack[MAX_UNDO - 1], 0, sizeof(*stack));
-            depth--;
-        }
-        stack[depth++] = recording;
-        memset(&recording, 0, sizeof(recording));
+        free_op(op);
+        return;
     }
+    EnterCriticalSection(&undo_cs);
+    if (depth == MAX_UNDO)
+    {
+        free_op(&stack[0]);
+        memmove(stack, stack + 1, (MAX_UNDO - 1) * sizeof(*stack));
+        depth--;
+    }
+    stack[depth++] = *op;
     LeaveCriticalSection(&undo_cs);
+    memset(op, 0, sizeof(*op));
 }
 
 /* the kind of the operation an undo would revert, UNDO_NONE when there is none */

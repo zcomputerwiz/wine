@@ -53,6 +53,7 @@
 #include "wingdi.h"
 #include "winuser.h"
 #include "shlobj.h"
+#include "shldisp.h"
 #include "shobjidl.h"
 #include "commoncontrols.h"
 #include "stgprop.h"
@@ -1965,7 +1966,7 @@ static void ShellView_DoContextMenu(IShellViewImpl * This, WORD x, WORD y, BOOL 
 		if(uCommand > 0)
 		{
 		    /* a program that is opened starts in this folder, as after a double click */
-		    CMINVOKECOMMANDINFOEX item = { sizeof(item), CMIC_MASK_UNICODE };
+		    CMINVOKECOMMANDINFOEX item = { sizeof(item), CMIC_MASK_UNICODE | CMIC_MASK_ASYNCOK };
 		    WCHAR directory[MAX_PATH];
 
 		    item.hwnd = This->hWndParent; /* this window has to answer CWM_GETISHELLBROWSER */
@@ -2018,6 +2019,7 @@ static void ShellView_DoContextMenu(IShellViewImpl * This, WORD x, WORD y, BOOL 
 
 	  ZeroMemory(&cmi, sizeof(cmi));
 	  cmi.cbSize = sizeof(cmi);
+	  cmi.fMask = CMIC_MASK_ASYNCOK;
           cmi.lpVerb = MAKEINTRESOURCEA(uCommand);
 	  cmi.hwnd = This->hWndParent;
 	  IContextMenu2_InvokeCommand(pCM, &cmi);
@@ -2273,7 +2275,7 @@ static LRESULT ShellView_OnCommand(IShellViewImpl * This,DWORD dwCmdID, DWORD dw
 /* a string verb of the item menu of the selection or of the background menu, for the keyboard shortcuts */
 static void invoke_view_verb(IShellViewImpl *This, UINT which, const char *verb)
 {
-    CMINVOKECOMMANDINFO info = { sizeof(info), 0, This->hWndParent, verb, NULL, NULL, SW_SHOWNORMAL };
+    CMINVOKECOMMANDINFO info = { sizeof(info), CMIC_MASK_ASYNCOK, This->hWndParent, verb, NULL, NULL, SW_SHOWNORMAL };
     IContextMenu *menu;
 
     if (FAILED(IShellView3_GetItemObject(&This->IShellView3_iface, which, &IID_IContextMenu, (void **)&menu))) return;
@@ -2567,6 +2569,14 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
 	          if (pds)
 	          {
 	            DWORD dwEffect2;
+	            IAsyncOperation *async;
+
+	            /* the files stay where they are when the drop returns */
+	            if (SUCCEEDED(IDataObject_QueryInterface(pda, &IID_IAsyncOperation, (void **)&async)))
+	            {
+	                IAsyncOperation_SetAsyncMode(async, TRUE);
+	                IAsyncOperation_Release(async);
+	            }
 		    DoDragDrop(pda, pds, dwEffect, &dwEffect2);
 		  }
 	          IDataObject_Release(pda);
@@ -2645,54 +2655,7 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
                 }
                 break;
               case VK_DELETE:
-                {
-		  UINT i, count;
-		  int item_index;
-		  LVITEMW item;
-		  LPITEMIDLIST* pItems;
-		  ISFHelper *psfhlp;
-		  HRESULT hr;
-
-		  hr = IShellFolder_QueryInterface(This->pSFParent, &IID_ISFHelper, (void**)&psfhlp);
-		  if (hr != S_OK) return 0;
-
-		  if(!(count = SendMessageW(This->hWndList, LVM_GETSELECTEDCOUNT, 0, 0)))
-		  {
-		    ISFHelper_Release(psfhlp);
-		    return 0;
-		  }
-
-		  /* allocate memory for the pidl array */
-		  pItems = malloc(sizeof(ITEMIDLIST*) * count);
-
-		  /* retrieve all selected items */
-		  i = 0;
-		  item_index = -1;
-
-		  while (count > i)
-		  {
-		    /* get selected item */
-		    item_index = SendMessageW(This->hWndList, LVM_GETNEXTITEM, item_index,
-                                              MAKELPARAM (LVNI_SELECTED, 0));
-		    item.iItem = item_index;
-		    item.mask = LVIF_PARAM;
-		    SendMessageW(This->hWndList, LVM_GETITEMW, 0, (LPARAM)&item);
-
-		    /* get item pidl */
-		    /* a copy: while the question is open the list can be read again, and the item's own is freed */
-		    pItems[i] = ILClone((LPITEMIDLIST)item.lParam);
-
-		    i++;
-		  }
-
-		  /* perform the item deletion */
-		  ISFHelper_DeleteItems(psfhlp, i, (LPCITEMIDLIST*)pItems);
-		  ISFHelper_Release(psfhlp);
-
-		  /* free pidl array memory */
-		  while (i) ILFree(pItems[--i]);
-		  free(pItems);
-                }
+		if (SendMessageW(This->hWndList, LVM_GETSELECTEDCOUNT, 0, 0)) invoke_view_verb(This, SVGIO_SELECTION, "delete");
 		break;
 
 	      case VK_F5:
