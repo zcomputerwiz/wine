@@ -80,6 +80,7 @@ static BOOL win_data_lock_wait(const char *func, HWND hwnd, unsigned int ms)
 {
     struct timespec ts;
 
+    lock_order_acquire(WINE_LOCK_WIN_DATA, func);
     if (pthread_mutex_trylock(&win_data_mutex))
     {
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -92,6 +93,7 @@ static BOOL win_data_lock_wait(const char *func, HWND hwnd, unsigned int ms)
             WARN("win_data_mutex busy for %u ms, thread %04x in %s (window %p) not flushing window %p now, held by thread %04x in %s (window %p)\n",
                  ms, (unsigned int)HandleToULong(NtCurrentTeb()->ClientId.UniqueThread), func, hwnd, hwnd,
                  (unsigned int)win_data_owner.tid, win_data_owner.func ? win_data_owner.func : "?", win_data_owner.hwnd);
+            lock_order_release(WINE_LOCK_WIN_DATA);
             return FALSE;
         }
     }
@@ -109,6 +111,7 @@ static void win_data_lock(const char *func, HWND hwnd)
     DWORD tid = HandleToULong(NtCurrentTeb()->ClientId.UniqueThread);
     struct timespec ts;
 
+    lock_order_acquire(WINE_LOCK_WIN_DATA, func);
     if (pthread_mutex_trylock(&win_data_mutex))
     {
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -145,6 +148,7 @@ static void win_data_unlock(void)
         win_data_owner.hwnd = NULL;
     }
     pthread_mutex_unlock(&win_data_mutex);
+    lock_order_release(WINE_LOCK_WIN_DATA);
 }
 
 void wayland_zones_reposition(void)

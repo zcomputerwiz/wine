@@ -56,6 +56,18 @@ struct dmabuf_modifier
 };
 
 static pthread_mutex_t layers_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void lock_layers(const char *func)
+{
+    lock_order_acquire(WINE_LOCK_LAYERS, func);
+    pthread_mutex_lock(&layers_mutex);
+}
+
+static void unlock_layers(void)
+{
+    pthread_mutex_unlock(&layers_mutex);
+    lock_order_release(WINE_LOCK_LAYERS);
+}
 static struct list layers = LIST_INIT(layers);
 static UINT next_layer_id = 1;
 static struct zwp_linux_dmabuf_v1 *dmabuf;
@@ -73,7 +85,7 @@ static void dmabuf_handle_modifier(void *data, struct zwp_linux_dmabuf_v1 *dmabu
 {
     struct dmabuf_modifier *modifiers;
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     if ((modifiers = realloc(dmabuf_modifiers, (dmabuf_modifier_count + 1) * sizeof(*modifiers))))
     {
         dmabuf_modifiers = modifiers;
@@ -81,7 +93,7 @@ static void dmabuf_handle_modifier(void *data, struct zwp_linux_dmabuf_v1 *dmabu
         modifiers[dmabuf_modifier_count].modifier = (uint64_t)modifier_hi << 32 | modifier_lo;
         dmabuf_modifier_count++;
     }
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
 }
 
 static const struct zwp_linux_dmabuf_v1_listener dmabuf_listener =
@@ -157,7 +169,7 @@ static void feedback_finished(struct wp_presentation_feedback *feedback, UINT id
 {
     struct wayland_layer *layer;
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     /* otherwise the layer is gone or attached another buffer, and destroyed the feedback itself */
     if ((layer = find_layer(id)) && layer->feedback == feedback)
     {
@@ -166,7 +178,7 @@ static void feedback_finished(struct wp_presentation_feedback *feedback, UINT id
         layer->feedback = NULL;
         wp_presentation_feedback_destroy(feedback);
     }
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
 }
 
 static void feedback_sync_output(void *data, struct wp_presentation_feedback *feedback, struct wl_output *output)
@@ -198,10 +210,10 @@ static void buffer_release(void *data, struct wl_buffer *buffer)
     UINT id = (UINT_PTR)data / MAX_LAYER_BUFFERS, index = (UINT_PTR)data % MAX_LAYER_BUFFERS;
     struct wayland_layer *layer;
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     if ((layer = find_layer(id)) && index < layer->buffer_count && layer->buffers[index] == buffer)
         layer->busy &= ~(1u << index);
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
 }
 
 static const struct wl_buffer_listener buffer_listener =
@@ -251,12 +263,12 @@ void *wayland_layer_create(HWND hwnd)
     if (process_wayland.wp_alpha_modifier_v1)
         layer->alpha = wp_alpha_modifier_v1_get_surface(process_wayland.wp_alpha_modifier_v1, layer->wl_surface);
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     if ((manager = get_effects_manager()))
         layer->effects = wex_window_manager_v1_get_surface_effects(manager, layer->wl_surface);
     layer->id = next_layer_id++;
     list_add_tail(&layers, &layer->entry);
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
 
     TRACE("hwnd %p layer %u surface %p alpha %p effects %p\n", hwnd, layer->id, layer->wl_surface,
           layer->alpha, layer->effects);
@@ -276,7 +288,7 @@ void wayland_layer_destroy(void *data)
 
     TRACE("layer %u\n", layer->id);
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     list_remove(&layer->entry);
     if (layer->feedback) wp_presentation_feedback_destroy(layer->feedback);
     if (layer->effects) wex_surface_effects_v1_destroy(layer->effects);
@@ -285,7 +297,7 @@ void wayland_layer_destroy(void *data)
     layer_detach(layer);
     wl_surface_destroy(layer->wl_surface);
     layer_destroy_buffers(layer);
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
     wl_display_flush(process_wayland.wl_display);
     free(layer);
 }
@@ -295,10 +307,10 @@ void wayland_layers_detach(struct wl_surface *parent)
 {
     struct wayland_layer *layer;
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     LIST_FOR_EACH_ENTRY(layer, &layers, struct wayland_layer, entry)
         if (layer->parent == parent) layer_detach(layer);
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
 }
 
 /* the DComp target is gone: destroying the subsurface unmaps the layer at once, and its buffers are not needed any
@@ -308,7 +320,7 @@ void wayland_layers_window_destroyed(HWND hwnd)
     struct wayland_layer *layer;
     BOOL found = FALSE;
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     LIST_FOR_EACH_ENTRY(layer, &layers, struct wayland_layer, entry)
     {
         if (layer->hwnd != hwnd) continue;
@@ -317,7 +329,7 @@ void wayland_layers_window_destroyed(HWND hwnd)
         layer_destroy_buffers(layer);
         found = TRUE;
     }
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
     if (found) wl_display_flush(process_wayland.wl_display);
 }
 
@@ -418,7 +430,7 @@ BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer
 
     if (count > MAX_LAYER_BUFFERS) return FALSE;
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     for (i = 0; i < count; i++)
     {
         uint32_t x_format = opaque ? opaque_format(buffers[i].format) : 0;
@@ -433,7 +445,7 @@ BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer
         else if (opaque) supported = FALSE;
         supported = supported && dmabuf_supported(formats[i], buffers[i].modifier);
     }
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
 
     i = 0;
     if (supported && (queue = wl_display_create_queue(process_wayland.wl_display)))
@@ -453,7 +465,7 @@ BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer
         return FALSE;
     }
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     /* the attached buffer keeps showing until the next commit attaches one of the new set, or NULL */
     layer_destroy_buffers(layer);
     memcpy(layer->buffers, imported, count * sizeof(*imported));
@@ -464,7 +476,7 @@ BOOL wayland_layer_set_buffers(void *data, UINT count, const struct opengl_layer
     layer->opaque = opaque;
     layer->opaque_by_region = by_region;
     if (layer->attached != -1) layer->attached = LAYER_STALE;
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
     TRACE("layer %u imported as %#x%s\n", layer->id, formats[0], by_region ? ", opaque by its opaque region" : "");
     return TRUE;
 }
@@ -564,7 +576,7 @@ void wayland_layers_stack(HWND target, struct wl_surface *parent,
     struct wayland_layer *layer, **found = NULL;
     UINT i, j, count = 0;
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     LIST_FOR_EACH_ENTRY(layer, &layers, struct wayland_layer, entry)
         if (layer->hwnd == target && layer->parent == parent && layer->wl_subsurface) count++;
     if (count && (found = malloc(count * sizeof(*found))))
@@ -580,7 +592,7 @@ void wayland_layers_stack(HWND target, struct wl_surface *parent,
         for (j = 0; j < count; j++) add(context, found[j]->wl_surface, found[j]->wl_subsurface);
         free(found);
     }
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
 }
 
 BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct opengl_layer_state *states)
@@ -612,7 +624,7 @@ BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct
         wayland_win_data_release(target);
     }
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     for (i = 0; i < count; i++)
     {
         struct wayland_layer *layer = layers[i];
@@ -641,7 +653,7 @@ BOOL wayland_layer_commit(HWND toplevel, UINT count, void **layers, const struct
         layer->order = i;
         layer_apply(layer, surface, states + i, below);
     }
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
 
     /* DComp's Commit: the window surface's commit applies every layer at once */
     wayland_surface_ensure_contents(surface);
@@ -663,7 +675,7 @@ BOOL wayland_layer_query(void *data, unsigned int attribute, int *value)
     struct wayland_layer *layer = data;
     BOOL ret = TRUE;
 
-    pthread_mutex_lock(&layers_mutex);
+    lock_layers(__func__);
     switch (attribute)
     {
     case WGL_LAYER_PRESENTED_BUFFER_WINE:
@@ -684,6 +696,6 @@ BOOL wayland_layer_query(void *data, unsigned int attribute, int *value)
         ret = FALSE;
         break;
     }
-    pthread_mutex_unlock(&layers_mutex);
+    unlock_layers();
     return ret;
 }

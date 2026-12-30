@@ -341,6 +341,7 @@ static struct ratio min_ratio( struct ratio x, struct ratio y )
 
 void user_lock(void)
 {
+    lock_order_acquire( WINE_LOCK_USER, __func__ );
     pthread_mutex_lock( &user_mutex );
     if (!user_lock_rec++) user_lock_thread = GetCurrentThreadId();
 }
@@ -349,10 +350,12 @@ void user_unlock(void)
 {
     if (!--user_lock_rec) user_lock_thread = 0;
     pthread_mutex_unlock( &user_mutex );
+    lock_order_release( WINE_LOCK_USER );
 }
 
 void user_check_not_lock(void)
 {
+    lock_order_check_none( __func__ );
     if (user_lock_thread == GetCurrentThreadId())
     {
         ERR( "BUG: holding USER lock\n" );

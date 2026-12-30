@@ -427,6 +427,7 @@ static struct x11drv_win_data *alloc_win_data( Display *display, HWND hwnd )
         data->vis = default_visual;
         data->hwnd = hwnd;
         data->user_time = -1;
+        lock_order_acquire( WINE_LOCK_WIN_DATA, __func__ );
         pthread_mutex_lock( &win_data_mutex );
         XSaveContext( gdi_display, (XID)hwnd, win_data_context, (char *)data );
     }
@@ -3219,10 +3220,12 @@ struct x11drv_win_data *get_win_data( HWND hwnd )
     char *data;
 
     if (!hwnd) return NULL;
+    lock_order_acquire( WINE_LOCK_WIN_DATA, __func__ );
     pthread_mutex_lock( &win_data_mutex );
     if (!XFindContext( gdi_display, (XID)hwnd, win_data_context, &data ))
         return (struct x11drv_win_data *)data;
     pthread_mutex_unlock( &win_data_mutex );
+    lock_order_release( WINE_LOCK_WIN_DATA );
     return NULL;
 }
 
@@ -3234,7 +3237,9 @@ struct x11drv_win_data *get_win_data( HWND hwnd )
  */
 void release_win_data( struct x11drv_win_data *data )
 {
-    if (data) pthread_mutex_unlock( &win_data_mutex );
+    if (!data) return;
+    pthread_mutex_unlock( &win_data_mutex );
+    lock_order_release( WINE_LOCK_WIN_DATA );
 }
 
 /* update the whole window parent host window, must be called from the window's owner thread */

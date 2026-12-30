@@ -333,6 +333,20 @@ struct window_surface
     /* driver-specific fields here */
 };
 
+/* The order of the locks (win32u's lock_order.c, WINEDEBUG=trace+lockorder): acquire goes before the lock is taken. */
+enum wine_lock_kind
+{
+    WINE_LOCK_USER,             /* user_lock */
+    WINE_LOCK_CLIENT_SURFACES,
+    WINE_LOCK_SURFACE_LIST,
+    WINE_LOCK_WINDOW_SURFACE,   /* any of them: a scaled one is flushed into the driver's */
+    WINE_LOCK_WIN_DATA,         /* the driver's data of the windows */
+    WINE_LOCK_LAYERS,
+    WINE_LOCK_COUNT
+};
+W32KAPI void lock_order_acquire( enum wine_lock_kind lock, const char *func );
+W32KAPI void lock_order_release( enum wine_lock_kind lock );
+
 W32KAPI struct window_surface *window_surface_create( const struct window_surface_funcs *funcs, HWND hwnd,
                                                       const RECT *rect, BITMAPINFO *info, HBITMAP bitmap );
 W32KAPI void window_surface_add_ref( struct window_surface *surface );

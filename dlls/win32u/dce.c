@@ -64,6 +64,18 @@ HWND get_dce_composer( const struct dce *dce )
 static struct list window_surfaces = LIST_INIT( window_surfaces );
 static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static void lock_surfaces( const char *func )
+{
+    lock_order_acquire( WINE_LOCK_SURFACE_LIST, func );
+    pthread_mutex_lock( &surfaces_lock );
+}
+
+static void unlock_surfaces(void)
+{
+    pthread_mutex_unlock( &surfaces_lock );
+    lock_order_release( WINE_LOCK_SURFACE_LIST );
+}
+
 /*******************************************************************
  * Dummy window surface for windows that shouldn't get painted.
  */
@@ -891,6 +903,7 @@ void window_surface_lock_diag( struct window_surface *surface, const char *func 
     struct timespec ts;
 
     if (surface == &dummy_surface) return;
+    lock_order_acquire( WINE_LOCK_WINDOW_SURFACE, func );
     if (pthread_mutex_trylock( &surface->mutex ))
     {
         clock_gettime( CLOCK_REALTIME, &ts );
@@ -928,6 +941,7 @@ void window_surface_unlock( struct window_surface *surface )
     if (surface == &dummy_surface) return;
     surface_held_remove( surface );
     pthread_mutex_unlock( &surface->mutex );
+    lock_order_release( WINE_LOCK_WINDOW_SURFACE );
 }
 
 /* The backdrop of a window's extended frame where nothing composes alpha (see include/wine/dcomp_underlay.h): black
@@ -1183,7 +1197,7 @@ void register_window_surface( struct window_surface *old, struct window_surface 
     if (old == &dummy_surface) old = NULL;
     if (new == &dummy_surface) new = NULL;
     if (old == new) return;
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
     /* a list operation on a surface that is not in the right state would fault with surfaces_lock held, and then every
      * flush and every registration waits for it for good (B283): check, and skip with a warning */
     if (old || new)
@@ -1208,7 +1222,7 @@ void register_window_surface( struct window_surface *old, struct window_surface 
     }
     if (old) list_remove( &old->entry );
     if (new) list_add_tail( &window_surfaces, &new->entry );
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 }
 
 /*******************************************************************
@@ -1222,7 +1236,7 @@ void flush_window_surfaces( BOOL idle )
     DWORD now;
     struct window_surface *surface;
 
-    pthread_mutex_lock( &surfaces_lock );
+    lock_surfaces( __func__ );
     now = NtGetTickCount();
     if (idle) last_idle = now;
     /* if not idle, we only flush if there's evidence that the app never goes idle */
@@ -1231,7 +1245,7 @@ void flush_window_surfaces( BOOL idle )
     LIST_FOR_EACH_ENTRY( surface, &window_surfaces, struct window_surface, entry )
         window_surface_flush( surface );
 done:
-    pthread_mutex_unlock( &surfaces_lock );
+    unlock_surfaces();
 }
 
 /***********************************************************************
