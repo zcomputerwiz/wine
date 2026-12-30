@@ -1965,7 +1965,6 @@ static DWORD show_operation_error(FILE_OPERATION *op, const FILE_LIST *from, con
     case ERROR_FILE_NOT_FOUND:
     case ERROR_PATH_NOT_FOUND:
     case ERROR_INVALID_NAME:
-    case DE_OPCANCELLED:
     case DE_MANYSRC1DEST:
     case DE_DIFFDIR:
     case DE_INVALIDFILES:

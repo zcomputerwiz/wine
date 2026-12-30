@@ -152,8 +152,7 @@ done:
     LeaveCriticalSection(&undo_cs);
 }
 
-/* Takes over what op holds. */
-void undo_push(struct undo_op *op)
+void undo_end(void)
 {
     struct undo_thread *thread;
 
@@ -174,16 +173,7 @@ void undo_push(struct undo_op *op)
         }
         remove_thread(thread);
     }
-    EnterCriticalSection(&undo_cs);
-    if (depth == MAX_UNDO)
-    {
-        free_op(&stack[0]);
-        memmove(stack, stack + 1, (MAX_UNDO - 1) * sizeof(*stack));
-        depth--;
-    }
-    stack[depth++] = *op;
     LeaveCriticalSection(&undo_cs);
-    memset(op, 0, sizeof(*op));
 }
 
 /* the kind of the operation an undo would revert, UNDO_NONE when there is none */

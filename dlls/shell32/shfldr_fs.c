@@ -997,11 +997,11 @@ static HRESULT WINAPI IShellFolder_fnSetNameOf (IShellFolder2 * iface,
     TRACE ("src=%s dest=%s\n", debugstr_w(szSrc), debugstr_w(szDest));
 
     if (MoveFileW (szSrc, szDest)) {
-        struct undo_op undo = { UNDO_RENAME };
         HRESULT hr = S_OK;
 
-        undo_add(&undo, szSrc, szDest);
-        undo_push(&undo);
+        undo_begin(UNDO_RENAME);
+        undo_add(szSrc, szDest);
+        undo_end();
 
         if (pPidlOut)
             hr = _ILCreateFromPathW(szDest, pPidlOut);
