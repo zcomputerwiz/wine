@@ -294,6 +294,7 @@ struct wayland_client_surface
     RECT wex_render_rect;
     struct wp_viewport *wp_viewport;
     struct wp_color_management_surface_v1 *color_management;
+    struct wp_alpha_modifier_surface_v1 *alpha_modifier;
     BOOL argb;                               /* its frames keep their alpha (dcomp_target_wants_argb) */
 };
 
@@ -522,6 +523,7 @@ void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);
 void wayland_surface_assign_icon(struct wayland_surface *surface);
 void wayland_surface_set_icon_buffer(struct wayland_surface *surface, UINT type, const ICONINFO *ii);
 void wayland_surface_set_opacity(struct wayland_surface *surface, BYTE alpha, UINT flags);
+void wayland_client_surface_set_opacity(struct wayland_client_surface *client, BYTE alpha, UINT flags);
 void wayland_surface_set_opaque_region(struct wayland_surface *surface, HRGN opaque_region);
 
 static inline BOOL wayland_surface_is_toplevel(struct wayland_surface *surface)

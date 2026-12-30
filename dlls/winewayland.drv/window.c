@@ -1209,6 +1209,8 @@ void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWO
 
     if ((surface = data->wayland_surface))
         wayland_surface_set_opacity(surface, alpha, flags);
+    if (data->client_surface && data->client_surface->client.toplevel == hwnd)
+        wayland_client_surface_set_opacity(data->client_surface, alpha, flags);
     data->layered_attribs_set = TRUE;
 
     wayland_win_data_release(data);
@@ -1273,6 +1275,8 @@ void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
     {
         if ((surface = data->wayland_surface))
             wayland_surface_set_opacity(surface, 0, 0);
+        if (data->client_surface && data->client_surface->client.toplevel == hwnd)
+            wayland_client_surface_set_opacity(data->client_surface, 0, 0);
         data->layered_attribs_set = FALSE;
     }
 
@@ -1399,6 +1403,12 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
         wayland_stack_changed();
         if ((data->client_surface = new_client))
         {
+            COLORREF key;
+            DWORD flags;
+            BYTE alpha;
+
+            if (toplevel == hwnd && NtUserGetLayeredWindowAttributes(hwnd, &key, &alpha, &flags))
+                wayland_client_surface_set_opacity(new_client, alpha, flags);
             if (toplevel && visible)
                 wayland_client_surface_attach(new_client, toplevel, &rect);
             else

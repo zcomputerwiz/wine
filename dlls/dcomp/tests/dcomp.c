@@ -3198,6 +3198,185 @@ static void test_dwm_alpha_toplevel(void)
     ID3D11Device_Release(device);
 }
 
+static BOOL color_is_near(COLORREF color, COLORREF expected)
+{
+    return abs(GetRValue(color) - GetRValue(expected)) <= 2 && abs(GetGValue(color) - GetGValue(expected)) <= 2
+            && abs(GetBValue(color) - GetBValue(expected)) <= 2;
+}
+
+static void check_screen_pixel_(unsigned int line, HWND hwnd, int x, int y, COLORREF expected, const char *what)
+{
+    DWORD start = GetTickCount();
+    POINT point = {x, y};
+    COLORREF color;
+    HDC dc;
+
+    ClientToScreen(hwnd, &point);
+    do
+    {
+        pump_for(50);
+        dc = GetDC(NULL);
+        color = GetPixel(dc, point.x, point.y);
+        ReleaseDC(NULL, dc);
+    } while (!color_is_near(color, expected) && GetTickCount() - start < 3000);
+    ok_(__FILE__, line)(color_is_near(color, expected), "Got screen pixel %06lx, expected %06lx %s.\n", color, expected, what);
+}
+#define check_screen_pixel(a, b, c, d, e) check_screen_pixel_(__LINE__, a, b, c, d, e)
+
+/* A translucent sheet of glass (a WinUI menu or flyout) shows what is behind it, whatever is done to the window. Wine composes it on
+ * the GPU, into a surface of its own. */
+static void test_dwm_alpha_sheet(void)
+{
+    static const float half_green[4] = {0.0f, 0.25f, 0.0f, 0.5f}, more_green[4] = {0.0f, 0.5f, 0.0f, 0.5f};
+    static const float half_blue[4] = {0.0f, 0.0f, 0.5f, 0.5f};
+    static const DXGI_SWAP_CHAIN_DESC1 swapchain_desc =
+    {
+        .Width = 160, .Height = 120, .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc.Count = 1,
+        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        .AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED,
+    };
+    static const char *names[] = {"sheet", "margins first"};
+    HRESULT (WINAPI *pDwmExtendFrameIntoClientArea)(HWND, const int *);
+    static const int margins[2][4] = {{-1, -1, -1, -1}, {4, 4, 4, 4}};
+    IDCompositionDesktopDevice *desktop_device;
+    IDCompositionVisual2 *visual;
+    IDCompositionTarget *target;
+    ID3D11RenderTargetView *rtv;
+    ID3D11DeviceContext *context;
+    IDXGISwapChain1 *swapchain;
+    IDXGIDevice *dxgi_device;
+    struct dcomp_stats stats;
+    IDXGIFactory2 *factory;
+    IDXGIAdapter *adapter;
+    ID3D11Texture2D *buffer;
+    WNDCLASSW wc = {0};
+    ID3D11Device *device;
+    HWND behind, hwnd;
+    unsigned int i, j;
+    HRESULT hr;
+
+    pDwmExtendFrameIntoClientArea = (void *)GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmExtendFrameIntoClientArea");
+    if (!pDCompositionCreateDevice2 || !pDwmExtendFrameIntoClientArea)
+    {
+        win_skip("DCompositionCreateDevice2() is unavailable.\n");
+        return;
+    }
+    if (!(device = create_d3d11_device()))
+    {
+        skip("No D3D11 device.\n");
+        return;
+    }
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"dwm_sheet_behind";
+    wc.hbrBackground = CreateSolidBrush(RGB(0xff, 0, 0));
+    RegisterClassW(&wc);
+
+    for (i = 0; i < ARRAY_SIZE(names); ++i)
+    {
+        winetest_push_context("%s", names[i]);
+        behind = CreateWindowExW(WS_EX_TOPMOST, L"dwm_sheet_behind", L"dwm_sheet_behind", WS_POPUP | WS_VISIBLE,
+                280, 40, 260, 220, NULL, NULL, NULL, NULL);
+        UpdateWindow(behind);
+        hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, L"static", L"dwm_alpha_sheet",
+                WS_POPUP | WS_VISIBLE, 300, 60, 160, 120, NULL, NULL, NULL, NULL);
+        ok(hwnd != NULL, "Failed to create window.\n");
+        pDwmExtendFrameIntoClientArea(hwnd, margins[i]);
+        /* the window has a surface now, which is not clear in the second case */
+        UpdateWindow(hwnd);
+        pump_for(200);
+
+        ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device);
+        IDXGIDevice_GetAdapter(dxgi_device, &adapter);
+        IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
+        hr = IDXGIFactory2_CreateSwapChainForComposition(factory, (IUnknown *)device, &swapchain_desc, NULL, &swapchain);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        IDXGIFactory2_Release(factory);
+        IDXGIAdapter_Release(adapter);
+        IDXGIDevice_Release(dxgi_device);
+        IDXGISwapChain1_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&buffer);
+        ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)buffer, NULL, &rtv);
+        ID3D11Texture2D_Release(buffer);
+        ID3D11Device_GetImmediateContext(device, &context);
+
+        hr = pDCompositionCreateDevice2((IUnknown *)device, &IID_IDCompositionDesktopDevice, (void **)&desktop_device);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = IDCompositionDesktopDevice_CreateTargetForHwnd(desktop_device, hwnd, TRUE, &target);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        IDCompositionDesktopDevice_CreateVisual(desktop_device, &visual);
+        IDCompositionVisual2_SetContent(visual, (IUnknown *)swapchain);
+        IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)visual);
+        for (j = 0; j < 4; ++j)
+        {
+            ID3D11DeviceContext_ClearRenderTargetView(context, rtv, half_green);
+            IDXGISwapChain1_Present(swapchain, 0, 0);
+            if (!j) commit_and_wait(desktop_device);
+            pump_for(50);
+            if (i && !j) pDwmExtendFrameIntoClientArea(hwnd, margins[0]);
+        }
+        if (!strcmp(winetest_platform, "wine") && !GetPropW(hwnd, L"__wine_dwm_alpha"))
+        {
+            skip("No per-pixel alpha.\n");
+            goto done;
+        }
+        check_screen_pixel(hwnd, 80, 60, RGB(0x80, 0x40, 0), "at first");
+
+        /* moved: what it leaves shows what is behind it, where it comes it is blended */
+        SetWindowPos(hwnd, 0, 360, 120, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        check_screen_pixel(hwnd, 150, 110, RGB(0x80, 0x40, 0), "after a move");
+        check_screen_pixel(hwnd, -30, -30, RGB(0xff, 0, 0), "where it was");
+        SetWindowPos(hwnd, 0, 300, 60, 140, 100, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hwnd, NULL, TRUE);
+        UpdateWindow(hwnd);
+        ID3D11DeviceContext_ClearRenderTargetView(context, rtv, more_green);
+        IDXGISwapChain1_Present(swapchain, 0, 0);
+        check_screen_pixel(hwnd, 80, 60, RGB(0x80, 0x80, 0), "with a new size");
+        check_screen_pixel(hwnd, 150, 60, RGB(0xff, 0, 0), "beside the smaller window");
+
+        /* the window's region cuts it */
+        SetWindowRgn(hwnd, CreateRectRgn(0, 0, 70, 100), TRUE);
+        ID3D11DeviceContext_ClearRenderTargetView(context, rtv, half_blue);
+        IDXGISwapChain1_Present(swapchain, 0, 0);
+        check_screen_pixel(hwnd, 35, 50, RGB(0x80, 0, 0x80), "in the region");
+        check_screen_pixel(hwnd, 105, 50, RGB(0xff, 0, 0), "outside the region");
+        SetWindowRgn(hwnd, NULL, TRUE);
+        ID3D11DeviceContext_ClearRenderTargetView(context, rtv, more_green);
+        IDXGISwapChain1_Present(swapchain, 0, 0);
+        check_screen_pixel(hwnd, 105, 50, RGB(0x80, 0x80, 0), "without a region");
+
+        /* and its opacity applies, on top of the content's own */
+        SetWindowLongW(hwnd, GWL_EXSTYLE, GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED);
+        SetLayeredWindowAttributes(hwnd, 0, 0x80, LWA_ALPHA);
+        ID3D11DeviceContext_ClearRenderTargetView(context, rtv, half_blue);
+        IDXGISwapChain1_Present(swapchain, 0, 0);
+        check_screen_pixel(hwnd, 80, 60, RGB(0xbf, 0, 0x40), "at half opacity");
+        SetLayeredWindowAttributes(hwnd, 0, 0xff, LWA_ALPHA);
+        check_screen_pixel(hwnd, 80, 60, RGB(0x80, 0, 0x80), "at full opacity");
+
+        if (get_dcomp_stats(swapchain, &stats))
+        {
+            trace("%I64u GPU and %I64u CPU compositions, reason %u.\n", stats.gpu_compositions, stats.cpu_compositions,
+                    stats.gpu_scene_reason);
+            if (stats.gpu_scene_reason != 1 && stats.gpu_scene_reason != 2 && GetPropW(hwnd, L"__wine_dcomp_argb"))
+                ok(stats.gpu_compositions > stats.cpu_compositions, "Got %I64u GPU and %I64u CPU compositions.\n",
+                        stats.gpu_compositions, stats.cpu_compositions);
+        }
+done:
+        IDCompositionVisual2_Release(visual);
+        IDCompositionTarget_Release(target);
+        IDCompositionDesktopDevice_Release(desktop_device);
+        ID3D11RenderTargetView_Release(rtv);
+        ID3D11DeviceContext_Release(context);
+        IDXGISwapChain1_Release(swapchain);
+        DestroyWindow(hwnd);
+        DestroyWindow(behind);
+        winetest_pop_context();
+    }
+    ID3D11Device_Release(device);
+    UnregisterClassW(L"dwm_sheet_behind", GetModuleHandleW(NULL));
+    DeleteObject(wc.hbrBackground);
+}
+
 static void test_dwm_alpha_gl(void)
 {
     PIXELFORMATDESCRIPTOR pfd = {.nSize = sizeof(pfd), .nVersion = 1,
@@ -6497,6 +6676,7 @@ START_TEST(dcomp)
     test_gpu_scene_program();
     test_gpu_scene_layered();
     test_plain_toplevel();
+    test_dwm_alpha_sheet();
     test_dwm_alpha_gl();
     test_dwm_alpha_toplevel();
     test_visual3();

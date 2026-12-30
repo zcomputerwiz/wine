@@ -87,13 +87,20 @@ static const WCHAR wine_dcomp_argbW[] =
 #ifdef WINE_UNIX_LIB
 /* For the display drivers: a DirectComposition target (it has dxgi's repaint sink) that is a child of a glass window
  * (DwmAlpha). Its frame has alpha that only the compositor can blend. composited: there always is one (Wayland), so
- * the child of a sheet of glass keeps its alpha without DwmAlpha as well. */
+ * the child of a sheet of glass keeps its alpha without DwmAlpha as well. A top-level target is a glass window itself: it has to be
+ * a sheet of glass without a redirection bitmap, because only then its own surface below the frame is clear
+ * (window_surface_create). */
 static inline BOOL dcomp_target_wants_argb( HWND hwnd, BOOL composited )
 {
     HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
+    BOOL alpha, sheet;
 
-    return root && root != hwnd && NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP ) &&
-           (NtUserGetProp( root, WINE_DWM_ALPHA_PROP ) || (composited && NtUserGetProp( root, WINE_DWM_SHEET_PROP )));
+    if (!root || !NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP )) return FALSE;
+    alpha = !!NtUserGetProp( root, WINE_DWM_ALPHA_PROP );
+    if (root != hwnd && alpha) return TRUE;
+    sheet = !!NtUserGetProp( root, WINE_DWM_SHEET_PROP );
+    if (root != hwnd) return composited && sheet;
+    return alpha && sheet && (NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP);
 }
 #endif
 

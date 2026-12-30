@@ -1591,6 +1591,8 @@ static void wayland_client_surface_destroy(struct client_surface *client)
 
     if (surface->color_management)
         wp_color_management_surface_v1_destroy(surface->color_management);
+    if (surface->alpha_modifier)
+        wp_alpha_modifier_surface_v1_destroy(surface->alpha_modifier);
     if (surface->wp_viewport)
         wp_viewport_destroy(surface->wp_viewport);
     if (surface->wl_subsurface)
@@ -2080,6 +2082,20 @@ void wayland_surface_set_opacity(struct wayland_surface *surface, BYTE alpha, UI
         wl_surface_commit(surface->wl_surface);
         wl_display_flush(process_wayland.wl_display);
     }
+}
+
+/* SetLayeredWindowAttributes for what is drawn directly into a top-level window: the multiplier of the window's own surface does
+ * not reach its subsurfaces. */
+void wayland_client_surface_set_opacity(struct wayland_client_surface *client, BYTE alpha, UINT flags)
+{
+    uint32_t opacity = (flags & LWA_ALPHA) ? (UINT32_MAX / 0xff) * alpha : UINT32_MAX;
+
+    if (!process_wayland.wp_alpha_modifier_v1 || (!client->alpha_modifier && opacity == UINT32_MAX)) return;
+    if (!client->alpha_modifier)
+        client->alpha_modifier = wp_alpha_modifier_v1_get_surface(process_wayland.wp_alpha_modifier_v1, client->wl_surface);
+    wp_alpha_modifier_surface_v1_set_multiplier(client->alpha_modifier, opacity);
+    wl_surface_commit(client->wl_surface);
+    wl_display_flush(process_wayland.wl_display);
 }
 
 void wayland_surface_set_opaque_region(struct wayland_surface *surface, HRGN opaque_region)
