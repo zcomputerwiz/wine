@@ -641,8 +641,9 @@ UINT WINAPI GetDpiForWindow( HWND hwnd )
  */
 void WINAPI SwitchToThisWindow( HWND hwnd, BOOL alt_tab )
 {
-    if (IsIconic( hwnd )) NtUserShowWindow( hwnd, SW_RESTORE );
-    else BringWindowToTop( hwnd );
+    /* does not wait for the program: it is used to get away from one that hangs */
+    if (IsIconic( hwnd )) NtUserShowWindowAsync( hwnd, SW_RESTORE );
+    else NtUserSetWindowPos( hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_ASYNCWINDOWPOS );
 }
 
 
