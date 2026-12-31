@@ -90,11 +90,13 @@ static gid_t get_system_gid(void)
 
 const char *sysrun_other_prefix = NULL;
 const char *sysrun_user_name = NULL;
+const char *sysrun_shared_prefix = NULL;
 
 /* A user's programs have ~/.wine as their prefix, whose drive C has links to the machine's folders, and the programs with the system
  * role in the user's session (elevated ones, services.exe, the broker) have the machine root. Each finds the rest in the other one
  * (get_drive_prefix in file.c). Nothing opens more than before: the server opens a name in the user's prefix with the user's rights,
- * whoever asks, and the machine root's modes hold for the user. Session 0, whose own group is the system group, has no other prefix. */
+ * whoever asks, and the machine root's modes hold for the user. A folder that a user makes in the root of C: is for every account, as on
+ * Windows: it is made in a third place that is laid out like a prefix, "shared" in the machine root (setup-machine-root.sh). Session 0, whose own group is the system group, has no other prefix. */
 void sysrun_init_other_prefix(void)
 {
     struct wex_sysrun_conf conf;
@@ -120,6 +122,15 @@ void sysrun_init_other_prefix(void)
         free( dir );
     }
     free( user );
+    if (sysrun_other_prefix && asprintf( &dir, "%s/shared/dosdevices/c:", root ) >= 0)
+    {
+        if (!stat( dir, &st ) && S_ISDIR( st.st_mode ))
+        {
+            dir[strlen( root ) + sizeof("/shared") - 1] = 0;
+            sysrun_shared_prefix = dir;
+        }
+        else free( dir );
+    }
 }
 
 /* does this process run with the system group as its effective group? */

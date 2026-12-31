@@ -2136,7 +2136,7 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
                                              ULONG sharing, ULONG options );
 
 static struct file_identity drive_c_root;  /* of this process's prefix, set when there is another one (get_drive_prefix) */
-static void append_other_drive_c( struct dir_data *data, const UNICODE_STRING *mask );
+static void append_other_drive_c( struct dir_data *data, const UNICODE_STRING *mask, const char *prefix );
 
 
 /* retrieve device/inode number for all the drives */
@@ -2617,7 +2617,10 @@ static NTSTATUS init_cached_dir_data( struct dir_data **data_ret, int fd, const 
         return status;
     }
     if (sysrun_other_prefix && (!data->count || has_wildcard( mask )) && !fstat( fd, &st ) && st.st_dev == drive_c_root.dev && st.st_ino == drive_c_root.ino)
-        append_other_drive_c( data, mask );
+    {
+        append_other_drive_c( data, mask, sysrun_other_prefix );
+        if (sysrun_shared_prefix && (!data->count || has_wildcard( mask ))) append_other_drive_c( data, mask, sysrun_shared_prefix );
+    }
 
     if (mask)
     {
@@ -4056,7 +4059,8 @@ static BOOL is_in_drive_c( const char *prefix, const WCHAR *name, int len, BOOL 
  * The prefix in which a name on a drive is looked for (sysrun_init_other_prefix). "name" is what follows the drive, without the backslash.
  *
  * - C:\users\NAME is the user's own folder for the elevated programs as well.
- * - A folder in the root of C: that is not in this process's prefix but in the other one is taken from there. Folders only: a file that a
+ * - A folder in the root of C: that is not in this process's prefix but in the other one, or in the one that all users share, is taken from
+ *   there. Folders only: a file that a
  *   user puts there (C:\Program.exe) must not be found by an elevated program that is started with an unquoted path.
  * - The drives of the session (sticks, second disks) are in the user's prefix. A letter that the machine has comes first.
  */
@@ -4094,12 +4098,48 @@ static const char *get_drive_prefix( WCHAR drive, const WCHAR *name, int name_le
         for (next = 0; next < name_len && name[next] != '\\'; next++) /* nothing */;
         return is_path_element( name, next, sysrun_user_name ) ? sysrun_other_prefix : config_dir;
     }
-    if (is_in_drive_c( config_dir, name, len, FALSE ) || !is_in_drive_c( sysrun_other_prefix, name, len, TRUE )) return config_dir;
-    return sysrun_other_prefix;
+    if (is_in_drive_c( config_dir, name, len, FALSE )) return config_dir;
+    if (is_in_drive_c( sysrun_other_prefix, name, len, TRUE )) return sysrun_other_prefix;
+    if (sysrun_shared_prefix && is_in_drive_c( sysrun_shared_prefix, name, len, TRUE )) return sysrun_shared_prefix;
+    return config_dir;
 }
 
-/* The folders in the root of C: that get_drive_prefix() takes from the other prefix, for a listing of the root. */
-static void append_other_drive_c( struct dir_data *data, const UNICODE_STRING *mask )
+/* A new folder in the root of C: (unix_name, in this process's prefix) goes to the place that all users share. */
+static void use_shared_drive_c( char **unix_name )
+{
+    static const char drive[] = "/dosdevices/c:/";
+    size_t len = strlen( config_dir );
+    const char *leaf;
+    char *path;
+
+    if (strncmp( *unix_name, config_dir, len ) || strncmp( *unix_name + len, drive, sizeof(drive) - 1 )) return;
+    leaf = *unix_name + len + sizeof(drive) - 1;
+    leaf += strspn( leaf, "/" );
+    if (!*leaf || strchr( leaf, '/' ) || asprintf( &path, "%s%s%s", sysrun_shared_prefix, drive, leaf ) < 0) return;
+    free( *unix_name );
+    *unix_name = path;
+}
+
+/* is it a folder in the root of the shared drive C? */
+static BOOL is_shared_folder( HANDLE handle )
+{
+    struct stat st, st_root;
+    int fd, needs_close;
+    BOOL ret = FALSE;
+    char *path;
+
+    if (asprintf( &path, "%s/dosdevices/c:", sysrun_shared_prefix ) < 0) return FALSE;
+    if (!server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL ))
+    {
+        ret = !fstatat( fd, "..", &st, 0 ) && !stat( path, &st_root ) && st.st_dev == st_root.st_dev && st.st_ino == st_root.st_ino;
+        if (needs_close) close( fd );
+    }
+    free( path );
+    return ret;
+}
+
+/* The folders in the root of C: that get_drive_prefix() takes from another prefix, for a listing of the root. */
+static void append_other_drive_c( struct dir_data *data, const UNICODE_STRING *mask, const char *prefix )
 {
     WCHAR nameW[MAX_DIR_ENTRY_LEN + 1];
     struct dirent *de;
@@ -4108,8 +4148,8 @@ static void append_other_drive_c( struct dir_data *data, const UNICODE_STRING *m
     int pos, len;
     DIR *dir;
 
-    if (!(path = malloc( strlen(sysrun_other_prefix) + sizeof("/dosdevices/c:/") + sizeof(de->d_name) ))) return;
-    pos = sprintf( path, "%s/dosdevices/c:/", sysrun_other_prefix );
+    if (!(path = malloc( strlen(prefix) + sizeof("/dosdevices/c:/") + sizeof(de->d_name) ))) return;
+    pos = sprintf( path, "%s/dosdevices/c:/", prefix );
     if ((dir = opendir( path )))
     {
         while ((de = readdir( dir )))
@@ -4121,6 +4161,7 @@ static void append_other_drive_c( struct dir_data *data, const UNICODE_STRING *m
             if (len <= 0 || len == ARRAY_SIZE(nameW) || nameW[len - 1] == '?') continue;  /* no reparse points */
             strcpy( path + pos, de->d_name );
             if (lstat( path, &st ) || !S_ISDIR( st.st_mode ) || is_in_drive_c( config_dir, nameW, len, FALSE )) continue;
+            if (prefix != sysrun_other_prefix && is_in_drive_c( sysrun_other_prefix, nameW, len, TRUE )) continue;
             if (!append_entry( data, de->d_name, NULL, mask )) break;
             /* the entry is looked at by its name in the folder that is listed: this one by its full name */
             if (data->count > count && !(data->names[count].unix_name = add_dir_data_nameA( data, path )))
@@ -5335,6 +5376,8 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     {
         created = TRUE;
         status = STATUS_SUCCESS;
+        /* (an elevated program makes the machine's folders) */
+        if ((options & FILE_DIRECTORY_FILE) && sysrun_shared_prefix && !sysrun_user_name) use_shared_drive_c( &unix_name );
     }
 
     if (status == STATUS_SUCCESS)
@@ -6052,6 +6095,8 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             name_str.MaximumLength = info->FileNameLength + sizeof(WCHAR);
             InitializeObjectAttributes( &attr, &name_str, OBJ_CASE_INSENSITIVE, info->RootDirectory, NULL );
             status = get_nt_and_unix_names( &attr, &nt_name, &unix_name, FILE_OPEN_IF, TRUE );
+            /* a folder in the root of C: that all users share stays there with its new name */
+            if (status == STATUS_NO_SUCH_FILE && sysrun_shared_prefix && is_shared_folder( handle )) use_shared_drive_c( &unix_name );
             if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
             {
                 SERVER_START_REQ( set_fd_name_info )
