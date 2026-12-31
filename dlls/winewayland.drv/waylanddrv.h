@@ -84,6 +84,8 @@ enum wayland_window_message
     WM_WAYLAND_WEX_RESIZE,
     WM_WAYLAND_SCALE_RESTORE,   /* wp: the old scale, lp: the new one (thousandths of 1/120): convert the restore rect */
     WM_WAYLAND_CHOOSE_SCALE,    /* the window moved: choose its output (and so its scale) again */
+    WM_WAYLAND_TELL_CURSOR,     /* to the window under the pointer, wp: the window that asks, lp: a cursor of the receiver's process */
+    WM_WAYLAND_FOREIGN_CURSOR,  /* the answer, wp: its shape (wp_cursor_shape_device_v1), lp: the cursor */
 };
 
 enum wayland_surface_config_state
@@ -415,6 +417,7 @@ struct wayland_surface
     int content_width, content_height;
     BOOL has_opaque_region;
     HCURSOR hcursor;
+    uint32_t cursor_shape; /* hcursor is of another process, which has told its shape */
 };
 
 /**********************************************************************
@@ -652,6 +655,8 @@ LRESULT WAYLAND_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 void WAYLAND_DestroyWindow(HWND hwnd);
 BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect);
 void WAYLAND_SetCursor(HWND hwnd, HCURSOR hcursor);
+void wayland_tell_cursor(HWND asker, HCURSOR hcursor);
+void wayland_set_foreign_cursor(HWND hwnd, HCURSOR hcursor, uint32_t shape);
 BOOL WAYLAND_SetCursorPos(INT x, INT y);
 void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWORD flags);
 void WAYLAND_SetWindowIcons(HWND hwnd, HICON icon, const ICONINFO *ii, HICON icon_small, const ICONINFO *ii_small);

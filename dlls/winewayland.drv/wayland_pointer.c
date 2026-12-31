@@ -810,24 +810,30 @@ static enum wp_cursor_shape_device_v1_shape cursor_shape_from_info(ICONINFOEXW *
     return shape;
 }
 
-static BOOL wayland_pointer_set_cursor_shape(HCURSOR hcursor)
+/* The standard shape of a cursor of this process, or 0. */
+static enum wp_cursor_shape_device_v1_shape get_cursor_shape(HCURSOR hcursor)
 {
-    struct wayland_pointer *pointer = &process_wayland.pointer;
     ICONINFOEXW info = {0};
     enum wp_cursor_shape_device_v1_shape shape = 0;
     uint32_t proto_version;
 
-    if (!process_wayland.wp_cursor_shape_manager_v1) return FALSE;
-    if (!hcursor) return FALSE;
-    if (!get_icon_info(hcursor, &info)) return FALSE;
+    if (!process_wayland.wp_cursor_shape_manager_v1) return 0;
+    if (!hcursor) return 0;
+    if (!get_icon_info(hcursor, &info)) return 0;
     proto_version = wp_cursor_shape_manager_v1_get_version(
         process_wayland.wp_cursor_shape_manager_v1);
     shape = cursor_shape_from_info(&info, proto_version);
 
     if (info.hbmColor) NtGdiDeleteObjectApp(info.hbmColor);
     if (info.hbmMask) NtGdiDeleteObjectApp(info.hbmMask);
+    return shape;
+}
 
-    if (!shape) return FALSE;
+static BOOL wayland_pointer_set_cursor_shape(enum wp_cursor_shape_device_v1_shape shape)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+
+    if (!shape || !process_wayland.wp_cursor_shape_manager_v1) return FALSE;
 
     if (!pointer->wp_cursor_shape_device_v1)
     {
@@ -859,6 +865,7 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
     struct wayland_pointer *pointer = &process_wayland.pointer;
     struct wayland_surface *surface;
     struct wayland_win_data *data;
+    uint32_t shape = 0;
     double scale;
     BOOL reapply_clip = FALSE;
 
@@ -870,8 +877,13 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
             return;
         }
         scale = surface->window.scale;
-        if (use_hcursor) surface->hcursor = hcursor;
+        if (use_hcursor)
+        {
+            surface->hcursor = hcursor;
+            surface->cursor_shape = 0;
+        }
         else hcursor = surface->hcursor;
+        shape = surface->cursor_shape;
         use_hcursor = TRUE;
         wayland_win_data_release(data);
     }
@@ -880,11 +892,13 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
         scale = 1.0;
     }
 
+    if (!shape && use_hcursor) shape = get_cursor_shape(hcursor);
+
     pthread_mutex_lock(&pointer->mutex);
     if (pointer->focused_hwnd == hwnd)
     {
         if ((!use_hcursor && pointer->wp_cursor_shape_device_v1) ||
-            (use_hcursor && hcursor && wayland_pointer_set_cursor_shape(hcursor)))
+            (use_hcursor && hcursor && wayland_pointer_set_cursor_shape(shape)))
         {
             wayland_pointer_clear_cursor_surface();
         }
@@ -1063,9 +1077,57 @@ void wayland_pointer_clear_constraint(void)
  */
 void WAYLAND_SetCursor(HWND hwnd, HCURSOR hcursor)
 {
+    struct wayland_win_data *data;
+    LONG width, height;
+    DWORD pid = 0;
+    HWND under;
+    POINT pos;
+
     TRACE("hwnd=%p hcursor=%p\n", hwnd, hcursor);
 
+    /* A window of another process inside this one (WebView2) has set it. Its picture cannot be read here, and the pointer was
+     * invisible (BGFX-75): that process is asked for the shape. Until the answer the pointer stays as it is. */
+    if (hcursor && !NtUserGetIconSize(hcursor, 0, &width, &height) && NtUserGetCursorPos(&pos) &&
+        (under = NtUserWindowFromPoint(pos.x, pos.y)) && NtUserGetWindowThread(under, &pid) && pid != GetCurrentProcessId() &&
+        (data = wayland_win_data_get(hwnd)))
+    {
+        BOOL known = !data->wayland_surface || (data->wayland_surface->hcursor == hcursor && data->wayland_surface->cursor_shape);
+
+        if (data->wayland_surface && !known)
+        {
+            data->wayland_surface->hcursor = hcursor;
+            data->wayland_surface->cursor_shape = 0;
+        }
+        wayland_win_data_release(data);
+        if (known) wayland_set_cursor(hwnd, NULL, FALSE);
+        else NtUserPostMessage(under, WM_WAYLAND_TELL_CURSOR, (WPARAM)hwnd, (LPARAM)hcursor);
+        return;
+    }
+
     wayland_set_cursor(hwnd, hcursor, TRUE);
+}
+
+/* WM_WAYLAND_TELL_CURSOR. ponytail: a picture that is no standard cursor becomes an arrow; its pixels would need shared memory. */
+void wayland_tell_cursor(HWND asker, HCURSOR hcursor)
+{
+    uint32_t shape = get_cursor_shape(hcursor);
+
+    NtUserPostMessage(asker, WM_WAYLAND_FOREIGN_CURSOR, shape ? shape : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT, (LPARAM)hcursor);
+}
+
+/* WM_WAYLAND_FOREIGN_CURSOR */
+void wayland_set_foreign_cursor(HWND hwnd, HCURSOR hcursor, uint32_t shape)
+{
+    struct wayland_win_data *data;
+    BOOL current = FALSE;
+
+    if ((data = wayland_win_data_get(hwnd)))
+    {
+        /* not when another cursor has been set since */
+        if (data->wayland_surface && (current = data->wayland_surface->hcursor == hcursor)) data->wayland_surface->cursor_shape = shape;
+        wayland_win_data_release(data);
+    }
+    if (current) wayland_set_cursor(hwnd, NULL, FALSE);
 }
 
 struct pointer_answer
