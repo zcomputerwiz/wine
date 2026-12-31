@@ -309,14 +309,52 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
     NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
 }
 
+/* A touchpad has no wheel: it tells of the way only, not of steps (axis_value120). Used by the thread that reads the events. */
+static struct
+{
+    double way;       /* in this frame */
+    double remainder; /* of a step */
+    BOOL steps;       /* there is a wheel, its steps have been sent */
+} scroll_axes[2];
+
+#define SCROLL_STEP 15.0  /* the way that is a step of the wheel, as in libinput's driver for X11 */
+
+static void send_wheel(HWND hwnd, uint32_t axis, int delta);
+
 static void pointer_handle_axis(void *data, struct wl_pointer *wl_pointer,
                                 uint32_t time, uint32_t axis, wl_fixed_t value)
 {
+    if (axis < ARRAY_SIZE(scroll_axes)) scroll_axes[axis].way += wl_fixed_to_double(value);
+}
+
+/* Whole steps, as in the X11 session: many programs lose the parts of one. */
+static void send_touchpad_scroll(void)
+{
+    HWND hwnd = wayland_pointer_get_focused_hwnd();
+    uint32_t axis;
+    int steps;
+
+    for (axis = 0; axis < ARRAY_SIZE(scroll_axes); axis++)
+    {
+        double way = scroll_axes[axis].way;
+
+        if (way && !scroll_axes[axis].steps && hwnd)
+        {
+            if (way * scroll_axes[axis].remainder < 0) scroll_axes[axis].remainder = 0;
+            way += scroll_axes[axis].remainder;
+            steps = way / SCROLL_STEP;
+            scroll_axes[axis].remainder = way - steps * SCROLL_STEP;
+            if (steps) send_wheel(hwnd, axis, steps * WHEEL_DELTA);
+        }
+        scroll_axes[axis].way = 0;
+        scroll_axes[axis].steps = FALSE;
+    }
 }
 
 static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
 {
     static const INPUT input = { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_MOVE_NOCOALESCE };
+    send_touchpad_scroll();
     NtUserSendHardwareInput(NULL, SEND_HWMSG_RAWINPUT, &input, 0); /* flush win32u accumulated motion */
 }
 
@@ -328,15 +366,12 @@ static void pointer_handle_axis_source(void *data, struct wl_pointer *wl_pointer
 static void pointer_handle_axis_stop(void *data, struct wl_pointer *wl_pointer,
                                      uint32_t time, uint32_t axis)
 {
+    if (axis < ARRAY_SIZE(scroll_axes)) scroll_axes[axis].remainder = 0;
 }
 
-static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_pointer,
-                                         uint32_t axis, int32_t value120)
+static void send_wheel(HWND hwnd, uint32_t axis, int delta)
 {
     INPUT input = {0};
-    HWND hwnd;
-
-    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
 
     input.type = INPUT_MOUSE;
 
@@ -344,18 +379,27 @@ static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_point
     {
     case WL_POINTER_AXIS_VERTICAL_SCROLL:
         input.mi.dwFlags = MOUSEEVENTF_WHEEL;
-        input.mi.mouseData = -value120;
+        input.mi.mouseData = -delta;
         break;
     case WL_POINTER_AXIS_HORIZONTAL_SCROLL:
         input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-        input.mi.mouseData = value120;
+        input.mi.mouseData = delta;
         break;
     default: break;
     }
 
-    TRACE("hwnd=%p axis=%u value120=%d\n", hwnd, axis, value120);
+    TRACE("hwnd=%p axis=%u delta=%d\n", hwnd, axis, delta);
 
     NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
+}
+
+static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_pointer,
+                                         uint32_t axis, int32_t value120)
+{
+    HWND hwnd;
+
+    if (axis < ARRAY_SIZE(scroll_axes)) scroll_axes[axis].steps = TRUE;
+    if ((hwnd = wayland_pointer_get_focused_hwnd())) send_wheel(hwnd, axis, value120);
 }
 
 static void pointer_handle_axis_discrete(void *data, struct wl_pointer *wl_pointer,
