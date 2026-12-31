@@ -258,6 +258,7 @@ extern void start_server( BOOL debug );
 extern BOOL sysrun_client_is_system(void);
 extern const char *sysrun_other_prefix;  /* where names of drive C are looked for that this process's prefix does not have */
 extern const char *sysrun_user_name;     /* the profile's folder, when the other prefix is the user's */
+extern const char *sysrun_shared_prefix;
 extern void sysrun_init_other_prefix(void);
 extern BOOL sysrun_client_holds_system(void);
 extern BOOL sysrun_launcher_usable(void);
