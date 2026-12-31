@@ -71,6 +71,7 @@ struct inode;
 static void free_inode( struct inode *inode );
 
 static struct fd *inotify_fd;
+static struct fd *other_drive_c_fd;
 
 struct change_record {
     struct list entry;
@@ -475,6 +476,8 @@ static void dir_destroy( struct object *obj )
     {
         release_object( inotify_fd );
         inotify_fd = NULL;
+        if (other_drive_c_fd) release_object( other_drive_c_fd );
+        other_drive_c_fd = NULL;
     }
 }
 
@@ -537,7 +540,6 @@ struct inode {
     ino_t ino;               /* device's inode number */
     int wd;                  /* inotify's watch descriptor */
     char *name;              /* basename name of the inode */
-    int also;                /* WineExplorer: a folder whose folders are shown in the parent, too (watch_other_drive_c); name is its full path */
 };
 
 static struct list inode_hash[ HASH_SIZE ];
@@ -588,7 +590,6 @@ static struct inode *create_inode( dev_t dev, ino_t ino )
         inode->wd = -1;
         inode->parent = NULL;
         inode->name = NULL;
-        inode->also = 0;
         list_add_tail( get_hash_list( dev, ino ), &inode->ino_entry );
     }
     return inode;
@@ -637,7 +638,6 @@ static void free_inode( struct inode *inode )
         {
             assert( tmp != inode );
             assert( tmp->parent == inode );
-            if (tmp->also && watches) continue;
             free_inode( tmp );
         }
     }
@@ -816,11 +816,6 @@ static char *inode_get_path( struct inode *inode, int sz )
         return NULL;
 
     len = strlen( inode->name );
-    if (inode->also)
-    {
-        if ((path = malloc( len + sz + 2 ))) sprintf( path, "%s/", inode->name );
-        return path;
-    }
     path = inode_get_path( inode->parent, sz + len + 1 );
     if (!path)
         return NULL;
@@ -908,7 +903,6 @@ static void inotify_notify_all( struct inotify_event *ie )
     }
 
     filter = filter_from_event( ie );
-    if (inode->also && !(ie->mask & IN_ISDIR) && list_empty( &inode->dirs )) return;
     
     if (ie->mask & IN_CREATE)
     {
@@ -937,9 +931,8 @@ static void inotify_notify_all( struct inotify_event *ie )
     for (i = inode; i; i = i->parent)
     {
         LIST_FOR_EACH_ENTRY( dir, &i->dirs, struct dir, in_entry )
-            if ((filter & dir->filter) && (i==inode || dir->subtree || (inode->also && i==inode->parent)))
+            if ((filter & dir->filter) && (i==inode || dir->subtree))
                 inotify_do_change_notify( dir, action, ie->cookie, path );
-        if (i->also) continue;
 
         if (!i->name || !prepend( &path, i->name ))
             break;
@@ -1039,27 +1032,66 @@ static int init_inotify( void )
 }
 
 /* WineExplorer (OS-228): the root of the user's drive C also shows the folders in the machine's and in the one that all users share
- * (ntdll, get_drive_prefix): watched together with it. ponytail: not for an elevated program that watches the root */
-static void watch_other_drive_c( struct inode *root, unsigned int filter )
+ * (ntdll, get_drive_prefix), so who watches it is told of those, too. They have an inotify of their own: another program may watch one of
+ * these places for itself, and one inotify has one watch and one mask for a folder.
+ * ponytail: not for an elevated program that watches the root, nor for one that watches a folder above it */
+static struct inode *get_user_drive_c( struct stat *st )
+{
+    if (fstatat( config_dir_fd, "drive_c", st, 0 )) return NULL;
+    return find_inode( st->st_dev, st->st_ino );
+}
+
+static void other_drive_c_poll_event( struct fd *fd, int event )
+{
+    char buffer[0x1000];
+    struct inotify_event *ie;
+    struct inode *root;
+    struct stat st;
+    struct dir *dir;
+    int r, ofs;
+
+    if ((r = read( get_unix_fd( fd ), buffer, sizeof(buffer) )) <= 0) return;
+    if (!(root = get_user_drive_c( &st ))) return;
+    for (ofs = 0; ofs < r; ofs += offsetof( struct inotify_event, name[ie->len] ))
+    {
+        unsigned int filter, action = FILE_ACTION_MODIFIED;
+
+        ie = (struct inotify_event *)&buffer[ofs];
+        if (!ie->len || !(ie->mask & IN_ISDIR)) continue;  /* only the folders are shown */
+        filter = filter_from_event( ie );
+        if (ie->mask & IN_CREATE) action = FILE_ACTION_ADDED;
+        else if (ie->mask & IN_DELETE) action = FILE_ACTION_REMOVED;
+        else if (ie->mask & IN_MOVED_FROM) action = FILE_ACTION_RENAMED_OLD_NAME;
+        else if (ie->mask & IN_MOVED_TO) action = FILE_ACTION_RENAMED_NEW_NAME;
+        LIST_FOR_EACH_ENTRY( dir, &root->dirs, struct dir, in_entry )
+            if (filter & dir->filter) inotify_do_change_notify( dir, action, ie->cookie, ie->name );
+    }
+}
+
+static const struct fd_ops other_drive_c_fd_ops =
+{
+    .get_poll_events = inotify_get_poll_events,
+    .poll_event      = other_drive_c_poll_event,
+};
+
+static void watch_other_drive_c( struct inode *inode )
 {
     static const char * const names[] = { "drive_c", "shared/dosdevices/c:" };
     char path[PATH_MAX];
-    struct inode *inode;
-    struct stat st;
+    struct stat st, st_root;
     unsigned int i;
-    int wd;
+    int unix_fd;
 
-    if (!sysrun_machine_root() || fstatat( config_dir_fd, "drive_c", &st, 0 ) || st.st_dev != root->dev || st.st_ino != root->ino) return;
+    if (other_drive_c_fd || !sysrun_machine_root() || get_user_drive_c( &st_root ) != inode) return;
+    if ((unix_fd = inotify_init()) == -1) return;
+    if (!(other_drive_c_fd = create_anonymous_fd( &other_drive_c_fd_ops, unix_fd, NULL, 0 ))) return;
     for (i = 0; i < ARRAY_SIZE(names); i++)
     {
         if ((unsigned int)snprintf( path, sizeof(path), "%s/%s", sysrun_machine_root(), names[i] ) >= sizeof(path)) continue;
-        if (stat( path, &st ) || (st.st_dev == root->dev && st.st_ino == root->ino)) continue;
-        if ((inode = find_inode( st.st_dev, st.st_ino )) && !inode->also) continue;  /* watched for itself */
-        if ((wd = inotify_add_dir( path, filter )) == -1) continue;
-        if (!(inode = inode_add( root, st.st_dev, st.st_ino, path ))) continue;
-        inode->also = 1;
-        inode_set_wd( inode, wd );
+        if (stat( path, &st ) || (st.st_dev == st_root.st_dev && st.st_ino == st_root.st_ino)) continue;
+        inotify_add_watch( unix_fd, path, IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB );
     }
+    set_fd_events( other_drive_c_fd, POLLIN );
 }
 
 static int inotify_adjust_changes( struct dir *dir )
@@ -1099,7 +1131,7 @@ static int inotify_adjust_changes( struct dir *dir )
     if (wd == -1) return 0;
 
     inode_set_wd( inode, wd );
-    watch_other_drive_c( inode, filter );
+    watch_other_drive_c( inode );
 
     return 1;
 }
