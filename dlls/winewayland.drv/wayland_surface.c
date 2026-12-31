@@ -1606,11 +1606,20 @@ static void wayland_client_surface_update(struct client_surface *client)
 {
     struct wayland_client_surface *surface = impl_from_client_surface(client);
     HWND hwnd = client->hwnd, toplevel = client->toplevel;
+    struct wayland_win_data *data;
     BOOL visible = FALSE;
 
     TRACE("%s\n", debugstr_client_surface(client));
 
     if (toplevel) visible = NtUserIsWindowVisible(hwnd);
+
+    /* A window can have several, when a new swap chain comes while the old one is there still. The one that another has taken the
+     * place of (set_client_surface) stays away: it would come back above that one, with its last picture (BGFX-76). */
+    if (visible && (data = wayland_win_data_get(hwnd)))
+    {
+        if (data->client_surface && data->client_surface != surface) visible = FALSE;
+        wayland_win_data_release(data);
+    }
 
     if (toplevel && visible)
         wayland_client_surface_attach(surface, toplevel, &client->monitor_rect);
@@ -1627,6 +1636,7 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
 
     if (!(data = wayland_win_data_get(toplevel)))
     {
+        set_client_surface(hwnd, surface);
         /* as set_client_surface does for a window of this process: a frame can come after the window was hidden (BGFX-75) */
         if (NtUserIsWindowVisible(hwnd)) wayland_client_surface_attach(surface, toplevel, &client->monitor_rect);
         else wayland_client_surface_attach(surface, NULL, NULL);
