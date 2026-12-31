@@ -26,6 +26,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,9 @@
 # include <sys/param.h>
 #endif
 #include <unistd.h>
+#ifdef HAVE_LINUX_CDROM_H
+# include <linux/cdrom.h>
+#endif
 
 #include "unixlib.h"
 #include "wine/debug.h"
@@ -556,6 +560,14 @@ static NTSTATUS check_device_access( void *args )
 #ifdef __APPLE__
     const char *unix_device = args;
     if (access( unix_device, R_OK )) return STATUS_ACCESS_DENIED;
+#elif defined(HAVE_LINUX_CDROM_H)
+    /* a read from a drive without a disc fails, slowly, and the kernel writes an error for each block to the console */
+    int status, fd = open( args, O_RDONLY | O_NONBLOCK | O_CLOEXEC );
+
+    if (fd == -1) return STATUS_SUCCESS;   /* the caller finds out */
+    status = ioctl( fd, CDROM_DRIVE_STATUS, CDSL_CURRENT );   /* fails for other devices */
+    close( fd );
+    if (status == CDS_NO_DISC || status == CDS_TRAY_OPEN || status == CDS_DRIVE_NOT_READY) return STATUS_NO_MEDIA_IN_DEVICE;
 #endif
     return STATUS_SUCCESS;
 }
