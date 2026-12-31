@@ -293,6 +293,7 @@ the folder?"
         IDS_DRIVE_IN_USE             "%1 is in use. Close the programs and files that use it, then try again."
         IDS_DRIVE_NO_ACCESS          "You do not have permission to do this with %1."
         IDS_DRIVE_NOT_SUPPORTED      "This cannot be done with the file system of %1."
+        IDS_DRIVE_RENAME_TITLE       "Error Renaming Drive"
         IDS_DRIVE_BYTES              "bytes"
         IDS_NAME_STOPPED_AT         "'%s' has a character in its name that Windows programs cannot use (* or ?). The operation stopped there; what came before it is done. Give the file another name with a Linux program, then do the rest."
         IDS_OPEN_WITH               "Open Wit&h"
@@ -485,7 +486,7 @@ CAPTION "General"
 FONT 8, "MS Shell Dlg"
 {
     ICON "", IDC_DRIVE_ICON, 10, 9, 21, 20
-    EDITTEXT IDC_DRIVE_LABEL, 40, 11, 190, 14, ES_LEFT | WS_GROUP | ES_AUTOHSCROLL | ES_READONLY
+    EDITTEXT IDC_DRIVE_LABEL, 40, 11, 190, 14, ES_LEFT | WS_TABSTOP | WS_GROUP | ES_AUTOHSCROLL
     CONTROL "", -1, "Static", SS_ETCHEDHORZ, 8, 32, 223, 1
     LTEXT "Type:", -1, 8, 38, 95, 10
     EDITTEXT IDC_DRIVE_TYPE, 110, 38, 120, 10, ES_LEFT | ES_READONLY | NOT WS_BORDER | NOT WS_TABSTOP | ES_AUTOHSCROLL

@@ -34,10 +34,53 @@
 #include "winioctl.h"
 #include "ddk/wdm.h"
 #include "ddk/ntifs.h"
+#define WINE_MOUNTMGR_EXTENSIONS
+#include "ddk/mountmgr.h"
 #include "kernel_private.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(volume);
+
+static BOOL drive_operation( struct mountmgr_drive_operation *op, ULONG *result )
+{
+    HANDLE mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING, 0, 0 );
+    DWORD size;
+    BOOL ret;
+
+    *result = 0;
+    if (mgr == INVALID_HANDLE_VALUE) return FALSE;
+    ret = DeviceIoControl( mgr, IOCTL_MOUNTMGR_DRIVE_OPERATION, op, sizeof(*op), result, sizeof(*result), &size, NULL );
+    CloseHandle( mgr );
+    return ret;
+}
+
+/* WineExplorer (OS-226): a disk that somebody has plugged in is renamed by UDisks2, in its file system. FALSE for another drive. */
+static BOOL set_external_label( const WCHAR *root, const WCHAR *label, BOOL *ret )
+{
+    struct mountmgr_drive_operation op = { MOUNTMGR_DRIVE_QUERY };
+    WCHAR drive[] = L"A:\\", fs[32], name[33];
+    ULONG result;
+
+    if (!root[0] || root[1] != ':' || (root[2] && (root[2] != '\\' || root[3]))) return FALSE;
+    drive[0] = op.letter = root[0];
+    if (!drive_operation( &op, &result ) || !result) return FALSE;
+
+    if (!GetVolumeInformationW( drive, NULL, 0, NULL, NULL, NULL, fs, ARRAY_SIZE(fs) )) fs[0] = 0;
+    if (wcslen( label ) > (wcsicmp( fs, L"NTFS" ) ? 11 : 32))
+    {
+        SetLastError( ERROR_LABEL_TOO_LONG );
+        *ret = FALSE;
+        return TRUE;
+    }
+    wcscpy( name, label );
+    if (!wcsnicmp( fs, L"FAT", 3 )) LCMapStringW( LOCALE_INVARIANT, LCMAP_UPPERCASE, label, -1, name, ARRAY_SIZE(name) );
+    op.operation = MOUNTMGR_DRIVE_LABEL;
+    WideCharToMultiByte( CP_UTF8, 0, name, -1, op.label, sizeof(op.label), NULL, NULL );
+    op.label[sizeof(op.label) - 1] = 0;
+    *ret = drive_operation( &op, &result );
+    return TRUE;
+}
 
 /***********************************************************************
  *           SetVolumeLabelW   (KERNEL32.@)
@@ -50,12 +93,15 @@ BOOL WINAPI SetVolumeLabelW( LPCWSTR root, LPCWSTR label )
     NTSTATUS status;
     HANDLE handle;
     ULONG size;
+    BOOL ret;
 
+    if (!label) label = L"";
     if (!root)
     {
         GetCurrentDirectoryW( MAX_PATH, path );
         root = path;
     }
+    if (set_external_label( root, label, &ret )) return ret;
 
     size = offsetof( FILE_FS_LABEL_INFORMATION, VolumeLabel[wcslen(label) + 1] );
     info = HeapAlloc( GetProcessHeap(), 0, size );
@@ -65,10 +111,14 @@ BOOL WINAPI SetVolumeLabelW( LPCWSTR root, LPCWSTR label )
     handle = CreateFileW( root, FILE_WRITE_DATA, FILE_SHARE_READ|FILE_SHARE_WRITE,
                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0 );
     if (handle == INVALID_HANDLE_VALUE)
+    {
+        HeapFree( GetProcessHeap(), 0, info );
         return FALSE;
+    }
 
     status = NtSetVolumeInformationFile( handle, &io, info, size, FileFsLabelInformation );
     CloseHandle( handle );
+    HeapFree( GetProcessHeap(), 0, info );
     return set_ntstatus( status );
 }
 

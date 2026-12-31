@@ -192,6 +192,7 @@
 #define IDS_DRIVE_NO_ACCESS          329
 #define IDS_DRIVE_NOT_SUPPORTED      330
 #define IDS_DRIVE_BYTES              331
+#define IDS_DRIVE_RENAME_TITLE       332
 
 #define IDD_FORMAT_DRIVE             16
 #define IDD_CHECK_DISK               17

@@ -731,9 +731,9 @@ static BOOL udisks2_next_block( DBusMessageIter *iter, const char *device, const
     return FALSE;
 }
 
-/* Calls a method that has options, and a type before them when it is to format. */
+/* Calls a method that has options, and a type before them when it is to format, or the name when it is to rename. */
 static NTSTATUS udisks2_call( DBusConnection *bus, const char *udi, const char *iface, const char *method,
-                              const struct mountmgr_drive_operation *format, BOOL *result )
+                              const struct mountmgr_drive_operation *op, BOOL *result )
 {
     static const struct { const char *name; NTSTATUS status; } errors[] =
     {
@@ -755,17 +755,17 @@ static NTSTATUS udisks2_call( DBusConnection *bus, const char *udi, const char *
 
     if (!(request = p_dbus_message_new_method_call( "org.freedesktop.UDisks2", udi, iface, method ))) return STATUS_NO_MEMORY;
     p_dbus_message_iter_init_append( request, &iter );
-    if (format)
+    if (op)
     {
-        const char *str = format->fs;
+        const char *str = op->operation == MOUNTMGR_DRIVE_LABEL ? op->label : op->fs;
         p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &str );
     }
     p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &options );
-    if (format)
+    if (op && op->operation == MOUNTMGR_DRIVE_FORMAT)
     {
-        const char *label = format->label, *zero = "zero";
+        const char *label = op->label, *zero = "zero";
         if (label[0]) udisks2_append_option( &options, "label", DBUS_TYPE_STRING, &label );
-        if (!format->quick) udisks2_append_option( &options, "erase", DBUS_TYPE_STRING, &zero );
+        if (!op->quick) udisks2_append_option( &options, "erase", DBUS_TYPE_STRING, &zero );
         udisks2_append_option( &options, "update-partition-type", DBUS_TYPE_BOOLEAN, &yes );
     }
     p_dbus_message_iter_close_container( &iter, &options );
@@ -917,6 +917,14 @@ NTSTATUS drive_operation( void *args )
             if (!status) params->result = TRUE;
             udisks2_call( bus, block.udi, fs_iface, "Mount", NULL, NULL );
         }
+        break;
+
+    case MOUNTMGR_DRIVE_LABEL:
+        /* the file systems of sticks take another name only while they are not mounted */
+        status = block.mounted ? udisks2_unmount( bus, block.udi ) : STATUS_SUCCESS;
+        if (!status) status = udisks2_call( bus, block.udi, fs_iface, "SetLabel", op, NULL );
+        if (!status) params->result = TRUE;
+        if (block.mounted) udisks2_call( bus, block.udi, fs_iface, "Mount", NULL, NULL );
         break;
 
     case MOUNTMGR_DRIVE_CHECK:

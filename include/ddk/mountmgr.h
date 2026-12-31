@@ -96,6 +96,7 @@ enum mountmgr_drive_operation_type
     MOUNTMGR_DRIVE_CHECK,    /* the output, a ULONG, is 0 when there are errors */
     MOUNTMGR_DRIVE_REPAIR,
     MOUNTMGR_DRIVE_QUERY,    /* the output is 1 for a disk that somebody has plugged in: it can have the operations above */
+    MOUNTMGR_DRIVE_LABEL,    /* another name for the volume, "" for none */
 };
 
 struct mountmgr_drive_operation
@@ -104,7 +105,7 @@ struct mountmgr_drive_operation
     BOOL  quick;             /* format: do not overwrite what was there */
     WCHAR letter;
     char  fs[14];            /* format: the file system, as mkfs calls it */
-    char  label[100];         /* format: in UTF-8 */
+    char  label[100];        /* format, label: in UTF-8 */
 };
 
 #define IOCTL_MOUNTMGR_READ_CREDENTIAL       CTL_CODE(MOUNTMGRCONTROLTYPE, 48, METHOD_BUFFERED, FILE_READ_ACCESS)
