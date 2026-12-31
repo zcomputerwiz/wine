@@ -1254,6 +1254,21 @@ static int is_parent_composited( struct window *win )
     return win->parent && is_window_composited( win->parent );
 }
 
+static lparam_t get_property( struct window *win, atom_t atom );
+
+/* A frame around a Linux program's window in the Wayland session (WEX_WAYLAND_HOST_PROP). Its region has a hole where the program's
+ * own picture shows; for the mouse the program's window is there, not what lies behind it. */
+static int is_native_window_frame( struct window *win )
+{
+    static const WCHAR hostW[] = {'_','_','w','i','n','e','_','w','a','y','l','a','n','d','_','n','a','t','i','v','e','_','h','o','s','t'};
+    static const struct unicode_str name = { hostW, sizeof(hostW) };
+    unsigned int error = get_error();
+    atom_t atom = find_atom( get_global_atom_table(), name );
+
+    set_error( error );  /* there is no such atom without a Linux window, which is no error of the request */
+    return atom && get_property( win, atom );
+}
+
 /* check if point is inside the window, and map to window dpi */
 static int is_point_in_window( struct window *win, int *x, int *y, unsigned int dpi )
 {
@@ -1264,7 +1279,8 @@ static int is_point_in_window( struct window *win, int *x, int *y, unsigned int 
     if (!point_in_rect( &win->visible_rect, *x, *y ))
         return 0;  /* not in window */
     if (win->win_region &&
-        !point_in_region( win->win_region, *x - win->window_rect.left, *y - win->window_rect.top ))
+        !point_in_region( win->win_region, *x - win->window_rect.left, *y - win->window_rect.top ) &&
+        !(point_in_rect( &win->client_rect, *x, *y ) && is_native_window_frame( win )))
         return 0;  /* not in window region */
     return 1;
 }
