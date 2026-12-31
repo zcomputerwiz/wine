@@ -2629,6 +2629,21 @@ static BOOL is_fullscreen( const MONITORINFO *info, const RECT *rect )
  */
 static inline void get_valid_rects( const RECT *old_client, const RECT *new_client, UINT flags, RECT *valid );
 
+/* A child window has been shown or hidden. What another process draws in windows inside it follows only when that process hears of it:
+ * Chromium's GPU process makes no more frames for a hidden view, and the last one stayed on the screen, over the view that took its
+ * place (BGFX-75). Does not wait for the other process. */
+static void update_foreign_children( HWND hwnd )
+{
+    HWND *list = list_window_children( hwnd );
+    DWORD pid;
+    int i;
+
+    if (!list) return;
+    for (i = 0; list[i]; i++)
+        if (get_window_thread( list[i], &pid ) && pid != GetCurrentProcessId()) update_window_state( list[i] );
+    free( list );
+}
+
 static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, struct window_surface *new_surface,
                               const struct window_rects *new_rects, const RECT *valid_rects )
 {
@@ -2841,6 +2856,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
 
         user_driver->pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, &monitor_rects,
                                         get_driver_window_surface( new_surface, scale ) );
+        if (hwnd != toplevel && (swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))) update_foreign_children( hwnd );
         invalidate_opengl_swapchains( toplevel, hwnd );
         update_client_surfaces( toplevel );
     }

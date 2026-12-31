@@ -1627,7 +1627,9 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
 
     if (!(data = wayland_win_data_get(toplevel)))
     {
-        wayland_client_surface_attach(surface, toplevel, &client->monitor_rect);
+        /* as set_client_surface does for a window of this process: a frame can come after the window was hidden (BGFX-75) */
+        if (NtUserIsWindowVisible(hwnd)) wayland_client_surface_attach(surface, toplevel, &client->monitor_rect);
+        else wayland_client_surface_attach(surface, NULL, NULL);
         wl_display_flush(process_wayland.wl_display);
         return;
     }
