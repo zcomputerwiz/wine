@@ -985,35 +985,52 @@ static unsigned int modifier_bit(uint32_t key)
     return 0;
 }
 
+static void press_key_state(BYTE *state, BYTE vkey)
+{
+    if (!(state[vkey] & 0x80)) state[vkey] ^= 0x01;
+    state[vkey] |= 0x80;
+}
+
 /* The window that loses the focus releases all keys. It may belong to another process, and do so after this one has found them down: a
- * key or a mouse button looks again, or a drag with Ctrl would end as one without. */
+ * key or a mouse button looks again, or a drag with Ctrl would end as one without.
+ * Only the state is set, as X11DRV_KeymapNotify does: on Windows no window is told of a key that was pressed before it had the keyboard.
+ * With a message for Alt, letting go of it after Alt+Tab opened the menu of the window that had come (BINT-191). */
 void wayland_keyboard_press_entered_modifiers(void)
 {
+    BOOL changed = FALSE;
+    BYTE state[256];
     unsigned int i;
-    HWND hwnd;
 
-    if (!entered_modifiers || !(hwnd = wayland_keyboard_get_focused_hwnd())) return;
+    if (!entered_modifiers || !wayland_keyboard_get_focused_hwnd() || !NtUserGetAsyncKeyboardState(state)) return;
 
     for (i = 0; i < ARRAY_SIZE(modifier_keys); i++)
     {
-        INPUT input = {.type = INPUT_KEYBOARD};
-        uint32_t key = modifier_keys[i];
         UINT scan, vkey;
 
         if (!(entered_modifiers & (1u << i))) continue;
-        scan = key2scan(key);
-        input.ki.wScan = (scan & 0x300) ? scan + 0xdf00 : scan;
-        vkey = NtUserMapVirtualKeyEx(input.ki.wScan, MAPVK_VSC_TO_VK_EX, keyboard_hkl);
-        if (NtUserGetAsyncKeyState(vkey) & 0x8000) continue;
-        if (key == KEY_RIGHTALT && keyboard_altgr && !(NtUserGetAsyncKeyState(VK_CONTROL) & 0x8000))
+        scan = key2scan(modifier_keys[i]);
+        vkey = NtUserMapVirtualKeyEx((scan & 0x300) ? scan + 0xdf00 : scan, MAPVK_VSC_TO_VK_EX, keyboard_hkl);
+        if (!vkey || vkey > 0xff || (state[vkey] & 0x80)) continue;
+        if (modifier_keys[i] == KEY_RIGHTALT && keyboard_altgr && !((state[VK_LCONTROL] | state[VK_RCONTROL]) & 0x80))
         {
-            send_altgr_control(hwnd, WL_KEYBOARD_KEY_STATE_PRESSED);
+            press_key_state(state, VK_LCONTROL);
             altgr_control_sent = TRUE;
         }
-        input.ki.dwFlags = KEYEVENTF_SCANCODE;
-        if (scan & ~0xff) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-        NtUserSendHardwareInput(hwnd, 0, &input, 0);
+        press_key_state(state, vkey);
+        changed = TRUE;
     }
+    if (!changed) return;
+    if ((state[VK_LSHIFT] | state[VK_RSHIFT]) & 0x80) press_key_state(state, VK_SHIFT);
+    if ((state[VK_LCONTROL] | state[VK_RCONTROL]) & 0x80) press_key_state(state, VK_CONTROL);
+    if ((state[VK_LMENU] | state[VK_RMENU]) & 0x80) press_key_state(state, VK_MENU);
+
+    SERVER_START_REQ(set_key_state)
+    {
+        req->async = 1;
+        wine_server_add_data(req, state, sizeof(state));
+        wine_server_call(req);
+    }
+    SERVER_END_REQ;
 }
 
 static void keyboard_handle_enter(void *private, struct wl_keyboard *wl_keyboard,
