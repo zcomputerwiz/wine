@@ -637,7 +637,7 @@ void ApplicationPage_OnWindowsMinimize(void)
         if (item.state & LVIS_SELECTED) {
             pAPLI = (LPAPPLICATION_PAGE_LIST_ITEM)item.lParam;
             if (pAPLI) {
-                ShowWindow(pAPLI->hWnd, SW_MINIMIZE);
+                ShowWindowAsync(pAPLI->hWnd, SW_MINIMIZE);
             }
         }
     }
@@ -659,7 +659,7 @@ void ApplicationPage_OnWindowsMaximize(void)
         if (item.state & LVIS_SELECTED) {
             pAPLI = (LPAPPLICATION_PAGE_LIST_ITEM)item.lParam;
             if (pAPLI) {
-                ShowWindow(pAPLI->hWnd, SW_MAXIMIZE);
+                ShowWindowAsync(pAPLI->hWnd, SW_MAXIMIZE);
             }
         }
     }
@@ -716,8 +716,8 @@ void ApplicationPage_OnWindowsBringToFront(void)
     }
     if (pAPLI) {
         if (IsIconic(pAPLI->hWnd))
-            ShowWindow(pAPLI->hWnd, SW_RESTORE);
-        BringWindowToTop(pAPLI->hWnd);
+            ShowWindowAsync(pAPLI->hWnd, SW_RESTORE);
+        SetWindowPos(pAPLI->hWnd, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_ASYNCWINDOWPOS);
     }
 }
 
