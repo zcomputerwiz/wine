@@ -36,9 +36,61 @@ static void launch(LPCWSTR what)
   ExitProcess(0);
 }
 
+/* The pages of Windows' Settings that programs open ("ms-settings:printers"), and what has them here. */
+static const struct { const WCHAR *page, *command; } settings_pages[] =
+{
+    { L"about", L"sysdm.cpl" },
+    { L"appsfeatures", L"appwiz.cpl" },
+    { L"bluetooth", L"main.cpl" },
+    { L"colors", L"desk.cpl desk,@Appearance" },
+    { L"connecteddevices", L"sysdm.cpl,,2" },
+    { L"dateandtime", L"timedate.cpl" },
+    { L"display", L"desk.cpl desk,@Settings" },
+    { L"easeofaccess-highcontrast", L"access.cpl,,3" },
+    { L"easeofaccess-keyboard", L"access.cpl,,1" },
+    { L"easeofaccess-mouse", L"access.cpl,,4" },
+    { L"keyboard", L"main.cpl @1" },
+    { L"mousetouchpad", L"main.cpl" },
+    { L"network", L"ncpa.cpl" },
+    { L"network-ethernet", L"ncpa.cpl" },
+    { L"network-proxy", L"inetcpl.cpl,,4" },
+    { L"network-status", L"ncpa.cpl" },
+    { L"network-wifi", L"ncpa.cpl" },
+    { L"optionalfeatures", L"appwiz.cpl" },
+    { L"personalization", L"desk.cpl" },
+    { L"personalization-background", L"desk.cpl desk,@Desktop" },
+    { L"personalization-colors", L"desk.cpl desk,@Appearance" },
+    { L"powersleep", L"powercfg.cpl" },
+    { L"printers", L"printers" },
+    { L"regionformatting", L"intl.cpl" },
+    { L"regionlanguage", L"intl.cpl" },
+    { L"sound", L"mmsys.cpl" },
+    { L"themes", L"desk.cpl desk,@Themes" },
+    { L"windowsupdate", L"wuaucpl.cpl" },
+    { L"yourinfo", L"nusrmgr.cpl" },
+};
+
+/* What a ms-settings: address opens: only what the table has, since the address may come from anywhere. Another page gives
+ * the Control Panel, as Windows shows the first page of Settings then. NULL: no such address. */
+static const WCHAR *settings_command(const WCHAR *address)
+{
+    size_t i, len;
+
+    if (*address == '"') address++;
+    if (wcsnicmp(address, L"ms-settings:", 12)) return NULL;
+    address += 12;
+    len = wcscspn(address, L"?&/ \"");
+    for (i = 0; i < ARRAY_SIZE(settings_pages); i++)
+        if (wcslen(settings_pages[i].page) == len && !wcsnicmp(settings_pages[i].page, address, len)) return settings_pages[i].command;
+    return L"";
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpszCmdLine, INT nCmdShow)
 {
+    const WCHAR *command;
+
     InitCommonControls();
+    if ((command = settings_command(lpszCmdLine))) lpszCmdLine = (WCHAR *)command;
 
     /* no parameters: the Control Panel folder in Explorer, like Windows */
     if (!*lpszCmdLine) {
