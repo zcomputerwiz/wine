@@ -4286,6 +4286,48 @@ static void swapchain_gl_show_scene(struct wined3d_swapchain *swapchain, struct 
     swapchain->dcomp_drawable_used = TRUE;
 }
 
+/* A present with the swap effect COPY that changes a part of the window. After a swap the drawable's other parts are undefined, and
+ * what GDI draws lies behind the drawable's picture. So the front buffer's texture keeps what the window shows, from the first such
+ * present on: it gets the part, and the drawable gets all of it. The first time it is filled from the back buffer, which a COPY
+ * leaves alone. FALSE: not possible, nothing was done. ponytail: GL only, the Vulkan side still uses GDI. */
+static bool swapchain_gl_blit_partial(struct wined3d_swapchain *swapchain, struct wined3d_context *context,
+        const RECT *src_rect, const RECT *dst_rect)
+{
+    struct wined3d_texture *back = swapchain->back_buffers[0], *front = swapchain->front_buffer;
+    struct wined3d_blitter *blitter = swapchain->device->blitter;
+    RECT all = {0, 0, front->resource.width, front->resource.height}, client;
+    bool scaled;
+
+    GetClientRect(swapchain->win_handle, &client);
+    if (back->resource.multisample_type || !EqualRect(&client, &all) || back->resource.width != front->resource.width
+            || back->resource.height != front->resource.height
+            || !wined3d_texture_prepare_location(front, 0, context, WINED3D_LOCATION_TEXTURE_RGB))
+    {
+        swapchain->front_kept = false;
+        return false;
+    }
+
+    wined3d_texture_load_location(back, 0, context, WINED3D_LOCATION_TEXTURE_RGB);
+    if (!swapchain->front_kept)
+        blitter->ops->blitter_blit(blitter, WINED3D_BLIT_OP_COLOR_BLIT, context, back, 0, WINED3D_LOCATION_TEXTURE_RGB,
+                &all, front, 0, WINED3D_LOCATION_TEXTURE_RGB, &all, NULL, WINED3D_TEXF_NONE, NULL);
+    swapchain->front_kept = true;
+    /* a present leaves only the drawable marked as valid; a blit to a part loads the rest first */
+    wined3d_texture_validate_location(front, 0, WINED3D_LOCATION_TEXTURE_RGB);
+
+    scaled = src_rect->right - src_rect->left != dst_rect->right - dst_rect->left
+            || src_rect->bottom - src_rect->top != dst_rect->bottom - dst_rect->top;
+    blitter->ops->blitter_blit(blitter, WINED3D_BLIT_OP_COLOR_BLIT, context, back, 0, WINED3D_LOCATION_TEXTURE_RGB,
+            src_rect, front, 0, WINED3D_LOCATION_TEXTURE_RGB, dst_rect, NULL,
+            scaled ? WINED3D_TEXF_LINEAR : WINED3D_TEXF_NONE, NULL);
+    /* the back buffer's drawable: the front buffer's is GL_FRONT */
+    wined3d_texture_validate_location(back, 0, WINED3D_LOCATION_DRAWABLE);
+    blitter->ops->blitter_blit(blitter, WINED3D_BLIT_OP_COLOR_BLIT, context, front, 0, WINED3D_LOCATION_TEXTURE_RGB,
+            &all, back, 0, WINED3D_LOCATION_DRAWABLE, &all, NULL, WINED3D_TEXF_NONE, NULL);
+    wined3d_texture_invalidate_location(back, 0, WINED3D_LOCATION_DRAWABLE);
+    return true;
+}
+
 static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         const RECT *src_rect, const RECT *dst_rect, unsigned int swap_interval, uint32_t flags)
 {
@@ -4294,6 +4336,7 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
     const struct wined3d_gl_info *gl_info;
     struct wined3d_context_gl *context_gl;
     struct wined3d_context *context;
+    bool partial;
 
     context = context_acquire(swapchain->device, swapchain->front_buffer, 0);
     context_gl = wined3d_context_gl(context);
@@ -4366,9 +4409,15 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         }
         goto frame_done;
     }
-    if (context_gl->dc == wined3d_device_gl(swapchain->device)->backup_dc
-            || (pixel_format->swap_method != WGL_SWAP_COPY_ARB
-            && swapchain_present_is_partial_copy(swapchain, dst_rect)))
+    partial = pixel_format->swap_method != WGL_SWAP_COPY_ARB && swapchain_present_is_partial_copy(swapchain, dst_rect);
+    if (context_gl->dc != wined3d_device_gl(swapchain->device)->backup_dc && (partial || swapchain->front_kept)
+            && !(flags & (WINED3D_PRESENT_CLEAR | WINED3D_PRESENT_CLEAR_ONLY))
+            && swapchain_gl_blit_partial(swapchain, context, src_rect, dst_rect))
+    {
+        swapchain_gl_set_swap_interval(swapchain, context_gl, swap_interval);
+        context_gl->gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
+    }
+    else if (context_gl->dc == wined3d_device_gl(swapchain->device)->backup_dc || partial)
     {
         if (flags & WINED3D_PRESENT_CLEAR)
         {
@@ -5985,6 +6034,7 @@ HRESULT CDECL wined3d_swapchain_resize_buffers(struct wined3d_swapchain *swapcha
         if (wined3d_texture_decref(swapchain->front_buffer))
             ERR("Something's still holding the front buffer (%p).\n", swapchain->front_buffer);
         swapchain->front_buffer = new_texture;
+        swapchain->front_kept = false;
 
         if (!(swapchain->device->wined3d->flags & WINED3D_NO3D))
         {
