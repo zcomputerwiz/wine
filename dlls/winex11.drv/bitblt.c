@@ -1916,6 +1916,10 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
 #endif /* HAVE_LIBXSHAPE */
     }
 
+    /* Nothing has been drawn yet: the X window has no background and keeps showing what lies behind it, as on Windows (BGFX-73). A
+     * window with alpha has no such picture of its own. */
+    if (!window_surface->drawn && !surface->keep_alpha && !alpha_mask) return TRUE;
+
     if (!put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
         XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
                    dirty->top, rect->left + dirty->left, rect->top + dirty->top,
