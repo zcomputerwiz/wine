@@ -2324,6 +2324,7 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
         if (hwnd && info->active_in_background == full_hwnd && full_hwnd == NtUserGetForegroundWindow())
         {
             info->active_in_background = 0;
+            send_message( hwnd, WM_NCACTIVATE, TRUE, 0 );  /* its title bar was drawn as an inactive one's */
             activation = ++info->foreground_activations;
             notify = get_activation_notice( hwnd, &notice );
         }

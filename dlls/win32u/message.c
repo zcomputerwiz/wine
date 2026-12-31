@@ -2970,9 +2970,9 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
          */
         send_parent_notify( msg->hwnd, msg->message, 0, msg->pt );
 
-        /* Activate the window if needed */
+        /* Activate the window if needed; also one that became this thread's active window while another program was in front */
 
-        if (msg->hwnd != info.hwndActive)
+        if (msg->hwnd != info.hwndActive || msg->hwnd != NtUserGetForegroundWindow())
         {
             HWND hwndTop = NtUserGetAncestor( msg->hwnd, GA_ROOT );
 
