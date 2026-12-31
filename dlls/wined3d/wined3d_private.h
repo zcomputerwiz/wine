@@ -4148,6 +4148,7 @@ struct wined3d_swapchain
     unsigned int max_frame_latency;
     HANDLE frame_latency_semaphore;
     unsigned int current_buffer_index;
+    bool front_kept;    /* CS: the front buffer's texture has what the window shows (swapchain_gl_blit_partial) */
 
     /* Performance tracking */
     LARGE_INTEGER last_present_time;
