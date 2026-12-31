@@ -4161,12 +4161,21 @@ static void use_shared_drive_c( char **unix_name )
     static const char drive[] = "/dosdevices/c:/";
     size_t len = strlen( config_dir );
     const char *leaf;
+    struct stat st;
     char *path;
 
     if (strncmp( *unix_name, config_dir, len ) || strncmp( *unix_name + len, drive, sizeof(drive) - 1 )) return;
     leaf = *unix_name + len + sizeof(drive) - 1;
     leaf += strspn( leaf, "/" );
-    if (!*leaf || strchr( leaf, '/' ) || asprintf( &path, "%s%s%s", sysrun_shared_prefix, drive, leaf ) < 0) return;
+    len = strcspn( leaf, "/" );
+    if (!len || leaf[len + strspn( leaf + len, "/" )]) return;
+    if (asprintf( &path, "%s%s%.*s", sysrun_shared_prefix, drive, (int)len, leaf ) < 0) return;
+    /* a file or a link has the name, which get_drive_prefix() does not count: somebody else's link must not be followed */
+    if (!lstat( path, &st ))
+    {
+        free( path );
+        return;
+    }
     free( *unix_name );
     *unix_name = path;
 }
@@ -4407,9 +4416,13 @@ static NTSTATUS nt_to_unix_file_name( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *n
         else
         {
             struct stat st;
+            int len;
 
+            for (len = 0; len < name_len && name[len] != '\\'; len++) /* nothing */;
+            /* (a new name as well: use_shared_drive_c() wants it in full) */
             if (sysrun_other_prefix && !fstat( root_fd, &st ) && st.st_dev == drive_c_root.dev && st.st_ino == drive_c_root.ino &&
-                get_drive_prefix( 'c', name, name_len ) != config_dir)
+                (get_drive_prefix( 'c', name, name_len ) != config_dir ||
+                 (sysrun_shared_prefix && len && len <= MAX_DIR_ENTRY_LEN && !is_in_drive_c( config_dir, name, len, FALSE ))))
             {
                 if (needs_close) close( root_fd );
                 free( unix_name );
