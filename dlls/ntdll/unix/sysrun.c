@@ -88,6 +88,38 @@ static gid_t get_system_gid(void)
     return gid;
 }
 
+const char *sysrun_other_prefix = NULL;
+const char *sysrun_user_name = NULL;
+
+/* A user's programs have ~/.wine as their prefix, whose drive C has links to the machine's folders, and the programs with the system
+ * role in the user's session (elevated ones, services.exe, the broker) have the machine root. Each finds the rest in the other one
+ * (get_drive_prefix in file.c). Nothing opens more than before: the server opens a name in the user's prefix with the user's rights,
+ * whoever asks, and the machine root's modes hold for the user. Session 0 has no other prefix. */
+void sysrun_init_other_prefix(void)
+{
+    struct wex_sysrun_conf conf;
+    char root[PATH_MAX], *user = NULL, *dir = NULL;
+    struct passwd *pwd;
+    struct stat st;
+
+    if (!getuid() || !(pwd = getpwuid( getuid() )) || pwd->pw_dir[0] != '/' || !pwd->pw_name[0]) return;
+    if (!wex_sysrun_conf_load( SYSRUN_CONF, &conf ) ||
+        wex_sysrun_conf_get( &conf, "machine_root", root, sizeof(root) ) != WEX_SYSRUN_CONF_VALUE || root[0] != '/') return;
+    if (asprintf( &user, "%s/.wine", pwd->pw_dir ) < 0) return;
+    if (!strcmp( config_dir, user )) sysrun_other_prefix = strdup( root );
+    else if (!strcmp( config_dir, root ) && asprintf( &dir, "%s/drive_c/users/%s", user, pwd->pw_name ) >= 0)
+    {
+        if (!stat( dir, &st ) && S_ISDIR( st.st_mode ) && st.st_uid == getuid())
+        {
+            sysrun_user_name = strdup( pwd->pw_name );
+            sysrun_other_prefix = user;
+            user = NULL;
+        }
+        free( dir );
+    }
+    free( user );
+}
+
 /* does this process run with the system group as its effective group? */
 BOOL sysrun_client_is_system(void)
 {
