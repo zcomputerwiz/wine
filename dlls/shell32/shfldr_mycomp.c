@@ -677,7 +677,15 @@ static HRESULT WINAPI ISF_MyComputer_fnGetDisplayNameOf (IShellFolder2 *iface,
             _ILSimpleGetTextW (pidl, pszPath, MAX_PATH);    /* append my own path */
 
             /* long view "lw_name (C:)", or "Local Disk (C:)" and the like without a label */
-            if (!(dwFlags & SHGDN_FORPARSING))
+            if ((dwFlags & SHGDN_FOREDITING) && !(dwFlags & SHGDN_FORPARSING))
+            {
+                WCHAR label[MAX_PATH];
+
+                /* only the name itself */
+                if (!GetVolumeInformationW (pszPath, label, ARRAY_SIZE(label), NULL, NULL, NULL, NULL, 0)) label[0] = 0;
+                lstrcpyW (pszPath, label);
+            }
+            else if (!(dwFlags & SHGDN_FORPARSING))
             {
                 WCHAR wszDrive[32 /* label */ + 6 /* ' (C:)'\0 */] = {0};
 
@@ -745,9 +753,20 @@ static HRESULT WINAPI ISF_MyComputer_fnSetNameOf (
                LPCOLESTR lpName, DWORD dwFlags, LPITEMIDLIST * pPidlOut)
 {
     IMyComputerFolderImpl *This = impl_from_IShellFolder2(iface);
-    FIXME ("(%p)->(%p,pidl=%p,%s,%lu,%p)\n", This,
+    WCHAR root[4];
+
+    TRACE ("(%p)->(%p,pidl=%p,%s,%lu,%p)\n", This,
            hwndOwner, pidl, debugstr_w (lpName), dwFlags, pPidlOut);
-    return E_FAIL;
+
+    if (pPidlOut) *pPidlOut = NULL;
+    if (!_ILIsDrive (pidl) || !lpName || !_ILSimpleGetTextW (pidl, root, ARRAY_SIZE(root)))
+    {
+        FIXME ("only drives can be renamed\n");
+        return E_FAIL;
+    }
+    if (!set_drive_label (hwndOwner, root, lpName)) return E_FAIL;
+    if (pPidlOut && !(*pPidlOut = ILClone (pidl))) return E_OUTOFMEMORY;
+    return S_OK;
 }
 
 static HRESULT WINAPI ISF_MyComputer_fnGetDefaultSearchGUID(IShellFolder2 *iface, GUID *guid)

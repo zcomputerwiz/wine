@@ -92,6 +92,59 @@ static void show_message(HWND hwnd, const WCHAR *root, UINT text_id, UINT title_
     MessageBoxW(IsWindow(hwnd) ? hwnd : NULL, text, title, flags);
 }
 
+struct label_work
+{
+    const WCHAR *root, *label;
+    DWORD err;
+};
+
+static DWORD CALLBACK label_thread(void *arg)
+{
+    struct label_work *work = arg;
+
+    work->err = SetVolumeLabelW(work->root, work->label) ? ERROR_SUCCESS : GetLastError();
+    return 0;
+}
+
+/* The mount manager asks all windows to let go of the disk before it is renamed, this thread's too: they answer meanwhile. */
+static DWORD change_label(const WCHAR *root, const WCHAR *label)
+{
+    struct label_work work = { root, label, ERROR_NOT_ENOUGH_MEMORY };
+    HANDLE thread = CreateThread(NULL, 0, label_thread, &work, 0, NULL);
+    MSG msg;
+
+    if (!thread) return work.err;
+    while (MsgWaitForMultipleObjects(1, &thread, FALSE, INFINITE, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1)
+        PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    CloseHandle(thread);
+    return work.err;
+}
+
+/* Gives a drive another name, and says why when that does not work. The name that Windows shows is asked for again at once by the caller, so
+ * the new one is waited for: the mount manager hears of it when the disk is mounted again. */
+BOOL set_drive_label(HWND hwnd, const WCHAR *root, const WCHAR *label)
+{
+    HCURSOR cursor = SetCursor(LoadCursorW(NULL, (const WCHAR *)IDC_WAIT));
+    DWORD err = change_label(root, label);
+    WCHAR now[64];
+    int i;
+
+    for (i = 0; !err && i < 40; i++)
+    {
+        if (GetVolumeInformationW(root, now, ARRAY_SIZE(now), NULL, NULL, NULL, NULL, 0) && !wcsicmp(now, label)) break;
+        Sleep(50);
+    }
+    SetCursor(cursor);
+    if (!err) SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, root, NULL);
+    else
+    {
+        WARN("%s, %s: %lu\n", debugstr_w(root), debugstr_w(label), err);
+        show_message(hwnd, root, err == ERROR_BUSY ? IDS_DRIVE_IN_USE : err == ERROR_ACCESS_DENIED ? IDS_DRIVE_NO_ACCESS : IDS_DRIVE_NOT_SUPPORTED,
+                     IDS_DRIVE_RENAME_TITLE, MB_OK | MB_ICONEXCLAMATION);
+    }
+    return !err;
+}
+
 /* ---- eject */
 
 struct eject_work
@@ -455,6 +508,8 @@ static INT_PTR CALLBACK drive_general_proc(HWND hwnd, UINT msg, WPARAM wparam, L
         if (GetVolumeInformationW(page->root, label, ARRAY_SIZE(label), NULL, NULL, NULL, fs, ARRAY_SIZE(fs)))
         {
             SetDlgItemTextW(hwnd, IDC_DRIVE_LABEL, label);
+            SendDlgItemMessageW(hwnd, IDC_DRIVE_LABEL, EM_LIMITTEXT, wcsicmp(fs, L"NTFS") ? 11 : 32, 0);
+            SendDlgItemMessageW(hwnd, IDC_DRIVE_LABEL, EM_SETMODIFY, FALSE, 0);
             SetDlgItemTextW(hwnd, IDC_DRIVE_FS, fs);
         }
         if (SHGetFileInfoW(page->root, 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON | SHGFI_TYPENAME))
@@ -463,6 +518,8 @@ static INT_PTR CALLBACK drive_general_proc(HWND hwnd, UINT msg, WPARAM wparam, L
             info.hIcon = (HICON)SendDlgItemMessageW(hwnd, IDC_DRIVE_ICON, STM_SETICON, (WPARAM)info.hIcon, 0);
             if (info.hIcon) DestroyIcon(info.hIcon);
         }
+        SendDlgItemMessageW(hwnd, IDC_DRIVE_LABEL, EM_SETREADONLY,
+                            GetDriveTypeW(page->root) != DRIVE_REMOVABLE && GetDriveTypeW(page->root) != DRIVE_FIXED, 0);
         if (GetDiskFreeSpaceExW(page->root, &available, &total, NULL))
         {
             page->total = total.QuadPart;
@@ -474,6 +531,20 @@ static INT_PTR CALLBACK drive_general_proc(HWND hwnd, UINT msg, WPARAM wparam, L
         GetDlgItemTextW(hwnd, IDC_DRIVE_LETTER, format, ARRAY_SIZE(format));
         swprintf(label, ARRAY_SIZE(label), format, page->root[0]);
         SetDlgItemTextW(hwnd, IDC_DRIVE_LETTER, label);
+        return TRUE;
+
+    case WM_COMMAND:
+        if (wparam == MAKEWPARAM(IDC_DRIVE_LABEL, EN_CHANGE) && SendDlgItemMessageW(hwnd, IDC_DRIVE_LABEL, EM_GETMODIFY, 0, 0))
+            SendMessageW(GetParent(hwnd), PSM_CHANGED, (WPARAM)hwnd, 0);
+        break;
+
+    case WM_NOTIFY:
+        if (((const NMHDR *)lparam)->code != PSN_APPLY) break;
+        SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, PSNRET_NOERROR);
+        if (!SendDlgItemMessageW(hwnd, IDC_DRIVE_LABEL, EM_GETMODIFY, 0, 0)) return TRUE;
+        GetDlgItemTextW(hwnd, IDC_DRIVE_LABEL, label, ARRAY_SIZE(label));
+        if (set_drive_label(hwnd, page->root, label)) SendDlgItemMessageW(hwnd, IDC_DRIVE_LABEL, EM_SETMODIFY, FALSE, 0);
+        else SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, PSNRET_INVALID_NOCHANGEPAGE);
         return TRUE;
 
     case WM_DRAWITEM:
