@@ -2270,6 +2270,41 @@ static NTSTATUS WINAPI disk_read( DEVICE_OBJECT *device, IRP *irp )
     return status;
 }
 
+static void WINAPI flush_callback( TP_CALLBACK_INSTANCE *instance, void *context )
+{
+    IRP *irp = context;
+    struct flush_volume_params params = { irp->Tail.Overlay.DriverContext[0] };
+
+    TpCallbackMayRunLong( instance );
+    irp->IoStatus.Information = 0;
+    irp->IoStatus.Status = MOUNTMGR_CALL( flush_volume, &params );
+    free( (char *)params.unix_mount );
+    IoCompleteRequest( irp, IO_NO_INCREMENT );
+}
+
+/* A slow stick takes its time, and the other drives go on meanwhile. */
+static NTSTATUS WINAPI disk_flush( DEVICE_OBJECT *device, IRP *irp )
+{
+    struct disk_device *dev = device->DeviceExtension;
+    NTSTATUS status = STATUS_SUCCESS;
+    char *unix_mount = NULL;
+
+    EnterCriticalSection( &device_section );
+    if (dev->volume && dev->volume->unix_mount && !(unix_mount = strdup( dev->volume->unix_mount ))) status = STATUS_NO_MEMORY;
+    LeaveCriticalSection( &device_section );
+    if (unix_mount)
+    {
+        irp->Tail.Overlay.DriverContext[0] = unix_mount;
+        irp->IoStatus.Status = STATUS_PENDING;
+        if (TrySubmitThreadpoolCallback( flush_callback, irp, NULL )) return STATUS_PENDING;
+        free( unix_mount );
+        status = STATUS_NO_MEMORY;
+    }
+    irp->IoStatus.Status = status;
+    IoCompleteRequest( irp, IO_NO_INCREMENT );
+    return status;
+}
+
 /* driver entry point for the harddisk driver */
 NTSTATUS WINAPI disk_driver_entry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
 {
@@ -2279,6 +2314,7 @@ NTSTATUS WINAPI disk_driver_entry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
     driver->MajorFunction[IRP_MJ_CREATE] = disk_create;
     driver->MajorFunction[IRP_MJ_CLOSE] = disk_close;
     driver->MajorFunction[IRP_MJ_READ] = disk_read;
+    driver->MajorFunction[IRP_MJ_FLUSH_BUFFERS] = disk_flush;
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = disk_ioctl;
     driver->MajorFunction[IRP_MJ_FILE_SYSTEM_CONTROL] = disk_ioctl;
     driver->MajorFunction[IRP_MJ_QUERY_VOLUME_INFORMATION] = disk_query_volume;

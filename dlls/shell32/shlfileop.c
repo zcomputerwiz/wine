@@ -95,6 +95,7 @@ typedef struct
     ULONGLONG total, done;       /* bytes, or files when they are deleted */
     ULONGLONG file_done;         /* of the file that is being copied, not in done yet */
     ULONGLONG shown_from;        /* done when the window came: its time is reckoned from there */
+    ULONGLONG flushed;           /* done when the target drive was written out last */
     WCHAR item[MAX_PATH], item_dir[MAX_PATH], target_dir[MAX_PATH];
     UINT notified;               /* files that were announced one by one (notify_file) */
     WCHAR changed[2][MAX_PATH];  /* the folders in work since: of the files, and where they go */
@@ -679,12 +680,37 @@ DWORD WINAPI Win32DeleteFileAW(LPCVOID path)
  * RETURNS
  *  ERROR_SUCCESS if successful
  */
+/* A stick may be taken out when Windows has finished with it. Linux writes later: it is told to do so now. */
+static void flush_removable_drive(const WCHAR *path)
+{
+    WCHAR root[] = L"A:\\", device[] = L"\\\\.\\A:";
+    int drive = PathGetDriveNumberW(path);
+    HANDLE file;
+
+    if (drive == -1) return;
+    root[0] += drive;
+    device[4] += drive;
+    if (GetDriveTypeW(root) != DRIVE_REMOVABLE) return;
+    file = CreateFileW(device, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE || !FlushFileBuffers(file)) WARN("%s is not written out, error %lu\n", debugstr_w(device), GetLastError());
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+}
+
+/* The progress of a copy to a stick is what is on it, not what waits in the memory. */
+static void flush_copied(FILE_OPERATION *op)
+{
+        if (op->done + op->file_done < op->flushed + 16 * 1024 * 1024) return;
+        op->flushed = op->done + op->file_done;
+        flush_removable_drive(op->target_dir);
+}
+
 static DWORD CALLBACK copy_progress(LARGE_INTEGER size, LARGE_INTEGER done, LARGE_INTEGER stream_size, LARGE_INTEGER stream_done,
                                     DWORD stream, DWORD reason, HANDLE src, HANDLE dest, void *arg)
 {
         FILE_OPERATION *op = arg;
 
         op->file_done = done.QuadPart;
+        flush_copied(op);
         return update_progress(op) ? PROGRESS_CONTINUE : PROGRESS_CANCEL;
 }
 
@@ -2238,6 +2264,8 @@ int WINAPI SHFileOperationW(LPSHFILEOPSTRUCTW lpFileOp)
             assert(0); /* Should never be here. */
     }
 
+    if (lpFileOp->wFunc == FO_COPY || lpFileOp->wFunc == FO_MOVE) flush_removable_drive(op.target_dir);
+    if (lpFileOp->wFunc != FO_COPY && flFrom.dwNumFiles) flush_removable_drive(flFrom.feFiles[0].szFullPath);
     end_progress(&op);
     notify_folder(&op, 0, NULL);
     notify_folder(&op, 1, NULL);
