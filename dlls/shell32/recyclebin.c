@@ -502,9 +502,23 @@ static BOOL get_dos_name( const WCHAR *nt_name, WCHAR out[MAX_PATH] )
     return ret;
 }
 
+/* The name of a file in the bin. The bytes that ".trashinfo" and a number take must fit after it (NAME_MAX); the real name is in the
+ * information file, so a shorter one does. */
+static int get_bin_name_len( const WCHAR *file )
+{
+    int len = lstrlenW( file );
+
+    if (WideCharToMultiByte( CP_UTF8, 0, file, len, NULL, 0, NULL, NULL ) <= 255 - 10 - 9) return len;
+    while (len && WideCharToMultiByte( CP_UTF8, 0, file, len, NULL, 0, NULL, NULL ) > 200) len--;
+    if (len && IS_HIGH_SURROGATE( file[len - 1] )) len--;
+    while (len && (file[len - 1] == ' ' || file[len - 1] == '.')) len--;
+    return len;
+}
+
 BOOL trash_file( const WCHAR *path )
 {
     WCHAR *dest = NULL, *file = PathFindFileNameW( path );
+    int namelen = get_bin_name_len( file );
     BOOL ret = TRUE;
     ULONG i, len;
     struct trash_bin bin;
@@ -524,22 +538,22 @@ BOOL trash_file( const WCHAR *path )
         ULONG infolen = lstrlenW(bin.info) + lstrlenW(file) + 21;
         WCHAR *info = malloc( infolen * sizeof(WCHAR) );
 
-        swprintf( info, infolen, L"%s\\%s.trashinfo", bin.info, file );
+        swprintf( info, infolen, L"%s\\%.*s.trashinfo", bin.info, namelen, file );
         for (i = 0; i < 1000; i++)
         {
             handle = CreateFileW( info, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, 0 );
             if (handle != INVALID_HANDLE_VALUE) break;
-            swprintf( info, infolen, L"%s\\%s-%08x.trashinfo", bin.info, file, RtlRandom( &random_seed ));
+            swprintf( info, infolen, L"%s\\%.*s-%08x.trashinfo", bin.info, namelen, file, RtlRandom( &random_seed ));
         }
         if (handle == INVALID_HANDLE_VALUE) ret = FALSE;
         else
         {
             if ((ret = write_trashinfo_file( handle, full, &bin )))
             {
-                ULONG namelen = lstrlenW(info) - lstrlenW(bin.info) - 10 /* .trashinfo */;
+                int pathlen = lstrlenW(info) - lstrlenW(bin.info) - 10 /* .trashinfo */;
                 DWORD attr = GetFileAttributesW( path );
 
-                swprintf( dest, len, L"%s%.*s", bin.files, namelen, info + lstrlenW(bin.info) );
+                swprintf( dest, len, L"%s%.*s", bin.files, pathlen, info + lstrlenW(bin.info) );
                 /* on a file system of its own nothing is copied; from another one a file that is marked as read-only could not be removed */
                 if (!bin.top[0] && (attr & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW( path, attr & ~FILE_ATTRIBUTE_READONLY );
                 ret = MoveFileExW( path, dest, bin.top[0] ? 0 : MOVEFILE_COPY_ALLOWED );
