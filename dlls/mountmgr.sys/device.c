@@ -903,7 +903,16 @@ static BOOL get_volume_device_info( struct volume *volume )
     if (!unix_device)
         return FALSE;
 
-    if (MOUNTMGR_CALL( check_device_access, volume->device->unix_device )) return FALSE;
+    switch (MOUNTMGR_CALL( check_device_access, volume->device->unix_device ))
+    {
+    case STATUS_SUCCESS:
+        break;
+    case STATUS_NO_MEDIA_IN_DEVICE:
+        volume->fs_type = FS_UNKNOWN;
+        return TRUE;
+    default:
+        return FALSE;
+    }
 
     size = 8 + strlen(unix_device) + 1;
     if (!(name = malloc( size * sizeof(WCHAR )))) return FALSE;
