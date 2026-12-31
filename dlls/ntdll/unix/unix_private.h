@@ -256,6 +256,9 @@ extern NTSTATUS load_start_exe( UNICODE_STRING *nt_name );
 extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_ARM64EC_METADATA *metadata );
 extern void start_server( BOOL debug );
 extern BOOL sysrun_client_is_system(void);
+extern const char *sysrun_other_prefix;  /* where names of drive C are looked for that this process's prefix does not have */
+extern const char *sysrun_user_name;     /* the profile's folder, when the other prefix is the user's */
+extern void sysrun_init_other_prefix(void);
 extern BOOL sysrun_client_holds_system(void);
 extern BOOL sysrun_launcher_usable(void);
 extern int sysrun_spawn( const char *mode, pid_t *pid );
