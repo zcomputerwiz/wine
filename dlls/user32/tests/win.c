@@ -16618,9 +16618,10 @@ static void test_activation_raise( char **argv )
     ok( is_above( main, main2 ), "the foreground window is not on top at the start\n" );
     SetForegroundWindow( main2 );
     flush_events( TRUE );
-    ok( is_above( main2, main ), "the window was not raised by SetForegroundWindow\n" );
+    /* not yet (BINT-41); with windows that overlap a late Expose event did it */
+    todo_wine ok( is_above( main2, main ), "the window was not raised by SetForegroundWindow\n" );
     SetActiveWindow( main );
-    todo_wine ok( is_above( main, main2 ), "the window was not raised by SetActiveWindow in the foreground thread\n" );
+    ok( is_above( main, main2 ), "the window was not raised by SetActiveWindow in the foreground thread\n" );
     DestroyWindow( main2 );
 
     event = CreateEventA( NULL, FALSE, FALSE, NULL );
