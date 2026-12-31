@@ -214,6 +214,8 @@ static int sd_has_deny( const struct security_descriptor *sd )
     return 0;
 }
 
+static void set_inherited_users( int unix_fd, mode_t users );
+
 static struct object *create_file( struct fd *root, const char *nameptr, data_size_t len,
                                    struct unicode_str nt_name, unsigned int access,
                                    unsigned int sharing, unsigned int disposition,
@@ -225,7 +227,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
     struct fd *fd;
     char *name;
     mode_t mode, wanted;
-    int stored_root, is_new = 0, in_machine = 0, open_folder = 0;
+    int stored_root, is_new = 0, in_machine = 0, open_folder = 0, in_drive_c = 0;
 
     if (!len || ((nameptr[0] == '/') ^ !root) || (nt_name.len && ((nt_name.str[0] == '\\') ^ !root)))
     {
@@ -288,7 +290,9 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
             if (slash) { saved = slash[1]; slash[1] = 0; }
             /* (with the system group: the user may not search a folder that an elevated program locked) */
             if (sysrun_fstatat( dir_fd, slash ? name : ".", &st_dir, 0 )) memset( &st_dir, 0, sizeof(st_dir) );  /* open_fd reports it */
-            if (!sd)
+            /* the root of drive C: on Windows a folder made there inherits "Authenticated Users: modify" for itself and everything in it */
+            if (!sd && sysrun_is_drive_c( &st_dir )) in_drive_c = 1;
+            else if (!sd)
                 /* BXSRV-25 (Q1), BWO-2: C:\ProgramData and the folders made there without a descriptor of their own. On
                  * Windows they inherit an entry that lets every user add files and folders, which only their maker or an
                  * administrator removes: a sticky folder that everybody may write, as setup makes ProgramData. A folder that
@@ -325,7 +329,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
 
     access = map_access( access, &file_type.mapping );
 
-    if ((open_folder || (sd && sysrun_machine_root())) && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
+    if ((open_folder || in_drive_c || (sd && sysrun_machine_root())) && disposition != FILE_OPEN && disposition != FILE_OVERWRITE)
     {
         struct stat st_old;
         int dir_fd = root ? get_unix_fd( root ) : AT_FDCWD;
@@ -347,6 +351,15 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
         else if (open_folder)
         {
             if (sysrun_is_machine_folder( &st_new )) sysrun_fchmod( unix_fd, S_ISVTX | 0777 );
+        }
+        else if (in_drive_c)
+        {
+            /* (as sd_machine_folder_bits has it for a folder whose descriptor says so) */
+            if (sysrun_is_machine_folder( &st_new ) && !sysrun_fchmod( unix_fd, S_ISGID | 0777 ))
+            {
+                set_inherited_users( unix_fd, S_IRWXO );
+                mode = (st_new.st_mode & S_IFMT) | S_ISGID | 0777;
+            }
         }
         else if (sysrun_owns_for_current( &st_new ) || (in_machine && st_new.st_uid == getuid()))
         {
@@ -650,19 +663,12 @@ mode_t sd_machine_folder_bits( const struct security_descriptor *sd, mode_t mode
  * inheritable ACEs, nothing changes. unix_fd is the folder's. */
 void sd_set_inherited_users( int unix_fd, const struct security_descriptor *sd )
 {
-#ifdef __linux__
-    static const char name[] = "system.posix_acl_default";
-    struct { unsigned int version; struct { unsigned short tag, perm; unsigned int id; } entry[64]; } posix;
     mode_t bits, users = 0, denied = 0;
-    int present, inheritable = 0, raised, owner;
+    int present, inheritable = 0;
     const struct acl *dacl;
     const struct ace *ace;
-    struct stat st;
     unsigned int i;
-    ssize_t size;
 
-    if (!sysrun_machine_root() || fstat( unix_fd, &st ) || !S_ISDIR( st.st_mode )) return;
-    if (st.st_gid != sysrun_group() && st.st_uid != getuid()) return;
     if (!(dacl = sd_get_dacl( sd, &present )) || !present) return;
     for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
     {
@@ -673,7 +679,22 @@ void sd_set_inherited_users( int unix_fd, const struct security_descriptor *sd )
         if (ace->type == ACCESS_DENIED_ACE_TYPE) denied |= bits;
         else if (ace->type == ACCESS_ALLOWED_ACE_TYPE) users |= bits & ~denied;
     }
-    if (!inheritable) return;
+    if (inheritable) set_inherited_users( unix_fd, users );
+}
+
+/* the rights of others (rwx) in the default ACL of a folder in the machine root */
+static void set_inherited_users( int unix_fd, mode_t users )
+{
+#ifdef __linux__
+    static const char name[] = "system.posix_acl_default";
+    struct { unsigned int version; struct { unsigned short tag, perm; unsigned int id; } entry[64]; } posix;
+    int raised, owner;
+    struct stat st;
+    unsigned int i;
+    ssize_t size;
+
+    if (!sysrun_machine_root() || fstat( unix_fd, &st ) || !S_ISDIR( st.st_mode )) return;
+    if (st.st_gid != sysrun_group() && st.st_uid != getuid()) return;
 
     raised = sysrun_raise_for_fd( unix_fd );
     if ((size = fgetxattr( unix_fd, name, &posix, sizeof(posix) )) >= (ssize_t)sizeof(posix.version) && posix.version == 2)
