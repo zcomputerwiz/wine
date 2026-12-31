@@ -55,7 +55,7 @@
  *       HSHELL_SYSMENU             Not implemented
  *       HSHELL_ENDTASK             Not implemented
  *       HSHELL_ACCESSIBILITYSTATE  Not implemented
- *       HSHELL_APPCOMMAND          Not implemented
+ *       HSHELL_APPCOMMAND          OK (the WH_SHELL hook, then the SHELLHOOK window)
  *       HSHELL_WINDOWREPLACED      Not implemented
  *       HSHELL_WINDOWREPLACING     Not implemented
  *     WH_FOREGROUNDIDLE            Not implemented
