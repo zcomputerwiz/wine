@@ -1373,6 +1373,26 @@ static BOOL CSignedEncodeMsg_GetParam(HCRYPTMSG hCryptMsg, DWORD dwParamType,
     return ret;
 }
 
+/* The value of a DER element, without its tag and length. FALSE when it is not one element of a definite length. */
+static BOOL get_der_value(const CRYPT_DATA_BLOB *element, CRYPT_DATA_BLOB *value)
+{
+    DWORD len, count, i;
+
+    if (element->cbData < 2 || (element->pbData[0] & 0x1f) == 0x1f) return FALSE;
+    value->pbData = element->pbData + 2;
+    value->cbData = element->cbData - 2;
+    len = element->pbData[1];
+    if (len & 0x80)
+    {
+        count = len & 0x7f;
+        if (!count || count > sizeof(len) || count > value->cbData) return FALSE;
+        for (i = len = 0; i < count; i++) len = (len << 8) | value->pbData[i];
+        value->pbData += count;
+        value->cbData -= count;
+    }
+    return len == value->cbData;
+}
+
 static BOOL CSignedEncodeMsg_Update(HCRYPTMSG hCryptMsg, const BYTE *pbData,
  DWORD cbData, BOOL fFinal)
 {
@@ -1408,8 +1428,14 @@ static BOOL CSignedEncodeMsg_Update(HCRYPTMSG hCryptMsg, const BYTE *pbData,
             else
                 ret = TRUE;
             if (ret)
-                ret = CSignedMsgData_Update(&msg->msg_data, pbData, cbData,
+            {
+                CRYPT_DATA_BLOB content = { cbData, (BYTE *)pbData }, value;
+
+                /* the digest is that of the content's value, as in CDecodeMsg_FinalizeSignedContent */
+                if (!msg->innerOID || !strcmp(msg->innerOID, szOID_RSA_data) || !get_der_value(&content, &value)) value = content;
+                ret = CSignedMsgData_Update(&msg->msg_data, value.pbData, value.cbData,
                  fFinal, Sign);
+            }
             msg->base.state = MsgStateFinalized;
         }
     }
@@ -2449,26 +2475,6 @@ static BOOL CDecodeMsg_FinalizeEnvelopedContent(CDecodeMsg *msg,
          &msg->u.enveloped_data.data->encryptedContentInfo.encryptedContent;
 
     return CRYPT_ConstructBlob(&msg->u.enveloped_data.content, content);
-}
-
-/* The value of a DER element, without its tag and length. FALSE when it is not one element of a definite length. */
-static BOOL get_der_value(const CRYPT_DATA_BLOB *element, CRYPT_DATA_BLOB *value)
-{
-    DWORD len, count, i;
-
-    if (element->cbData < 2 || (element->pbData[0] & 0x1f) == 0x1f) return FALSE;
-    value->pbData = element->pbData + 2;
-    value->cbData = element->cbData - 2;
-    len = element->pbData[1];
-    if (len & 0x80)
-    {
-        count = len & 0x7f;
-        if (!count || count > sizeof(len) || count > value->cbData) return FALSE;
-        for (i = len = 0; i < count; i++) len = (len << 8) | value->pbData[i];
-        value->pbData += count;
-        value->cbData -= count;
-    }
-    return len == value->cbData;
 }
 
 static BOOL CDecodeMsg_FinalizeSignedContent(CDecodeMsg *msg,
