@@ -2730,13 +2730,14 @@ static BOOL bluez_auth_agent_ctx_have_event( struct bluez_auth_agent_ctx *ctx,
 /* Dispatches one message, or waits until there is something to do. Returns FALSE when the connection is closed and all has been dispatched. */
 static BOOL bluez_dbus_process( DBusConnection *connection )
 {
-    BOOL dispatched = p_dbus_connection_get_dispatch_status( connection ) != DBUS_DISPATCH_COMPLETE;
+    DBusDispatchStatus status = p_dbus_connection_get_dispatch_status( connection );
     struct pollfd fds[2] = { { wake_pipe[0], POLLIN }, { -1, POLLIN } };
     char buffer[64];
 
-    if (!p_dbus_connection_read_write_dispatch( connection, 0 )) return FALSE;
+    /* without memory libdbus waits for so long before the next try */
+    if (!p_dbus_connection_read_write_dispatch( connection, status == DBUS_DISPATCH_NEED_MEMORY ? 100 : 0 )) return FALSE;
     /* the message may have made an event, which the caller has to look for first */
-    if (dispatched || p_dbus_connection_get_dispatch_status( connection ) != DBUS_DISPATCH_COMPLETE) return TRUE;
+    if (status != DBUS_DISPATCH_COMPLETE || p_dbus_connection_get_dispatch_status( connection ) != DBUS_DISPATCH_COMPLETE) return TRUE;
 
     if (!p_dbus_connection_get_unix_fd( connection, &fds[1].fd )) fds[1].fd = -1;
     if (p_dbus_connection_has_messages_to_send( connection )) fds[1].events |= POLLOUT;

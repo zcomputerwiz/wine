@@ -67,7 +67,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(hid);
 static pthread_mutex_t sdl_cs = PTHREAD_MUTEX_INITIALIZER;
 static int sdl_wake_pipe[2] = {-1, -1};  /* wakes the idle wait of sdl_bus_wait */
 static int sdl_device_watch = -1;        /* tells of new device files, -1 if SDL has to be asked all the time */
-static LONGLONG sdl_look_from, sdl_look_until; /* a device file is new: SDL is asked for new devices then, CLOCK_MONOTONIC in ms */
+static LONGLONG sdl_first_change, sdl_look_from, sdl_look_until; /* a device file is new: SDL is asked for new devices then, CLOCK_MONOTONIC in ms */
 static const struct bus_options *options;
 
 static void *sdl_handle = NULL;
@@ -1085,6 +1085,7 @@ static void process_device_event(SDL_Event *event)
 /* From the last change to a device file until SDL is asked, and for how long. udev's rules run first, and logind gives the user access. Without udev
  * SDL opens a new file once, and does not try again. */
 #define SDL_LOOK_DELAY 500
+#define SDL_LOOK_LATEST 3000  /* from the first of many changes */
 #define SDL_LOOK_TIME  5000
 
 static LONGLONG monotonic_ms(void)
@@ -1306,8 +1307,10 @@ static int sdl_next_event(SDL_Event *event)
     }
     else if ((fds[1].revents & POLLIN) && sdl_devices_changed())
     {
-        sdl_look_from = monotonic_ms() + SDL_LOOK_DELAY;
-        sdl_look_until = sdl_look_from + SDL_LOOK_TIME;
+        now = monotonic_ms();
+        if (now >= sdl_look_from) sdl_first_change = now;
+        sdl_look_from = min(now + SDL_LOOK_DELAY, sdl_first_change + SDL_LOOK_LATEST);
+        sdl_look_until = now + SDL_LOOK_DELAY + SDL_LOOK_TIME;
     }
     return 0;
 }
