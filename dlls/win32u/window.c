@@ -3175,6 +3175,7 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
 
         if (!(hdc = NtGdiCreateCompatibleDC( 0 ))) goto done;
         window_surface_lock( surface );
+        surface->drawn = TRUE;
         NtGdiSelectBitmap( hdc, surface->color_bitmap );
 
         if (dirty) intersect_rect( &rect, &rect, dirty );

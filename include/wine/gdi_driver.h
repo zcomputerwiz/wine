@@ -331,6 +331,7 @@ struct window_surface
     HBITMAP                            shape_bitmap; /* bitmap for the surface shape (1bpp) */
     HBITMAP                            color_bitmap; /* bitmap for the surface colors */
     BOOL                               clear;        /* its colors were transparent at first (a sheet of glass), not white; constant */
+    BOOL                               drawn;        /* something has been drawn; before that Windows shows what lies behind the window */
     /* driver-specific fields here */
 };
 

@@ -504,6 +504,7 @@ struct windrv_physdev
     struct dibdrv_physdev *dibdrv;
     struct window_surface *surface;
     UINT lock_count;
+    RECT undrawn_bounds;  /* bounds of a surface that nothing has been drawn to, while it is locked */
 };
 
 static const struct gdi_dc_funcs window_driver;
@@ -528,6 +529,12 @@ static inline void lock_surface( struct windrv_physdev *dev )
             (surface->composer && surface->composer != surface->hwnd)) surface->composer = composer;
         if (IsRectEmpty( dev->dibdrv->bounds ) || !surface->draw_start_ticks)
             surface->draw_start_ticks = NtGetTickCount();
+        if (!surface->drawn)
+        {
+            /* what is in the bounds after this comes from drawing, not from an exposure */
+            dev->undrawn_bounds = surface->bounds;
+            reset_bounds( &surface->bounds );
+        }
     }
 }
 
@@ -538,6 +545,15 @@ static inline void unlock_surface( struct windrv_physdev *dev )
     if (!--dev->lock_count)
     {
         DWORD ticks = NtGetTickCount() - surface->draw_start_ticks;
+        if (!surface->drawn)
+        {
+            if (IsRectEmpty( &surface->bounds )) surface->bounds = dev->undrawn_bounds;
+            else
+            {
+                surface->drawn = TRUE;
+                surface->bounds = surface->rect;  /* the driver has none of it yet */
+            }
+        }
         window_surface_unlock( surface );
         if (ticks > FLUSH_PERIOD) window_surface_flush( dev->surface );
     }

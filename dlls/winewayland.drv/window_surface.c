@@ -383,6 +383,9 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface, 
     HRGN dwm_opaque_region = NULL;
     uint32_t buffer_format;
     BOOL dwm_alpha = wws->dwm_alpha || wayland_window_dwm_alpha(window_surface->hwnd);
+    /* Nothing has been drawn yet: a transparent picture, as Windows shows what lies behind such a window. The surface is there, for the
+     * mouse and for what is attached to it. Chromium's menus showed a white or black rectangle first (BGFX-73). */
+    BOOL undrawn = !window_surface->drawn && !wws->layered;
 
     surface_damage_region = NtGdiCreateRectRgn(rect->left + dirty->left, rect->top + dirty->top,
                                                rect->left + dirty->right, rect->top + dirty->bottom);
@@ -392,7 +395,7 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface, 
         goto done;
     }
 
-    buffer_format = (shape_bits || wws->layered || dwm_alpha) ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888;
+    buffer_format = (shape_bits || wws->layered || dwm_alpha || undrawn) ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888;
     if (wws->wayland_buffer_queue->format != buffer_format)
     {
         int width = wws->wayland_buffer_queue->width;
@@ -409,6 +412,15 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface, 
     if (!shm_buffer)
     {
         ERR("failed to acquire Wayland SHM buffer, returning\n");
+        goto done;
+    }
+
+    if (undrawn)
+    {
+        memset(shm_buffer->map_data, 0, shm_buffer->map_size);
+        NtGdiSetRectRgn(shm_buffer->damage_region, 0, 0, 0, 0);
+        flushed = set_window_surface_contents(window_surface->hwnd, shm_buffer, surface_damage_region, NULL);
+        wl_display_flush(process_wayland.wl_display);
         goto done;
     }
 

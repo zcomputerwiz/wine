@@ -365,6 +365,11 @@ static BOOL scaled_surface_flush( struct window_surface *window_surface, const R
 
     window_surface_lock( surface->target_surface );
     add_bounds_rect( &surface->target_surface->bounds, &dst );
+    if (surface->header.drawn && !surface->target_surface->drawn)
+    {
+        surface->target_surface->drawn = TRUE;
+        surface->target_surface->bounds = surface->target_surface->rect;
+    }
     window_surface_unlock( surface->target_surface );
 
     if (shape_changed)
@@ -785,6 +790,7 @@ void window_surface_copy_bits( struct window_surface *surface, struct window_sur
     char *dst, *src;
 
     if (surface == previous || surface == &dummy_surface || previous == &dummy_surface) return;
+    if (previous->drawn) surface->drawn = TRUE;
     if (surface->clear && !previous->clear)  /* the window has become glass: it does not keep what was opaque, nor does the driver */
     {
         window_surface_all_dirty( surface );
