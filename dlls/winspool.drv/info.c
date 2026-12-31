@@ -7125,8 +7125,10 @@ static BOOL WINSPOOL_EnumPrinterDrivers(LPWSTR pName, LPCWSTR pEnvironment,
 
     hkeyDrivers = WINSPOOL_OpenDriverReg(pEnvironment);
     if(!hkeyDrivers) {
-        ERR("Can't open Drivers key\n");
-        return FALSE;
+        /* nobody has installed a driver yet, and an ordinary user cannot make the key (B364) */
+        TRACE("no Drivers key\n");
+        *pcbNeeded = data_offset;
+        return TRUE;
     }
 
     if(RegQueryInfoKeyA(hkeyDrivers, NULL, NULL, NULL, pcFound, NULL, NULL,
