@@ -155,6 +155,11 @@ struct drive_operation_params
     BOOL result;
 };
 
+struct flush_volume_params
+{
+    const char *unix_mount;
+};
+
 struct detect_ports_params
 {
     char *names;
@@ -211,6 +216,7 @@ enum mountmgr_funcs
     unix_cdrom_ioctl,
     unix_dismount,
     unix_drive_operation,
+    unix_flush_volume,
     unix_detect_serial_ports,
     unix_detect_parallel_ports,
     unix_set_shell_folder,

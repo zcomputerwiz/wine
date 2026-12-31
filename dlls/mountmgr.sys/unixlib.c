@@ -690,6 +690,27 @@ static NTSTATUS get_shell_folder( void *args )
     return status;
 }
 
+/* writes out what is still to be written to the file system of a drive */
+static NTSTATUS flush_volume( void *args )
+{
+    const struct flush_volume_params *params = args;
+    NTSTATUS status = STATUS_SUCCESS;
+    char *path = NULL;
+    int fd;
+
+    if (params->unix_mount[0] != '/' && !(path = get_dosdevices_path( params->unix_mount ))) return STATUS_NO_MEMORY;
+    fd = open( path ? path : params->unix_mount, O_RDONLY );
+    free( path );
+    if (fd == -1) return errno_to_status( errno );
+#ifdef __linux__
+    if (syncfs( fd ) == -1) status = errno_to_status( errno );
+#else
+    sync();
+#endif
+    close( fd );
+    return status;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     run_loop,
@@ -708,6 +729,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     cdrom_ioctl,
     dismount,
     drive_operation,
+    flush_volume,
     detect_serial_ports,
     detect_parallel_ports,
     set_shell_folder,
