@@ -2212,7 +2212,7 @@ static unsigned int get_drives_info( struct file_identity info[MAX_DOS_DRIVES] )
             char *other = NULL;
             size_t other_len = 0;
 
-            /* an elevated program has the drives of the user's session (get_drive_prefix) */
+            /* an elevated program has the drives of the user's session as well (get_drive_prefix) */
             if (sysrun_user_name && asprintf( &other, "%s/dosdevices/a:", sysrun_other_prefix ) != -1) other_len = strlen(other) - 2;
             else other = NULL;
             p = buffer + strlen(buffer) - 2;
@@ -2221,7 +2221,7 @@ static unsigned int get_drives_info( struct file_identity info[MAX_DOS_DRIVES] )
             {
                 *p = 'a' + i;
                 if (other) other[other_len] = 'a' + i;
-                if ((other && i != 2 && i != 25 && !stat( other, &st )) || !stat( buffer, &st ))
+                if (!stat( buffer, &st ) || (other && i != 2 && i != 25 && !stat( other, &st )))
                 {
                     cache[i].dev = st.st_dev;
                     cache[i].ino = st.st_ino;
@@ -2667,7 +2667,7 @@ static NTSTATUS init_cached_dir_data( struct dir_data **data_ret, int fd, const 
         free_dir_data( data );
         return status;
     }
-    if (sysrun_other_prefix && !fstat( fd, &st ) && st.st_dev == drive_c_root.dev && st.st_ino == drive_c_root.ino)
+    if (sysrun_other_prefix && (!data->count || has_wildcard( mask )) && !fstat( fd, &st ) && st.st_dev == drive_c_root.dev && st.st_ino == drive_c_root.ino)
         append_other_drive_c( data, mask );
 
     if (mask)
@@ -4074,16 +4074,19 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
 }
 
 
-/* compares a part of a path with a name in ASCII, or in the Unix character set, without case */
+/* compares a part of a path with a name in ASCII, or in the Unix character set, without case; it can be the short name */
 static BOOL is_path_element( const WCHAR *name, int len, const char *str )
 {
-    WCHAR buffer[MAX_DIR_ENTRY_LEN + 1];
+    WCHAR buffer[MAX_DIR_ENTRY_LEN + 1], short_name[13];
     int size = ntdll_umbstowcs( str, strlen(str), buffer, ARRAY_SIZE(buffer) );
 
-    return size == len && !wcsnicmp( name, buffer, len );
+    if (size == len && !wcsnicmp( name, buffer, len )) return TRUE;
+    return len > 4 && len <= 12 && name[4] == '~' &&
+           hash_short_file_name( buffer, size, short_name ) == len && !wcsnicmp( name, short_name, len );
 }
 
-/* is there such a name in the root of drive C of a prefix? */
+/* is there such a name in the root of drive C of a prefix? A link is no folder: an elevated program would look at what it leads to with
+ * the system group (get_file_info), and the user can make one that leads anywhere */
 static BOOL is_in_drive_c( const char *prefix, const WCHAR *name, int len, BOOL dir_only )
 {
     struct stat st;
@@ -4093,7 +4096,7 @@ static BOOL is_in_drive_c( const char *prefix, const WCHAR *name, int len, BOOL 
 
     if (!(path = malloc( strlen(prefix) + sizeof("/dosdevices/c:") + 2 * MAX_DIR_ENTRY_LEN + 3 ))) return FALSE;
     pos = sprintf( path, "%s/dosdevices/c:", prefix );
-    if (!find_file_in_dir( AT_FDCWD, path, pos, name, len, FALSE )) ret = !dir_only || (!stat( path, &st ) && S_ISDIR( st.st_mode ));
+    if (!find_file_in_dir( AT_FDCWD, path, pos, name, len, FALSE )) ret = !dir_only || (!lstat( path, &st ) && S_ISDIR( st.st_mode ));
     free( path );
     return ret;
 }
@@ -4106,7 +4109,7 @@ static BOOL is_in_drive_c( const char *prefix, const WCHAR *name, int len, BOOL 
  * - C:\users\NAME is the user's own folder for the elevated programs as well.
  * - A folder in the root of C: that is not in this process's prefix but in the other one is taken from there. Folders only: a file that a
  *   user puts there (C:\Program.exe) must not be found by an elevated program that is started with an unquoted path.
- * - The drives of the session (sticks, second disks) are in the user's prefix.
+ * - The drives of the session (sticks, second disks) are in the user's prefix. A letter that the machine has comes first.
  */
 static const char *get_drive_prefix( WCHAR drive, const WCHAR *name, int name_len )
 {
@@ -4121,10 +4124,12 @@ static const char *get_drive_prefix( WCHAR drive, const WCHAR *name, int name_le
 
     if (drive != 'c')
     {
-        if (!sysrun_user_name || asprintf( &path, "%s/dosdevices/%c::", sysrun_other_prefix, (char)drive ) < 0) return config_dir;
-        found = !lstat( path, &st );
-        path[strlen(path) - 1] = 0;
-        if (!found) found = !lstat( path, &st );
+        /* the same order as in get_drives_info() */
+        if (!sysrun_user_name || asprintf( &path, "%s/dosdevices/%c:", config_dir, (char)drive ) < 0) return config_dir;
+        found = !stat( path, &st );
+        free( path );
+        if (found || asprintf( &path, "%s/dosdevices/%c:", sysrun_other_prefix, (char)drive ) < 0) return config_dir;
+        found = !stat( path, &st );
         free( path );
         return found ? sysrun_other_prefix : config_dir;
     }
@@ -4164,9 +4169,9 @@ static void append_other_drive_c( struct dir_data *data, const UNICODE_STRING *m
 
             if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
             len = ntdll_umbstowcs( de->d_name, strlen(de->d_name), nameW, ARRAY_SIZE(nameW) );
-            if (len <= 0 || len == ARRAY_SIZE(nameW)) continue;
+            if (len <= 0 || len == ARRAY_SIZE(nameW) || nameW[len - 1] == '?') continue;  /* no reparse points */
             strcpy( path + pos, de->d_name );
-            if (stat( path, &st ) || !S_ISDIR( st.st_mode ) || is_in_drive_c( config_dir, nameW, len, FALSE )) continue;
+            if (lstat( path, &st ) || !S_ISDIR( st.st_mode ) || is_in_drive_c( config_dir, nameW, len, FALSE )) continue;
             if (!append_entry( data, de->d_name, NULL, mask )) break;
             /* the entry is looked at by its name in the folder that is listed: this one by its full name */
             if (data->count > count && !(data->names[count].unix_name = add_dir_data_nameA( data, path )))
@@ -4300,6 +4305,26 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
 }
 
 
+/* A name relative to C:\ that is in the other prefix: makes it a full one. */
+static NTSTATUS make_drive_c_name( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name )
+{
+    static const WCHAR drive_cW[] = {'\\','?','?','\\','C',':','\\'};
+    UNICODE_STRING *name = attr->ObjectName;
+    WCHAR *buffer;
+
+    if (name->Length > 0xfff0 - sizeof(drive_cW)) return STATUS_NAME_TOO_LONG;
+    if (!(buffer = malloc( sizeof(drive_cW) + name->Length ))) return STATUS_NO_MEMORY;
+    memcpy( buffer, drive_cW, sizeof(drive_cW) );
+    memcpy( buffer + ARRAY_SIZE(drive_cW), name->Buffer, name->Length );
+    nt_name->Length = nt_name->MaximumLength = sizeof(drive_cW) + name->Length;
+    if (name == nt_name) free( nt_name->Buffer );
+    nt_name->Buffer = buffer;
+    attr->RootDirectory = 0;
+    attr->ObjectName = nt_name;
+    return STATUS_SUCCESS;
+}
+
+
 /******************************************************************************
  *           nt_to_unix_file_name
  *
@@ -4340,6 +4365,16 @@ static NTSTATUS nt_to_unix_file_name( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *n
         }
         else
         {
+            struct stat st;
+
+            if (sysrun_other_prefix && !fstat( root_fd, &st ) && st.st_dev == drive_c_root.dev && st.st_ino == drive_c_root.ino &&
+                get_drive_prefix( 'c', name, name_len ) != config_dir)
+            {
+                if (needs_close) close( root_fd );
+                free( unix_name );
+                if ((status = make_drive_c_name( attr, nt_name ))) return status;
+                return nt_to_unix_file_name_no_root( attr, nt_name, name_ret, disposition, open_reparse, 0 );
+            }
             status = lookup_unix_name( root_fd, attr, nt_name, 0, &unix_name, unix_len,
                                        1, disposition, open_reparse, FALSE, 0 );
             if (needs_close) close( root_fd );
