@@ -100,10 +100,38 @@ NTSTATUS errno_to_status( int err )
     }
 }
 
+/* WineExplorer: in the session of a user the drive manager works for the machine's prefix, whose links belong to root, and the programs look for
+ * their drives in the user's own. Returns that one, or NULL if the links of WINEPREFIX are the right ones. */
+static const char *get_user_prefix(void)
+{
+    static char *user_prefix;
+    const char *prefix = getenv( "WINEPREFIX" ), *home = getenv( "HOME" );
+    char *path = NULL, *links = NULL;
+    struct stat st;
+
+    if (user_prefix) return user_prefix;
+    if (!prefix || !home) return NULL;
+    if (asprintf( &path, "%s/dosdevices", prefix ) == -1) return NULL;
+    if (access( path, W_OK ) == -1 && errno == EACCES && asprintf( &links, "%s/.wine/dosdevices", home ) != -1)
+    {
+        if (!lstat( links, &st ) && S_ISDIR( st.st_mode ) && st.st_uid == getuid())
+        {
+            links[strlen(links) - strlen("/dosdevices")] = 0;
+            user_prefix = links;
+        }
+        else free( links );
+    }
+    free( path );
+    return user_prefix;
+}
+
 static char *get_dosdevices_path( const char *dev )
 {
-    const char *prefix = getenv( "WINEPREFIX" );
+    const char *prefix = getenv( "WINEPREFIX" ), *user_prefix;
     char *path = NULL;
+
+    /* C: and Z: are the machine's */
+    if (strncmp( dev, "c:", 2 ) && strncmp( dev, "z:", 2 ) && (user_prefix = get_user_prefix())) prefix = user_prefix;
 
     if (prefix)
         asprintf( &path, "%s/dosdevices/%s", prefix, dev );
@@ -298,6 +326,12 @@ static NTSTATUS add_drive( void *args )
             drive = avail;
             *p = 'a' + drive;
             if (symlink( params->device, path ) != -1) goto done;
+            if (errno != EEXIST)
+            {
+                WARN( "cannot make a link for %s: %s\n", debugstr_a(params->device), strerror( errno ));
+                free( path );
+                return STATUS_ACCESS_DENIED;
+            }
             /* failed, retry the search */
         }
     }
