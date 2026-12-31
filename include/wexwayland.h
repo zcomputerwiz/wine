@@ -21,7 +21,8 @@
 #define WEX_WAYLAND_ASSOCIATION_UNBOUND 0
 #define WEX_WAYLAND_ASSOCIATION_PREPARED 1
 #define WEX_WAYLAND_ASSOCIATION_UNAVAILABLE 2
-/* Explicit opt-in: caller must exclude the client area from Win32 hit testing. */
+/* Explicit opt-in: caller must exclude the client area from the window region. The server's hit test counts it as the window's all the
+ * same (server/window.c is_native_window_frame). */
 #define WEX_WAYLAND_HOST_PROP u"__wine_wayland_native_host"
 /* Set by the shell while a host is full screen (wexhost.h has it as WEX_FULLSCREEN_HOST_PROP). */
 #define WEX_WAYLAND_FULLSCREEN_HOST_PROP u"__wex_fullscreen"
