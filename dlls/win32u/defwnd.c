@@ -3392,7 +3392,11 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
         {
             HWND parent = get_parent( hwnd );
             if (!parent)
-                call_hooks( WH_SHELL, HSHELL_APPCOMMAND, wparam, lparam, 0 );
+            {
+                /* nobody wanted it: the shell acts (the volume keys); its hook window gets the message's lparam */
+                if (!call_hooks( WH_SHELL, HSHELL_APPCOMMAND, wparam, lparam, 0 ))
+                    notify_shell_hook( HSHELL_APPCOMMAND, (HWND)lparam );
+            }
             else
                 send_message( parent, msg, wparam, lparam );
             break;
