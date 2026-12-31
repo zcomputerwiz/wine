@@ -49,10 +49,10 @@ VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkDisplayKHR)
 
 static void *xrandr_handle;
 
-static VkInstance vk_instance; /* Vulkan instance for XRandR functions */
 static VkResult (*p_vkGetRandROutputDisplayEXT)( VkPhysicalDevice, Display *, RROutput, VkDisplayKHR * );
 static PFN_vkGetPhysicalDeviceProperties2KHR p_vkGetPhysicalDeviceProperties2KHR;
 static PFN_vkEnumeratePhysicalDevices p_vkEnumeratePhysicalDevices;
+static PFN_vkDestroyInstance p_vkDestroyInstance;
 
 #define MAKE_FUNCPTR(f) static typeof(f) * p##f;
 MAKE_FUNCPTR(XRRConfigCurrentConfiguration)
@@ -147,6 +147,21 @@ static void *(*p_vkGetInstanceProcAddr)(VkInstance, const char *);
 
 static void vulkan_init_once(void)
 {
+    if (!(vulkan_handle = dlopen( SONAME_LIBVULKAN, RTLD_NOW )))
+    {
+        ERR( "Failed to load %s\n", SONAME_LIBVULKAN );
+        return;
+    }
+    if (!(p_vkGetInstanceProcAddr = dlsym( vulkan_handle, "vkGetInstanceProcAddr" )))
+        ERR( "Failed to find vkGetInstanceProcAddr\n" );
+}
+
+/* The instance is destroyed after each use. With VK_KHR_display Mesa's drivers open the primary node of the card and keep it
+ * open. While the X server is on another console nobody is the card's DRM master, and the kernel makes the next one that opens
+ * the node the master: the X server could not take the card back, and its screen stayed black. */
+static VkInstance vulkan_create_instance(void)
+{
+    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
     static const char *extensions[] =
     {
         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
@@ -163,32 +178,18 @@ static void vulkan_init_once(void)
         .enabledExtensionCount = ARRAY_SIZE(extensions),
     };
 
-    PFN_vkDestroyInstance p_vkDestroyInstance;
     PFN_vkCreateInstance p_vkCreateInstance;
+    VkInstance vk_instance;
     VkResult vr;
 
-    if (!(vulkan_handle = dlopen( SONAME_LIBVULKAN, RTLD_NOW )))
-    {
-        ERR( "Failed to load %s\n", SONAME_LIBVULKAN );
-        return;
-    }
-
-#define LOAD_FUNCPTR( f )                                                                          \
-    if (!(p_##f = dlsym( vulkan_handle, #f )))                                                     \
-    {                                                                                              \
-        ERR( "Failed to find " #f "\n" );                                                          \
-        dlclose( vulkan_handle );                                                                  \
-        return;                                                                                    \
-    }
-
-    LOAD_FUNCPTR( vkGetInstanceProcAddr );
-#undef LOAD_FUNCPTR
+    pthread_once( &init_once, vulkan_init_once );
+    if (!p_vkGetInstanceProcAddr) return NULL;
 
     p_vkCreateInstance = p_vkGetInstanceProcAddr( NULL, "vkCreateInstance" );
     if ((vr = p_vkCreateInstance( &create_info, NULL, &vk_instance )))
     {
         WARN( "Failed to create a Vulkan instance, vr %d.\n", vr );
-        return;
+        return NULL;
     }
 
     p_vkDestroyInstance = p_vkGetInstanceProcAddr( vk_instance, "vkDestroyInstance" );
@@ -197,31 +198,25 @@ static void vulkan_init_once(void)
     {                                                                               \
         WARN("Failed to load " #f ".\n");                                           \
         p_vkDestroyInstance( vk_instance, NULL );                                   \
-        vk_instance = NULL;                                                         \
-        return;                                                                     \
+        return NULL;                                                                \
     }
 
     LOAD_VK_FUNC( vkEnumeratePhysicalDevices )
     LOAD_VK_FUNC( vkGetPhysicalDeviceProperties2KHR )
     LOAD_VK_FUNC( vkGetRandROutputDisplayEXT )
 #undef LOAD_VK_FUNC
+    return vk_instance;
 }
 
 #else /* SONAME_LIBVULKAN */
 
-static void vulkan_init_once(void)
+static VkInstance vulkan_create_instance(void)
 {
     ERR( "Wine was built without Vulkan support.\n" );
+    return NULL;
 }
 
 #endif /* SONAME_LIBVULKAN */
-
-static BOOL vulkan_init(void)
-{
-    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
-    pthread_once( &init_once, vulkan_init_once );
-    return !!vk_instance;
-}
 
 static int XRandRErrorHandler(Display *dpy, XErrorEvent *event, void *arg)
 {
@@ -726,10 +721,11 @@ static BOOL get_gpu_properties_from_vulkan( struct x11drv_gpu *gpu, const XRRPro
     VkPhysicalDevice *vk_physical_devices = NULL;
     struct vk_physdev_info *devs = NULL;
     VkDisplayKHR vk_display;
+    VkInstance vk_instance;
     BOOL ret = FALSE;
     VkResult vr;
 
-    if (!vulkan_init()) goto done;
+    if (!(vk_instance = vulkan_create_instance())) return FALSE;
 
     vr = p_vkEnumeratePhysicalDevices( vk_instance, &device_count, NULL );
     if (vr != VK_SUCCESS || !device_count)
@@ -801,6 +797,7 @@ static BOOL get_gpu_properties_from_vulkan( struct x11drv_gpu *gpu, const XRRPro
 done:
     free( devs );
     free( vk_physical_devices );
+    p_vkDestroyInstance( vk_instance, NULL );
     return ret;
 }
 

@@ -153,13 +153,15 @@ static NTSTATUS open_va_display(UINT64 handle, struct va_context *ctx)
     properties.pNext = &drm_properties;
     device->instance->p_vkGetPhysicalDeviceProperties2KHR(device->host.physical_device, &properties);
 
-    if (drm_properties.hasPrimary)
+    /* The render node first: who has the primary node open can become the card's DRM master while the X server or the compositor
+     * is on another console, and keep it from coming back. */
+    if (drm_properties.hasRender)
+    {
+        asprintf(&path, "/dev/dri/renderD%"PRIu64, drm_properties.renderMinor);
+    }
+    else if (drm_properties.hasPrimary)
     {
         asprintf(&path, "/dev/dri/card%"PRIu64, drm_properties.primaryMinor);
-    }
-    else if (drm_properties.hasRender)
-    {
-        asprintf(&path, "/dev/dri/renderD%"PRIu64, drm_properties.primaryMinor);
     }
     else
     {
