@@ -648,6 +648,16 @@ int sysrun_is_machine_folder( const struct stat *st )
            (!st->st_uid || st->st_uid == sysrun_admins_uid() || st->st_uid == session0_hive_owner());
 }
 
+/* is it the root of the machine's drive C? */
+int sysrun_is_drive_c( const struct stat *st )
+{
+    char path[PATH_MAX];
+    struct stat st_root;
+
+    return sysrun_is_machine_folder( st ) && (unsigned int)snprintf( path, sizeof(path), "%s/drive_c", machine_root ) < sizeof(path) &&
+           !lstat( path, &st_root ) && st->st_dev == st_root.st_dev && st->st_ino == st_root.st_ino;
+}
+
 /* ---- where the system group may be used (BXSRV-37) ----------------------------------------------------------------
  *
  * An elevated program has the user's uid, and the group is all it has more. On a path that the user can bend, any program
@@ -841,8 +851,8 @@ enum walk_result
 };
 
 /* Walks along a path, step by step with open descriptors. follow: a link that the path itself names counts for what it leads to. A link
- * is followed only if it is root's, admins_user's or session 0's, in a folder of one of them (is_owner_known). errno says why
- * a walk failed. */
+ * is followed only if it is root's, admins_user's or session 0's, in a folder of one of them (is_owner_known) where users cannot put
+ * it: in one that they may write and that is not sticky they can move it there from elsewhere. errno says why a walk failed. */
 static enum walk_result walk_path( const char *path, int follow, struct place *place, uid_t *uid )
 {
     char rest[PATH_MAX], target[PATH_MAX];
@@ -894,7 +904,8 @@ static enum walk_result walk_path( const char *path, int follow, struct place *p
                 }
                 if ((fd = openat( cur, place->leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC )) == -1) goto done;
                 if (fstat( fd, &st ) || fstat( cur, &st_dir ) || !S_ISLNK( st.st_mode )) size = -1;
-                else if (!sysrun_is_trusted_owner( st.st_uid ) || !sysrun_is_trusted_owner( st_dir.st_uid ) || !is_owner_known( fd, cur ))
+                else if (!sysrun_is_trusted_owner( st.st_uid ) || !sysrun_is_trusted_owner( st_dir.st_uid ) || !is_owner_known( fd, cur ) ||
+                         (st_dir.st_mode & (S_IWOTH | S_ISVTX)) == S_IWOTH)
                 {
                     *uid = sysrun_is_trusted_owner( st.st_uid ) ? st_dir.st_uid : st.st_uid;
                     ret = WALK_USERS_LINK;

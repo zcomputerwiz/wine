@@ -112,6 +112,7 @@ struct stat;
 extern int sysrun_owns_for_current( const struct stat *st );
 /* is this a folder of the machine root: the system group's, and root's, that account's or session 0's? */
 extern int sysrun_is_machine_folder( const struct stat *st );
+extern int sysrun_is_drive_c( const struct stat *st );
 /* root, admins_user or session 0's account (and session 0's own uid in its server) */
 extern int sysrun_is_trusted_owner( uid_t uid );
 /* that owner, on a volume of this system: a file the system wrote (stored descriptors, step 3) */
