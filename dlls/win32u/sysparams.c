@@ -3379,14 +3379,18 @@ static BOOL rects_differ_by( const RECT *a, const RECT *b, int max )
  * their monitor when it is somewhere else or has another size, and go to the primary monitor when theirs is gone.
  * Minimized windows are left, restoring them looks for a monitor.
  * A mode that a program sets with CDS_FULLSCREEN is for the time it runs: the windows of that monitor stay as they are, as on
- * Windows, and are remembered with the monitor they were made for. Once the mode is back they are right again (BINT-84). */
+ * Windows, and are remembered with the monitor they were made for. Once the mode is back they are right again (BINT-84).
+ * A window that had to make way for a smaller monitor is remembered with its place: at each further change it is moved from there, so it is
+ * back when the monitor is, as on Windows, unless somebody has moved it meanwhile (BINT-87). */
 void move_windows_with_monitors(void)
 {
     static struct monitor_place old[16];
     static struct left_window { HWND hwnd; RECT rect; struct monitor_place from; } *left;
-    static UINT old_count, left_count;
+    static struct moved_window { HWND hwnd; RECT rect, place; struct monitor_place from; } *made_way;
+    static UINT old_count, left_count, made_way_count;
     struct monitor_place new[ARRAY_SIZE(old)];
-    UINT new_count, now_left_count = 0, context, i, j, k;
+    UINT new_count, now_left_count = 0, now_made_way_count = 0, context, i, j, k;
+    struct moved_window *now_made_way = NULL;
     struct left_window *now_left = NULL;
     HWND *list = NULL;
 
@@ -3396,8 +3400,9 @@ void move_windows_with_monitors(void)
         list = list_window_children( get_desktop_window() );
     TRACE( "%u monitors, before %u, windows follow %u\n", new_count, old_count, !!list );
     for (i = 0; list && list[i]; i++) /* nothing */;
-    if (i && !(now_left = malloc( i * sizeof(*now_left) )))
+    if (i && (!(now_left = malloc( i * sizeof(*now_left) )) || !(now_made_way = malloc( i * sizeof(*now_made_way) ))))
     {
+        free( now_left );
         free( list );
         list = NULL;
     }
@@ -3407,7 +3412,8 @@ void move_windows_with_monitors(void)
         DWORD style = get_window_long( list[i], GWL_STYLE );
         struct monitor_place *from = NULL, *to = NULL;
         UINT window_dpi = get_dpi_for_window( list[i] ), monitor_dpi = get_win_monitor_dpi( list[i] );
-        RECT rect, common, moved, all = {0};
+        RECT rect, common, moved, place, all = {0};
+        struct moved_window *way = NULL;
         BOOL was_left = FALSE;
         int slack;
 
@@ -3427,6 +3433,15 @@ void move_windows_with_monitors(void)
             from = &left[j].from;
             was_left = TRUE;
         }
+        place = rect;
+        for (j = 0; j < made_way_count && !was_left && !way && !(style & WS_MAXIMIZE); j++)
+        {
+            if (made_way[j].hwnd != list[i] || !EqualRect( &made_way[j].rect, &rect )) continue;
+            way = &now_made_way[now_made_way_count++];
+            *way = made_way[j];
+            from = &way->from;
+            place = way->place;
+        }
         /* outside of all of them before: a program's own choice; over all of them: the shell's desktop view */
         if (!from || (old_count > 1 && EqualRect( &rect, &all ))) continue;
         for (j = 0; j < new_count; j++) if (!strcmp( new[j].path, from->path )) to = &new[j];
@@ -3444,12 +3459,12 @@ void move_windows_with_monitors(void)
         if (to && was_left && EqualRect( &to->monitor, &from->monitor )) continue;
         if (!to) for (j = 0; j < new_count; j++) if (!new[j].monitor.left && !new[j].monitor.top) to = &new[j];
         /* a changed work area alone concerns maximized windows only */
-        if (!to || (EqualRect( &to->monitor, &from->monitor ) &&
+        if (!to || (!way && EqualRect( &to->monitor, &from->monitor ) &&
                     (!(style & WS_MAXIMIZE) || EqualRect( &to->work, &from->work )))) continue;
 
         /* a program that is not DPI-aware cannot name every pixel: 1024 at 150% is 683, which is 1025 */
         slack = window_dpi < monitor_dpi ? (monitor_dpi + window_dpi - 1) / window_dpi : 0;
-        if (!rects_differ_by( &rect, &from->monitor, slack )) moved = to->monitor;
+        if (!rects_differ_by( &place, &from->monitor, slack )) moved = to->monitor;
         else if ((style & WS_MAXIMIZE) && /* and not a program's own, smaller size */
                  (rect.right - rect.left + slack >= from->work.right - from->work.left ||
                   rect.bottom - rect.top + slack >= from->work.bottom - from->work.top))
@@ -3460,13 +3475,29 @@ void move_windows_with_monitors(void)
         else
         {
             int dx, dy;
-            moved = rect;
+            moved = place;
             OffsetRect( &moved, to->monitor.left - from->monitor.left, to->monitor.top - from->monitor.top );
             /* a smaller monitor: as much of it as there is room for */
             dx = min( 0, max( to->work.right - moved.right, to->work.left - moved.left ));
             dy = min( 0, max( to->work.bottom - moved.bottom, to->work.top - moved.top ));
-            OffsetRect( &moved, dx, dy );
+            if (!EqualRect( &to->monitor, &from->monitor )) OffsetRect( &moved, dx, dy );
+            else dx = dy = 0;
             flags |= SWP_NOSIZE;
+            if (!dx && !dy)
+            {
+                if (way) now_made_way_count--;
+            }
+            else
+            {
+                if (!way)
+                {
+                    way = &now_made_way[now_made_way_count++];
+                    way->hwnd = list[i];
+                    way->place = place;
+                    way->from = *from;
+                }
+                way->rect = moved;
+            }
         }
         if (EqualRect( &moved, &rect )) continue;
         TRACE( "%p %s -> %s\n", list[i], wine_dbgstr_rect( &rect ), wine_dbgstr_rect( &moved ));
@@ -3477,6 +3508,9 @@ void move_windows_with_monitors(void)
         free( left );
         left = now_left;
         left_count = now_left_count;
+        free( made_way );
+        made_way = now_made_way;
+        made_way_count = now_made_way_count;
     }
     free( list );
     if (new_count) memcpy( old, new, new_count * sizeof(*new) );
