@@ -1129,6 +1129,12 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_WAYLAND_SCALE_RESTORE:
         wayland_scale_restore_rect(hwnd, wp, lp);
         return 0;
+    case WM_WAYLAND_TELL_CURSOR:
+        wayland_tell_cursor((HWND)wp, (HCURSOR)lp);
+        return 0;
+    case WM_WAYLAND_FOREIGN_CURSOR:
+        wayland_set_foreign_cursor(hwnd, (HCURSOR)lp, wp);
+        return 0;
     case WM_WAYLAND_CHOOSE_SCALE:
         wayland_surface_update_scale(hwnd);
         return 0;
