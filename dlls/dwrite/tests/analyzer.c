@@ -2963,6 +2963,54 @@ static void test_glyph_justification_property(void)
 typedef HRESULT (WINAPI *base_direction_func)(void *iface, IDWriteTextAnalysisSource *source, UINT_PTR position,
         UINT_PTR length, BOOL *rtl, BOOL *no_strong, void *buffer, UINT_PTR flags);
 
+/* Tahoma neither joins Latin letters nor moves them together by itself */
+static void test_tahoma_shaping(void)
+{
+    static const WCHAR *tests[] = { L"fi", L"fl", L"To", L"AV", L"Wo" };
+    DWRITE_SHAPING_GLYPH_PROPERTIES glyphprops[4];
+    DWRITE_SHAPING_TEXT_PROPERTIES textprops[2];
+    DWRITE_GLYPH_METRICS metrics[2];
+    DWRITE_FONT_METRICS font_metrics;
+    DWRITE_GLYPH_OFFSET offsets[4];
+    IDWriteTextAnalyzer *analyzer;
+    UINT16 clustermap[2], glyphs[4];
+    IDWriteFontFace *fontface;
+    DWRITE_SCRIPT_ANALYSIS sa;
+    FLOAT advances[4];
+    unsigned int i, j;
+    UINT32 count;
+    HRESULT hr;
+
+    analyzer = create_text_analyzer(&IID_IDWriteTextAnalyzer);
+    fontface = create_fontface();
+    IDWriteFontFace_GetMetrics(fontface, &font_metrics);
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("%s", wine_dbgstr_w(tests[i]));
+        get_script_analysis(tests[i], &sa);
+        count = 0;
+        hr = IDWriteTextAnalyzer_GetGlyphs(analyzer, tests[i], 2, fontface, FALSE, FALSE, &sa, NULL,
+                NULL, NULL, NULL, 0, ARRAY_SIZE(glyphs), clustermap, textprops, glyphs, glyphprops, &count);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        ok(count == 2, "Unexpected glyph count %u.\n", count);
+        if (count == 2)
+        {
+            hr = IDWriteTextAnalyzer_GetGlyphPlacements(analyzer, tests[i], clustermap, textprops, 2, glyphs, glyphprops, count,
+                    fontface, font_metrics.designUnitsPerEm, FALSE, FALSE, &sa, NULL, NULL, NULL, 0, advances, offsets);
+            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+            hr = IDWriteFontFace_GetDesignGlyphMetrics(fontface, glyphs, count, metrics, FALSE);
+            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+            for (j = 0; j < count; ++j)
+                ok(advances[j] == metrics[j].advanceWidth, "%u: unexpected advance %.2f, expected %u.\n", j, advances[j], metrics[j].advanceWidth);
+        }
+        winetest_pop_context();
+    }
+
+    IDWriteFontFace_Release(fontface);
+    IDWriteTextAnalyzer_Release(analyzer);
+}
+
 static void test_private_base_direction(void)
 {
     static const GUID IID_private = {0xb7e6163e, 0x7f46, 0x43b4, {0x84, 0xb3, 0xe4, 0xe6, 0x24, 0x9c, 0x36, 0x5e}};
@@ -3082,6 +3130,7 @@ START_TEST(analyzer)
     test_GetGdiCompatibleGlyphPlacements();
     test_glyph_justification_property();
     test_private_base_direction();
+    test_tahoma_shaping();
 
     IDWriteFactory_Release(factory);
 }

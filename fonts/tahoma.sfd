@@ -52,7 +52,7 @@ OS2StrikeYSize: 130
 OS2StrikeYPos: 689
 OS2FamilyClass: 2048
 OS2Vendor: 'Wine'
-Lookup: 4 0 1 "'liga' Standard Ligatures in Latin lookup 0" {"'liga' Standard Ligatures in Latin lookup 0 subtable" } ['liga' ('latn' <'dflt' > ) ]
+Lookup: 4 0 1 "'liga' Standard Ligatures in Latin lookup 0" {"'liga' Standard Ligatures in Latin lookup 0 subtable" } ['dlig' ('latn' <'dflt' > ) ]
 Lookup: 4 0 0 "'frac' Diagonal Fractions in Latin lookup 1" {"'frac' Diagonal Fractions in Latin lookup 1 subtable" } ['frac' ('latn' <'dflt' > ) ]
 Lookup: 1 9 0 "'fina' Terminal Forms in Arabic lookup 8" {"'fina' Terminal Forms in Arabic lookup 8 subtable" } ['fina' ('arab' <'KUR ' 'SND ' 'URD ' 'dflt' > ) ]
 Lookup: 1 9 0 "'medi' Medial Forms in Arabic lookup 10" {"'medi' Medial Forms in Arabic lookup 10 subtable" } ['medi' ('arab' <'KUR ' 'SND ' 'URD ' 'dflt' > ) ]
@@ -62,7 +62,7 @@ Lookup: 4 1 1 "'rlig' Required Ligatures in Arabic lookup 14" {"'rlig' Required 
 Lookup: 4 9 1 "'rlig' Required Ligatures in Arabic lookup 15" {"'rlig' Required Ligatures in Arabic lookup 15 subtable" } ['rlig' ('arab' <'KUR ' 'SND ' 'URD ' 'dflt' > ) ]
 Lookup: 4 9 1 "'liga' Standard Ligatures in Arabic lookup 16" {"'liga' Standard Ligatures in Arabic lookup 16 subtable" } ['liga' ('arab' <'KUR ' 'SND ' 'URD ' 'dflt' > ) ]
 Lookup: 4 1 1 "'liga' Standard Ligatures in Arabic lookup 18" {"'liga' Standard Ligatures in Arabic lookup 18 subtable" } ['liga' ('arab' <'KUR ' 'SND ' 'URD ' 'dflt' > ) ]
-Lookup: 258 0 0 "'kern' Horizontal Kerning in Latin lookup 0" {"'kern' Horizontal Kerning in Latin lookup 0 subtable" } ['kern' ('latn' <'dflt' > ) ]
+Lookup: 258 0 0 "'kern' Horizontal Kerning in Latin lookup 0" {"'kern' Horizontal Kerning in Latin lookup 0 subtable" } []
 Lookup: 262 1 0 "'mkmk' Mark to Mark in Arabic lookup 0" {"'mkmk' Mark to Mark in Arabic lookup 0 subtable" } ['mkmk' ('arab' <'KUR ' 'SND ' 'URD ' 'dflt' > ) ]
 Lookup: 262 1 0 "'mkmk' Mark to Mark in Arabic lookup 1" {"'mkmk' Mark to Mark in Arabic lookup 1 subtable" } ['mkmk' ('arab' <'KUR ' 'SND ' 'URD ' 'dflt' > ) ]
 Lookup: 260 1 0 "'mark' Mark Positioning lookup 9" {"'mark' Mark Positioning lookup 9 subtable" } ['mark' ('arab' <'KUR ' 'SND ' 'URD ' 'dflt' > 'hebr' <'dflt' > 'nko ' <'dflt' > ) ]
