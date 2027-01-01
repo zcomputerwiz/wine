@@ -2383,7 +2383,7 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
         release_win_ptr( win );
     }
 
-    if (drawable && drawable->format != format)
+    if (drawable && (drawable->format != format || drawable->stale))
     {
         opengl_drawable_release( drawable );
         drawable = NULL;
@@ -2803,6 +2803,7 @@ static void win32u_get_pixel_formats( struct wgl_pixel_format *formats, UINT max
 /* return an updated drawable, recreating one if the window drawables have been invalidated (mostly wineandroid) */
 static struct opengl_drawable *get_updated_drawable( HDC hdc, int format, struct opengl_drawable *drawable )
 {
+    struct opengl_drawable *new_drawable;
     HWND hwnd = NULL;
 
     /* return the memory DCs drawables directly */
@@ -2811,7 +2812,7 @@ static struct opengl_drawable *get_updated_drawable( HDC hdc, int format, struct
     if (!hwnd) return NULL;
 
     /* if the drawable we were using is for the same window, keep using it */
-    if (drawable && get_client_surface_window( drawable->client ) == hwnd)
+    if (drawable && !drawable->stale && get_client_surface_window( drawable->client ) == hwnd)
     {
         opengl_drawable_add_ref( drawable );
         return drawable;
@@ -2819,7 +2820,14 @@ static struct opengl_drawable *get_updated_drawable( HDC hdc, int format, struct
 
     /* retrieve D3D internal drawables from the DCs if they have any */
     if (!hdc && drawable) hdc = drawable->owner_hdc;
-    if (hdc && (drawable = get_dc_opengl_drawable( hdc ))) return drawable;
+    if (hdc && (drawable = get_dc_opengl_drawable( hdc )))
+    {
+        if (!drawable->stale) return drawable;
+        if (!(new_drawable = get_window_unused_drawable( hwnd, drawable->format, FALSE ))) return drawable;
+        set_dc_opengl_drawable( hdc, new_drawable );
+        opengl_drawable_release( drawable );
+        return new_drawable;
+    }
 
     /* get an updated drawable with the desired format */
     return get_window_unused_drawable( hwnd, format, FALSE );
@@ -2871,9 +2879,9 @@ static BOOL context_sync_drawables( struct opengl_context *context, HDC draw_hdc
         context_exchange_drawables( context, &new_draw, &new_read );
         get_opengl_thread_data()->client_current = TRUE;
 
-        if (old_draw && old_draw != context->draw && old_draw != context->read)
+        if (old_draw && old_draw != context->draw && old_draw != context->read && !old_draw->stale)
             set_window_opengl_drawable( old_draw->hwnd, old_draw, FALSE );
-        if (old_read && old_read != context->draw && old_read != context->read)
+        if (old_read && old_read != context->draw && old_read != context->read && !old_read->stale)
             set_window_opengl_drawable( old_read->hwnd, old_read, FALSE );
 
         opengl_drawable_flush( context->read, context->read->interval, GL_FLUSH_ACTIVATE );
@@ -3402,6 +3410,17 @@ static BOOL win32u_wglSwapBuffers( HDC hdc )
 
     opengl_drawable_flush( draw, interval, 0 );
     ret = opengl_drawable_swap( draw );
+
+    /* between two frames, as a new drawable has nothing of a frame that was begun */
+    if (ret && context && !draw->stale && draw->client && client_surface_is_stale( draw->client ))
+    {
+        HWND sink = NtUserGetProp( draw->hwnd, WINE_DCOMP_REPAINT_SINK_PROP );
+
+        TRACE( "replacing %s\n", debugstr_opengl_drawable( draw ) );
+        draw->stale = TRUE;
+        context_sync_drawables( context, 0, 0 );
+        if (sink) NtUserPostMessage( sink, WM_WINE_DCOMP_REPAINT, 0, 0 );
+    }
     opengl_drawable_release( draw );
 
     return ret;
