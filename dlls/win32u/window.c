@@ -2592,7 +2592,9 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
         if (!NtUserGetLayeredWindowAttributes( hwnd, &key, &alpha, &lwa_flags )) lwa_flags = 0;
         if (lwa_flags & LWA_ALPHA) alpha_bits = alpha << 24;
         if (!(lwa_flags & LWA_COLORKEY)) key = CLR_INVALID;
+        window_surface_lock( new_surface );
         window_surface_set_layered( new_surface, key, alpha_bits, 0 );
+        window_surface_unlock( new_surface );
     }
 
     return new_surface;
@@ -2783,6 +2785,9 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
                 get_valid_rects( &old_rects.client, &new_rects->client, 0, kept );
                 if (!IsRectEmpty( &kept[0] )) valid_rects = kept;
             }
+            /* the picture of UpdateLayeredWindow is none for an ordinary surface: its alpha would be lost, and the window would count
+             * as drawn. The application gives the next one (BGFX-82). Nor is the white of a surface that nothing has drawn on. */
+            if (old_surface != new_surface && (old_surface->alpha_mask || !old_surface->drawn)) valid_rects = NULL;
             if (valid_rects)
             {
                 RECT rects[2] = {valid_rects[0], valid_rects[1]};
@@ -3177,10 +3182,9 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
         if (ret) add_bounds_rect( &surface->bounds, &rect );
 
         NtGdiDeleteObjectApp( hdc );
-        window_surface_unlock( surface );
-
         if (!(flags & ULW_COLORKEY)) key = CLR_INVALID;
         window_surface_set_layered( surface, key, -1, 0xff000000 );
+        window_surface_unlock( surface );
 
         user_driver->pUpdateLayeredWindow( hwnd, source_alpha, flags );
         window_surface_flush( surface );

@@ -16545,6 +16545,8 @@ static void set_shadow_picture( HWND hwnd, BYTE alpha, BOOL light, COLORREF expe
 static void test_layered_shadow(void)
 {
     HWND white, hwnd;
+    COLORREF color;
+    HDC screen;
 
     white = CreateWindowExA( WS_EX_TOPMOST, "static", NULL, WS_POPUP | WS_VISIBLE | SS_WHITERECT, 50, 50, 200, 200, 0, 0, 0, NULL );
     ok( !!white, "CreateWindowEx failed, error %lu\n", GetLastError() );
@@ -16560,8 +16562,81 @@ static void test_layered_shadow(void)
     /* a white menu that fades in over white is white all the time, blended or not */
     set_shadow_picture( hwnd, 0x60, TRUE, RGB(0xfd,0xfd,0xfd), RGB(255,255,255) );
     set_shadow_picture( hwnd, 0xa0, TRUE, RGB(0xfd,0xfd,0xfd), RGB(255,255,255) );
+    /* another size keeps the picture until the next one comes; its shadow was solid black for so long (BGFX-82) */
+    set_shadow_picture( hwnd, 0x40, FALSE, RGB(0xbd,0xbd,0xbd), RGB(255,255,255) );
+    SetWindowPos( hwnd, 0, 0, 0, 140, 140, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW );
+    flush_events( TRUE );
+    screen = GetDC( 0 );
+    color = GetPixel( screen, 105, 150 );
+    ok( color >= RGB(0xbd,0xbd,0xbd), "after another size: got %06lx\n", color );
+    color = GetPixel( screen, 150, 150 );
+    todo_wine_if( color == RGB(255,255,255) ) ok( color == RGB(255,0,0), "after another size: got %06lx\n", color );
+    ReleaseDC( 0, screen );
     DestroyWindow( hwnd );
     DestroyWindow( white );
+}
+
+static DWORD WINAPI layered_flush_thread( void *arg )
+{
+    MSG msg;
+
+    while (!*(volatile LONG *)arg) PeekMessageA( &msg, 0, 0, 0, PM_NOREMOVE );
+    return 0;
+}
+
+/* Another thread of the process is idle, and shows what all its windows have drawn, while a layered window gets the picture for a
+ * new size: the shadow was solid black for as long as the picture stayed (BGFX-82). */
+static void test_layered_shadow_threads(void)
+{
+    BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), 400, -400, 1, 32, BI_RGB}};
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    unsigned int i, j, seen = 0, black = 0;
+    DWORD end;
+    HDC screen = GetDC( 0 ), hdc = CreateCompatibleDC( screen );
+    POINT src = {0, 0};
+    HWND white, hwnd;
+    HBITMAP bitmap;
+    HANDLE thread;
+    LONG stop = 0;
+    DWORD *bits;
+    SIZE size;
+    MSG msg;
+
+    bitmap = CreateDIBSection( hdc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0 );
+    SelectObject( hdc, bitmap );
+    for (i = 0; i < 400 * 400; i++) bits[i] = i / 400 >= 20 && i % 400 >= 20 ? 0xffff0000 : 0x20000000;
+    white = CreateWindowExA( WS_EX_TOPMOST, "static", NULL, WS_POPUP | WS_VISIBLE | SS_WHITERECT, 50, 50, 500, 500, 0, 0, 0, NULL );
+    ok( !!white, "CreateWindowEx failed, error %lu\n", GetLastError() );
+    hwnd = CreateWindowExA( WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, "static", NULL, WS_POPUP | WS_VISIBLE,
+                            100, 100, 100, 100, 0, 0, 0, NULL );
+    ok( !!hwnd, "CreateWindowEx failed, error %lu\n", GetLastError() );
+    flush_events( TRUE );
+    thread = CreateThread( NULL, 0, layered_flush_thread, &stop, 0, NULL );
+    /* one picture of a hundred or two was wrong */
+    for (i = 0, end = GetTickCount() + 6000; i < 1000 && GetTickCount() < end; i++)
+    {
+        size.cx = size.cy = i & 1 ? 400 : 200;
+        ok( UpdateLayeredWindow( hwnd, screen, NULL, &size, hdc, &src, 0, &blend, ULW_ALPHA ), "UpdateLayeredWindow failed, error %lu\n", GetLastError() );
+        for (j = 0; j < 10; j++)
+        {
+            while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
+            if (GetPixel( screen, 150, 150 ) == RGB(255,0,0) && GetPixel( screen, 105, 150 ) >= RGB(0xdd,0xdd,0xdd)) break;
+            Sleep( 5 );
+        }
+        if (GetPixel( screen, 150, 150 ) != RGB(255,0,0)) continue;
+        seen++;
+        if (GetPixel( screen, 105, 150 ) < RGB(0xdd,0xdd,0xdd)) black++;
+    }
+    stop = 1;
+    WaitForSingleObject( thread, 5000 );
+    CloseHandle( thread );
+    if (!seen) skip( "The window can't be read from the screen.\n" );
+    ok( !black, "the shadow was black for %u of %u pictures\n", black, seen );
+    DestroyWindow( hwnd );
+    DestroyWindow( white );
+    DeleteDC( hdc );
+    DeleteObject( bitmap );
+    ReleaseDC( 0, screen );
 }
 
 START_TEST(win)
@@ -16758,6 +16833,7 @@ START_TEST(win)
     test_Expose();
     test_layered_window();
     test_layered_shadow();
+    test_layered_shadow_threads();
     test_layered_window_threads();
     test_no_redirection_bitmap_dc();
 

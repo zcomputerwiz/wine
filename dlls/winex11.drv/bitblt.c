@@ -1837,20 +1837,23 @@ static BYTE *get_unblended_shape( const BITMAPINFO *color_info, const void *colo
 }
 
 /* The same picture has its colours multiplied by their alpha already: a white menu that fades in was dark grey, and the smoothed
- * corners of one stayed black. Puts the colours themselves into the window. FALSE: nothing to do, all of it is opaque or not
- * seen, or the pixels have another format. Not by shared memory, which the picture itself may be. */
-static BOOL put_unblended_image( struct x11drv_window_surface *surface, const RECT *rect, const RECT *dirty )
+ * corners of one stayed black. Returns a pixmap with the colours themselves, so that the window gets its new shape and all of the
+ * picture at once: the picture goes to the server in several parts, and what had none yet was black (BGFX-82). 0: nothing to do, all
+ * of it is opaque or not seen, or the pixels have another format. Not by shared memory, which the picture itself may be. */
+static Pixmap create_unblended_pixmap( struct x11drv_window_surface *surface, const RECT *dirty )
 {
     XImage image = *surface->image->ximage;
     int x, y, i, stride = image.bytes_per_line / sizeof(UINT32), width = dirty->right - dirty->left, height = dirty->bottom - dirty->top;
     const UINT32 *src = (const UINT32 *)image.data + dirty->top * stride + dirty->left;
     BOOL found = FALSE;
     UINT32 *bits, *dst;
+    Pixmap pixmap;
+    GC gc;
 
-    if (image.bits_per_pixel != 32 || surface->byteswap || width <= 0 || height <= 0) return FALSE;
+    if (image.bits_per_pixel != 32 || surface->byteswap || width <= 0 || height <= 0) return 0;
     for (y = 0; y < height && !found; y++)
         for (x = 0; x < width && !found; x++) found = src[y * stride + x] >> 24 != 0xff && src[y * stride + x] & 0xffffff;
-    if (!found || !(bits = dst = malloc( width * height * sizeof(*bits) ))) return FALSE;
+    if (!found || !(bits = dst = malloc( width * height * sizeof(*bits) ))) return 0;
 
     for (y = 0; y < height; y++, src += stride)
         for (x = 0; x < width; x++, dst++)
@@ -1868,9 +1871,13 @@ static BOOL put_unblended_image( struct x11drv_window_surface *surface, const RE
     image.bytes_per_line = width * sizeof(*bits);
     image.data = (char *)bits;
     image.obdata = NULL;
-    XPutImage( gdi_display, surface->window, surface->gc, &image, 0, 0, rect->left + dirty->left, rect->top + dirty->top, width, height );
+    /* not of the window: it can be gone, that error is ignored, and to free a pixmap that was never made ends the program */
+    pixmap = XCreatePixmap( gdi_display, DefaultRootWindow( gdi_display ), width, height, image.depth );
+    gc = XCreateGC( gdi_display, pixmap, 0, NULL );
+    XPutImage( gdi_display, pixmap, gc, &image, 0, 0, 0, 0, width, height );
+    XFreeGC( gdi_display, gc );
     free( bits );
-    return TRUE;
+    return pixmap;
 }
 
 /***********************************************************************
@@ -1888,6 +1895,7 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
     const unsigned char *src = color_bits;
     unsigned char *dst = (unsigned char *)ximage->data;
     BYTE *cut_shape = NULL;
+    Pixmap pixmap = 0;
     BOOL unblended;
 
     if (alpha_bits == -1)
@@ -1935,6 +1943,7 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
     else if (cut_shape || surface->cut_shape) shape_changed = TRUE;
     free( surface->cut_shape );
     if ((surface->cut_shape = cut_shape)) shape_bits = cut_shape;
+    if (unblended) pixmap = create_unblended_pixmap( surface, dirty );
 
     if (shape_changed)
     {
@@ -1959,8 +1968,13 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
      * window with alpha has no such picture of its own. */
     if (!window_surface->drawn && !surface->keep_alpha && !alpha_mask) return TRUE;
 
-    if (!(unblended && put_unblended_image( surface, rect, dirty )) &&
-        !put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
+    if (pixmap)
+    {
+        XCopyArea( gdi_display, pixmap, surface->window, surface->gc, 0, 0, dirty->right - dirty->left, dirty->bottom - dirty->top,
+                   rect->left + dirty->left, rect->top + dirty->top );
+        XFreePixmap( gdi_display, pixmap );
+    }
+    else if (!put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
         XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
                    dirty->top, rect->left + dirty->left, rect->top + dirty->top,
                    dirty->right - dirty->left, dirty->bottom - dirty->top );
@@ -2059,6 +2073,7 @@ static struct window_surface *create_surface( HWND hwnd, Window window, const XV
         surface->window = window;
         surface->gc = XCreateGC( gdi_display, window, 0, NULL );
         XSetSubwindowMode( gdi_display, surface->gc, IncludeInferiors );
+        XSetGraphicsExposures( gdi_display, surface->gc, False );
     }
 
     return window_surface;
@@ -2146,8 +2161,20 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
 
     if (layered)
     {
+        Window window = data->whole_window;
+
         data->layered = TRUE;
         if (!data->embedded && argb_visual.visualid) set_window_visual( data, &argb_visual, TRUE );
+#ifdef HAVE_LIBXSHAPE
+        /* A new X window is on the screen some time before the first picture, which brings its shape: it was a black rectangle for
+         * so long (BGFX-82). */
+        if (data->whole_window && data->whole_window != window)
+        {
+            static XRectangle empty;
+            XShapeCombineRectangles( data->display, data->whole_window, ShapeBounding, 0, 0, &empty, 1, ShapeSet, YXBanded );
+            XFlush( data->display );
+        }
+#endif
     }
     else if (dwm_alpha && !data->embedded && argb_visual.visualid)
     {

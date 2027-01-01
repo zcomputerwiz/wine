@@ -346,6 +346,9 @@ static BOOL scaled_surface_flush( struct window_surface *window_surface, const R
     }
 
     window_surface_lock( surface->target_surface );
+    /* before anything shows the picture: the next call does, and a new target knows nothing of it */
+    window_surface_set_layered( surface->target_surface, window_surface->color_key,
+                                window_surface->alpha_bits, window_surface->alpha_mask );
     add_bounds_rect( &surface->target_surface->bounds, &dst );
     if (surface->header.drawn && !surface->target_surface->drawn)
     {
@@ -359,9 +362,6 @@ static BOOL scaled_surface_flush( struct window_surface *window_surface, const R
         HRGN hrgn = map_dpi_region( window_surface->shape_region, surface->dpi * surface->scale.den, surface->scale.num );
         window_surface_set_shape( surface->target_surface, hrgn );
         if (hrgn) NtGdiDeleteObjectApp( hrgn );
-
-        window_surface_set_layered( surface->target_surface, window_surface->color_key,
-                                    window_surface->alpha_bits, window_surface->alpha_mask );
     }
 
     window_surface_flush( surface->target_surface );
@@ -765,7 +765,7 @@ void window_surface_copy_bits( struct window_surface *surface, struct window_sur
     char *dst, *src;
 
     if (surface == previous || surface == &dummy_surface || previous == &dummy_surface) return;
-    if (previous->drawn) surface->drawn = TRUE;
+    if (previous->drawn && !previous->alpha_mask) surface->drawn = TRUE;  /* of a layered window nothing is taken over */
     if (surface->clear && !previous->clear)  /* the window has become glass: it does not keep what was opaque, nor does the driver */
     {
         surface->bounds = surface->rect;
@@ -1070,13 +1070,14 @@ void window_surface_flush( struct window_surface *surface )
         request_dcomp_repaint( surface->hwnd, repaint_receiver );
 }
 
+/* The surface is locked by the caller, who keeps it so from the change of the picture to this: a flush in between, by any thread that
+ * becomes idle, showed the picture of UpdateLayeredWindow without its alpha, and took that out of it (BGFX-82). */
 void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask )
 {
     char color_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
     BITMAPINFO *color_info = (BITMAPINFO *)color_buf;
     void *color_bits;
 
-    window_surface_lock( surface );
     if ((color_bits = window_surface_get_color( surface, color_info )))
     {
         color_key = get_color_key( color_info, color_key );
@@ -1096,7 +1097,6 @@ void window_surface_set_layered( struct window_surface *surface, COLORREF color_
             surface->bounds = surface->rect;
         }
     }
-    window_surface_unlock( surface );
 }
 
 void window_surface_set_clip( struct window_surface *surface, HRGN clip_region )
