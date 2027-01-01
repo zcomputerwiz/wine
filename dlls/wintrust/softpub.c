@@ -831,6 +831,145 @@ static LPCSTR filetime_to_str(const FILETIME *time)
     return date;
 }
 
+static const DWORD ts_encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+
+static void *ts_msg_param(HCRYPTMSG msg, DWORD param, DWORD *size)
+{
+    void *ret;
+
+    if (!CryptMsgGetParam(msg, param, 0, NULL, size) || !(ret = malloc(*size + 1))) return NULL;
+    if (CryptMsgGetParam(msg, param, 0, ret, size))
+    {
+        ((BYTE *)ret)[*size] = 0;
+        return ret;
+    }
+    free(ret);
+    return NULL;
+}
+
+static BOOL ts_hash_is(const char *alg_oid, const BYTE *data, DWORD len, const BYTE *hash, DWORD hash_len)
+{
+    ALG_ID alg = CertOIDToAlgId(alg_oid);
+    DWORD size = 64;
+    BYTE buf[64];
+
+    return alg && CryptHashCertificate(0, alg, 0, data, len, buf, &size) && size == hash_len && !memcmp(buf, hash, size);
+}
+
+/* TSTInfo ::= SEQUENCE { version, policy, messageImprint { { algorithm }, hash }, serialNumber, genTime, ... }: the time, if the
+ * imprint is that of the data */
+static BOOL ts_read_info(const BYTE *info, DWORD len, const CRYPT_DATA_BLOB *data, FILETIME *time)
+{
+    CRYPT_SEQUENCE_OF_ANY *tst = NULL, *imprint = NULL, *alg = NULL;
+    CRYPT_DATA_BLOB *hash = NULL;
+    char *oid = NULL;
+    BOOL ret = FALSE;
+    DWORD size, time_size = sizeof(*time);
+
+    if (CryptDecodeObjectEx(ts_encoding, X509_SEQUENCE_OF_ANY, info, len, CRYPT_DECODE_ALLOC_FLAG, NULL, &tst, &size) && tst->cValue >= 5 &&
+        CryptDecodeObjectEx(ts_encoding, X509_SEQUENCE_OF_ANY, tst->rgValue[2].pbData, tst->rgValue[2].cbData, CRYPT_DECODE_ALLOC_FLAG,
+                            NULL, &imprint, &size) && imprint->cValue == 2 &&
+        CryptDecodeObjectEx(ts_encoding, X509_SEQUENCE_OF_ANY, imprint->rgValue[0].pbData, imprint->rgValue[0].cbData,
+                            CRYPT_DECODE_ALLOC_FLAG, NULL, &alg, &size) && alg->cValue &&
+        CryptDecodeObjectEx(ts_encoding, X509_OBJECT_IDENTIFIER, alg->rgValue[0].pbData, alg->rgValue[0].cbData,
+                            CRYPT_DECODE_ALLOC_FLAG, NULL, &oid, &size) &&
+        CryptDecodeObjectEx(ts_encoding, X509_OCTET_STRING, imprint->rgValue[1].pbData, imprint->rgValue[1].cbData,
+                            CRYPT_DECODE_ALLOC_FLAG, NULL, &hash, &size) &&
+        ts_hash_is(*(char **)oid, data->pbData, data->cbData, hash->pbData, hash->cbData))
+        ret = CryptDecodeObjectEx(ts_encoding, X509_CHOICE_OF_TIME, tst->rgValue[4].pbData, tst->rgValue[4].cbData, 0, NULL, time, &time_size);
+    LocalFree(hash);
+    LocalFree(oid);
+    LocalFree(alg);
+    LocalFree(imprint);
+    LocalFree(tst);
+    return ret;
+}
+
+/* whether a certificate was good for time stamps at that time, up to a root that is trusted here */
+static BOOL ts_signer_is_trusted(const CERT_CONTEXT *cert, HCERTSTORE store, FILETIME *time)
+{
+    static char usage[] = szOID_PKIX_KP_TIMESTAMP_SIGNING;
+    char *usages[] = { usage };
+    CERT_CHAIN_PARA para = { sizeof(para) };
+    const CERT_CHAIN_CONTEXT *chain;
+    BOOL ret;
+
+    para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    para.RequestedUsage.Usage.cUsageIdentifier = 1;
+    para.RequestedUsage.Usage.rgpszUsageIdentifier = usages;
+    if (!CertGetCertificateChain(NULL, cert, time, store, &para, 0, NULL, &chain)) return FALSE;
+    ret = !chain->TrustStatus.dwErrorStatus;
+    if (!ret) WARN("the time stamp's certificate has the errors %#lx\n", chain->TrustStatus.dwErrorStatus);
+    CertFreeCertificateChain(chain);
+    return ret;
+}
+
+/* A time stamp of RFC 3161 ("signtool /tr") is a signed message of a time stamp authority about the signature: the time counts only
+ * when the message is intact, is about this signature, and its signer may give time stamps. */
+static BOOL WINTRUST_GetTimeFromToken(const CMSG_SIGNER_INFO *signer, const CRYPT_ATTR_BLOB *token, FILETIME *time)
+{
+    BYTE *content = NULL, *info = NULL, *type = NULL;
+    CRYPT_DATA_BLOB *octets = NULL, *digest = NULL;
+    CMSG_SIGNER_INFO *ts_signer = NULL;
+    const CERT_CONTEXT *cert = NULL;
+    CERT_INFO *cert_info = NULL;
+    HCERTSTORE store = NULL;
+    HCRYPTMSG msg;
+    BOOL ret = FALSE;
+    DWORD size, len = 0, i;
+
+    if (!(msg = CryptMsgOpenToDecode(ts_encoding, 0, 0, 0, NULL, NULL))) return FALSE;
+    if (!CryptMsgUpdate(msg, token->pbData, token->cbData, TRUE) ||
+        !CryptMsgGetParam(msg, CMSG_TYPE_PARAM, 0, &i, (size = sizeof(i), &size)) || i != CMSG_SIGNED ||
+        !(type = ts_msg_param(msg, CMSG_INNER_CONTENT_TYPE_PARAM, &size)) || strcmp((char *)type, szOID_TIMESTAMP_TOKEN) ||
+        !(content = ts_msg_param(msg, CMSG_CONTENT_PARAM, &len)) ||
+        !(ts_signer = ts_msg_param(msg, CMSG_SIGNER_INFO_PARAM, &size)) ||
+        !(cert_info = ts_msg_param(msg, CMSG_SIGNER_CERT_INFO_PARAM, &size)))
+        goto done;
+
+    /* the content is in an octet string, which may be given with it */
+    info = content;
+    if (len && content[0] == 0x04 /* ASN_OCTETSTRING */)
+    {
+        if (!CryptDecodeObjectEx(ts_encoding, X509_OCTET_STRING, content, len, CRYPT_DECODE_ALLOC_FLAG, NULL, &octets, &size)) goto done;
+        info = octets->pbData;
+        len = octets->cbData;
+    }
+
+    /* the signature is that of the attributes, and they have the digest of the content */
+    for (i = 0; i < ts_signer->AuthAttrs.cAttr; i++)
+    {
+        const CRYPT_ATTRIBUTE *attr = &ts_signer->AuthAttrs.rgAttr[i];
+
+        if (strcmp(attr->pszObjId, szOID_RSA_messageDigest) || attr->cValue != 1 || digest) continue;
+        CryptDecodeObjectEx(ts_encoding, X509_OCTET_STRING, attr->rgValue[0].pbData, attr->rgValue[0].cbData, CRYPT_DECODE_ALLOC_FLAG,
+                            NULL, &digest, &size);
+    }
+    if (!digest || !ts_hash_is(ts_signer->HashAlgorithm.pszObjId, info, len, digest->pbData, digest->cbData)) goto done;
+
+    if ((store = CertOpenStore(CERT_STORE_PROV_MSG, ts_encoding, 0, 0, msg)) &&
+        (cert = CertGetSubjectCertificateFromStore(store, ts_encoding, cert_info)))
+    {
+        CMSG_CTRL_VERIFY_SIGNATURE_EX_PARA para = { sizeof(para), 0, 0, CMSG_VERIFY_SIGNER_CERT, (void *)cert };
+
+        ret = CryptMsgControl(msg, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &para) && ts_read_info(info, len, &signer->EncryptedHash, time) &&
+              ts_signer_is_trusted(cert, store, time);
+    }
+
+done:
+    if (!ret) WARN("no good time stamp\n");
+    if (cert) CertFreeCertificateContext(cert);
+    if (store) CertCloseStore(store, 0);
+    CryptMsgClose(msg);
+    LocalFree(octets);
+    LocalFree(digest);
+    free(cert_info);
+    free(ts_signer);
+    free(content);
+    free(type);
+    return ret;
+}
+
 static FILETIME WINTRUST_GetTimeFromSigner(const CRYPT_PROVIDER_DATA *data,
  const CMSG_SIGNER_INFO *signerInfo)
 {
@@ -863,6 +1002,14 @@ static FILETIME WINTRUST_GetTimeFromSigner(const CRYPT_PROVIDER_DATA *data,
                     LocalFree(counterSignerInfo);
                 }
             }
+        }
+        else if (!strcmp(signerInfo->UnauthAttrs.rgAttr[i].pszObjId, szOID_RFC3161_counterSign))
+        {
+            const CRYPT_ATTRIBUTE *attr = &signerInfo->UnauthAttrs.rgAttr[i];
+            DWORD j;
+
+            for (j = 0; !foundTimeStamp && j < attr->cValue; j++)
+                foundTimeStamp = WINTRUST_GetTimeFromToken(signerInfo, &attr->rgValue[j], &time);
         }
     }
     if (!foundTimeStamp)
