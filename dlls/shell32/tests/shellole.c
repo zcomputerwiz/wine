@@ -1068,6 +1068,52 @@ static void test_virtual_desktop_manager(void)
     IVirtualDesktopManager_Release(manager);
 }
 
+/* only what does not change the desktop */
+static void test_desktop_wallpaper(void)
+{
+    DESKTOP_WALLPAPER_POSITION position;
+    DESKTOP_SLIDESHOW_STATE state;
+    IDesktopWallpaper *wallpaper;
+    WCHAR *id, *path;
+    UINT count;
+    HRESULT hr;
+    RECT rect;
+
+    hr = CoCreateInstance(&CLSID_DesktopWallpaper, NULL, CLSCTX_ALL, &IID_IDesktopWallpaper, (void **)&wallpaper);
+    if (hr == REGDB_E_CLASSNOTREG)
+    {
+        win_skip("IDesktopWallpaper is not available.\n");
+        return;
+    }
+    ok(hr == S_OK, "Got %#lx.\n", hr);
+
+    hr = IDesktopWallpaper_GetMonitorDevicePathCount(wallpaper, &count);
+    ok(hr == S_OK && count, "Got %#lx, %u.\n", hr, count);
+    id = (WCHAR *)0xdeadbeef;
+    hr = IDesktopWallpaper_GetMonitorDevicePathAt(wallpaper, count + 5, &id);
+    ok(hr == E_FAIL && !id, "Got %#lx, %p.\n", hr, id);
+    hr = IDesktopWallpaper_GetMonitorDevicePathAt(wallpaper, 0, &id);
+    ok(hr == S_OK, "Got %#lx.\n", hr);
+    hr = IDesktopWallpaper_GetMonitorRECT(wallpaper, id, &rect);
+    ok(hr == S_OK && !IsRectEmpty(&rect), "Got %#lx, %s.\n", hr, wine_dbgstr_rect(&rect));
+    hr = IDesktopWallpaper_GetMonitorRECT(wallpaper, L"nothing", &rect);
+    ok(hr == E_INVALIDARG, "Got %#lx.\n", hr);
+    hr = IDesktopWallpaper_GetMonitorRECT(wallpaper, NULL, &rect);
+    ok(hr == HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER), "Got %#lx.\n", hr);
+    hr = IDesktopWallpaper_GetWallpaper(wallpaper, id, &path);
+    ok(hr == S_OK && path, "Got %#lx.\n", hr);
+    CoTaskMemFree(path);
+    hr = IDesktopWallpaper_GetWallpaper(wallpaper, L"nothing", &path);
+    ok(hr == S_OK && path, "Got %#lx.\n", hr);
+    CoTaskMemFree(path);
+    CoTaskMemFree(id);
+    hr = IDesktopWallpaper_GetPosition(wallpaper, &position);
+    ok(hr == S_OK && position <= DWPOS_SPAN, "Got %#lx, %u.\n", hr, position);
+    hr = IDesktopWallpaper_GetStatus(wallpaper, &state);
+    ok(hr == S_OK && (state & DSS_ENABLED), "Got %#lx, %#x.\n", hr, state);
+    IDesktopWallpaper_Release(wallpaper);
+}
+
 START_TEST(shellole)
 {
     HRESULT hr;
@@ -1087,5 +1133,8 @@ START_TEST(shellole)
     test_dragdrophelper();
     test_virtual_desktop_manager();
 
+    CoUninitialize();
+    CoInitialize(NULL);
+    test_desktop_wallpaper();
     CoUninitialize();
 }

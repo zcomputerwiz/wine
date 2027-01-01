@@ -89,6 +89,7 @@ static const struct {
 	{&CLSID_FileOperation, IFileOperation_Constructor},
 	{&CLSID_ActiveDesktop, ActiveDesktop_Constructor},
 	{&CLSID_VirtualDesktopManager, VirtualDesktopManager_Constructor},
+	{&CLSID_DesktopWallpaper, DesktopWallpaper_Constructor},
 	{&CLSID_EnumerableObjectCollection, EnumerableObjectCollection_Constructor},
 	{NULL, NULL}
 };

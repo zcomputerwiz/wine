@@ -197,6 +197,12 @@ coclass KnownFolderManager { interface IKnownFolderManager; }
 ] coclass VirtualDesktopManager { interface IVirtualDesktopManager; }
 
 [
+    helpstring("Desktop Wallpaper"),
+    threading(both),
+    uuid(c2cf3110-460e-4fc1-b9d0-8a1c0c9cc4bd)
+] coclass DesktopWallpaper { interface IDesktopWallpaper; }
+
+[
     threading(apartment),
     uuid(d969a300-e7ff-11d0-a93b-00a0c90f2719)
 ]
