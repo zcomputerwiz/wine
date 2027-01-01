@@ -203,6 +203,7 @@ static struct cursor_pos cursor_history[64];
 static unsigned int cursor_history_latest;
 
 static void queue_hardware_message( struct desktop *desktop, struct message *msg, int always_queue );
+static void set_next_timer( struct msg_queue *queue );
 static void hooked_key_done( struct message_result *result );
 static void free_message( struct message *msg );
 static void stop_key_repeat( struct desktop *desktop );
@@ -533,10 +534,35 @@ static struct thread_input *get_desktop_cursor_thread_input( struct desktop *des
     return input;
 }
 
+/* The pointer has left a window: a thread that asked for WM_MOUSELEAVE looks now, not when the timer of TrackMouseEvent() comes
+ * next, up to 400 ms later (BGFX-80). Only the thread of the top-level window: another one's child window keeps its timer. */
+static void expire_mouse_tracking_timer( user_handle_t win )
+{
+    static const unsigned int msg = 0x118 /* WM_SYSTIMER */, id = 0xfffa /* SYSTEM_TIMER_TRACK_MOUSE */;
+    struct thread *thread;
+    struct timer *timer;
+
+    if (!win || !(thread = get_window_thread( win ))) return;
+    if (thread->queue)
+    {
+        LIST_FOR_EACH_ENTRY( timer, &thread->queue->pending_timers, struct timer, entry )
+        {
+            if (timer->msg != msg || timer->id != id) continue;
+            list_remove( &timer->entry );
+            list_add_tail( &thread->queue->expired_timers, &timer->entry );
+            set_next_timer( thread->queue );
+            break;
+        }
+    }
+    release_object( thread );
+}
+
 static int update_desktop_cursor_window( struct desktop *desktop, user_handle_t win )
 {
     int updated = win != desktop->cursor_win;
     struct thread_input *input;
+
+    if (updated) expire_mouse_tracking_timer( desktop->cursor_win );
     desktop->cursor_win = win;
 
     if (updated && (input = get_desktop_cursor_thread_input( desktop )))

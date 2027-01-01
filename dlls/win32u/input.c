@@ -1900,15 +1900,6 @@ static struct mouse_tracking_info *get_mouse_tracking_info(void)
     return thread_info->mouse_tracking_info;
 }
 
-void update_current_mouse_window( HWND hwnd, INT hittest, POINT pos )
-{
-    struct mouse_tracking_info *tracking = get_mouse_tracking_info();
-
-    tracking->last_mouse_message_hwnd = hwnd;
-    tracking->last_mouse_message_hittest = hittest;
-    tracking->last_mouse_message_pos = pos;
-}
-
 static void check_mouse_leave( HWND hwnd, int hittest, struct mouse_tracking_info *tracking )
 {
     if (tracking->info.hwndTrack != hwnd)
@@ -1938,6 +1929,32 @@ static void check_mouse_leave( HWND hwnd, int hittest, struct mouse_tracking_inf
                 tracking->info.dwFlags &= ~TME_LEAVE;
             }
         }
+    }
+}
+
+/* stop the timer if nothing is tracked any more */
+static void check_tracking_end( struct mouse_tracking_info *tracking )
+{
+    if (tracking->info.dwFlags & (TME_HOVER | TME_LEAVE)) return;
+    NtUserKillSystemTimer( tracking->info.hwndTrack, SYSTEM_TIMER_TRACK_MOUSE );
+    tracking->info.hwndTrack = 0;
+    tracking->info.dwFlags = 0;
+    tracking->info.dwHoverTime = 0;
+}
+
+void update_current_mouse_window( HWND hwnd, INT hittest, POINT pos, BOOL captured )
+{
+    struct mouse_tracking_info *tracking = get_mouse_tracking_info();
+
+    tracking->last_mouse_message_hwnd = hwnd;
+    tracking->last_mouse_message_hittest = hittest;
+    tracking->last_mouse_message_pos = pos;
+
+    /* the mouse is in another window of this thread, or has left the client area: no need to wait for the timer */
+    if (!captured && (tracking->info.dwFlags & TME_LEAVE))
+    {
+        check_mouse_leave( hwnd, hittest, tracking );
+        check_tracking_end( tracking );
     }
 }
 
@@ -2015,14 +2032,7 @@ void update_mouse_tracking_info( HWND hwnd )
         }
     }
 
-    /* stop the timer if the tracking list is empty */
-    if (!(tracking->info.dwFlags & (TME_HOVER | TME_LEAVE)))
-    {
-        NtUserKillSystemTimer( tracking->info.hwndTrack, SYSTEM_TIMER_TRACK_MOUSE );
-        tracking->info.hwndTrack = 0;
-        tracking->info.dwFlags = 0;
-        tracking->info.dwHoverTime = 0;
-    }
+    check_tracking_end( tracking );
 }
 
 /***********************************************************************
