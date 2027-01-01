@@ -2492,7 +2492,7 @@ static void test_system_fontcollection_replacements(void)
     }
 
     res = RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Wine\\Fonts\\Replacements", 0, NULL, 0,
-                          KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &key, NULL);
+                          KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY, NULL, &key, NULL);
     if (res == ERROR_ACCESS_DENIED)
     {
         skip("HKLM is not writable.\n");
@@ -11353,6 +11353,79 @@ static void test_fontface_axis_values(void)
 #undef NONE
 }
 
+/* Wine's list of system fonts for processes whose sandbox lets them read no registry (see fontlist.c) */
+static void test_shared_font_list(void)
+{
+    SID low = {SID_REVISION, 1, {SECURITY_MANDATORY_LABEL_AUTHORITY}, {SECURITY_MANDATORY_LOW_RID}};
+    TOKEN_MANDATORY_LABEL label = {{&low, SE_GROUP_INTEGRITY}};
+    SID_AND_ATTRIBUTES deny[64], restricting = {NULL};
+    HANDLE token, restricted, impersonation, section;
+    IDWriteFontCollection *collection;
+    char sid_buffer[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(sid_buffer), i, count = 0;
+    OBJECT_ATTRIBUTES attr;
+    IDWriteFactory *factory;
+    TOKEN_GROUPS *groups;
+    UNICODE_STRING name;
+    WCHAR buffer[64];
+    NTSTATUS status;
+    HRESULT hr;
+    BOOL ret;
+
+    if (!winetest_platform_is_wine)
+    {
+        skip("The shared font list is Wine's own.\n");
+        return;
+    }
+
+    factory = create_factory();
+    hr = IDWriteFactory_GetSystemFontCollection(factory, &collection, FALSE);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    swprintf(buffer, ARRAY_SIZE(buffer), L"\\Sessions\\%u\\BaseNamedObjects\\__wine_dwrite_fonts",
+            NtCurrentTeb()->Peb->SessionId);
+    RtlInitUnicodeString(&name, buffer);
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL);
+    status = NtOpenSection(&section, SECTION_MAP_READ | SECTION_MAP_WRITE, &attr);
+    ok(!status, "Unexpected status %#lx.\n", status);
+    if (!status) CloseHandle(section);
+
+    /* No group counts any more, and only the null SID would let it in. */
+    ret = OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &token);
+    ok(ret, "Unexpected error %lu.\n", GetLastError());
+    ret = CreateWellKnownSid(WinNullSid, NULL, sid_buffer, &size);
+    ok(ret, "Unexpected error %lu.\n", GetLastError());
+    restricting.Sid = sid_buffer;
+    GetTokenInformation(token, TokenGroups, NULL, 0, &size);
+    groups = malloc(size);
+    ret = GetTokenInformation(token, TokenGroups, groups, size, &size);
+    ok(ret, "Unexpected error %lu.\n", GetLastError());
+    for (i = 0; i < groups->GroupCount && count < ARRAY_SIZE(deny); ++i)
+        if (!(groups->Groups[i].Attributes & (SE_GROUP_INTEGRITY | SE_GROUP_LOGON_ID)))
+            deny[count++] = groups->Groups[i];
+    ret = CreateRestrictedToken(token, DISABLE_MAX_PRIVILEGE, count, deny, 0, NULL, 1, &restricting, &restricted);
+    ok(ret, "Unexpected error %lu.\n", GetLastError());
+    ret = SetTokenInformation(restricted, TokenIntegrityLevel, &label, sizeof(label));
+    ok(ret, "Unexpected error %lu.\n", GetLastError());
+    ret = DuplicateTokenEx(restricted, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &impersonation);
+    ok(ret, "Unexpected error %lu.\n", GetLastError());
+    ret = SetThreadToken(NULL, impersonation);
+    ok(ret, "Unexpected error %lu.\n", GetLastError());
+
+    status = NtOpenSection(&section, SECTION_MAP_READ, &attr);
+    ok(!status, "Unexpected status %#lx.\n", status);
+    if (!status) CloseHandle(section);
+    status = NtOpenSection(&section, SECTION_MAP_WRITE, &attr);
+    ok(status == 0xc0000022 /* STATUS_ACCESS_DENIED */, "Unexpected status %#lx.\n", status);
+
+    RevertToSelf();
+    CloseHandle(impersonation);
+    CloseHandle(restricted);
+    CloseHandle(token);
+    free(groups);
+    IDWriteFontCollection_Release(collection);
+    IDWriteFactory_Release(factory);
+}
+
 START_TEST(font)
 {
     IDWriteFactory *factory;
@@ -11363,6 +11436,7 @@ START_TEST(font)
     }
 
     test_object_lifetime();
+    test_shared_font_list();
     test_CreateFontFromLOGFONT();
     test_CreateBitmapRenderTarget();
     test_GetFontFamily();
