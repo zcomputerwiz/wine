@@ -40,9 +40,10 @@
 
 typedef IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress async_operation;
 HRESULT async_deployment_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback, async_operation **out );
+void async_deployment_report( async_operation *operation, UINT32 percentage );
 
 /* stage.c: install the package a file Uri names with wexappx, on a thread pool thread; stage: other versions stay beside it */
-HRESULT start_install( IUriRuntimeClass *uri, DeploymentOptions options, BOOL stage, async_operation **out );
+HRESULT start_install( IUriRuntimeClass *uri, IIterable_Uri *dependencies, DeploymentOptions options, BOOL stage, async_operation **out );
 
 HRESULT start_provision( HSTRING family_name, async_operation **out );
 

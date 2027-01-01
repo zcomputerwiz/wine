@@ -27,8 +27,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(appx);
  * The staging of a package is done by wexappx (the package installer of WineExplorer): it checks the signature and the block map,
  * extracts the package and records it in the catalog of the prefix. Wine has no separate "staged but not registered" state, so a
  * staged package is installed for the user; the difference with Windows is that FindPackages sees it from then on. Only packages
- * a file Uri names are handled (a download is not done); the dependencies the caller lists are not installed, wexappx resolves
- * them from the packages it already has. DeploymentOptions_DevelopmentMode is refused here, as Windows refuses it in every
+ * a file Uri names are handled (a download is not done); the dependencies the caller lists are installed first, for the user
+ * like the package itself, unless they are there already. DeploymentOptions_DevelopmentMode is refused here, as Windows refuses it in every
  * install and stage call; the development argument (wexappx's --development, which installs a package whose signature is not
  * trusted) is for a caller that allows unsigned packages explicitly, and none passes it yet.
  *
@@ -161,6 +161,8 @@ struct install_job
     IUnknown IUnknown_iface;
     LONG ref;
     IUriRuntimeClass *uri;
+    IVector_IInspectable *dependencies;   /* IUriRuntimeClass */
+    async_operation *operation;           /* whose job this is; it keeps itself while it runs */
     BOOL stage;
     DeploymentOptions options;
     BOOL all_users;          /* provisioning: wexappx install --all-users, on the file the family name was staged from */
@@ -197,6 +199,7 @@ static ULONG WINAPI job_Release( IUnknown *iface )
     if (!ref)
     {
         if (job->uri) IUriRuntimeClass_Release( job->uri );
+        if (job->dependencies) IVector_IInspectable_Release( job->dependencies );
         free( job );
     }
     return ref;
@@ -294,13 +297,60 @@ static BOOL find_source( const WCHAR *family, WCHAR *path, DWORD len )
     return found && GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES;
 }
 
+static HRESULT path_from_uri( IUriRuntimeClass *uri, WCHAR path[MAX_PATH] )
+{
+    DWORD size = MAX_PATH;
+    HSTRING abs_uri = NULL;
+    HRESULT hr;
+
+    if (FAILED(hr = IUriRuntimeClass_get_AbsoluteUri( uri, &abs_uri ))) return hr;
+    hr = PathCreateFromUrlW( WindowsGetStringRawBuffer( abs_uri, NULL ), path, &size, 0 );
+    WindowsDeleteString( abs_uri );
+    if (SUCCEEDED(hr)) return S_OK;
+    FIXME( "only a file Uri can be installed.\n" );
+    return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
+}
+
+/* ponytail: one step for each package; wexappx does not say how far it is within one */
+static void report_progress( struct install_job *job, UINT32 percentage )
+{
+    async_operation *operation = ReadPointerAcquire( (void **)&job->operation );
+
+    if (operation) async_deployment_report( operation, percentage );
+}
+
+static HRESULT hr_from_exit_code( DWORD exit_code )
+{
+    if (!exit_code) return S_OK;
+    /* the errors of a deployment are its exit code (a higher version is there, the package is in use, ...) */
+    if (exit_code >= ERROR_INSTALL_OPEN_PACKAGE_FAILED && exit_code < ERROR_INSTALL_OPEN_PACKAGE_FAILED + 100) return HRESULT_FROM_WIN32( exit_code );
+    return HRESULT_FROM_WIN32( ERROR_INSTALL_FAILURE );
+}
+
+/* one package that the caller says the package needs; the same or a higher version may be there already */
+static HRESULT install_dependency( IInspectable *item, WCHAR **text )
+{
+    IUriRuntimeClass *uri;
+    WCHAR path[MAX_PATH];
+    DWORD exit_code = 0;
+    HRESULT hr;
+
+    if (FAILED(hr = IInspectable_QueryInterface( item, &IID_IUriRuntimeClass, (void **)&uri ))) return hr;
+    hr = path_from_uri( uri, path );
+    IUriRuntimeClass_Release( uri );
+    if (FAILED(hr) || FAILED(hr = run_wexappx( path, L"", &exit_code, text ))) return hr;
+    TRACE( "%s: exit code %lu, output %s.\n", debugstr_w( path ), exit_code, debugstr_w( *text ) );
+    if (exit_code == ERROR_PACKAGE_ALREADY_EXISTS || exit_code == ERROR_INSTALL_PACKAGE_DOWNGRADE) return S_OK;
+    return hr_from_exit_code( exit_code );
+}
+
 static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
 {
     struct install_job *job = impl_from_IUnknown( param );
     WCHAR path[MAX_PATH], options[64], *text = NULL;
     IDeploymentResult *deployment;
-    HSTRING abs_uri = NULL;
-    DWORD size = ARRAY_SIZE(path), exit_code = 0;
+    DWORD exit_code = 0;
+    UINT32 i, count = 0;
     HRESULT hr;
 
     if (!called_async) return STATUS_PENDING;
@@ -322,28 +372,43 @@ static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT
     }
     else
     {
-        if (FAILED(hr = IUriRuntimeClass_get_AbsoluteUri( job->uri, &abs_uri ))) return hr;
-        hr = PathCreateFromUrlW( WindowsGetStringRawBuffer( abs_uri, NULL ), path, &size, 0 );
-        WindowsDeleteString( abs_uri );
+        if (FAILED(hr = path_from_uri( job->uri, path ))) return hr;
+    }
+
+    if (job->dependencies) IVector_IInspectable_get_Size( job->dependencies, &count );
+    for (i = 0; i < count; i++)
+    {
+        IInspectable *item;
+
+        if (FAILED(hr = IVector_IInspectable_GetAt( job->dependencies, i, &item ))) return hr;
+        report_progress( job, 100 * i / (count + 1) );
+        hr = install_dependency( item, &text );
+        IInspectable_Release( item );
         if (FAILED(hr))
         {
-            FIXME( "only a file Uri can be installed.\n" );
-            return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
+            if (SUCCEEDED(result_create( text ? text : L"", hr, &deployment )))
+            {
+                result->vt = VT_UNKNOWN;
+                result->punkVal = (IUnknown *)deployment;
+            }
+            free( text );
+            return hr;
         }
+        free( text );
+        text = NULL;
     }
 
     swprintf( options, ARRAY_SIZE(options), L"%ls%ls%ls%ls", job->all_users ? L" --all-users" : L"", job->stage ? L" --beside" : L"",
               job->options & DeploymentOptions_ForceUpdateFromAnyVersion ? L" --any-version" : L"",
               job->options & (DeploymentOptions_ForceApplicationShutdown | DeploymentOptions_ForceTargetApplicationShutdown)
               ? L" --end-programs" : L"" );
+    report_progress( job, 100 * count / (count + 1) );
     if (FAILED(hr = run_wexappx( path, options, &exit_code, &text ))) return hr;
+    if (!exit_code) report_progress( job, 100 );
     TRACE( "wexappx exit code %lu, output %s.\n", exit_code, debugstr_w( text ) );
 
     if (!exit_code && !job->all_users) remember_source( text, path );
-    /* the errors of a deployment are its exit code (a higher version is there, the package is in use, ...) */
-    if (!exit_code) hr = S_OK;
-    else if (exit_code >= ERROR_INSTALL_OPEN_PACKAGE_FAILED && exit_code < ERROR_INSTALL_OPEN_PACKAGE_FAILED + 100) hr = HRESULT_FROM_WIN32( exit_code );
-    else hr = HRESULT_FROM_WIN32( ERROR_INSTALL_FAILURE );
+    hr = hr_from_exit_code( exit_code );
     if (SUCCEEDED(result_create( text ? text : L"", hr, &deployment )))
     {
         result->vt = VT_UNKNOWN;
@@ -353,7 +418,33 @@ static HRESULT install_callback( IUnknown *invoker, IUnknown *param, PROPVARIANT
     return hr;
 }
 
-HRESULT start_install( IUriRuntimeClass *uri, DeploymentOptions options, BOOL stage, async_operation **out )
+/* the caller's list is read now: it belongs to the caller's thread */
+static HRESULT copy_uris( IIterable_Uri *uris, IVector_IInspectable **out )
+{
+    /* only an IVector_IInspectable is used of it */
+    static const struct vector_iids iids = { &IID_IUnknown, &IID_IUnknown, &IID_IUnknown, &IID_IUnknown };
+    IIterator_Uri *iterator;
+    boolean has_current;
+    HRESULT hr;
+
+    *out = NULL;
+    if (!uris) return S_OK;
+    if (FAILED(hr = vector_inspectable_create( &iids, out ))) return hr;
+    if (FAILED(hr = IIterable_Uri_First( uris, &iterator ))) return hr;
+    for (hr = IIterator_Uri_get_HasCurrent( iterator, &has_current ); SUCCEEDED(hr) && has_current; hr = IIterator_Uri_MoveNext( iterator, &has_current ))
+    {
+        IUriRuntimeClass *uri;
+
+        if (FAILED(hr = IIterator_Uri_get_Current( iterator, &uri ))) break;
+        hr = IVector_IInspectable_Append( *out, (IInspectable *)uri );
+        IUriRuntimeClass_Release( uri );
+        if (FAILED(hr)) break;
+    }
+    IIterator_Uri_Release( iterator );
+    return hr;
+}
+
+HRESULT start_install( IUriRuntimeClass *uri, IIterable_Uri *dependencies, DeploymentOptions options, BOOL stage, async_operation **out )
 {
     struct install_job *job;
     HRESULT hr;
@@ -369,8 +460,14 @@ HRESULT start_install( IUriRuntimeClass *uri, DeploymentOptions options, BOOL st
     IUriRuntimeClass_AddRef( (job->uri = uri) );
     job->stage = stage;
     job->options = options;
+    if (FAILED(hr = copy_uris( dependencies, &job->dependencies )))
+    {
+        IUnknown_Release( &job->IUnknown_iface );
+        return hr;
+    }
 
     hr = async_deployment_create( NULL, &job->IUnknown_iface, install_callback, out );
+    if (SUCCEEDED(hr)) WritePointerRelease( (void **)&job->operation, *out );
     IUnknown_Release( &job->IUnknown_iface );
     return hr;
 }
@@ -394,6 +491,7 @@ HRESULT start_provision( HSTRING family_name, async_operation **out )
     memcpy( job->family, family, len * sizeof(WCHAR) );
 
     hr = async_deployment_create( NULL, &job->IUnknown_iface, install_callback, out );
+    if (SUCCEEDED(hr)) WritePointerRelease( (void **)&job->operation, *out );
     IUnknown_Release( &job->IUnknown_iface );
     return hr;
 }
