@@ -374,6 +374,26 @@ static BOOL has_minimized_place( HWND hwnd )
     return is_iconic( hwnd ) || (get_window_rect( hwnd, &rect, dpi ) && rect.left == -32000 && rect.top == -32000);
 }
 
+/* Whether the frames of a DirectComposition target have alpha depends on its top-level window, and the driver asks only when it
+ * makes the surface. Chromium makes and draws its target in a hidden window and moves it into the menu then, and a window may
+ * become glass late. */
+static UINT get_client_surface_alpha_state( HWND hwnd )
+{
+    if (!NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP )) return 0;
+    return (dcomp_target_wants_argb( hwnd, FALSE ) ? 1 : 0) | (dcomp_target_wants_argb( hwnd, TRUE ) ? 2 : 0);
+}
+
+/* The surface was made for another kind of top-level window: it should be replaced. */
+BOOL client_surface_is_stale( struct client_surface *surface )
+{
+    BOOL ret;
+
+    pthread_mutex_lock( &surfaces_lock );
+    ret = surface->hwnd && surface->alpha_state != get_client_surface_alpha_state( surface->hwnd );
+    pthread_mutex_unlock( &surfaces_lock );
+    return ret;
+}
+
 /* returns whether the surface has grown */
 static BOOL client_surface_update_locked( struct client_surface *surface )
 {
@@ -399,6 +419,9 @@ static BOOL client_surface_update_locked( struct client_surface *surface )
     surface->updated = surface->updated || surface->toplevel != toplevel ||
                        !EqualRect( &surface->virtual_rect, &virtual_rect ) ||
                        !EqualRect( &surface->monitor_rect, &monitor_rect );
+    /* opengl_drawable_swap replaces it: that takes a frame, which the application may not draw by itself */
+    if (surface->toplevel != toplevel && surface->alpha_state != get_client_surface_alpha_state( surface->hwnd ))
+        NtUserPostMessage( NtUserGetProp( surface->hwnd, WINE_DCOMP_REPAINT_SINK_PROP ), WM_WINE_DCOMP_REPAINT, 0, 0 );
     return grown;
 }
 
@@ -442,6 +465,7 @@ void *client_surface_create( const struct client_surface_funcs *funcs, HWND hwnd
     surface->format = format;
     surface->raw = raw;
     surface->toplevel = toplevel;
+    surface->alpha_state = get_client_surface_alpha_state( hwnd );
     surface->virtual_rect = get_client_surface_rects( toplevel, hwnd, &surface->monitor_rect );
     list_init( &surface->entry );
 
@@ -616,8 +640,13 @@ void use_window_client_surface( struct client_surface *surface, BOOL use )
     else
     {
         list_remove( &surface->entry ); /* remove it from client_surfaces, if it was used */
-        list_add_head( &unused_surfaces, &surface->entry ); /* add it to the head, so we discard older ones */
-        client_surface_add_ref( surface );
+        list_init( &surface->entry );
+        /* one that is of no use any more goes with its last reference: its last frame would stay below the new one's */
+        if (surface->alpha_state == get_client_surface_alpha_state( surface->hwnd ))
+        {
+            list_add_head( &unused_surfaces, &surface->entry ); /* add it to the head, so we discard older ones */
+            client_surface_add_ref( surface );
+        }
     }
 
     pthread_mutex_unlock( &surfaces_lock );
@@ -625,13 +654,19 @@ void use_window_client_surface( struct client_surface *surface, BOOL use )
 
 struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL raw )
 {
-    struct client_surface *surface;
+    struct client_surface *surface, *next;
+    UINT alpha_state = get_client_surface_alpha_state( hwnd );
 
     pthread_mutex_lock( &surfaces_lock );
 
-    LIST_FOR_EACH_ENTRY( surface, &unused_surfaces, struct client_surface, entry )
+    LIST_FOR_EACH_ENTRY_SAFE( surface, next, &unused_surfaces, struct client_surface, entry )
     {
         if (surface->hwnd != hwnd || surface->format != format || surface->raw != raw) continue;
+        if (surface->alpha_state != alpha_state)
+        {
+            client_surface_release_locked( surface );
+            continue;
+        }
         client_surface_update_locked( surface ); /* refresh it before creating GL/VK drawable */
         list_remove( &surface->entry ); /* take over its reference */
         list_init( &surface->entry );

@@ -282,6 +282,7 @@ struct opengl_drawable
     BOOL                                stereo;         /* pixel format is stereo buffered */
     BOOL                                srgb;           /* default framebuffer is SRGB */
     BOOL                                cleared;        /* first back buffer cleared (win32u) */
+    BOOL                                stale;          /* to be replaced by a new one (win32u) */
     EGLSurface                          surface;        /* surface for EGL based drivers */
     GLuint                              read_fbo;       /* default read FBO name when emulating framebuffer */
     GLuint                              draw_fbo;       /* default draw FBO name when emulating framebuffer */
