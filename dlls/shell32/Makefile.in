@@ -33,6 +33,7 @@ SOURCES = \
 	new_menu.c \
 	openwith.c \
 	undo.c \
+	undolist.c \
 	pidl.c \
 	recyclebin.c \
 	resources/audio.svg \

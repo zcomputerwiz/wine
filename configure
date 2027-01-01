@@ -1835,6 +1835,7 @@ enable_ngen
 enable_notepad
 enable_odbcad32
 enable_oleview
+enable_openwith
 enable_ping
 enable_plugplay
 enable_pnputil
@@ -23261,6 +23262,7 @@ wine_fn_config_makefile programs/ngen enable_ngen
 wine_fn_config_makefile programs/notepad enable_notepad
 wine_fn_config_makefile programs/odbcad32 enable_odbcad32
 wine_fn_config_makefile programs/oleview enable_oleview
+wine_fn_config_makefile programs/openwith enable_openwith
 wine_fn_config_makefile programs/ping enable_ping
 wine_fn_config_makefile programs/plugplay enable_plugplay
 wine_fn_config_makefile programs/pnputil enable_pnputil

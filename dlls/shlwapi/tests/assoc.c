@@ -301,6 +301,62 @@ static void test_assoc_create(void)
     }
 }
 
+static void test_assoc_progid(void)
+{
+    static const struct { const WCHAR *assoc, *progid; HRESULT hr; } tests[] =
+    {
+        { L".wextest1", L"wextest.1" },
+        { L"wextest.1", L"wextest.1" },
+        { L".wextest2", L"Unknown" },       /* the type does not exist */
+        { L".wextest3", L"Unknown" },       /* no type, but a command */
+        { L".wexnotthere", L"Unknown" },
+        { L"wexnotthere", NULL, 0x80070483 /* HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) */ },
+    };
+    WCHAR buffer[MAX_PATH];
+    HRESULT hr;
+    DWORD len;
+    int i;
+
+    if (RegSetKeyValueW(HKEY_CLASSES_ROOT, L".wextest1", NULL, REG_SZ, L"wextest.1", sizeof(L"wextest.1")))
+    {
+        skip("The registry cannot be changed.\n");
+        return;
+    }
+    RegSetKeyValueW(HKEY_CLASSES_ROOT, L".wextest2", NULL, REG_SZ, L"wextest.2", sizeof(L"wextest.2"));
+    RegSetKeyValueW(HKEY_CLASSES_ROOT, L".wextest3\\shell\\open\\command", NULL, REG_SZ, L"a.exe", sizeof(L"a.exe"));
+    RegSetKeyValueW(HKEY_CLASSES_ROOT, L"wextest.1", NULL, REG_SZ, L"Test", sizeof(L"Test"));
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        len = ARRAY_SIZE(buffer);
+        hr = pAssocQueryStringW(0, ASSOCSTR_PROGID, tests[i].assoc, NULL, buffer, &len);
+        ok(hr == tests[i].hr, "%d: got %#lx\n", i, hr);
+        if (!tests[i].hr) ok(!wcscmp(buffer, tests[i].progid) && len == wcslen(buffer) + 1, "%d: got %s, %lu\n", i, wine_dbgstr_w(buffer), len);
+    }
+    if (!strcmp(winetest_platform, "wine"))   /* Windows wants a hash with it */
+    {
+        static const WCHAR choice[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.wextest2";
+
+        RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.wextest2\\UserChoice",
+                L"ProgId", REG_SZ, L"wextest.1", sizeof(L"wextest.1"));
+        RegSetKeyValueW(HKEY_CLASSES_ROOT, L"wextest.1\\shell\\open\\command", NULL, REG_SZ, L"b.exe", sizeof(L"b.exe"));
+        len = ARRAY_SIZE(buffer);
+        hr = pAssocQueryStringW(0, ASSOCSTR_PROGID, L".wextest2", NULL, buffer, &len);
+        ok(hr == S_OK && !wcscmp(buffer, L"wextest.1"), "Got %#lx, %s.\n", hr, wine_dbgstr_w(buffer));
+        len = ARRAY_SIZE(buffer);
+        hr = pAssocQueryStringW(0, ASSOCSTR_COMMAND, L".wextest2", NULL, buffer, &len);
+        ok(hr == S_OK && !wcscmp(buffer, L"b.exe"), "Got %#lx, %s.\n", hr, wine_dbgstr_w(buffer));
+        RegDeleteTreeW(HKEY_CLASSES_ROOT, L"wextest.1");
+        len = ARRAY_SIZE(buffer);
+        hr = pAssocQueryStringW(0, ASSOCSTR_PROGID, L".wextest2", NULL, buffer, &len);
+        ok(hr == S_OK && !wcscmp(buffer, L"Unknown"), "Got %#lx, %s.\n", hr, wine_dbgstr_w(buffer));
+        RegDeleteTreeW(HKEY_CURRENT_USER, choice);
+    }
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, L".wextest1");
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, L".wextest2");
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, L".wextest3");
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, L"wextest.1");
+}
+
 START_TEST(assoc)
 {
     HMODULE hshlwapi;
@@ -313,4 +369,5 @@ START_TEST(assoc)
     test_getstring_basic();
     test_getstring_no_extra();
     test_assoc_create();
+    test_assoc_progid();
 }

@@ -34,21 +34,6 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
-#define MAX_UNDO 10
-
-static struct undo_op stack[MAX_UNDO];
-static UINT depth;            /* the process keeps the last operations, the newest on top */
-static BOOL undoing;
-
-static CRITICAL_SECTION undo_cs;
-static CRITICAL_SECTION_DEBUG undo_cs_debug =
-{
-    0, 0, &undo_cs,
-    { &undo_cs_debug.ProcessLocksList, &undo_cs_debug.ProcessLocksList },
-      0, 0, { (DWORD_PTR)(__FILE__ ": undo_cs") }
-};
-static CRITICAL_SECTION undo_cs = { &undo_cs_debug, -1, 0, 0, 0, 0 };
-
 static void free_op(struct undo_op *op)
 {
     UINT i;
@@ -80,32 +65,8 @@ void undo_add(struct undo_op *op, const WCHAR *from, const WCHAR *to)
 /* Takes over what op holds. */
 void undo_push(struct undo_op *op)
 {
-    if (!op->count)
-    {
-        free_op(op);
-        return;
-    }
-    EnterCriticalSection(&undo_cs);
-    if (depth == MAX_UNDO)
-    {
-        free_op(&stack[0]);
-        memmove(stack, stack + 1, (MAX_UNDO - 1) * sizeof(*stack));
-        depth--;
-    }
-    stack[depth++] = *op;
-    LeaveCriticalSection(&undo_cs);
-    memset(op, 0, sizeof(*op));
-}
-
-/* the kind of the operation an undo would revert, UNDO_NONE when there is none */
-enum undo_kind undo_top(void)
-{
-    enum undo_kind kind;
-
-    EnterCriticalSection(&undo_cs);
-    kind = depth ? stack[depth - 1].kind : UNDO_NONE;
-    LeaveCriticalSection(&undo_cs);
-    return kind;
+    undo_list_push(op->kind, op->from, op->to, op->count);
+    free_op(op);
 }
 
 /* "&Undo Rename" and so on, for the menus */
@@ -133,17 +94,15 @@ BOOL undo_run(HWND hwnd)
     WCHAR *list, *p;
     UINT i, len = 1;
     BOOL ret = TRUE;
+    static LONG undoing;
 
-    EnterCriticalSection(&undo_cs);
-    if (!depth || undoing)
+    if (InterlockedExchange(&undoing, TRUE)) return FALSE;
+    op.count = undo_list_pop(&op.kind, &op.from, &op.to);
+    if (!op.count)
     {
-        LeaveCriticalSection(&undo_cs);
-        return FALSE;
+        op.kind = UNDO_NONE;
+        ret = FALSE;
     }
-    op = stack[--depth];
-    memset(&stack[depth], 0, sizeof(stack[depth]));
-    undoing = TRUE;
-    LeaveCriticalSection(&undo_cs);
 
     TRACE("undoing kind %u, %u items\n", op.kind, op.count);
     switch (op.kind)
@@ -172,9 +131,7 @@ BOOL undo_run(HWND hwnd)
         break;
     }
 
-    EnterCriticalSection(&undo_cs);
-    undoing = FALSE;
-    LeaveCriticalSection(&undo_cs);
+    InterlockedExchange(&undoing, FALSE);
     free_op(&op);
     return ret;
 }

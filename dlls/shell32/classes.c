@@ -45,10 +45,29 @@ WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
 #define MAX_EXTENSION_LENGTH 20
 
+BOOL WINAPI PathIsExeAW(const void *path);
+
+/* The type that the user has chosen for an extension (".pdf") in the Open With dialog. It comes before what programs have registered in
+ * HKCR, as on Windows. Not for programs, which the dialog does not offer either. */
+BOOL get_user_choice(const WCHAR *ext, WCHAR *progid, DWORD len)
+{
+    WCHAR path[MAX_PATH];
+    DWORD size = len * sizeof(WCHAR);
+    HKEY key;
+
+    if (ext[0] != '.' || !ext[1] || wcslen(ext) > MAX_EXTENSION_LENGTH || PathIsExeAW(ext)) return FALSE;
+    swprintf(path, ARRAY_SIZE(path), L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\%s\\UserChoice", ext);
+    if (RegGetValueW(HKEY_CURRENT_USER, path, L"ProgId", RRF_RT_REG_SZ, NULL, progid, &size) || !progid[0]) return FALSE;
+    /* the program may be gone */
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, progid, 0, KEY_READ, &key)) return FALSE;
+    RegCloseKey(key);
+    return TRUE;
+}
+
 BOOL HCR_MapTypeToValueW(LPCWSTR szExtension, LPWSTR szFileType, LONG len, BOOL bPrependDot)
 {	
 	HKEY	hkey;
-	WCHAR	szTemp[MAX_EXTENSION_LENGTH + 2];
+	WCHAR	szTemp[MAX_EXTENSION_LENGTH + 2], choice[MAX_PATH];
 
 	TRACE("%s %p\n", debugstr_w(szExtension), szFileType);
 
@@ -60,6 +79,12 @@ BOOL HCR_MapTypeToValueW(LPCWSTR szExtension, LPWSTR szFileType, LONG len, BOOL 
 	  szTemp[0] = '.';
 
 	lstrcpynW(szTemp + (bPrependDot?1:0), szExtension, MAX_EXTENSION_LENGTH);
+
+	if (get_user_choice(szTemp, choice, ARRAY_SIZE(choice)))
+	{
+	  lstrcpynW(szFileType, choice, len);
+	  return TRUE;
+	}
 
 	if (RegOpenKeyExW(HKEY_CLASSES_ROOT, szTemp, 0, KEY_READ, &hkey))
 	{ 
@@ -83,6 +108,7 @@ BOOL HCR_MapTypeToValueA(LPCSTR szExtension, LPSTR szFileType, LONG len, BOOL bP
 {
 	HKEY	hkey;
 	char	szTemp[MAX_EXTENSION_LENGTH + 2];
+	WCHAR	ext[MAX_EXTENSION_LENGTH + 2], choice[MAX_PATH];
 
 	TRACE("%s %p\n", szExtension, szFileType);
 
@@ -94,6 +120,10 @@ BOOL HCR_MapTypeToValueA(LPCSTR szExtension, LPSTR szFileType, LONG len, BOOL bP
 	  szTemp[0] = '.';
 
 	lstrcpynA(szTemp + (bPrependDot?1:0), szExtension, MAX_EXTENSION_LENGTH);
+
+	if (MultiByteToWideChar(CP_ACP, 0, szTemp, -1, ext, ARRAY_SIZE(ext)) && get_user_choice(ext, choice, ARRAY_SIZE(choice)) &&
+	    WideCharToMultiByte(CP_ACP, 0, choice, -1, szFileType, len, NULL, NULL))
+	  return TRUE;
 
 	if (RegOpenKeyExA(HKEY_CLASSES_ROOT, szTemp, 0, KEY_READ, &hkey))
 	{ 

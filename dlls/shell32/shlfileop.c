@@ -1830,6 +1830,19 @@ static BOOL can_become_administrator(void)
                          RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &value, &size) && value == 1;
 }
 
+/* Outside the machine's folders (Z:, a disk with the permissions of Linux) an elevated program may do no more than others: it is not root.
+ * There Linux's own administrator is asked for, by a service (WineExplorer's scripts/wex-files1.py) that wexfileop.exe calls. It asks
+ * in the user's session, which an elevated program is not in. */
+static BOOL can_ask_linux_administrator(void)
+{
+    TOKEN_ELEVATION elevation;
+    DWORD size;
+
+    if (__wine_elevation_enforced() && GetTokenInformation(GetCurrentThreadEffectiveToken(), TokenElevation, &elevation, sizeof(elevation), &size) &&
+        elevation.TokenIsElevated) return FALSE;
+    return GetFileAttributesW(L"\\\\?\\unix\\usr\\share\\dbus-1\\system-services\\org.wineexplorer.Files1.service") != INVALID_FILE_ATTRIBUTES;
+}
+
 static BOOL append_admin_argument(WCHAR *line, size_t size, const WCHAR *path)
 {
     WCHAR name[MAX_PATH];
@@ -1844,7 +1857,7 @@ static BOOL append_admin_argument(WCHAR *line, size_t size, const WCHAR *path)
 }
 
 /* What is left of the operation as arguments of wexfileop.exe, NULL when that cannot do it. */
-static WCHAR *get_admin_arguments(const FILE_OPERATION *op, const FILE_LIST *from, const FILE_LIST *to)
+static WCHAR *get_admin_arguments(const FILE_OPERATION *op, const FILE_LIST *from, const FILE_LIST *to, BOOL linux)
 {
     static const WCHAR *const names[] = {L"move", L"copy", L"delete", L"rename"};
     FILEOP_FLAGS flags = op->req->fFlags & (FOF_FILESONLY | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NORECURSION | FOF_RENAMEONCOLLISION | FOF_SILENT);
@@ -1854,12 +1867,12 @@ static WCHAR *get_admin_arguments(const FILE_OPERATION *op, const FILE_LIST *fro
 
     if ((op->req->fFlags & FOF_MULTIDESTFILES) || from->bAnyFromWildcard) return NULL;
     if (op->req->wFunc != FO_DELETE && to->dwNumFiles != 1) return NULL;
-    if (op->req->wFunc == FO_MOVE && (flags & FOF_RENAMEONCOLLISION)) return NULL;
+    if ((linux || op->req->wFunc == FO_MOVE) && (flags & FOF_RENAMEONCOLLISION)) return NULL;
     /* It has been asked whether to delete. But if that was about the Recycle Bin, only this item was confirmed to go for good. */
     if (op->req->wFunc == FO_DELETE && (!(op->req->fFlags & FOF_ALLOWUNDO) || op->failed_index + 1 == from->dwNumFiles))
         flags |= FOF_NOCONFIRMATION;
     if (!(line = malloc(size * sizeof(*line)))) return NULL;
-    swprintf(line, size, L"%s %x", names[op->req->wFunc - FO_MOVE], flags);
+    swprintf(line, size, L"%s%s %x", linux ? L"linux " : L"", names[op->req->wFunc - FO_MOVE], flags);
     if (op->req->wFunc != FO_DELETE && !append_admin_argument(line, size, to->feFiles[0].szFullPath)) goto failed;
     for (i = op->failed_index; i < from->dwNumFiles; i++)
         if (!append_admin_argument(line, size, from->feFiles[i].szFullPath)) goto failed;
@@ -1896,9 +1909,9 @@ static INT_PTR CALLBACK admin_question_proc(HWND hwnd, UINT msg, WPARAM wparam, 
     return FALSE;
 }
 
-/* Runs the operation elevated and waits for its end, while the caller's windows are painted. FALSE when it could not be started; *ret
+/* Runs the operation elevated (not for one in Linux's folders) and waits for its end, while the caller's windows are painted. FALSE when it could not be started; *ret
  * is the operation's result, ERROR_CANCELLED also for a no in the consent prompt. */
-static BOOL run_as_administrator(HWND owner, const WCHAR *arguments, DWORD *ret)
+static BOOL run_as_administrator(HWND owner, const WCHAR *arguments, BOOL linux, DWORD *ret)
 {
     SHELLEXECUTEINFOW info = {sizeof(info)};
     BOOL enabled, started, quit = FALSE;
@@ -1910,7 +1923,7 @@ static BOOL run_as_administrator(HWND owner, const WCHAR *arguments, DWORD *ret)
     PathAppendW(program, L"wexfileop.exe");
     info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
     info.hwnd = owner;
-    info.lpVerb = L"runas";
+    info.lpVerb = linux ? NULL : L"runas";
     info.lpFile = program;
     info.lpParameters = arguments;
     info.nShow = SW_SHOWNORMAL;
@@ -1945,31 +1958,50 @@ static BOOL run_as_administrator(HWND owner, const WCHAR *arguments, DWORD *ret)
     return started || *ret == ERROR_CANCELLED;
 }
 
+/* where an item of the list goes to */
+static BOOL get_admin_target(const FILE_LIST *to, const FILE_ENTRY *item, BOOL into, WCHAR *path)
+{
+    lstrcpynW(path, to->feFiles[0].szFullPath, MAX_PATH);
+    return !into || PathAppendW(path, item->szFilename);
+}
+
 /* Asks an administrator whether to go on with administrator rights, and does so. FALSE: it is no question of that, *err stays. */
 static BOOL continue_as_administrator(FILE_OPERATION *op, const FILE_LIST *from, const FILE_LIST *to, const WCHAR *denied_dir,
                                       const WCHAR *title, DWORD *err)
 {
     WCHAR format[256], text[256 + MAX_PATH], dir[MAX_PATH], *arguments;
     struct admin_question question = {title, text};
-    BOOL started = TRUE;
+    BOOL started = TRUE, linux, into;
+    BOOL *is_new;
+    DWORD i;
     DWORD_PTR args[1];
     DWORD ret;
 
     lstrcpynW(dir, op->failed, ARRAY_SIZE(dir));
     if (!denied_dir) PathRemoveFileSpecW(dir);
-    if (!is_machine_path(denied_dir ? denied_dir : dir) || !can_become_administrator()) return FALSE;
-    if (!(arguments = get_admin_arguments(op, from, to))) return FALSE;
+    linux = !is_machine_path(denied_dir ? denied_dir : dir);
+    if (!(linux ? can_ask_linux_administrator() : can_become_administrator())) return FALSE;
+    if (!(arguments = get_admin_arguments(op, from, to, linux))) return FALSE;
+
+    /* what an undo takes back then; not what is there already: it may be kept, or is replaced */
+    into = op->req->wFunc != FO_RENAME && to->dwNumFiles && PathIsDirectoryW(to->feFiles[0].szFullPath);
+    is_new = calloc(from->dwNumFiles, sizeof(*is_new));
+    for (i = op->failed_index; is_new && op->req->wFunc != FO_DELETE && !(op->req->fFlags & FOF_RENAMEONCOLLISION) && i < from->dwNumFiles; i++)
+        is_new[i] = get_admin_target(to, &from->feFiles[i], into, text) && !PathFileExistsW(text);
 
     LoadStringW(shell32_hInstance, denied_dir ? IDS_FILEOP_ADMIN : IDS_FILEOP_ADMIN_ITEM, format, ARRAY_SIZE(format));
     args[0] = (DWORD_PTR)(denied_dir ? denied_dir : op->failed);
     FormatMessageW(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, format, 0, 0, text, ARRAY_SIZE(text), (va_list *)args);
     if (DialogBoxParamW(shell32_hInstance, MAKEINTRESOURCEW(IDD_FILEOP_ADMIN), dialog_owner(op->req->hwnd), admin_question_proc,
                         (LPARAM)&question) != IDOK) ret = ERROR_CANCELLED;
-    else started = run_as_administrator(dialog_owner(op->req->hwnd), arguments, &ret);
+    else started = run_as_administrator(dialog_owner(op->req->hwnd), arguments, linux, &ret);
     free(arguments);
 
     TRACE("started %d, ret %lu\n", started, ret);
-    if (!started) return FALSE;   /* the plain message */
+    for (i = op->failed_index; started && !ret && is_new && i < from->dwNumFiles; i++)
+        if (is_new[i] && get_admin_target(to, &from->feFiles[i], into, text)) undo_add(&op->undo, from->feFiles[i].szFullPath, text);
+    free(is_new);
+    if (!started || (linux && ret && ret != ERROR_CANCELLED)) return FALSE;   /* the plain message */
     op->req->fAnyOperationsAborted = ret != ERROR_SUCCESS;
     *err = ret;
     /* the program's own notifications name the user's files otherwise */
@@ -2344,8 +2376,8 @@ int WINAPI SHFileOperationW(LPSHFILEOPSTRUCTW lpFileOp)
     end_progress(&op);
     notify_folder(&op, 0, NULL);
     notify_folder(&op, 1, NULL);
+    ret = show_operation_error(&op, &flFrom, &flTo, ret);   /* perhaps the rest is done as administrator */
     undo_push(&op.undo);
-    ret = show_operation_error(&op, &flFrom, &flTo, ret);
     file_list_destroy(&flFrom);
     file_list_destroy(&flTo);
 
