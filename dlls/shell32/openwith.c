@@ -53,6 +53,7 @@ struct open_with_app
     WCHAR file[MAX_PATH];     /* "notepad.exe": the key under HKCR\Applications */
     WCHAR name[MAX_PATH];     /* its file description */
     WCHAR cmd[MAX_PATH * 2];  /* open command, "%1" for the file */
+    WCHAR progid[MAX_PATH];   /* its own type for such files, "" when it has none */
     BOOL recommended, hidden, recent;
     HICON icon;
 };
@@ -148,7 +149,7 @@ static void list_load(struct open_with_list *list)
 }
 
 /* the program named by a ProgID's open command is recommended */
-static void load_from_progid(struct open_with_list *list, HKEY key)
+static void load_from_progid(struct open_with_list *list, HKEY key, const WCHAR *progid)
 {
     WCHAR cmd[MAX_PATH * 2], path[MAX_PATH];
     struct open_with_app *app;
@@ -159,6 +160,7 @@ static void load_from_progid(struct open_with_list *list, HKEY key)
         return;
     if (!path_from_cmd(path, cmd) || !(app = list_add(list, PathFindFileNameW(path)))) return;
     if (!app->cmd[0]) lstrcpynW(app->cmd, cmd, ARRAY_SIZE(app->cmd));
+    if (!app->progid[0]) lstrcpynW(app->progid, progid, ARRAY_SIZE(app->progid));
     set_recommended(list, app);
 }
 
@@ -172,7 +174,7 @@ static void load_progid_list(struct open_with_list *list, HKEY key)
     for (i = 0; len = ARRAY_SIZE(progid), !RegEnumValueW(sub, i, progid, &len, NULL, NULL, NULL, NULL); i++)
     {
         if (RegOpenKeyExW(HKEY_CLASSES_ROOT, progid, 0, KEY_READ, &progid_key)) continue;
-        load_from_progid(list, progid_key);
+        load_from_progid(list, progid_key, progid);
         RegCloseKey(progid_key);
     }
     RegCloseKey(sub);
@@ -218,13 +220,13 @@ static void list_load_recommended(struct open_with_list *list, const WCHAR *file
 
     if (RegOpenKeyExW(HKEY_CLASSES_ROOT, ext, 0, KEY_READ, &key)) return;
     size = sizeof(progid);
-    if (!RegGetValueW(key, NULL, NULL, RRF_RT_REG_SZ, NULL, progid, &size) &&
+    if ((get_user_choice(ext, progid, ARRAY_SIZE(progid)) || !RegGetValueW(key, NULL, NULL, RRF_RT_REG_SZ, NULL, progid, &size)) &&
         !RegOpenKeyExW(HKEY_CLASSES_ROOT, progid, 0, KEY_READ, &progid_key))
     {
-        load_from_progid(list, progid_key);
+        load_from_progid(list, progid_key, progid);
         RegCloseKey(progid_key);
     }
-    else load_from_progid(list, key);
+    else load_from_progid(list, key, L"");
     load_app_list(list, key, FALSE);
     load_progid_list(list, key);
     RegCloseKey(key);
@@ -339,30 +341,25 @@ BOOL SHELL_FileAssociationsRestricted(void)
     return SHRestricted(REST_NOFILEASSOCIATE) != 0;
 }
 
-/* "Always use the selected program": the extension's ProgID ("ext_auto_file" if it had none) opens with it */
+/* "Always use the selected program": for this user the extension belongs to the program's own type, or to HKCR\Applications\<file> when it
+ * has none. The type that another program has made for itself stays as it is. */
 static void set_default_handler(struct open_with_app *app, const WCHAR *file)
 {
-    WCHAR progid[MAX_PATH], subkey[MAX_PATH + 32];
+    WCHAR progid[MAX_PATH], subkey[MAX_PATH + 128];
     const WCHAR *ext = PathFindExtensionW(file);
-    DWORD size = sizeof(progid);
-    HKEY src, dst;
+    DWORD size;
 
     if (!ext[0] || !ext[1]) return;
-    if (RegGetValueW(HKEY_CLASSES_ROOT, ext, NULL, RRF_RT_REG_SZ, NULL, progid, &size) || !progid[0])
+    if (app->progid[0]) lstrcpynW(progid, app->progid, ARRAY_SIZE(progid));
+    else
     {
-        swprintf(progid, ARRAY_SIZE(progid), L"%s_auto_file", ext + 1);
-        RegSetKeyValueW(HKEY_CLASSES_ROOT, ext, NULL, REG_SZ, progid, (wcslen(progid) + 1) * sizeof(WCHAR));
+        save_app(app);
+        swprintf(progid, ARRAY_SIZE(progid), L"Applications\\%s", app->file);
     }
-    swprintf(subkey, ARRAY_SIZE(subkey), L"Applications\\%s\\shell", app->file);
-    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, subkey, 0, KEY_READ, &src)) return;
-    swprintf(subkey, ARRAY_SIZE(subkey), L"%s\\shell", progid);
-    SHDeleteKeyW(HKEY_CLASSES_ROOT, subkey);
-    if (!RegCreateKeyExW(HKEY_CLASSES_ROOT, subkey, 0, NULL, 0, KEY_WRITE, NULL, &dst, NULL))
-    {
-        SHCopyKeyW(src, NULL, dst, 0);
-        RegCloseKey(dst);
-    }
-    RegCloseKey(src);
+    size = (wcslen(progid) + 1) * sizeof(WCHAR);
+    /* as on Windows, where also programs look whether they are the default; get_user_choice() reads it */
+    swprintf(subkey, ARRAY_SIZE(subkey), L"%s%s\\UserChoice", file_exts_key, ext);
+    RegSetKeyValueW(HKEY_CURRENT_USER, subkey, L"ProgId", REG_SZ, progid, size);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLUSHNOWAIT, NULL, NULL);
 }
 

@@ -62,6 +62,7 @@ typedef struct
   LONG ref;
   HKEY hkeySource;
   HKEY hkeyProgID;
+  WCHAR *progid;
 } IQueryAssociationsImpl;
 
 typedef struct
@@ -154,6 +155,7 @@ static ULONG WINAPI IQueryAssociations_fnRelease(IQueryAssociations *iface)
     RegCloseKey(This->hkeySource);
     if (This->hkeySource != This->hkeyProgID)
         RegCloseKey(This->hkeyProgID);
+    free(This->progid);
     SHFree(This);
   }
 
@@ -200,12 +202,24 @@ static HRESULT WINAPI IQueryAssociations_fnInit(
     if (This->hkeySource != This->hkeyProgID)
         RegCloseKey(This->hkeyProgID);
     This->hkeySource = This->hkeyProgID = NULL;
+    free(This->progid);
+    /* a file without a type is "Unknown" */
+    This->progid = pszAssoc && *pszAssoc == '.' ? wcsdup(L"Unknown") : NULL;
 
     /* If the process of initializing hkeyProgID fails, just return S_OK. That's what Windows does. */
     if (pszAssoc != NULL)
     {
-        WCHAR *progId;
+        WCHAR *progId, choice[MAX_PATH];
         HRESULT hr;
+
+        if (get_user_choice(pszAssoc, choice, ARRAY_SIZE(choice)) &&
+            !RegOpenKeyExW(HKEY_CLASSES_ROOT, choice, 0, KEY_READ, &This->hkeyProgID))
+        {
+            free(This->progid);
+            This->progid = wcsdup(choice);
+            if (RegOpenKeyExW(HKEY_CLASSES_ROOT, pszAssoc, 0, KEY_READ, &This->hkeySource)) This->hkeySource = This->hkeyProgID;
+            return S_OK;
+        }
 
         ret = RegOpenKeyExW(HKEY_CLASSES_ROOT,
                             pszAssoc,
@@ -218,6 +232,7 @@ static HRESULT WINAPI IQueryAssociations_fnInit(
         if (*pszAssoc != '.' && *pszAssoc != '{')
         {
             This->hkeyProgID = This->hkeySource;
+            This->progid = wcsdup(pszAssoc);
             return S_OK;
         }
 
@@ -248,7 +263,12 @@ static HRESULT WINAPI IQueryAssociations_fnInit(
                             0,
                             KEY_READ,
                             &This->hkeyProgID);
-        free(progId);
+        if (ret) free(progId);
+        else
+        {
+            free(This->progid);
+            This->progid = progId;
+        }
 
         return S_OK;
     }
@@ -300,7 +320,12 @@ static HRESULT ASSOC_GetCommand(IQueryAssociationsImpl *This, const WCHAR *extra
   /* When looking for file extension it's possible to have a default value
      that points to another key that contains 'shell/<verb>/command' subtree. */
   hr = ASSOC_GetValue(This->hkeySource, NULL, (void**)&filetype, NULL);
-  if (hr == S_OK)
+  if (This->hkeyProgID)
+  {
+      if (hr == S_OK) free(filetype);
+      ret = RegOpenKeyExW(This->hkeyProgID, L"shell", 0, KEY_READ, &hkeyShell);
+  }
+  else if (hr == S_OK)
   {
       HKEY hkeyFile;
 
@@ -478,7 +503,7 @@ static HRESULT ASSOC_ReturnString(ASSOCF flags, LPWSTR out, DWORD *outlen, LPCWS
         *outlen = datalen;
     }
     else
-        len = datalen;
+        *outlen = len = datalen;
 
     if (len)
         memcpy(out, data, len*sizeof(WCHAR));
@@ -525,7 +550,7 @@ static HRESULT WINAPI IQueryAssociations_fnGetString(
   if (!pcchOut)
     return E_UNEXPECTED;
 
-  if (!This->hkeySource && !This->hkeyProgID)
+  if (!This->hkeySource && !This->hkeyProgID && str != ASSOCSTR_PROGID)
     return HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION);
 
   switch (str)
@@ -691,6 +716,10 @@ get_friendly_name_fail:
 
         return ASSOC_ReturnString(flags, pszOut, pcchOut, guid, size / sizeof(WCHAR));
     }
+
+    case ASSOCSTR_PROGID:
+      if (!This->progid) return HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION);
+      return ASSOC_ReturnString(flags, pszOut, pcchOut, This->progid, wcslen(This->progid) + 1);
 
     default:
       FIXME("assocstr %d unimplemented!\n", str);
@@ -1029,6 +1058,7 @@ HRESULT WINAPI QueryAssociations_Constructor(IUnknown *pUnkOuter, REFIID riid, L
     this->ref = 0;
     this->hkeySource = 0;
     this->hkeyProgID = 0;
+    this->progid = NULL;
     if (FAILED(ret = IQueryAssociations_QueryInterface(&this->IQueryAssociations_iface, riid, ppOutput))) SHFree( this );
     TRACE("returning %p\n", *ppOutput);
     return ret;

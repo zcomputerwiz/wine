@@ -36,18 +36,13 @@ WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
 /* One operation: the items as (where it was, where it is now) pairs; for a delete, where it is now is the
  * Recycle Bin and only the first is kept.  Of a folder that was copied or moved, everything in it is an item too, and a folder
- * that was there before is none.  The process keeps the last operations, the newest on top. */
+ * that was there before is none.  undolist.c keeps the last operations. */
 struct undo_op
 {
     enum undo_kind kind;
     WCHAR **from, **to;
     UINT count, size;
 };
-
-#define MAX_UNDO 10
-
-static struct undo_op stack[MAX_UNDO];
-static UINT depth;
 
 /* What a thread is doing: a drop copies on a thread of its own, and other operations go on beside it */
 struct undo_thread
@@ -154,37 +149,19 @@ done:
 
 void undo_end(void)
 {
+    struct undo_op recorded = {0};
     struct undo_thread *thread;
 
     EnterCriticalSection(&undo_cs);
     if ((thread = get_thread(FALSE)) && !thread->undoing && thread->level && !--thread->level)
     {
-        if (thread->recording.count)
-        {
-            if (depth == MAX_UNDO)
-            {
-                free_op(&stack[0]);
-                memmove(stack, stack + 1, (MAX_UNDO - 1) * sizeof(*stack));
-                memset(&stack[MAX_UNDO - 1], 0, sizeof(*stack));
-                depth--;
-            }
-            stack[depth++] = thread->recording;
-            memset(&thread->recording, 0, sizeof(thread->recording));
-        }
+        recorded = thread->recording;
+        memset(&thread->recording, 0, sizeof(thread->recording));
         remove_thread(thread);
     }
     LeaveCriticalSection(&undo_cs);
-}
-
-/* the kind of the operation an undo would revert, UNDO_NONE when there is none */
-enum undo_kind undo_top(void)
-{
-    enum undo_kind kind;
-
-    EnterCriticalSection(&undo_cs);
-    kind = depth ? stack[depth - 1].kind : UNDO_NONE;
-    LeaveCriticalSection(&undo_cs);
-    return kind;
+    undo_list_push(recorded.kind, recorded.from, recorded.to, recorded.count);
+    free_op(&recorded);
 }
 
 /* "&Undo Rename" and so on, for the menus */
@@ -339,15 +316,20 @@ BOOL undo_run(HWND hwnd)
     BOOL ret = TRUE;
 
     EnterCriticalSection(&undo_cs);
-    if (!depth || !(thread = get_thread(TRUE)) || thread->undoing || thread->level)
+    if (!(thread = get_thread(TRUE)) || thread->undoing || thread->level)
     {
         LeaveCriticalSection(&undo_cs);
         return FALSE;
     }
-    op = stack[--depth];
-    memset(&stack[depth], 0, sizeof(stack[depth]));
     thread->undoing = TRUE;
     LeaveCriticalSection(&undo_cs);
+    memset(&op, 0, sizeof(op));
+    op.count = undo_list_pop(&op.kind, &op.from, &op.to);
+    if (!op.count)
+    {
+        op.kind = UNDO_NONE;
+        ret = FALSE;
+    }
 
     TRACE("undoing kind %u, %u items\n", op.kind, op.count);
     switch (op.kind)

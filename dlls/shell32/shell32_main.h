@@ -69,6 +69,7 @@ void icon_async_handle_ready(struct icon_async_view *view, HWND list_hwnd,
                              icon_async_redraw_fn on_redraw, void *redraw_ctx);
 
 /* Classes Root */
+BOOL get_user_choice(const WCHAR *ext, WCHAR *progid, DWORD len);
 BOOL HCR_MapTypeToValueW(LPCWSTR szExtension, LPWSTR szFileType, LONG len, BOOL bPrependDot);
 BOOL HCR_GetDefaultVerbW( HKEY hkeyClass, LPCWSTR szVerb, LPWSTR szDest, DWORD len );
 BOOL HCR_GetExecuteCommandW( HKEY hkeyClass, LPCWSTR szClass, LPCWSTR szVerb, LPWSTR szDest, DWORD len );
@@ -156,6 +157,9 @@ void undo_end(void);
 enum undo_kind undo_top(void);
 void undo_menu_text(WCHAR *text, UINT size);
 BOOL undo_run(HWND hwnd);
+/* undolist.c */
+void undo_list_push(enum undo_kind kind, WCHAR **from, WCHAR **to, UINT count);
+UINT undo_list_pop(enum undo_kind *kind, WCHAR ***from, WCHAR ***to);
 
 int file_operation_on_items(SHFILEOPSTRUCTW *op);
 

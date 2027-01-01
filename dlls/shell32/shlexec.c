@@ -747,7 +747,8 @@ static UINT SHELL_FindExecutableByVerb(LPCWSTR lpVerb, LPWSTR key, LPWSTR classn
         LONG len;
 
         len = sizeof(class);
-        if (!RegQueryValueW(HKEY_CLASSES_ROOT, classname, class, &len) && *class)
+        if (get_user_choice(classname, class, ARRAY_SIZE(class)) ||
+            (!RegQueryValueW(HKEY_CLASSES_ROOT, classname, class, &len) && *class))
             wcscpy(classname, class);
     }
 
@@ -976,7 +977,9 @@ static UINT SHELL_FindExecutable(LPCWSTR lpPath, LPCWSTR lpFile, LPCWSTR lpVerb,
         }
 
         /* Check registry */
-        if (RegQueryValueW(HKEY_CLASSES_ROOT, extension, classname,
+        if (get_user_choice(extension, classname, ARRAY_SIZE(classname)))
+            TRACE("Chosen by the user: %s\n", debugstr_w(classname));
+        else if (RegQueryValueW(HKEY_CLASSES_ROOT, extension, classname,
                            &classnamelen) == ERROR_SUCCESS)
         {
             classnamelen /= sizeof(WCHAR);
@@ -1418,6 +1421,7 @@ static HKEY ShellExecute_GetClassKey( const SHELLEXECUTEINFOW *sei )
     LPCWSTR ext = NULL, lpClass = NULL;
     LPWSTR cls = NULL;
     DWORD type = 0, sz = 0;
+    WCHAR choice[MAX_PATH];
     HKEY hkey = 0;
     LONG r;
 
@@ -1431,6 +1435,9 @@ static HKEY ShellExecute_GetClassKey( const SHELLEXECUTEINFOW *sei )
         ext = PathFindExtensionW( sei->lpFile );
         TRACE("ext = %s\n", debugstr_w( ext ) );
         if (!ext)
+            return hkey;
+
+        if (get_user_choice( ext, choice, ARRAY_SIZE(choice) ) && !RegOpenKeyW( HKEY_CLASSES_ROOT, choice, &hkey ))
             return hkey;
 
         r = RegOpenKeyW( HKEY_CLASSES_ROOT, ext, &hkey );

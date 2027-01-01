@@ -4220,3 +4220,14 @@ interface IEnumObjects : IUnknown
     HRESULT Reset();
     HRESULT Clone([out] IEnumObjects **ppenum);
 }
+
+/* not in Microsoft's file: asks for the "Open With" window (programs/openwith) */
+[
+    object,
+    uuid(6a283fe2-ecfa-4599-91c4-e80957137b26),
+    pointer_default(unique)
+]
+interface IOpenWithLauncher : IUnknown
+{
+    HRESULT Launch([in] HWND parent, [in, string] LPCWSTR path, [in] int flags);
+}

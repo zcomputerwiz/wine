@@ -45,6 +45,7 @@ static const struct { const WCHAR *page, *command; } settings_pages[] =
     { L"colors", L"desk.cpl desk,@Appearance" },
     { L"connecteddevices", L"sysdm.cpl,,2" },
     { L"dateandtime", L"timedate.cpl" },
+    { L"defaultapps", L"appwiz.cpl,,3" },
     { L"display", L"desk.cpl desk,@Settings" },
     { L"easeofaccess-highcontrast", L"access.cpl,,3" },
     { L"easeofaccess-keyboard", L"access.cpl,,1" },
