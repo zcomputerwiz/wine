@@ -16504,8 +16504,8 @@ static void test_activation_raise( char **argv )
     UnregisterClassA( "ActivationRaise", GetModuleHandleA( NULL ) );
 }
 
-/* a layered window over a white one: a red middle in a black frame with the given alpha */
-static void set_shadow_picture( HWND hwnd, BYTE alpha, COLORREF expect_min, COLORREF expect_max )
+/* a layered window over a white one: a red middle in a black or white frame with the given alpha */
+static void set_shadow_picture( HWND hwnd, BYTE alpha, BOOL light, COLORREF expect_min, COLORREF expect_max )
 {
     BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), 100, -100, 1, 32, BI_RGB}};
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
@@ -16521,7 +16521,7 @@ static void set_shadow_picture( HWND hwnd, BYTE alpha, COLORREF expect_min, COLO
     bitmap = CreateDIBSection( hdc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0 );
     SelectObject( hdc, bitmap );
     for (i = 0; i < 100 * 100; i++)
-        bits[i] = i / 100 >= 20 && i / 100 < 80 && i % 100 >= 20 && i % 100 < 80 ? 0xffff0000 : alpha << 24;
+        bits[i] = i / 100 >= 20 && i / 100 < 80 && i % 100 >= 20 && i % 100 < 80 ? 0xffff0000 : alpha * (light ? 0x1010101u : 0x1000000u);
     ret = UpdateLayeredWindow( hwnd, screen, NULL, &size, hdc, &src, 0, &blend, ULW_ALPHA );
     ok( ret, "UpdateLayeredWindow failed, error %lu\n", GetLastError() );
     ClientToScreen( hwnd, &frame );
@@ -16552,11 +16552,14 @@ static void test_layered_shadow(void)
                             100, 100, 100, 100, 0, 0, 0, NULL );
     ok( !!hwnd, "CreateWindowEx failed, error %lu\n", GetLastError() );
     flush_events( TRUE );
-    set_shadow_picture( hwnd, 0x40, RGB(0xbd,0xbd,0xbd), RGB(255,255,255) );
+    set_shadow_picture( hwnd, 0x40, FALSE, RGB(0xbd,0xbd,0xbd), RGB(255,255,255) );
     /* at least half covered: seen, blended or not */
-    set_shadow_picture( hwnd, 0xc0, 0, RGB(0x41,0x41,0x41) );
-    set_shadow_picture( hwnd, 0x20, RGB(0xdd,0xdd,0xdd), RGB(255,255,255) );
-    set_shadow_picture( hwnd, 0xff, 0, 0 );
+    set_shadow_picture( hwnd, 0xc0, FALSE, 0, RGB(0x41,0x41,0x41) );
+    set_shadow_picture( hwnd, 0x20, FALSE, RGB(0xdd,0xdd,0xdd), RGB(255,255,255) );
+    set_shadow_picture( hwnd, 0xff, FALSE, 0, 0 );
+    /* a white menu that fades in over white is white all the time, blended or not */
+    set_shadow_picture( hwnd, 0x60, TRUE, RGB(0xfd,0xfd,0xfd), RGB(255,255,255) );
+    set_shadow_picture( hwnd, 0xa0, TRUE, RGB(0xfd,0xfd,0xfd), RGB(255,255,255) );
     DestroyWindow( hwnd );
     DestroyWindow( white );
 }
