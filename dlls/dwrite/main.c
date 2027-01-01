@@ -1589,7 +1589,7 @@ static HRESULT WINAPI dwritefactory3_CreateFontFaceReference(IDWriteFactory7 *if
     return hr;
 }
 
-static HKEY open_fonts_key(void)
+HKEY open_fonts_key(void)
 {
     HKEY hkey = NULL;
 
@@ -1605,11 +1605,27 @@ static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
     WCHAR **paths = NULL, *name, *value = NULL;
     DWORD name_count, type, data_size;
     size_t capacity = 0, count = 0;
+    FILETIME timestamp;
     HKEY hkey;
     LONG r;
 
     if (!(hkey = open_fonts_key()))
-        return E_UNEXPECTED;
+    {
+        WCHAR *list, *path;
+
+        if (!(list = read_font_list(&timestamp)))
+            return E_UNEXPECTED;
+        for (path = list; *path; path += wcslen(path) + 1)
+        {
+            if (!dwrite_array_reserve((void **)&paths, &capacity, count + 1, sizeof(*paths)))
+                break;
+            paths[count++] = wcsdup(path);
+        }
+        free(list);
+        *ret = paths;
+        *ret_count = count;
+        return S_OK;
+    }
 
     value_size = MAX_PATH * sizeof(*value);
     value = malloc(value_size);
@@ -1683,6 +1699,8 @@ static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
     *ret = paths;
     *ret_count = count;
 
+    if (!RegQueryInfoKeyW(hkey, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &timestamp))
+        publish_font_list(paths, count, &timestamp);
     RegCloseKey(hkey);
 
     return S_OK;
@@ -1700,6 +1718,7 @@ static void get_system_fonts_mtime(FILETIME *mtime)
                 NULL, NULL, NULL, NULL, mtime);
         RegCloseKey(hkey);
     }
+    else free(read_font_list(mtime));
 }
 
 static int __cdecl create_system_fontset_compare(const void *left, const void *right)

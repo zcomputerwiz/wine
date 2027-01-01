@@ -4673,16 +4673,16 @@ static BOOL fontcollection_add_replacement(struct dwrite_fontcollection *collect
     return TRUE;
 }
 
-/* Add family mappings from one Replacements key. A name that is already a family (a real font, or a mapping
-   added from an earlier key) is left alone. */
-static void fontcollection_add_replacements_from(struct dwrite_fontcollection *collection, HKEY root)
+/* The family mappings of one Replacements key, added to a list of "name, replacements, empty string". */
+static void add_replacements_from(HKEY root, WCHAR **list, size_t *capacity, size_t *count)
 {
     DWORD max_namelen, max_datalen, i = 0, type, datalen, namelen;
     WCHAR *name;
     void *data;
     HKEY hkey;
 
-    if (RegOpenKeyExA(root, "Software\\Wine\\Fonts\\Replacements", 0, KEY_READ, &hkey))
+    /* the machine's key has no 32-bit view of its own: it is not in Wow6432Node */
+    if (RegOpenKeyExA(root, "Software\\Wine\\Fonts\\Replacements", 0, KEY_READ | KEY_WOW64_64KEY, &hkey))
         return;
 
     if (RegQueryInfoKeyW(hkey, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &max_namelen, &max_datalen, NULL, NULL)) {
@@ -4692,25 +4692,24 @@ static void fontcollection_add_replacements_from(struct dwrite_fontcollection *c
 
     max_namelen++; /* returned value doesn't include room for '\0' */
     name = malloc(max_namelen * sizeof(WCHAR));
-    data = malloc(max_datalen);
+    data = malloc(max_datalen + 2 * sizeof(WCHAR));
 
     datalen = max_datalen;
     namelen = max_namelen;
     while (RegEnumValueW(hkey, i++, name, &namelen, NULL, &type, data, &datalen) == ERROR_SUCCESS) {
-        if (collection_find_family(collection, name) == ~0u) {
-            if (type == REG_MULTI_SZ) {
-                WCHAR *replacement = data;
-                while (*replacement) {
-                    if (fontcollection_add_replacement(collection, name, replacement))
-                        break;
-                    replacement += wcslen(replacement) + 1;
-                }
+        if (*name && (type == REG_MULTI_SZ || type == REG_SZ)) {
+            WCHAR *end = data;
+
+            memset((char *)data + (datalen & ~1), 0, 2 * sizeof(WCHAR));
+            while (*end) end += wcslen(end) + 1;
+            namelen = wcslen(name) + 1;
+            datalen = end + 1 - (WCHAR *)data;
+            if (dwrite_array_reserve((void **)list, capacity, *count + namelen + datalen + 1, sizeof(**list))) {
+                memcpy(*list + *count, name, namelen * sizeof(WCHAR));
+                memcpy(*list + *count + namelen, data, datalen * sizeof(WCHAR));
+                *count += namelen + datalen;
             }
-            else if (type == REG_SZ)
-                fontcollection_add_replacement(collection, name, data);
         }
-        else
-	    TRACE("%s is available, won't be replaced.\n", debugstr_w(name));
 
         datalen = max_datalen;
         namelen = max_namelen;
@@ -4721,13 +4720,51 @@ static void fontcollection_add_replacements_from(struct dwrite_fontcollection *c
     RegCloseKey(hkey);
 }
 
-/* Add family mappings from HKCU\Software\Wine\Fonts\Replacements, then from the machine's
-   HKLM\Software\Wine\Fonts\Replacements (the user's own mappings win). This only affects system font
+/* Family mappings from HKCU\Software\Wine\Fonts\Replacements, then from the machine's
+   HKLM\Software\Wine\Fonts\Replacements (the user's own mappings win). An empty name ends the list. */
+WCHAR *font_replacements(size_t *length)
+{
+    size_t capacity = 0, count = 0;
+    WCHAR *list = NULL;
+
+    if (!dwrite_array_reserve((void **)&list, &capacity, 1, sizeof(*list)))
+        return NULL;
+    add_replacements_from(HKEY_CURRENT_USER, &list, &capacity, &count);
+    add_replacements_from(HKEY_LOCAL_MACHINE, &list, &capacity, &count);
+    list[count++] = 0;
+    *length = count;
+    return list;
+}
+
+/* A name that is already a family (a real font, or an earlier mapping) is left alone. This only affects system font
    collections. */
 static void fontcollection_add_replacements(struct dwrite_fontcollection *collection)
 {
-    fontcollection_add_replacements_from(collection, HKEY_CURRENT_USER);
-    fontcollection_add_replacements_from(collection, HKEY_LOCAL_MACHINE);
+    WCHAR *list, *name, *replacement;
+    FILETIME timestamp;
+    size_t length;
+    HKEY hkey;
+
+    if ((hkey = open_fonts_key())) {
+        RegCloseKey(hkey);
+        name = list = font_replacements(&length);
+    }
+    else if ((name = list = read_font_list(&timestamp))) {
+        while (*name) name += wcslen(name) + 1; /* the paths */
+        name++;
+    }
+
+    while (name && *name) {
+        BOOL found = collection_find_family(collection, name) != ~0u;
+
+        if (found)
+            TRACE("%s is available, won't be replaced.\n", debugstr_w(name));
+        for (replacement = name + wcslen(name) + 1; *replacement; replacement += wcslen(replacement) + 1)
+            if (!found)
+                found = fontcollection_add_replacement(collection, name, replacement);
+        name = replacement + 1;
+    }
+    free(list);
 }
 
 HRESULT create_font_collection(IDWriteFactory7 *factory, IDWriteFontFileEnumerator *enumerator, IDWriteFontCollection3 **ret)

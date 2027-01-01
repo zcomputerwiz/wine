@@ -503,6 +503,46 @@ static WCHAR *get_nt_path( const WCHAR *path )
     return ret;
 }
 
+/* On Windows all fonts are in the Fonts directory, and that is the only place where a sandbox lets a program read them (Firefox's
+ * web pages had no text). Where that directory has hidden links to Unix's font directories, external fonts are named through them. */
+static WCHAR *get_external_font_path( WCHAR *file )
+{
+    static const struct { const char *dir, *link; } links[] =
+    {
+        { "\\??\\Z:\\usr\\share\\fonts\\", ".share\\" },
+        { "\\??\\Z:\\usr\\local\\share\\fonts\\", ".local\\" },
+        { "\\??\\Z:\\usr\\share\\texmf\\fonts\\", ".texmf\\" },
+        { NULL /* Wine's own */, ".wine\\" },
+    };
+    WCHAR dir[MAX_PATH], path[MAX_PATH];
+    FILE_BASIC_INFORMATION info;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    unsigned int i;
+    size_t len;
+
+    for (i = 0; i < ARRAY_SIZE(links); i++)
+    {
+        if (links[i].dir) asciiz_to_unicode( dir, links[i].dir );
+        else get_fonts_data_dir_path( NULL, dir );
+        len = wcslen( dir );
+        if (wcsnicmp( file, dir, len )) continue;
+
+        get_fonts_win_dir_path( NULL, path );
+        asciiz_to_unicode( path + wcslen( path ), links[i].link );
+        if (wcslen( path ) + wcslen( file + len ) >= ARRAY_SIZE(path)) break;
+        lstrcatW( path, file + len );
+
+        name.Buffer = path;
+        name.MaximumLength = name.Length = wcslen( path ) * sizeof(WCHAR);
+        InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
+        if (NtQueryAttributesFile( &attr, &info )) break;
+        free( file );
+        return wcsdup( path );
+    }
+    return file;
+}
+
 HKEY reg_open_key( HKEY root, const WCHAR *name, ULONG name_len )
 {
     UNICODE_STRING nameW = { name_len, name_len, (WCHAR *)name };
@@ -1198,6 +1238,7 @@ static struct gdi_font_face *create_face( struct gdi_font_family *family, const 
     face->data_ptr   = data_ptr;
     face->data_size  = data_size;
     if (file) face->file = get_nt_path( file );
+    if (file && (flags & ADDFONT_EXTERNAL_FONT)) face->file = get_external_font_path( face->file );
     if (size) face->size = *size;
     else face->scalable = TRUE;
     if (insert_face_in_family_list( face, family )) return face;
@@ -6664,6 +6705,17 @@ static void update_external_font_keys(void)
             }
             if (!(face->flags & ADDFONT_EXTERNAL_FONT))
             {
+                /* the key stays, but it may be from before the links */
+                path = get_external_font_path( path );
+                if (path[0] == '\\' && wcscmp( path + ARRAY_SIZE(nt_prefixW), (WCHAR *)(buffer + info->DataOffset) ))
+                {
+                    if (tmp && !*tmp) *tmp = ' ';
+                    file = path + ARRAY_SIZE(nt_prefixW);
+                    len = (lstrlenW( file ) + 1) * sizeof(WCHAR);
+                    set_reg_value( winnt_key, value, REG_SZ, file, len );
+                    set_reg_value( win9x_key, value, REG_SZ, file, len );
+                    set_reg_value( hkey, value, REG_SZ, file, len );
+                }
                 free( path );
                 continue;
             }
