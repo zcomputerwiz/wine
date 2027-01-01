@@ -6788,9 +6788,8 @@ static const struct ID3D11Device5Vtbl d3d11_device_vtbl =
  * with an object of its own (not the device); the compositor of Notepad calls slots 3, 6, 7, 8 and 12, and slot 4 at close. Each
  * returns 0 and writes nothing through its arguments (slots 6 to 8 take a resource of the device; slot 12 takes small numbers such
  * as the width of a window); what they change is state of the device and of the resource. Here they do nothing and return S_OK. The other slots are
- * not known: calling one raises the stub exception. The argument sizes are not measured on i386, so 32-bit callers do not get the
- * interface. */
-#ifdef __x86_64__
+ * not known: calling one raises the stub exception. The sizes of the arguments are measured on 32-bit Windows 11
+ * (tests/uwp/alpc/d2d-slots32.cpp of WineExplorer). */
 static const GUID d3d11_compositor_private_iid = {0x26c5dc23, 0xe49c, 0x4b0a, {0x8f, 0x79, 0xe7, 0xb1, 0xac, 0x80, 0x4d, 0x32}};
 
 static inline struct d3d_device *impl_from_compositor_private(void *iface)
@@ -6823,40 +6822,50 @@ static ULONG STDMETHODCALLTYPE d3d11_compositor_private_Release(void *iface)
     return ID3D11Device5_Release(&impl_from_compositor_private(iface)->ID3D11Device5_iface);
 }
 
+/* Slots 3 and 4 return 0 and take no arguments (the object that a trace on 64-bit Windows shows in the first register is left over:
+ * on Windows neither calls it, tests/uwp/alpc/d3d11-slot34-probe.c): dcomp and the Windows App SDK framework call slot 3 at start and
+ * slot 4 at close. */
 #define D3D11_COMPOSITOR_PRIVATE_NOP(n) \
-static HRESULT STDMETHODCALLTYPE d3d11_compositor_private_method##n(void *iface, void *arg1, void *arg2, void *arg3) \
+static HRESULT STDMETHODCALLTYPE d3d11_compositor_private_method##n(void *iface) \
 { \
-    FIXME("iface %p, private method " #n ": %p, %p, %p, semi-stub.\n", iface, arg1, arg2, arg3); \
+    FIXME("iface %p, private method " #n " semi-stub.\n", iface); \
     return S_OK; \
 }
-/* Slot 3 (object, 2 more) registers an object of the caller and slot 4 (object, 2 more) unregisters it: dcomp and the Windows App
- * SDK framework register theirs at start and unregister the same ones at close. On Windows neither slot calls the object (no
- * AddRef, Release or QueryInterface) or writes through its arguments, both return 0, and slot 4 takes an object that is not
- * registered and NULL (measured: tests/uwp/alpc/d3d11-slot34-probe.c of WineExplorer). Here nothing is kept. */
-D3D11_COMPOSITOR_PRIVATE_NOP(3) D3D11_COMPOSITOR_PRIVATE_NOP(4) D3D11_COMPOSITOR_PRIVATE_NOP(8)
-D3D11_COMPOSITOR_PRIVATE_NOP(12)
+D3D11_COMPOSITOR_PRIVATE_NOP(3) D3D11_COMPOSITOR_PRIVATE_NOP(4)
 
-/* Slot 6 (texture, rectangle, 0) begins an update of that rectangle of a texture and slot 7 (texture) ends it: on Windows all
+static HRESULT STDMETHODCALLTYPE d3d11_compositor_private_method8(void *iface, ID3D11Texture2D *texture)
+{
+    FIXME("iface %p, texture %p semi-stub.\n", iface, texture);
+    return S_OK;
+}
+
+/* nine dwords on 32-bit Windows; which of them belong together is not known */
+static HRESULT STDMETHODCALLTYPE d3d11_compositor_private_method12(void *iface, void *arg1, void *arg2, void *arg3, DWORD arg4,
+        DWORD arg5, DWORD arg6, DWORD arg7, DWORD arg8, DWORD arg9)
+{
+    FIXME("iface %p, private method 12: %p, %p, %p semi-stub.\n", iface, arg1, arg2, arg3);
+    return S_OK;
+}
+
+/* Slot 6 (texture, rectangle) begins an update of that rectangle of a texture and slot 7 (texture) ends it: on Windows all
  * drawing on the texture in between, ClearRenderTargetView included, is confined to the rectangle, and the device reads zero
  * outside it and, after slot 7, everywhere (measured: tests/uwp/alpc/d3d11-m6-probe.cpp of WineExplorer). XAML of the Windows App
  * SDK draws its text and icons into shared textures this way, with Direct2D, and clears the rectangle first. Here the rectangle is
  * kept as private data of the texture (include/wine/d3d11_update_rect.h), where d2d1, the only known user, finds it for its
- * scissor rectangle; Direct3D drawing is not confined and the texture stays readable. */
+ * scissor rectangle; Direct3D drawing is not confined and the texture stays readable. The rectangle is passed by value: 32-bit Windows
+ * has it on the stack, and 64-bit Windows passes structures of that size as a pointer. */
 
-static HRESULT STDMETHODCALLTYPE d3d11_compositor_private_method6(void *iface, ID3D11Texture2D *texture, const RECT *rect, void *arg3)
+static HRESULT STDMETHODCALLTYPE d3d11_compositor_private_method6(void *iface, ID3D11Texture2D *texture, RECT rect)
 {
-    TRACE("iface %p, texture %p, rect %s, %p.\n", iface, texture, wine_dbgstr_rect(rect), arg3);
+    TRACE("iface %p, texture %p, rect %s.\n", iface, texture, wine_dbgstr_rect(&rect));
 
     if (!texture)
         return S_OK;
-    if (rect)
-        ID3D11Texture2D_SetPrivateData(texture, &wine_d3d11_update_rect, sizeof(*rect), rect);
-    else
-        ID3D11Texture2D_SetPrivateData(texture, &wine_d3d11_update_rect, 0, NULL);
+    ID3D11Texture2D_SetPrivateData(texture, &wine_d3d11_update_rect, sizeof(rect), &rect);
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE d3d11_compositor_private_method7(void *iface, ID3D11Texture2D *texture, void *arg2, void *arg3)
+static HRESULT STDMETHODCALLTYPE d3d11_compositor_private_method7(void *iface, ID3D11Texture2D *texture)
 {
     TRACE("iface %p, texture %p.\n", iface, texture);
 
@@ -6925,7 +6934,6 @@ static const void * const d3d11_compositor_private_vtbl[] =
     d3d11_compositor_private_unimplemented34,
     d3d11_compositor_private_unimplemented35,
 };
-#endif
 
 /* Inner IUnknown methods */
 
@@ -6972,12 +6980,10 @@ static HRESULT STDMETHODCALLTYPE d3d_device_inner_QueryInterface(IUnknown *iface
     {
         *out = &device->ID3D11VideoDevice1_iface;
     }
-#ifdef __x86_64__
     else if (IsEqualGUID(riid, &d3d11_compositor_private_iid))
     {
         *out = &device->compositor_private_vtbl;
     }
-#endif
     else
     {
         WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(riid));
@@ -9611,9 +9617,7 @@ void d3d_device_init(struct d3d_device *device, void *outer_unknown)
     device->ID3D10Multithread_iface.lpVtbl = &d3d10_multithread_vtbl;
     device->ID3D11VideoDevice1_iface.lpVtbl = &d3d11_video_device1_vtbl;
     device->IWineDXGIDeviceParent_iface.lpVtbl = &d3d_dxgi_device_parent_vtbl;
-#ifdef __x86_64__
     device->compositor_private_vtbl = d3d11_compositor_private_vtbl;
-#endif
     device->device_parent.ops = &d3d_wined3d_device_parent_ops;
     device->refcount = 1;
     /* COM aggregation always takes place */

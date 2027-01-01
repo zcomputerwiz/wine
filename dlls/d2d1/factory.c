@@ -103,11 +103,10 @@ static HRESULT d2d_factory_reload_sysmetrics(struct d2d_factory *factory)
  * to load when it is refused. What it does is not known: it calls the method in slot 6 with 0. The object here forwards IUnknown
  * to the factory and its other methods succeed and log, except slot 4, which combines two geometries, and slot 15, which creates a
  * device (see there). On Windows (multithreaded factory) Notepad calls slots 4, 5, 6 and 15; slots 5 and 6 write nothing through
- * their arguments.
+ * their arguments. The sizes of the arguments of slots 4, 5, 6 and 15 are measured on 32-bit Windows 11 (tests/uwp/alpc/d2d-slots32.cpp of
+ * WineExplorer); there the other slots raise the stub exception, because a wrong size would unbalance the stack.
  */
-#ifdef __x86_64__
 static const GUID IID_d2d_private = {0x6f72c0a2, 0x6db7, 0x46e9, {0x9b, 0x62, 0xb5, 0x8a, 0x23, 0xf4, 0x92, 0x8b}};
-#endif
 
 static struct d2d_factory *impl_from_private(void *iface)
 {
@@ -131,21 +130,48 @@ static ULONG STDMETHODCALLTYPE d2d_private_Release(void *iface)
     return ID2D1Factory7_Release(&impl_from_private(iface)->ID2D1Factory7_iface);
 }
 
+#ifdef __i386__
+#define D2D_PRIVATE_SLOT(n) \
+    static void STDMETHODCALLTYPE d2d_private_slot##n(void) \
+    { \
+        ULONG_PTR args[2] = {(ULONG_PTR)L"d2d1.dll", (ULONG_PTR)"factory private slot " #n}; \
+        ERR("Factory private slot " #n " is not implemented on this architecture.\n"); \
+        RaiseException(0x80000100 /* EXCEPTION_WINE_STUB */, EXCEPTION_NONCONTINUABLE, 2, args); \
+    }
+#else
 #define D2D_PRIVATE_SLOT(n) \
     static HRESULT STDMETHODCALLTYPE d2d_private_slot##n(void *iface, void *a, void *b) \
     { \
         FIXME("iface %p, private slot " #n "(%p, %p): semi-stub.\n", iface, a, b); \
         return S_OK; \
     }
-D2D_PRIVATE_SLOT(3) D2D_PRIVATE_SLOT(5) D2D_PRIVATE_SLOT(6) D2D_PRIVATE_SLOT(7) D2D_PRIVATE_SLOT(8)
+#endif
+D2D_PRIVATE_SLOT(3) D2D_PRIVATE_SLOT(7) D2D_PRIVATE_SLOT(8)
 D2D_PRIVATE_SLOT(9) D2D_PRIVATE_SLOT(10) D2D_PRIVATE_SLOT(11) D2D_PRIVATE_SLOT(12) D2D_PRIVATE_SLOT(13) D2D_PRIVATE_SLOT(14)
+
+/* Slot 5 gets gradient stops, their number and nine more arguments from XAML's compositor in a 32-bit program (0, 1, 1, 1, 0, 0 for two stops,
+ * then three that are not understood). 48 bytes with the object: measured on 32-bit Windows 11 (tests/uwp/alpc/d2d-slots32.cpp), and the caller checks
+ * its stack after the call and ends the process if it does not fit. What the method does with them is not known. */
+static HRESULT STDMETHODCALLTYPE d2d_private_slot5(void *iface, const D2D1_GRADIENT_STOP *stops, UINT32 count, UINT32 arg3,
+        UINT32 arg4, UINT32 arg5, UINT32 arg6, UINT32 arg7, UINT32 arg8, UINT_PTR arg9, UINT_PTR arg10, UINT_PTR arg11)
+{
+    FIXME("iface %p, private slot 5 (%p, %u, %u, %u, %u, %u, %u, %u, %#Ix, %#Ix, %#Ix): semi-stub.\n", iface, stops, count, arg3, arg4, arg5,
+            arg6, arg7, arg8, arg9, arg10, arg11);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d2d_private_slot6(void *iface, UINT_PTR arg)
+{
+    FIXME("iface %p, private slot 6 (%#Ix): semi-stub.\n", iface, arg);
+    return S_OK;
+}
 
 /* Slot 4 combines two geometries into a new path geometry. Measured on 64-bit Windows 11 (wintrace in Notepad, and calls from a
  * program): the compositor of the Windows App SDK (dwmcorei.dll) calls it after slot 15 with 1, a rectangle geometry, no transform,
  * a path geometry, an identity matrix, 0.25 and an output pointer. The first argument is a D2D1_COMBINE_MODE (union, intersect, xor
  * and exclude give the areas of ID2D1Geometry::CombineWithGeometry), each matrix transforms its own geometry, and the output
  * receives a new ID2D1PathGeometry that the caller owns; it returns 0. 32-bit Windows 11 has the same layout and results (a
- * 32-bit program calling it). The private interface itself is offered on x86_64 only, see d2d_factory_QueryInterface. */
+ * 32-bit program calling it). */
 static HRESULT STDMETHODCALLTYPE d2d_private_slot4(void *iface, UINT_PTR mode, ID2D1Geometry *geometry1,
         const D2D1_MATRIX_3X2_F *transform1, ID2D1Geometry *geometry2, const D2D1_MATRIX_3X2_F *transform2,
         float tolerance, ID2D1PathGeometry **out)
@@ -194,9 +220,7 @@ done:
 /* Slot 15 creates a Direct2D device. Measured on 64-bit Windows 11 (wintrace d2d1.dll!factorymt@{6f72c0a2-...}[15] in Notepad):
  * the compositor of the Windows App SDK (dwmcorei.dll) calls it once with 4, its Direct3D 11 device and an output pointer, which
  * receives a Direct2D device object (its vtable is next to that of the device of ID2D1Factory1::CreateDevice); it returns 0. The
- * meaning of the 4 is not known. Here the device is made with CreateDevice on the DXGI device of the given device. The argument
- * layout is measured on x86_64 only: elsewhere the slot raises the stub exception. */
-#ifdef __x86_64__
+ * meaning of the 4 is not known. Here the device is made with CreateDevice on the DXGI device of the given device. */
 static HRESULT STDMETHODCALLTYPE d2d_private_slot15(void *iface, UINT_PTR options, IUnknown *device, ID2D1Device **out)
 {
     struct d2d_factory *factory = impl_from_private(iface);
@@ -214,15 +238,6 @@ static HRESULT STDMETHODCALLTYPE d2d_private_slot15(void *iface, UINT_PTR option
     IDXGIDevice_Release(dxgi_device);
     return hr;
 }
-#else
-static void STDMETHODCALLTYPE d2d_private_slot15(void)
-{
-    ULONG_PTR args[2] = {(ULONG_PTR)L"d2d1.dll", (ULONG_PTR)"factory private slot 15"};
-
-    ERR("Factory private slot 15 is not implemented on this architecture.\n");
-    RaiseException(0x80000100 /* EXCEPTION_WINE_STUB */, EXCEPTION_NONCONTINUABLE, 2, args);
-}
-#endif
 
 static const void *const d2d_private_vtbl[] =
 {
@@ -238,16 +253,12 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_QueryInterface(ID2D1Factory7 *iface
 
     TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
 
-#ifdef __x86_64__
-    /* only where the argument sizes of its methods are measured: elsewhere a wrong argument count of a stdcall slot
-     * would unbalance the stack */
     if (IsEqualGUID(iid, &IID_d2d_private))
     {
         ID2D1Factory7_AddRef(iface);
         *out = &factory->private_iface;
         return S_OK;
     }
-#endif
 
     if ((IsEqualGUID(iid, &IID_ID2D1Factory7) && d2d_settings.max_version_factory >= 7)
             || (IsEqualGUID(iid, &IID_ID2D1Factory6) && d2d_settings.max_version_factory >= 6)

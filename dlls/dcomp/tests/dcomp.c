@@ -455,8 +455,7 @@ static void test_shared_visual(void)
              * count, not this device's) */
             ok(block == 0xdeadbeef00000000ull || broken(block == 0xdeadbeef00000001ull), "Got block %#I64x.\n", block);
 
-#ifdef __x86_64__
-            /* method 45 (the newest submitted batch; its stack size on i386 is not measured): 0 on a fresh device too; after a
+            /* method 45 (the newest submitted batch): 0 on a fresh device too; after a
              * Commit that completed, the completed batch is at least 1 and the submitted one is not behind it */
             {
                 method46_t method45 = (*(method46_t **)desktop)[45];
@@ -478,7 +477,6 @@ static void test_shared_visual(void)
                 ok(completed >= 1 || broken(!completed), "Got completed %lu.\n", completed);
                 ok(submitted >= completed, "Got submitted %lu, completed %lu.\n", submitted, completed);
             }
-#endif
 
             if (is_wine)
             {

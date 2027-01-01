@@ -1472,7 +1472,7 @@ enum
 /* NtUserCallHwndParam_DelegateInput: 32-bit fields, the same for 32-bit callers */
 struct delegate_input_params
 {
-    UINT sink;         /* the composition input sink (a handle value) */
+    UINT sink;         /* the composition input sink (a handle value), or what is none: those that name the delegate */
     UINT source_tid;   /* the thread whose input is delegated, 0 for the calling thread */
 };
 

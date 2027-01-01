@@ -1355,13 +1355,12 @@ static HRESULT analyze_linebreaks(IDWriteTextAnalysisSource *source, UINT32 posi
 /* The private interface {b7e6163e-7f46-43b4-84b3-e4e6249c365e} of the text analyzer (one digit away from IDWriteTextAnalyzer).
  * XAML of the Windows App SDK asks the analyzer for it and fails fast without it. Measured black box on 64-bit Windows 11: the
  * analyzer answers it with a second interface of its own (not the analyzer pointer), whose vtable has one method after IUnknown.
- * That method finds the base direction of a text range, as (source, position, length, BOOL *rtl, BOOL *no_strong, buffer, flags)
+ * That method finds the base direction of a text range, as (source, position, length, BOOL *rtl, BOOL *no_strong)
  * with an IDWriteTextAnalysisSource: it asks the source for its paragraph reading direction and for the text, and looks for the
  * first character of a strong direction class (L, R or AL; explicit embedding and isolate characters do not count, the marks
  * U+200E and U+200F do). *rtl is whether that character is R or AL; without one, *rtl is whether the paragraph direction is right
- * to left and *no_strong is TRUE. A length of 0 does not read the text. The buffer was never written and the flags (0 and 8 seen)
- * made no difference in the measurements. The argument sizes are not measured on i386, so 32-bit callers do not get the interface. */
-#ifdef __x86_64__
+ * to left and *no_strong is TRUE. A length of 0 does not read the text. 32-bit Windows 11 gives the same results and removes 24 bytes of
+ * arguments; what 64-bit callers seem to pass after them is left over in registers and on the stack. */
 static const GUID textanalyzer_private_iid = {0xb7e6163e, 0x7f46, 0x43b4, {0x84, 0xb3, 0xe4, 0xe6, 0x24, 0x9c, 0x36, 0x5e}};
 
 static HRESULT WINAPI textanalyzer_private_QueryInterface(void *iface, REFIID riid, void **obj)
@@ -1386,8 +1385,8 @@ static ULONG WINAPI textanalyzer_private_Release(void *iface)
     return 1;
 }
 
-static HRESULT WINAPI textanalyzer_private_method3(void *iface, IDWriteTextAnalysisSource *source, UINT_PTR position,
-        UINT_PTR length, BOOL *rtl, BOOL *no_strong, void *buffer, UINT_PTR flags)
+static HRESULT WINAPI textanalyzer_private_method3(void *iface, IDWriteTextAnalysisSource *source, UINT32 position,
+        UINT32 length, BOOL *rtl, BOOL *no_strong)
 {
     /* values of the bidi class table (enum directions in bidi.c) */
     enum { BIDI_L = 1, BIDI_R = 2, BIDI_AL = 5 };
@@ -1395,7 +1394,7 @@ static HRESULT WINAPI textanalyzer_private_method3(void *iface, IDWriteTextAnaly
     BOOL paragraph_rtl;
     HRESULT hr;
 
-    TRACE("%p, %p, %Iu, %Iu, %p, %p, %p, %#Ix.\n", iface, source, position, length, rtl, no_strong, buffer, flags);
+    TRACE("%p, %p, %u, %u, %p, %p.\n", iface, source, position, length, rtl, no_strong);
 
     if (!source || !rtl || !no_strong)
         return E_INVALIDARG;
@@ -1446,7 +1445,6 @@ static const void * const textanalyzer_private_vtbl[] =
 };
 
 static const void * const *textanalyzer_private = textanalyzer_private_vtbl;
-#endif
 
 static HRESULT WINAPI dwritetextanalyzer_QueryInterface(IDWriteTextAnalyzer2 *iface, REFIID riid, void **obj)
 {
@@ -1460,13 +1458,11 @@ static HRESULT WINAPI dwritetextanalyzer_QueryInterface(IDWriteTextAnalyzer2 *if
         *obj = iface;
         return S_OK;
     }
-#ifdef __x86_64__
     if (IsEqualIID(riid, &textanalyzer_private_iid))
     {
         *obj = (void *)&textanalyzer_private;
         return S_OK;
     }
-#endif
 
     WARN("%s not implemented.\n", debugstr_guid(riid));
 

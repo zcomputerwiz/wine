@@ -440,7 +440,12 @@ static UINT (WINAPI *pGetRawInputDeviceInfoA) (HANDLE, UINT, void *, UINT *);
 static BOOL (WINAPI *pIsWow64Process)(HANDLE, PBOOL);
 static HKL (WINAPI *pLoadKeyboardLayoutEx)(HKL, const WCHAR *, UINT);
 static INT (WINAPI *pScheduleDispatchNotification)(HWND);
+#ifdef __i386__ /* six arguments: the sink is the one that names the window */
+static UINT_PTR (WINAPI *pDelegateInput)(DWORD_PTR, void *, void *, HWND, UINT_PTR, UINT_PTR);
+#define pDelegateInput(tid, callback, context, hwnd, flags, arg6, sink) pDelegateInput(tid, callback, context, hwnd, flags, arg6)
+#else
 static UINT_PTR (WINAPI *pDelegateInput)(DWORD_PTR, void *, void *, HWND, UINT_PTR, UINT_PTR, HANDLE);
+#endif
 static NTSTATUS (WINAPI *pNtCreateCompositionInputSink)(const void *, HANDLE *);
 static NTSTATUS (WINAPI *pNtCloseCompositionInputSink)(HANDLE);
 static void (WINAPI *pUndelegateInput)(void *, void *);
@@ -6996,18 +7001,19 @@ static void test_DelegateInput(void)
     pUndelegateInput(0, 0);
 }
 
-/* the 64-bit block of NtCreateCompositionInputSink: a size and four entries (kind, window) of 0x38 bytes */
+/* the block of NtCreateCompositionInputSink: a size and four entries (kind, window) of 0x38 bytes, or 0x30 in 32-bit programs */
 static HANDLE create_input_sink( HWND hwnd )
 {
-    ULONG_PTR block[0xe8 / sizeof(ULONG_PTR)] = { 0xe8 };
+    const unsigned int stride = (sizeof(void *) == 8 ? 0x38 : 0x30) / sizeof(ULONG_PTR), first = 8 / sizeof(ULONG_PTR);
+    ULONG_PTR block[0xe8 / sizeof(ULONG_PTR)] = { 8 + 4 * stride * sizeof(ULONG_PTR) };
     HANDLE sink = NULL;
     unsigned int i;
     NTSTATUS status;
 
     for (i = 0; i < 4; i++)
     {
-        block[1 + i * 7] = 2;
-        block[2 + i * 7] = (ULONG_PTR)hwnd;
+        block[first + i * stride] = 2;
+        block[first + 1 + i * stride] = (ULONG_PTR)hwnd;
     }
     status = pNtCreateCompositionInputSink( block, &sink );
     ok( !status, "NtCreateCompositionInputSink returned %#lx.\n", status );
@@ -7128,12 +7134,6 @@ static void test_delegated_input(void)
         win_skip( "DelegateInput or the composition input sinks are unavailable.\n" );
         return;
     }
-    if (sizeof(void *) == 4)
-    {
-        skip( "the 32-bit layout of the composition input sink block is not known.\n" );
-        return;
-    }
-
     /* the source thread (first argument, a thread id, 0 for the calling thread) and the delegate (a window, not one of the source
      * thread's): measured on Windows 11 with WineExplorer tests/uwp/alpc/delegateinput-probe.c */
     other = CreateWindowW( L"static", L"own", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0, 0 );

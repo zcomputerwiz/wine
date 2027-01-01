@@ -4266,13 +4266,30 @@ NTSTATUS WINAPI wow64_NtCloseCompositionInputSink( UINT *args )
 
 NTSTATUS WINAPI wow64_NtCreateCompositionInputSink( UINT *args )
 {
-    const void *params = get_ptr( &args );
+    const struct
+    {
+        ULONG size;
+        ULONG pad;
+        struct { ULONG kind; ULONG hwnd; ULONG unknown[10]; } entries[4];
+    } *params32 = get_ptr( &args );
     ULONG *sink32 = get_ptr( &args );
+    struct
+    {
+        ULONG_PTR size;
+        struct { ULONG_PTR kind; HWND hwnd; ULONG_PTR unknown[5]; } entries[4];
+    } params = { sizeof(params) };
+    HANDLE sink = INVALID_HANDLE_VALUE;
+    NTSTATUS status;
+    unsigned int i;
 
-    /* the block of a 32-bit caller has another layout, which is not known */
-    FIXME( "params %p, sink %p: 32-bit callers are not supported\n", params, sink32 );
-    if (sink32) *sink32 = HandleToULong( INVALID_HANDLE_VALUE );
-    return STATUS_NOT_IMPLEMENTED;
+    for (i = 0; params32 && i < ARRAY_SIZE(params.entries); i++)
+    {
+        params.entries[i].kind = params32->entries[i].kind;
+        params.entries[i].hwnd = LongToHandle( params32->entries[i].hwnd );
+    }
+    status = NtCreateCompositionInputSink( params32 ? &params : NULL, sink32 ? &sink : NULL );
+    if (sink32) *sink32 = HandleToULong( sink );
+    return status;
 }
 
 NTSTATUS WINAPI wow64_NtQueryCompositionInputSinkLuid( UINT *args )

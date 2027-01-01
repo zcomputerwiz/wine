@@ -3182,7 +3182,8 @@ BOOL WINAPI NtUserClipCursor( const RECT *rect )
  *     violation status, an invalid handle STATUS_INVALID_HANDLE, a handle of another kind of object (a shared visual handle, which is a
  *     "Composition" object too) STATUS_OBJECT_TYPE_MISMATCH.
  *   - NtCloseCompositionInputSink( sink ) closes the handle (a later query or close: STATUS_INVALID_HANDLE).
- * 32-bit callers are not supported: the layout of their block is not known.
+ * The block of a 32-bit caller has 0xc8 bytes: the size, four bytes, and four entries of 0x30 bytes, each a kind and a window (what
+ * Microsoft.InputStateManager.dll passes; wow64win converts it).
  * A sink is an event object here, remembered in a list so that the other calls know it; NtQueryObject gives "Event" instead of
  * "Composition". The list keeps a second handle to the event: when the application closes a sink with NtClose and the handle value is
  * reused for another object, NtCompareObjects tells that the value no longer names the sink, and the entry is dropped instead of acting on
@@ -3195,6 +3196,7 @@ struct composition_input_sink
     HANDLE handle;
     HANDLE keep;   /* a second handle of ours to the same event: the entry is valid only while `handle` still names that object */
     LUID luid;
+    HWND windows[4]; /* the windows that the creator named */
     HWND delegate; /* DelegateInput: the window that receives the mouse input of the windows showing this sink, or NULL */
     DWORD source;  /* DelegateInput: the source thread (checked against the delegate; the routing goes by the sink) */
     POINT origin;  /* the screen position of the client area of the window that last diverted a button down */
@@ -3250,6 +3252,7 @@ NTSTATUS WINAPI NtCreateCompositionInputSink( const void *params, HANDLE *sink )
     struct composition_input_sink *obj;
     BYTE block[COMPOSITION_INPUT_SINK_SIZE];
     HANDLE handle = NULL;
+    HWND windows[4];
     NTSTATUS status;
     unsigned int i;
 
@@ -3289,6 +3292,7 @@ NTSTATUS WINAPI NtCreateCompositionInputSink( const void *params, HANDLE *sink )
 
         if (kind > 2) return STATUS_INVALID_PARAMETER;
         if ((status = check_composition_input_sink_window( hwnd ))) return status;
+        windows[i] = get_full_window_handle( hwnd );
     }
 
     if (!(obj = calloc( 1, sizeof(*obj) ))) return STATUS_NO_MEMORY;
@@ -3302,6 +3306,7 @@ NTSTATUS WINAPI NtCreateCompositionInputSink( const void *params, HANDLE *sink )
         return status;
     }
     obj->handle = handle;
+    memcpy( obj->windows, windows, sizeof(windows) );
 
     pthread_mutex_lock( &composition_input_sink_mutex );
     list_add_tail( &composition_input_sinks, &obj->entry );
@@ -3365,12 +3370,15 @@ static BOOL is_thread_of_current_process( DWORD tid )
 /* NtUserCallHwndParam_DelegateInput. Measured on Windows 11 (WineExplorer tests/uwp/alpc/delegateinput-probe.c): the source is a
  * thread id (0: the calling thread; a handle or another value: ERROR_INVALID_PARAMETER); the delegate must be a window (NULL:
  * ERROR_INVALID_WINDOW_HANDLE) that is not the desktop window and not a window of the source thread (ERROR_ACCESS_DENIED); a value that is
- * no sink of this process is ERROR_ACCESS_DENIED. The delegate is a window of this process (the process boundary). */
+ * no sink of this process is ERROR_ACCESS_DENIED. The delegate is a window of this process (the process boundary). Without a sink, as
+ * from 32-bit callers, it is those that name the delegate, as the sinks of the Windows App SDK's input thread do. */
 BOOL delegate_composition_input( HWND delegate, const struct delegate_input_params *params )
 {
-    struct composition_input_sink *obj;
+    struct composition_input_sink *obj, *found;
     DWORD source = params->source_tid ? params->source_tid : GetCurrentThreadId(), tid, pid;
     HANDLE sink = ULongToHandle( params->sink );
+    BOOL ret = FALSE;
+    unsigned int i;
 
     TRACE( "delegate %p, sink %p, source thread %04x\n", delegate, sink, source );
 
@@ -3390,15 +3398,19 @@ BOOL delegate_composition_input( HWND delegate, const struct delegate_input_para
         return FALSE;
     }
     pthread_mutex_lock( &composition_input_sink_mutex );
-    if ((obj = find_composition_input_sink( sink )))
+    found = find_composition_input_sink( sink );
+    LIST_FOR_EACH_ENTRY( obj, &composition_input_sinks, struct composition_input_sink, entry )
     {
+        for (i = 0; i < ARRAY_SIZE(obj->windows); i++) if (obj->windows[i] == get_full_window_handle( delegate )) break;
+        if (found ? obj != found : i == ARRAY_SIZE(obj->windows)) continue;
         if (!obj->delegate) InterlockedIncrement( &delegated_composition_input_sinks );
         obj->delegate = delegate;
         obj->source = source;
+        ret = TRUE;
     }
     pthread_mutex_unlock( &composition_input_sink_mutex );
-    if (!obj) RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
-    return !!obj;
+    if (!ret) RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
+    return ret;
 }
 
 /* The delegate for the mouse input of a window of this process that shows a delegated sink (the property is on the window, or on
