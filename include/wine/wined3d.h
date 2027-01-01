@@ -3019,12 +3019,12 @@ struct wined3d_dcomp_stats
 #define WINED3D_DCOMP_GPU_OK        0
 #define WINED3D_DCOMP_GPU_DISABLED  1   /* WINE_DCOMP_GPU=0 */
 #define WINED3D_DCOMP_GPU_RENDERER  2   /* not GL, or no GLSL 1.30 */
-#define WINED3D_DCOMP_GPU_TRANSFORM 3   /* not a whole-pixel translation */
-#define WINED3D_DCOMP_GPU_CLIP      4
+#define WINED3D_DCOMP_GPU_TRANSFORM 3   /* rotated, skewed or mirrored */
+#define WINED3D_DCOMP_GPU_CLIP      4   /* more clips that need their coverage than the route takes */
 #define WINED3D_DCOMP_GPU_GROUP     5   /* an isolated (LAYER) group of several layers below opacity 1 */
 #define WINED3D_DCOMP_GPU_LAYERS    6   /* more content layers than the route takes */
-#define WINED3D_DCOMP_GPU_FRAME     7   /* a frame not on the GPU, or of another format */
-#define WINED3D_DCOMP_GPU_PROGRAM   8   /* the program is not compiled yet */
+#define WINED3D_DCOMP_GPU_FRAME     7   /* a frame without pixels, or of another format */
+/* 8 was a program that was not there yet */
 #define WINED3D_DCOMP_GPU_WINDOW    9   /* a layered window */
 #define WINED3D_DCOMP_GPU_EMPTY     10  /* no content */
 void __cdecl wined3d_swapchain_get_dcomp_stats(struct wined3d_swapchain *swapchain,

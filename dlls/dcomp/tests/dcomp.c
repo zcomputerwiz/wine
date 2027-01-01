@@ -2275,6 +2275,8 @@ enum gpu_scene_kind
     GPU_SCENE_SUBPIXEL,
     GPU_SCENE_SCALE,
     GPU_SCENE_GROUP,
+    GPU_SCENE_ROTATE,
+    GPU_SCENE_MENU,     /* as WinUI draws a menu: a plain colour, one pixel stretched, in a rounded clip, its content over it */
     GPU_SCENE_EMPTY,    /* plain, and a scaled and clipped visual without content, with a faded one below it */
     GPU_SCENE_UNDERLAY,
     /* GPU_SCENE_CLIP in a glass sheet, whose window gets the shape of the scene: with B opaque, with a rounded clip on
@@ -2542,6 +2544,55 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
             IDCompositionScaleTransform_SetScaleY(scale, 1.5f);
             IDCompositionVisual2_SetTransform_1(visual_b, (IDCompositionTransform *)scale);
             break;
+        case GPU_SCENE_ROTATE:
+        {
+            static const D2D_MATRIX_3X2_F quarter = {{{0.0f, 1.0f, -1.0f, 0.0f, 90.0f, 20.0f}}};
+
+            IDCompositionVisual2_SetTransform(visual_b, &quarter);
+            break;
+        }
+        case GPU_SCENE_MENU:
+        {
+            static const D2D_MATRIX_3X2_F stretch = {{{4096.0f, 0.0f, 0.0f, 4096.0f, 0.0f, 0.0f}}};
+            static const D2D_RECT_F bounds = {-3.0f, 12.25f, 175.0f, 180.0f};
+            IDCompositionVisual2 *outer, *card, *fill;
+            IDCompositionSurface *pixel;
+
+            IDCompositionDesktopDevice_CreateVisual(desktop_device, &outer);
+            IDCompositionDesktopDevice_CreateVisual(desktop_device, &card);
+            IDCompositionDesktopDevice_CreateVisual(desktop_device, &fill);
+            IDCompositionSurfaceFactory_CreateSurface(surface_factory, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED, &pixel);
+            render_surface_color(device, pixel, 0.75f, 0.5f, 0.25f);
+            IDCompositionVisual2_SetContent(fill, (IUnknown *)pixel);
+            IDCompositionVisual2_SetTransform(fill, &stretch);
+            IDCompositionDesktopDevice_CreateRectangleClip(desktop_device, &clip);
+            IDCompositionRectangleClip_SetLeft(clip, 8.0f);
+            IDCompositionRectangleClip_SetTop(clip, 8.5f);
+            IDCompositionRectangleClip_SetRight(clip, 180.0f);
+            IDCompositionRectangleClip_SetBottom(clip, 170.25f);
+            IDCompositionRectangleClip_SetTopLeftRadiusX(clip, 12.0f);
+            IDCompositionRectangleClip_SetTopLeftRadiusY(clip, 9.0f);
+            IDCompositionRectangleClip_SetTopRightRadiusX(clip, 20.0f);
+            IDCompositionRectangleClip_SetTopRightRadiusY(clip, 20.0f);
+            IDCompositionRectangleClip_SetBottomLeftRadiusX(clip, 7.5f);
+            IDCompositionRectangleClip_SetBottomLeftRadiusY(clip, 7.5f);
+            IDCompositionRectangleClip_SetBottomRightRadiusX(clip, 30.0f);
+            IDCompositionRectangleClip_SetBottomRightRadiusY(clip, 15.0f);
+            IDCompositionVisual2_SetClip_1(card, (IDCompositionClip *)clip);
+            IDCompositionVisual2_SetClip(outer, &bounds);
+            IDCompositionVisual2_SetBorderMode(outer, DCOMPOSITION_BORDER_MODE_SOFT);
+            IDCompositionVisual2_SetBitmapInterpolationMode(outer, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+            IDCompositionVisual2_SetOffsetX(card, 3.5f);
+            IDCompositionVisual2_AddVisual(outer, (IDCompositionVisual *)card, FALSE, NULL);
+            IDCompositionVisual2_AddVisual(card, (IDCompositionVisual *)fill, FALSE, NULL);
+            IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)outer, FALSE, NULL);
+            IDCompositionSurface_Release(pixel);
+            IDCompositionVisual2_Release(fill);
+            IDCompositionVisual2_Release(card);
+            IDCompositionVisual2_Release(outer);
+            break;
+        }
         case GPU_SCENE_GROUP:
             /* an isolated group of two overlapping layers at 0.5 */
             IDCompositionVisual2_SetOpacityMode(root, DCOMPOSITION_OPACITY_MODE_LAYER);
@@ -2683,19 +2734,40 @@ done:
     return ret;
 }
 
+/* composed by the GPU and, in a child, by the CPU; bound: how much a colour may differ */
+static const struct
+{
+    enum gpu_scene_kind kind;
+    unsigned int bound;
+    const char *name;
+}
+gpu_scenes_compared[] =
+{
+    {GPU_SCENE_PLAIN, 0, "plain"},
+    {GPU_SCENE_FADE, 2, "fade"},        /* two layers over the underlay, 1 each */
+    {GPU_SCENE_UNDERLAY, 0, "underlay"},
+    {GPU_SCENE_CLIP, 0, "clip"},
+    {GPU_SCENE_CLIP_ROUND, 1, "rounded clip"},
+    {GPU_SCENE_CLIP_SOFT, 1, "soft clip inside a pixel"},
+    {GPU_SCENE_SUBPIXEL, 1, "sub-pixel offset"},
+    {GPU_SCENE_SCALE, 1, "scale"},
+    {GPU_SCENE_MENU, 1, "menu"},
+};
+
 static void gpu_scene_child(const char *file)
 {
-    DWORD *pixels = malloc(4 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels)), written;
+    DWORD *pixels = malloc(ARRAY_SIZE(gpu_scenes_compared) * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels)), written;
     struct dcomp_stats stats;
+    unsigned int i;
     HANDLE h;
 
-    compose_gpu_scene(GPU_SCENE_PLAIN, pixels, &stats);
-    ok(stats.gpu_scene_reason == 1, "Got reason %u, expected 1 (disabled).\n", stats.gpu_scene_reason);
-    compose_gpu_scene(GPU_SCENE_FADE, pixels + GPU_SCENE_SIZE * GPU_SCENE_SIZE, &stats);
-    compose_gpu_scene(GPU_SCENE_UNDERLAY, pixels + 2 * GPU_SCENE_SIZE * GPU_SCENE_SIZE, &stats);
-    compose_gpu_scene(GPU_SCENE_CLIP, pixels + 3 * GPU_SCENE_SIZE * GPU_SCENE_SIZE, &stats);
+    for (i = 0; i < ARRAY_SIZE(gpu_scenes_compared); ++i)
+    {
+        compose_gpu_scene(gpu_scenes_compared[i].kind, pixels + i * GPU_SCENE_SIZE * GPU_SCENE_SIZE, &stats);
+        ok(stats.gpu_scene_reason == 1, "Got reason %u, expected 1 (disabled).\n", stats.gpu_scene_reason);
+    }
     h = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    WriteFile(h, pixels, 4 * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels), &written, NULL);
+    WriteFile(h, pixels, ARRAY_SIZE(gpu_scenes_compared) * GPU_SCENE_SIZE * GPU_SCENE_SIZE * sizeof(*pixels), &written, NULL);
     CloseHandle(h);
     free(pixels);
 }
@@ -2722,14 +2794,9 @@ static void test_gpu_scene(void)
     }
     fallbacks[] =
     {
-        {GPU_SCENE_CLIP_ROUND, 4, "rounded clip"},
-        {GPU_SCENE_CLIP_SOFT, 4, "soft clip inside a pixel"},
-        {GPU_SCENE_SUBPIXEL, 3, "sub-pixel offset"},
-        {GPU_SCENE_SCALE, 3, "scale"},
+        {GPU_SCENE_ROTATE, 3, "rotated"},
         {GPU_SCENE_GROUP, 5, "group"},
     };
-    static const enum gpu_scene_kind compared[] = {GPU_SCENE_PLAIN, GPU_SCENE_FADE, GPU_SCENE_UNDERLAY, GPU_SCENE_CLIP};
-    static const char *const names[] = {"plain", "fade", "underlay", "clip"};
     char path[MAX_PATH], file[MAX_PATH], cmdline[3 * MAX_PATH];
     unsigned int size = GPU_SCENE_SIZE * GPU_SCENE_SIZE, i, j, d, max_diff, diffs;
     DWORD *gpu, *cpu, read;
@@ -2744,13 +2811,13 @@ static void test_gpu_scene(void)
         skip("The GPU scene route is Wine's.\n");
         return;
     }
-    gpu = calloc(ARRAY_SIZE(compared) * size, sizeof(*gpu));
-    cpu = calloc(ARRAY_SIZE(compared) * size, sizeof(*cpu));
+    gpu = calloc(ARRAY_SIZE(gpu_scenes_compared) * size, sizeof(*gpu));
+    cpu = calloc(ARRAY_SIZE(gpu_scenes_compared) * size, sizeof(*cpu));
 
-    for (i = 0; i < ARRAY_SIZE(compared); ++i)
+    for (i = 0; i < ARRAY_SIZE(gpu_scenes_compared); ++i)
     {
-        winetest_push_context("%s", names[i]);
-        if (!compose_gpu_scene(compared[i], gpu + i * size, &stats))
+        winetest_push_context("%s", gpu_scenes_compared[i].name);
+        if (!compose_gpu_scene(gpu_scenes_compared[i].kind, gpu + i * size, &stats))
         {
             win_skip("No composition counters.\n");
             winetest_pop_context();
@@ -2765,10 +2832,10 @@ static void test_gpu_scene(void)
         ok(!stats.gpu_scene_reason, "Got reason %u.\n", stats.gpu_scene_reason);
         ok(stats.gpu_compositions >= 1, "Got %I64u GPU compositions.\n", stats.gpu_compositions);
         /* B's opaque (0, 0.5, 1) inside its rectangle, A only where B is not */
-        if (compared[i] != GPU_SCENE_FADE)
+        if (gpu_scenes_compared[i].kind != GPU_SCENE_FADE && gpu_scenes_compared[i].kind != GPU_SCENE_MENU)
             ok(gpu[i * size + 110 * GPU_SCENE_SIZE + 100] == 0x0080ff, "Got %#lx in B.\n",
                     gpu[i * size + 110 * GPU_SCENE_SIZE + 100]);
-        if (compared[i] == GPU_SCENE_CLIP)
+        if (gpu_scenes_compared[i].kind == GPU_SCENE_CLIP)
         {
             const DWORD *p = gpu + i * size;
 
@@ -2781,7 +2848,7 @@ static void test_gpu_scene(void)
             ok(p[139 * GPU_SCENE_SIZE + 100] == 0x0080ff, "Got %#lx in B.\n", p[139 * GPU_SCENE_SIZE + 100]);
             ok(p[140 * GPU_SCENE_SIZE + 100] != 0x0080ff, "B passes its own clip.\n");
         }
-        if (compared[i] == GPU_SCENE_UNDERLAY)
+        if (gpu_scenes_compared[i].kind == GPU_SCENE_UNDERLAY)
         {
             DWORD outside = gpu[i * size + 190 * GPU_SCENE_SIZE + 190], in_a = gpu[i * size + 20 * GPU_SCENE_SIZE + 20];
 
@@ -2826,12 +2893,12 @@ static void test_gpu_scene(void)
     ok(h != INVALID_HANDLE_VALUE, "No result from the child.\n");
     if (h != INVALID_HANDLE_VALUE)
     {
-        ReadFile(h, cpu, ARRAY_SIZE(compared) * size * sizeof(*cpu), &read, NULL);
+        ReadFile(h, cpu, ARRAY_SIZE(gpu_scenes_compared) * size * sizeof(*cpu), &read, NULL);
         CloseHandle(h);
-        ok(read == ARRAY_SIZE(compared) * size * sizeof(*cpu), "Read %lu bytes.\n", read);
+        ok(read == ARRAY_SIZE(gpu_scenes_compared) * size * sizeof(*cpu), "Read %lu bytes.\n", read);
     }
     DeleteFileA(file);
-    for (i = 0; i < ARRAY_SIZE(compared); ++i)
+    for (i = 0; i < ARRAY_SIZE(gpu_scenes_compared); ++i)
     {
         for (j = 0, max_diff = 0, diffs = 0; j < size; ++j)
         {
@@ -2839,12 +2906,9 @@ static void test_gpu_scene(void)
             if (d) ++diffs;
             if (d > max_diff) max_diff = d;
         }
-        trace("%s: %u pixels differ, by at most %u.\n", names[i], diffs, max_diff);
-        /* plain and underlay: opacity 1, exact; fade: two layers over the underlay, 1 each */
-        if (compared[i] != GPU_SCENE_FADE)
-            ok(!diffs, "%s: %u pixels differ from the CPU compositor, by up to %u.\n", names[i], diffs, max_diff);
-        else
-            ok(max_diff <= 2, "fade: pixels differ from the CPU compositor by up to %u.\n", max_diff);
+        trace("%s: %u pixels differ, by at most %u.\n", gpu_scenes_compared[i].name, diffs, max_diff);
+        ok(max_diff <= gpu_scenes_compared[i].bound, "%s: %u pixels differ from the CPU compositor, by up to %u.\n",
+                gpu_scenes_compared[i].name, diffs, max_diff);
     }
 done:
     free(gpu);
@@ -2881,8 +2945,8 @@ static void test_gpu_scene_sheet(void)
     {
         winetest_push_context("sheet, %s", tests[i].name);
         if (compose_gpu_scene(tests[i].kind, pixels, &stats) && tests[i].kind == GPU_SCENE_SHEET_FULL && !stats.gpu_scene_reason)
-            /* only the frames before the route's program was there: the GPU says that nothing is to be cut */
-            ok(stats.cpu_readbacks <= 2, "Got %I64u readbacks.\n", stats.cpu_readbacks);
+            /* the GPU says that nothing is to be cut */
+            ok(!stats.cpu_readbacks, "Got %I64u readbacks.\n", stats.cpu_readbacks);
         trace("%I64u readbacks, %I64u GPU compositions.\n", stats.cpu_readbacks, stats.gpu_compositions);
         winetest_pop_context();
     }
