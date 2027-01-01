@@ -127,6 +127,8 @@ struct wayland_pointer
     struct zwp_locked_pointer_v1 *zwp_locked_pointer_v1;
     struct zwp_relative_pointer_v1 *zwp_relative_pointer_v1;
     struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1;
+    HCURSOR last_hcursor;       /* the last visible cursor of this process, and its shape if it is a standard one */
+    uint32_t last_shape;
     HWND focused_hwnd;
     HWND constraint_hwnd;
     BOOL relative_mode;
@@ -416,6 +418,7 @@ struct wayland_surface
     BOOL has_opaque_region;
     HCURSOR hcursor;
     uint32_t cursor_shape; /* hcursor is of another process, which has told its shape */
+    BOOL cursor_set;                         /* the two above are what the window has set, maybe nothing */
 };
 
 /**********************************************************************

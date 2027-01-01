@@ -867,7 +867,7 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
     struct wayland_win_data *data;
     uint32_t shape = 0;
     double scale;
-    BOOL reapply_clip = FALSE;
+    BOOL reapply_clip = FALSE, inherit = FALSE;
 
     if ((data = wayland_win_data_get(hwnd)))
     {
@@ -881,9 +881,11 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
         {
             surface->hcursor = hcursor;
             surface->cursor_shape = 0;
+            surface->cursor_set = TRUE;
         }
-        else hcursor = surface->hcursor;
+        hcursor = surface->hcursor;
         shape = surface->cursor_shape;
+        inherit = !surface->cursor_set;
         use_hcursor = TRUE;
         wayland_win_data_release(data);
     }
@@ -892,13 +894,29 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
         scale = 1.0;
     }
 
+    /* A menu that comes up under the pointer has set none yet, and is not asked before the mouse moves. On Windows the cursor
+     * stays as it is then; an empty one hid it. */
+    if (inherit)
+    {
+        pthread_mutex_lock(&pointer->mutex);
+        hcursor = pointer->last_hcursor;
+        shape = pointer->last_shape;
+        pthread_mutex_unlock(&pointer->mutex);
+        if (!hcursor && !shape) shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+    }
+
     if (!shape && use_hcursor) shape = get_cursor_shape(hcursor);
 
     pthread_mutex_lock(&pointer->mutex);
     if (pointer->focused_hwnd == hwnd)
     {
+        if (use_hcursor && hcursor)
+        {
+            pointer->last_hcursor = hcursor;
+            pointer->last_shape = shape;
+        }
         if ((!use_hcursor && pointer->wp_cursor_shape_device_v1) ||
-            (use_hcursor && hcursor && wayland_pointer_set_cursor_shape(shape)))
+            (use_hcursor && (hcursor || inherit) && wayland_pointer_set_cursor_shape(shape)))
         {
             wayland_pointer_clear_cursor_surface();
         }
@@ -1096,6 +1114,7 @@ void WAYLAND_SetCursor(HWND hwnd, HCURSOR hcursor)
         if (data->wayland_surface && !known)
         {
             data->wayland_surface->hcursor = hcursor;
+            data->wayland_surface->cursor_set = TRUE;
             data->wayland_surface->cursor_shape = 0;
         }
         wayland_win_data_release(data);
