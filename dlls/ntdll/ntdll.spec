@@ -1080,7 +1080,7 @@
 # @ stub RtlStatMemoryStream
 @ stdcall RtlStringFromGUID(ptr ptr)
 @ stdcall NtQueryWnfStateData(ptr ptr ptr ptr ptr ptr)
-@ stdcall RtlSubscribeWnfStateChangeNotification(ptr ptr long ptr ptr ptr long long)
+@ stdcall RtlSubscribeWnfStateChangeNotification(ptr int64 long ptr ptr ptr long long)
 @ stdcall RtlUnsubscribeWnfStateChangeNotification(ptr)
 @ stdcall RtlSubAuthorityCountSid(ptr)
 @ stdcall RtlSubAuthoritySid(ptr long)

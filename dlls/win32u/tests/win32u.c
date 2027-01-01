@@ -3098,21 +3098,16 @@ static void test_position_sends_no_nchittest(void)
 }
 
 /* The composition input sinks of the Windows App Runtime. Observed on Windows 11: a block of 0xe8 bytes (a size and four entries of 0x38
- * bytes, each a kind and a window), one sink handle out. The layout of a 32-bit caller's block is not known, so 32-bit is skipped. */
+ * bytes, each a kind and a window), one sink handle out. A 32-bit caller's block has 0xc8 bytes, and its entries 0x30. */
 static void test_composition_input_sink(void)
 {
+    const unsigned int entry_size = sizeof(void *) == 8 ? 0x38 : 0x30;
     BYTE block[0xe8];
     HWND hwnd, hwnd2, child;
     HANDLE sink, sink2;
     NTSTATUS status;
     LUID luid, luid2;
     unsigned int i;
-
-    if (sizeof(void *) == 4)
-    {
-        skip( "The block of a 32-bit caller is not known.\n" );
-        return;
-    }
 
     hwnd = CreateWindowW( L"static", L"sink", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, 0, 0, 0, 0 );
     hwnd2 = CreateWindowW( L"static", L"sink2", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, 0, 0, 0, 0 );
@@ -3123,11 +3118,11 @@ static void test_composition_input_sink(void)
     do { \
         HWND windows[4] = {(w0), (w1), (w2), (w3)}; \
         memset( block, 0, sizeof(block) ); \
-        *(ULONG_PTR *)block = sizeof(block); \
+        *(ULONG_PTR *)block = 8 + 4 * entry_size; \
         for (i = 0; i < 4; i++) \
         { \
-            *(ULONG_PTR *)(block + 8 + i * 0x38) = (kind); \
-            *(HWND *)(block + 16 + i * 0x38) = windows[i]; \
+            *(ULONG_PTR *)(block + 8 + i * entry_size) = (kind); \
+            *(HWND *)(block + 8 + sizeof(void *) + i * entry_size) = windows[i]; \
         } \
     } while (0)
 

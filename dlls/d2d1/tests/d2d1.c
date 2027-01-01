@@ -11177,7 +11177,6 @@ static void test_unit_mode_text(BOOL d3d11)
     release_test_context(&ctx);
 }
 
-#ifdef __x86_64__
 /* an object for slot 15 of the context's private interface: Direct2D calls its slot 3 when it flushes */
 struct queued_draw
 {
@@ -11239,7 +11238,7 @@ static HRESULT STDMETHODCALLTYPE queued_draw_draw(void *iface)
         HRESULT hr;
 
         draw->requeue = NULL;
-        hr = ((HRESULT (STDMETHODCALLTYPE *)(void *, IUnknown *, UINT_PTR))(*(void ***)priv)[15])(priv, iface, 0);
+        hr = ((HRESULT (STDMETHODCALLTYPE *)(void *, IUnknown *))(*(void ***)priv)[15])(priv, iface);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     }
     return draw->result;
@@ -11285,7 +11284,7 @@ static DWORD get_bitmap_pixel(ID2D1DeviceContext *context, ID2D1Bitmap1 *bitmap)
  * tests/uwp/alpc/d2d-ctx-slot15-probe.cpp of WineExplorer) */
 static void test_context_private_queued_draw(ID2D1DeviceContext *context, IUnknown *priv, ID3D11Device *d3d_device)
 {
-    typedef HRESULT (STDMETHODCALLTYPE *method15_t)(void *, IUnknown *, UINT_PTR);
+    typedef HRESULT (STDMETHODCALLTYPE *method15_t)(void *, IUnknown *);
     D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f};
     D2D1_COLOR_F red = {1.0f, 0.0f, 0.0f, 1.0f}, blue = {0.0f, 0.0f, 1.0f, 1.0f};
     struct queued_draw draw = {queued_draw_vtbl, 1};
@@ -11314,7 +11313,7 @@ static void test_context_private_queued_draw(ID2D1DeviceContext *context, IUnkno
     /* after Direct2D's clear: green; the object holds a reference until it is called */
     ID2D1DeviceContext_BeginDraw(context);
     ID2D1DeviceContext_Clear(context, &red);
-    hr = method15(priv, (IUnknown *)&draw, 0);
+    hr = method15(priv, (IUnknown *)&draw);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     ok(draw.refcount == 2, "Got refcount %lu.\n", draw.refcount);
     ok(!draw.calls, "Called %u times.\n", draw.calls);
@@ -11328,8 +11327,8 @@ static void test_context_private_queued_draw(ID2D1DeviceContext *context, IUnkno
     /* before a later clear: blue; twice: called twice; Flush calls it too */
     draw.calls = 0;
     ID2D1DeviceContext_BeginDraw(context);
-    method15(priv, (IUnknown *)&draw, 0);
-    method15(priv, (IUnknown *)&draw, 0);
+    method15(priv, (IUnknown *)&draw);
+    method15(priv, (IUnknown *)&draw);
     ok(draw.refcount == 3, "Got refcount %lu.\n", draw.refcount);
     ID2D1DeviceContext_Clear(context, &blue);
     hr = ID2D1DeviceContext_Flush(context, NULL, NULL);
@@ -11345,7 +11344,7 @@ static void test_context_private_queued_draw(ID2D1DeviceContext *context, IUnkno
     /* a target change before the flush: it draws on the target it was queued for */
     draw.calls = 0;
     ID2D1DeviceContext_BeginDraw(context);
-    method15(priv, (IUnknown *)&draw, 0);
+    method15(priv, (IUnknown *)&draw);
     ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)other);
     hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
@@ -11357,7 +11356,7 @@ static void test_context_private_queued_draw(ID2D1DeviceContext *context, IUnkno
     draw.calls = 0;
     draw.requeue = priv;
     ID2D1DeviceContext_BeginDraw(context);
-    method15(priv, (IUnknown *)&draw, 0);
+    method15(priv, (IUnknown *)&draw);
     hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     ok(draw.calls == 1, "Called %u times.\n", draw.calls);
@@ -11371,7 +11370,7 @@ static void test_context_private_queued_draw(ID2D1DeviceContext *context, IUnkno
     draw.calls = 0;
     draw.result = E_FAIL;
     ID2D1DeviceContext_BeginDraw(context);
-    method15(priv, (IUnknown *)&draw, 0);
+    method15(priv, (IUnknown *)&draw);
     hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
     ok(hr == E_FAIL, "Got unexpected hr %#lx.\n", hr);
     ok(draw.calls == 1, "Called %u times.\n", draw.calls);
@@ -11381,7 +11380,7 @@ static void test_context_private_queued_draw(ID2D1DeviceContext *context, IUnkno
     draw.calls = 0;
     draw.result = S_OK;
     ID2D1DeviceContext_BeginDraw(context);
-    method15(priv, (IUnknown *)&draw, 0);
+    method15(priv, (IUnknown *)&draw);
     ID2D1DeviceContext_BeginDraw(context);
     ok(draw.refcount == 2, "Got refcount %lu.\n", draw.refcount);
     hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
@@ -11522,8 +11521,8 @@ static DWORD get_texture_pixel(ID3D11Device *device, ID3D11Texture2D *texture, u
 static void test_context_d3d11_update_rect(ID2D1DeviceContext *context, ID3D11Device *d3d_device)
 {
     static const GUID iid_d3d11_private = {0x26c5dc23, 0xe49c, 0x4b0a, {0x8f, 0x79, 0xe7, 0xb1, 0xac, 0x80, 0x4d, 0x32}};
-    typedef HRESULT (STDMETHODCALLTYPE *method6_t)(void *, ID3D11Texture2D *, const RECT *, void *);
-    typedef HRESULT (STDMETHODCALLTYPE *method7_t)(void *, ID3D11Texture2D *, void *, void *);
+    typedef HRESULT (STDMETHODCALLTYPE *method6_t)(void *, ID3D11Texture2D *, RECT);
+    typedef HRESULT (STDMETHODCALLTYPE *method7_t)(void *, ID3D11Texture2D *);
     static const struct { unsigned int x, y; BOOL inside; } points[] =
     {
         {16, 8, TRUE}, {47, 23, TRUE}, {30, 15, TRUE}, {15, 8}, {48, 23}, {47, 24}, {0, 0}, {100, 50},
@@ -11565,7 +11564,7 @@ static void test_context_d3d11_update_rect(ID2D1DeviceContext *context, ID3D11De
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     ID2D1DeviceContext_SetTarget(context, NULL);
 
-    hr = ((method6_t)(*(void ***)priv)[6])(priv, texture, &rect, NULL);
+    hr = ((method6_t)(*(void ***)priv)[6])(priv, texture, rect);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
     ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)bitmap);
     ID2D1DeviceContext_BeginDraw(context);
@@ -11589,7 +11588,7 @@ static void test_context_d3d11_update_rect(ID2D1DeviceContext *context, ID3D11De
     pixel = get_texture_pixel(d3d_device, texture, 21, 11);
     ok(pixel == 0xffff0000, "Got unexpected pixel %08lx.\n", pixel);
 
-    hr = ((method7_t)(*(void ***)priv)[7])(priv, texture, NULL, NULL);
+    hr = ((method7_t)(*(void ***)priv)[7])(priv, texture);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
 
     ID2D1SolidColorBrush_Release(brush);
@@ -11598,16 +11597,14 @@ static void test_context_d3d11_update_rect(ID2D1DeviceContext *context, ID3D11De
     ID3D11Texture2D_Release(texture);
     IUnknown_Release((IUnknown *)priv);
 }
-#endif
 
 /* The private interface {46fdbfea-53f8-440c-b9e2-81dfec612a72} of the device, which the lifted compositor of the Windows App SDK asks
- * for; slot 5 as it calls it. Only x86_64 is measured, and Wine answers the interface there only. */
+ * for; slot 5 as it calls it. */
 static void test_device_private(BOOL d3d11)
 {
-#ifdef __x86_64__
     static const GUID iid_private = {0x46fdbfea, 0x53f8, 0x440c, {0xb9, 0xe2, 0x81, 0xdf, 0xec, 0x61, 0x2a, 0x72}};
     static const GUID iid_context_private = {0x2ea67ed7, 0xd42e, 0x4c07, {0x9d, 0xd5, 0xa9, 0x1e, 0xa2, 0x3e, 0x01, 0xd2}};
-    typedef HRESULT (STDMETHODCALLTYPE *method5_t)(void *, UINT_PTR, UINT_PTR, DWORD *);
+    typedef HRESULT (STDMETHODCALLTYPE *method5_t)(void *, UINT64, UINT_PTR, DWORD *);
     typedef HRESULT (STDMETHODCALLTYPE *method7_t)(void *, ID2D1Bitmap1 *, void *);
     static const UINT_PTR args[][2] = {{2000, 0x1e0000}, {0, 0}, {0xffffffff, 0}, {2000, 0xffffffff}};
     static const D2D1_SIZE_U size = {16, 16};
@@ -11735,7 +11732,6 @@ static void test_device_private(BOOL d3d11)
     IUnknown_Release(priv);
     ID2D1Device_Release(device);
     release_test_context(&ctx);
-#endif
 }
 
 static void test_device_context(BOOL d3d11)
@@ -20657,7 +20653,6 @@ static void test_private_combine(BOOL d3d11)
     hr = ID2D1Factory_QueryInterface(factory, &IID_d2d_private, (void **)&private);
     if (FAILED(hr))
     {
-        /* Windows has it on both architectures; Wine offers it on x86_64 only */
         skip("The private factory interface is not available.\n");
         ID2D1Factory_Release(factory);
         return;

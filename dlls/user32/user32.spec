@@ -14,7 +14,7 @@
 
 2010 stub -noname SlicerControl  # NtUserSlicerControl
 
-2503 stdcall DelegateInput(ptr ptr ptr ptr ptr ptr ptr)  # NtUserDelegateInput
+2503 stdcall DelegateInput(ptr ptr ptr ptr ptr ptr)  # NtUserDelegateInput
 2504 stdcall UndelegateInput(ptr ptr)  # NtUserUndelegateInput
 2505 stub HandleDelegatedInput  # NtUserHandleDelegatedInput
 2506 stub @
@@ -68,7 +68,7 @@
 2554 stub @
 2555 stub @
 2556 stub -noname SetActivationFilter  # NtUserSetActivationFilter
-2557 stub @
+2557 stdcall -noname ConvertPointBetweenDpiAwarenessContexts(ptr long long)
 2558 stub @
 2559 stub -noname GetOwnerTransformedMonitorRect  # NtUserGetOwnerTransformedMonitorRect
 2560 stub @

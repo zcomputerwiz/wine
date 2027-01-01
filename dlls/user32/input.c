@@ -906,16 +906,23 @@ HSYNTHETICPOINTERDEVICE WINAPI CreateSyntheticPointerDevice(POINTER_INPUT_TYPE t
  * calling thread), the fourth the delegate (a window that is not one of that thread's), the seventh a composition input sink of
  * NtCreateCompositionInputSink; the fifth was 0x1000, the sixth 0; the callback and the caller's data (second and third) are not
  * used here. The mouse input of the windows that show the sink then goes to the delegate as pointer messages. Returns 1, or 0
- * with the last error set. The 32-bit argument count is not measured.
+ * with the last error set. On 32-bit Windows 11 there are only six (tests/uwp/alpc/delegateinput-pops32.c): the sink is the one that
+ * names the delegate, and the seventh of 64-bit callers is probably what was left on their stack.
  *
  * On by default (until WineExplorer batch 1171 it was behind WINE_EXPERIMENTAL=delegatedinput, for KNOWN_BUGS B175, fixed).
  * Known deviations, all from the client-side routing (the island's thread diverts the input when it retrieves it): clicks wait
  * while that thread is busy (B172), a release over another thread's window or the desktop gives the delegate no up (B225), and
  * leaving the island for such a window gives no WM_POINTERLEAVE (B226). Phase 2 queues the input in the server instead.
  */
+#ifdef __i386__
+UINT_PTR WINAPI DelegateInput( DWORD_PTR source_tid, void *callback, void *context, HWND delegate, UINT_PTR flags, UINT_PTR p6 )
+{
+    HANDLE sink = 0;
+#else
 UINT_PTR WINAPI DelegateInput( DWORD_PTR source_tid, void *callback, void *context, HWND delegate, UINT_PTR flags, UINT_PTR p6,
                                HANDLE sink )
 {
+#endif
     struct delegate_input_params params = { .sink = HandleToULong( sink ), .source_tid = source_tid };
 
     TRACE( "source thread %#Ix, callback %p, context %p, delegate %p, flags %#Ix, p6 %#Ix, sink %p\n", source_tid, callback,

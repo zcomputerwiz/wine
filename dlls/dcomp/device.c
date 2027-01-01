@@ -3035,8 +3035,9 @@ static void dcomp_visual_set_pending_transform_obj(struct dcomp_visual *visual, 
  * the reference count of the visual. The private methods are therefore further slots of the vtable of the visual, after the public ones; the
  * Windows App Runtime calls slots 40 and 41, always as a pair on one visual, each with one pointer argument (32-bit Windows removes 8 bytes: the
  * interface pointer and one argument), and both return S_OK without any effect that a caller can see (no output, no change of the reference
- * count). The meaning of the argument is not known. The other private slots are not known at all: their argument counts cannot be guessed on
- * i386, so calling one raises the stub exception instead of returning.
+ * count). The meaning of the argument is not known. Slots 34 to 47 are measured on 32-bit Windows 11 in the same way (d2d-slots32.cpp): each
+ * takes one argument (46 none) and returns S_OK for zero, 45 and 46 return E_NOTIMPL. The slots after them are not known at all: their argument
+ * counts cannot be guessed on i386, so calling one raises the stub exception instead of returning.
  */
 static const GUID IID_dcomp_visual_private = {0x2c4eef28, 0x1bc0, 0x4736, {0xb7, 0xdd, 0xb6, 0x26, 0x92, 0xf9, 0xbd, 0x67}};
 
@@ -3052,11 +3053,10 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method41(IDCompositionVisu
     return S_OK;
 }
 
-#ifdef __x86_64__
 /* Slot 35, measured on 64-bit Windows 11 (wintrace dcomp.dll!visual[35] in Notepad): called by the framework of the Windows App SDK for
  * its input state manager with one small value that looks like a kernel handle, returns 0 and writes nothing through its arguments.
- * Its size on the stack of i386 is not measured, so 32-bit callers still get the stub exception. */
-/* The handle is a composition input sink (NtCreateCompositionInputSink) of the caller's input thread: measured on Windows 11, the
+ * On 32-bit Windows 11 slots 35 to 37 take one argument each (tests/uwp/alpc/d2d-slots32.cpp).
+ * The handle is a composition input sink (NtCreateCompositionInputSink) of the caller's input thread: measured on Windows 11, the
  * five handles Notepad passes here are the five sinks its input thread made (WineExplorer docs/uwp/DESIGN_DELEGATED_INPUT.md). The
  * visual keeps the value; the window whose target shows the visual gets it as WINE_DCOMP_INPUT_SINK_PROP at Commit. */
 static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method35(IDCompositionVisual2 *iface, HANDLE handle)
@@ -3070,7 +3070,27 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method35(IDCompositionVisu
     LeaveCriticalSection(&visual->device->cs);
     return S_OK;
 }
-#endif
+
+#define DCOMP_VISUAL_PRIVATE_SEMI_STUB(n, hr) \
+static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method##n(IDCompositionVisual2 *iface, void *arg) \
+{ \
+    FIXME("iface %p, visual private method " #n ": %p semi-stub\n", iface, arg); \
+    return hr; \
+}
+DCOMP_VISUAL_PRIVATE_SEMI_STUB(34, S_OK)
+DCOMP_VISUAL_PRIVATE_SEMI_STUB(38, S_OK)
+DCOMP_VISUAL_PRIVATE_SEMI_STUB(39, S_OK)
+DCOMP_VISUAL_PRIVATE_SEMI_STUB(42, S_OK)
+DCOMP_VISUAL_PRIVATE_SEMI_STUB(43, S_OK)
+DCOMP_VISUAL_PRIVATE_SEMI_STUB(44, S_OK)
+DCOMP_VISUAL_PRIVATE_SEMI_STUB(45, E_NOTIMPL)
+DCOMP_VISUAL_PRIVATE_SEMI_STUB(47, S_OK)
+
+static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method46(IDCompositionVisual2 *iface)
+{
+    FIXME("iface %p, visual private method 46 semi-stub\n", iface);
+    return E_NOTIMPL;
+}
 
 #define DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(n) \
 static void STDMETHODCALLTYPE dcomp_visual_private_unimplemented##n(void) \
@@ -3079,20 +3099,6 @@ static void STDMETHODCALLTYPE dcomp_visual_private_unimplemented##n(void) \
     ERR("visual private method " #n " is not implemented\n"); \
     RaiseException(0x80000100 /* EXCEPTION_WINE_STUB */, EXCEPTION_NONCONTINUABLE, 2, args); \
 }
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(34)
-#ifndef __x86_64__
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(35)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(36)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(37)
-#endif
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(38)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(39)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(42)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(43)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(44)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(45)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(46)
-DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(47)
 DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(48)
 DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(49)
 DCOMP_VISUAL_PRIVATE_UNIMPLEMENTED(50)
@@ -3911,26 +3917,23 @@ static HRESULT STDMETHODCALLTYPE dcomp_visual_SetVisible(IDCompositionVisual3 *i
     return S_OK;
 }
 
-#ifdef __x86_64__
 /* Slot 36, measured on 64-bit Windows 11 (wintrace dcomp.dll!visual[36] in Notepad, menus opened): the framework of the
  * Windows App SDK calls it on the visual that shows a popup's backdrop, after SetTransform and SetOpacity, and it returns 0.
- * On Windows its first two arguments are a pointer into the caller's image and a pointer to the stack, which holds the visual
- * after the call; on Wine the caller passes NULL for both. Failing it makes the framework drop the popup, so this semi-stub
+ * On Windows its argument is a pointer into the caller's image; on Wine the caller passes NULL. Failing it makes the framework drop the popup, so this semi-stub
  * succeeds and writes nothing. */
-static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method36(IDCompositionVisual2 *iface, void *arg1, void *arg2, void *arg3)
+static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method36(IDCompositionVisual2 *iface, void *arg)
 {
-    FIXME("iface %p, visual private method 36: %p, %p, %p semi-stub\n", iface, arg1, arg2, arg3);
+    FIXME("iface %p, visual private method 36: %p semi-stub\n", iface, arg);
     return S_OK;
 }
 
 /* Slot 37, measured the same way: the framework calls it right after slot 36, about ten times for each popup it opens, with
  * a pointer to memory that holds zero; it returns 0 and changes nothing the trace can see. */
-static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method37(IDCompositionVisual2 *iface, void *arg1, void *arg2, void *arg3)
+static HRESULT STDMETHODCALLTYPE dcomp_visual_private_method37(IDCompositionVisual2 *iface, void *arg)
 {
-    TRACE("iface %p, visual private method 37: %p, %p, %p semi-stub\n", iface, arg1, arg2, arg3);
+    TRACE("iface %p, visual private method 37: %p semi-stub\n", iface, arg);
     return S_OK;
 }
-#endif
 
 static const struct dcomp_visual_ext_vtbl dcomp_visual_vtbl =
 {
@@ -3974,26 +3977,20 @@ static const struct dcomp_visual_ext_vtbl dcomp_visual_vtbl =
     dcomp_visual_SetTransform3D,
     dcomp_visual_SetVisible,
     /* private */
-    dcomp_visual_private_unimplemented34,
-#ifdef __x86_64__
+    dcomp_visual_private_method34,
     dcomp_visual_private_method35,
     dcomp_visual_private_method36,
     dcomp_visual_private_method37,
-#else
-    dcomp_visual_private_unimplemented35,
-    dcomp_visual_private_unimplemented36,
-    dcomp_visual_private_unimplemented37,
-#endif
-    dcomp_visual_private_unimplemented38,
-    dcomp_visual_private_unimplemented39,
+    dcomp_visual_private_method38,
+    dcomp_visual_private_method39,
     dcomp_visual_private_method40,
     dcomp_visual_private_method41,
-    dcomp_visual_private_unimplemented42,
-    dcomp_visual_private_unimplemented43,
-    dcomp_visual_private_unimplemented44,
-    dcomp_visual_private_unimplemented45,
-    dcomp_visual_private_unimplemented46,
-    dcomp_visual_private_unimplemented47,
+    dcomp_visual_private_method42,
+    dcomp_visual_private_method43,
+    dcomp_visual_private_method44,
+    dcomp_visual_private_method45,
+    dcomp_visual_private_method46,
+    dcomp_visual_private_method47,
     dcomp_visual_private_unimplemented48,
     dcomp_visual_private_unimplemented49,
     dcomp_visual_private_unimplemented50,
@@ -5289,6 +5286,14 @@ static HRESULT STDMETHODCALLTYPE dcomp_commit_SetCommitCompletionEvent(const voi
     return S_OK;
 }
 
+/* Microsoft.UI.Windowing.Core.dll of the Windows App SDK calls it as (36, 24). 32-bit Windows 11 removes 12 bytes, this and two arguments, and
+ * returns 0 for any (tests/uwp/alpc/d2d-slots32.cpp). What it does is not known. */
+static HRESULT STDMETHODCALLTYPE dcomp_commit_method3(const void *const **iface, UINT_PTR arg1, UINT_PTR arg2)
+{
+    FIXME("iface %p, %#Ix, %#Ix semi-stub.\n", iface, arg1, arg2);
+    return S_OK;
+}
+
 #define DCOMP_COMMIT_STUB(n) \
 static void STDMETHODCALLTYPE dcomp_commit_method##n(void) \
 { \
@@ -5296,7 +5301,7 @@ static void STDMETHODCALLTYPE dcomp_commit_method##n(void) \
     ERR("commit interface method " #n " is not implemented\n"); \
     RaiseException(0x80000100 /* EXCEPTION_WINE_STUB */, EXCEPTION_NONCONTINUABLE, 2, args); \
 }
-DCOMP_COMMIT_STUB(3) DCOMP_COMMIT_STUB(4) DCOMP_COMMIT_STUB(5) DCOMP_COMMIT_STUB(6) DCOMP_COMMIT_STUB(7)
+DCOMP_COMMIT_STUB(4) DCOMP_COMMIT_STUB(5) DCOMP_COMMIT_STUB(6) DCOMP_COMMIT_STUB(7)
 DCOMP_COMMIT_STUB(9) DCOMP_COMMIT_STUB(10) DCOMP_COMMIT_STUB(11) DCOMP_COMMIT_STUB(12) DCOMP_COMMIT_STUB(13)
 DCOMP_COMMIT_STUB(14) DCOMP_COMMIT_STUB(15)
 
@@ -6334,9 +6339,6 @@ DCOMP_PRIVATE_STUB(27) DCOMP_PRIVATE_STUB(28) DCOMP_PRIVATE_STUB(30) DCOMP_PRIVA
 DCOMP_PRIVATE_STUB(33) DCOMP_PRIVATE_STUB(34) DCOMP_PRIVATE_STUB(35) DCOMP_PRIVATE_STUB(36) DCOMP_PRIVATE_STUB(37)
 DCOMP_PRIVATE_STUB(38) DCOMP_PRIVATE_STUB(39) DCOMP_PRIVATE_STUB(40) DCOMP_PRIVATE_STUB(41) DCOMP_PRIVATE_STUB(42)
 DCOMP_PRIVATE_STUB(43) DCOMP_PRIVATE_STUB(44) DCOMP_PRIVATE_STUB(47)
-#ifndef __x86_64__
-DCOMP_PRIVATE_STUB(45)
-#endif
 
 /* Method 46 of the batch-query interface ({28d6ad3d-...}, the very interface of the desktop device) takes one pointer (on 32-bit Windows 11 it
  * removes 8 bytes: the interface and one argument) and stores a dword in it: the id of the newest batch of changes that the composition has
@@ -6345,11 +6347,9 @@ DCOMP_PRIVATE_STUB(45)
  * not touched. Here each Commit submits a batch and completes it before it returns, so the answer counts the Commits of the device
  * (from 0) and equals that of method 45. (Windows reads 1 in Notepad before its first Commit and lags one batch behind; neither is
  * needed by the compositor, which commits either way. The other registers of the call that a trace shows belong to the caller.) */
-#ifdef __x86_64__
 /* Method 45 stores the id of the newest batch submitted to the composition. Measured on 64-bit Windows 11 (wintrace dcomp.dll!desktop[45]
  * and [46] in Notepad): the dword rises 3, 4, 5, ... with each submitted batch (one per Commit), and method 46 (completed) follows it one
- * step behind. Here it counts the Commits of the device, which complete before Commit returns: nothing is outstanding. Its size on the
- * stack of i386 is not measured, so 32-bit callers still get the stub exception. */
+ * step behind. Here it counts the Commits of the device, which complete before Commit returns: nothing is outstanding. */
 static HRESULT STDMETHODCALLTYPE dcomp_desktop_device_private45(IDCompositionDesktopDevice *iface, DWORD *submitted)
 {
     HRESULT hr = S_OK;
@@ -6370,7 +6370,6 @@ static HRESULT STDMETHODCALLTYPE dcomp_desktop_device_private45(IDCompositionDes
 
     return hr;
 }
-#endif
 
 static HRESULT STDMETHODCALLTYPE dcomp_desktop_device_private46(IDCompositionDesktopDevice *iface, DWORD *completed)
 {

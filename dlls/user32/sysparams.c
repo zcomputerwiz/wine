@@ -846,6 +846,27 @@ DPI_AWARENESS_CONTEXT WINAPI GetThreadDpiAwarenessContext(void)
 }
 
 /**********************************************************************
+ *              ConvertPointBetweenDpiAwarenessContexts   (USER32.2557)
+ *
+ * No name on Windows either. Microsoft.UI.Windowing.Core.dll of the Windows App SDK calls it with a point and two contexts (from per monitor
+ * to per monitor V2 and back). On 32-bit Windows 11 it takes 12 bytes, returns 1 for all pairs of contexts at 96 dpi, where nothing changes, and
+ * 0 with ERROR_INVALID_PARAMETER for zeros (WineExplorer tests/uwp/alpc/d2d-slots32.cpp).
+ */
+BOOL WINAPI ConvertPointBetweenDpiAwarenessContexts( POINT *point, DPI_AWARENESS_CONTEXT from, DPI_AWARENESS_CONTEXT to )
+{
+    TRACE( "point %p, from %p, to %p\n", point, from, to );
+
+    if (!point || !IsValidDpiAwarenessContext( from ) || !IsValidDpiAwarenessContext( to ))
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    if (GetDpiFromDpiAwarenessContext( from ) != GetDpiFromDpiAwarenessContext( to ) && GetDpiForSystem() != USER_DEFAULT_SCREEN_DPI)
+        FIXME( "%s is not converted from %p to %p\n", wine_dbgstr_point( point ), from, to );
+    return TRUE;
+}
+
+/**********************************************************************
  *              SetThreadDpiAwarenessContext   (USER32.@)
  */
 DPI_AWARENESS_CONTEXT WINAPI SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT context )

@@ -405,8 +405,8 @@ static inline struct d2d_device_context *impl_from_ID2D1DeviceContext(ID2D1Devic
  *   left when the context is released. The context's lock is held while an object runs. FIXME: CopyFromRenderTarget, a
  *   CopyFromBitmap from the target and GetDC read the target without running the queue first (Windows flushes for them).
  * Notepad calls only slots 7, 9, 10, 12 and 15 (traced on 64-bit Windows 11 with all slots 3 to 15). The other slots are not known:
- * calling one raises the stub exception. 32-bit callers do not get the interface (argument sizes not measured). */
-#ifdef __x86_64__
+ * calling one raises the stub exception. The sizes of the arguments are measured on 32-bit Windows 11 (tests/uwp/alpc/d2d-slots32.cpp):
+ * slot 10 has two and slot 15 has one, so what follows them above was left over in registers. */
 static const GUID d2d_device_context_private_iid = {0x2ea67ed7, 0xd42e, 0x4c07, {0x9d, 0xd5, 0xa9, 0x1e, 0xa2, 0x3e, 0x01, 0xd2}};
 
 static inline struct d2d_device_context *impl_from_private(void *iface)
@@ -451,11 +451,11 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method7(void *iface,
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method15(void *iface, IUnknown *object, UINT_PTR arg2)
+static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method15(void *iface, IUnknown *object)
 {
     struct d2d_device_context *context = impl_from_private(iface);
 
-    TRACE("iface %p, object %p, %#Ix.\n", iface, object, arg2);
+    TRACE("iface %p, object %p.\n", iface, object);
 
     /* Windows draws a NULL object and crashes at the flush */
     if (!object)
@@ -505,9 +505,9 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method9(void *iface,
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method10(void *iface, void *arg1, UINT_PTR arg2, UINT_PTR arg3)
+static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method10(void *iface, void *arg1, UINT_PTR arg2)
 {
-    FIXME("iface %p, %p, %#Ix, %#Ix semi-stub.\n", iface, arg1, arg2, arg3);
+    FIXME("iface %p, %p, %#Ix semi-stub.\n", iface, arg1, arg2);
     return S_OK;
 }
 
@@ -608,7 +608,6 @@ static const void * const d2d_device_context_private_vtbl[] =
     d2d_device_context_private_unimplemented28,
     d2d_device_context_private_unimplemented29,
 };
-#endif
 
 static HRESULT STDMETHODCALLTYPE d2d_device_context_inner_QueryInterface(IUnknown *iface, REFIID iid, void **out)
 {
@@ -637,14 +636,12 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_inner_QueryInterface(IUnknow
         *out = &context->ID2D1GdiInteropRenderTarget_iface;
         return S_OK;
     }
-#ifdef __x86_64__
     else if (IsEqualGUID(iid, &d2d_device_context_private_iid) && context->private_vtbl)
     {
         ID2D1DeviceContext6_AddRef(&context->ID2D1DeviceContext6_iface);
         *out = &context->private_vtbl;
         return S_OK;
     }
-#endif
 
     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
 
@@ -5029,9 +5026,7 @@ static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
     render_target->ID2D1GdiInteropRenderTarget_iface.lpVtbl = &d2d_gdi_interop_render_target_vtbl;
     render_target->IDWriteTextRenderer_iface.lpVtbl = &d2d_text_renderer_vtbl;
     render_target->IUnknown_iface.lpVtbl = &d2d_device_context_inner_unknown_vtbl;
-#ifdef __x86_64__
     render_target->private_vtbl = d2d_device_context_private_vtbl;
-#endif
     render_target->refcount = 1;
     ID2D1Device1_GetFactory((ID2D1Device1 *)&device->ID2D1Device6_iface, &render_target->factory);
     render_target->device = device;
@@ -5294,9 +5289,8 @@ HRESULT d2d_d3d_create_render_target(struct d2d_device *device, IDXGISurface *su
  * it composes is drawn. Measured black box on 64-bit Windows 11 (tests/uwp/alpc/d2d-qi-probe.c and wintrace of WineExplorer): the
  * device answers it with a separate object (a device context does not); Notepad calls only slot 5, every few seconds, as
  * (2000, 0x1e0000, out). Slot 5 returns S_OK and writes the DWORD 1 to out for any arguments, before and after the device has drawn,
- * and takes a NULL out. The other slots are not known: calling one raises the stub exception. 32-bit callers do not get the
- * interface (argument sizes not measured). */
-#ifdef __x86_64__
+ * and takes a NULL out. The other slots are not known: calling one raises the stub exception. On 32-bit Windows 11 the slot takes
+ * 16 bytes with out as the last four (tests/uwp/alpc/d2d-slots32.cpp): one of the two numbers has 64 bits. */
 static const GUID d2d_device_private_iid = {0x46fdbfea, 0x53f8, 0x440c, {0xb9, 0xe2, 0x81, 0xdf, 0xec, 0x61, 0x2a, 0x72}};
 
 static inline struct d2d_device *impl_from_device_private(void *iface)
@@ -5329,9 +5323,9 @@ static ULONG STDMETHODCALLTYPE d2d_device_private_Release(void *iface)
     return ID2D1Device6_Release(&impl_from_device_private(iface)->ID2D1Device6_iface);
 }
 
-static HRESULT STDMETHODCALLTYPE d2d_device_private_method5(void *iface, UINT_PTR arg1, UINT_PTR arg2, DWORD *out)
+static HRESULT STDMETHODCALLTYPE d2d_device_private_method5(void *iface, UINT64 arg1, UINT_PTR arg2, DWORD *out)
 {
-    TRACE("iface %p, %#Ix, %#Ix, out %p.\n", iface, arg1, arg2, out);
+    TRACE("iface %p, %#I64x, %#Ix, out %p.\n", iface, arg1, arg2, out);
 
     if (out) *out = 1;
     return S_OK;
@@ -5373,13 +5367,11 @@ static const void * const d2d_device_private_vtbl[] =
     d2d_device_private_unimplemented18,
     d2d_device_private_unimplemented19,
 };
-#endif
 
 static HRESULT WINAPI d2d_device_QueryInterface(ID2D1Device6 *iface, REFIID iid, void **out)
 {
     TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
 
-#ifdef __x86_64__
     if (IsEqualGUID(iid, &d2d_device_private_iid))
     {
         struct d2d_device *device = impl_from_ID2D1Device(iface);
@@ -5388,7 +5380,6 @@ static HRESULT WINAPI d2d_device_QueryInterface(ID2D1Device6 *iface, REFIID iid,
         *out = &device->private_vtbl;
         return S_OK;
     }
-#endif
 
     if (IsEqualGUID(iid, &IID_ID2D1Device6)
             || IsEqualGUID(iid, &IID_ID2D1Device5)
@@ -5787,9 +5778,7 @@ HRESULT d2d_device_init(struct d2d_device *device, ID2D1Factory1 *factory, IDXGI
     ID3D10Blob *compiled;
 
     device->ID2D1Device6_iface.lpVtbl = &d2d_device_vtbl;
-#ifdef __x86_64__
     device->private_vtbl = d2d_device_private_vtbl;
-#endif
     device->refcount = 1;
     device->factory = factory;
     ID2D1Factory1_AddRef(device->factory);

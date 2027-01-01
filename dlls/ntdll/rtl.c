@@ -1941,11 +1941,11 @@ NTSTATUS WINAPI NtQueryWnfStateData(const void *state_name, const void *type_id,
 /*********************************************************************
  *           RtlSubscribeWnfStateChangeNotification [NTDLL.@]
  */
-NTSTATUS WINAPI RtlSubscribeWnfStateChangeNotification(void **subscription, const void *state_name, ULONG change_stamp,
+NTSTATUS WINAPI RtlSubscribeWnfStateChangeNotification(void **subscription, ULONG64 state_name, ULONG change_stamp,
                                                        void *callback, void *context, const void *type_id,
                                                        ULONG serialization_group, ULONG unknown)
 {
-    FIXME("%p %p %lu %p %p %p %lu %lu: semi-stub, no notification will come\n", subscription, state_name, change_stamp,
+    FIXME("%p %#I64x %lu %p %p %p %lu %lu: semi-stub, no notification will come\n", subscription, state_name, change_stamp,
           callback, context, type_id, serialization_group, unknown);
 
     if (!subscription) return STATUS_INVALID_PARAMETER;
