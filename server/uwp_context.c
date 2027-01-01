@@ -394,8 +394,10 @@ fail:
  * (*ret_table, *count in characters; NULL when there are none). A dependency that is not installed, is not a
  * framework, or whose classes do not fit is left out; the package then starts without its classes. A dependency's
  * record that is installed but cannot be read, or fails wex_record_check, fails the whole context: the status is
- * returned (STATUS_FILE_CORRUPT_ERROR for a bad record), never a context without that framework. */
-static unsigned int dependency_classes( const WCHAR *text, size_t text_len, size_t own_bytes, WCHAR **ret_table,
+ * returned (STATUS_FILE_CORRUPT_ERROR for a bad record), never a context without that framework. The machine's catalog
+ * comes first; a package of the user may also depend on a framework that only the user has installed (an installer without
+ * administrator rights brings its runtime so), a package of the machine may not. */
+static unsigned int dependency_classes( const WCHAR *text, size_t text_len, size_t own_bytes, int machine, WCHAR **ret_table,
                                         size_t *count )
 {
     const WCHAR *pos = text, *end = text + text_len;
@@ -416,6 +418,7 @@ static unsigned int dependency_classes( const WCHAR *text, size_t text_len, size
         struct wex_record_field dep_name, dep_root, dep_root_rel;
         size_t i, name_len, publisher, dep_len;
         WCHAR *dep_text;
+        int dep_machine = 1;
 
         if (!wex_record_is_keyword( &fields[0], "dependency" ) || ret != 2) continue;
         if (++deps > UWP_MAX_DEPENDENCIES) break;
@@ -423,7 +426,13 @@ static unsigned int dependency_classes( const WCHAR *text, size_t text_len, size
         for (i = 0; i < fields[1].len; i++) name[i] = (char)fields[1].str[i];
         name[i] = 0;
         if (!split_full_name( name, fields[1].len, &name_len, &publisher )) continue;
-        if (!(dep_text = read_record( MACHINE_CATALOG_DIR, name, &dep_len )))
+        if (!(dep_text = read_record( MACHINE_CATALOG_DIR, name, &dep_len )) && !machine && get_error() == STATUS_NOT_FOUND)
+        {
+            clear_error();
+            dep_machine = 0;
+            dep_text = read_record( CATALOG_DIR, name, &dep_len );
+        }
+        if (!dep_text)
         {
             if ((status = get_error()) != STATUS_NOT_FOUND) goto fail;
             clear_error();
@@ -432,7 +441,7 @@ static unsigned int dependency_classes( const WCHAR *text, size_t text_len, size
         /* the same whole-record check as the package's own record (about 20 KB of stack; the server's is ample) */
         dep_name = full_name_field( name, fields[1].len, name_buffer );
         if (!wex_record_check( dep_text, dep_len, &dep_name, &dep_root, &dep_root_rel ) ||
-            !wex_record_machine_root( &dep_root, &dep_name ))   /* a machine package lives in WindowsApps only */
+            (dep_machine && !wex_record_machine_root( &dep_root, &dep_name )))   /* a machine package lives in WindowsApps only */
         {
             free( dep_text );
             status = STATUS_FILE_CORRUPT_ERROR;
@@ -588,7 +597,7 @@ struct uwp_context *uwp_context_from_aumid( const WCHAR *aumid, data_size_t len,
     close( fd );
 
     /* the classes of the package's dependencies follow its own */
-    if ((dep_status = dependency_classes( text, text_len, classes, &dep_classes, &dep_count )))
+    if ((dep_status = dependency_classes( text, text_len, classes, machine, &dep_classes, &dep_count )))
     {
         free( text );
         set_error( dep_status );

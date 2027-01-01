@@ -127,15 +127,15 @@ static HRESULT WINAPI package_manager_GetTrustLevel( IPackageManager *iface, Tru
 static HRESULT WINAPI package_manager_AddPackageAsync( IPackageManager *iface, IUriRuntimeClass *uri,
     IIterable_Uri *dependencies, DeploymentOptions options, IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
-    FIXME( "iface %p, uri %p, dependencies %p, options %d, operation %p stub!\n", iface, uri, dependencies, options, operation );
-    return start_install( uri, options, FALSE, operation );
+    TRACE( "iface %p, uri %p, dependencies %p, options %d, operation %p\n", iface, uri, dependencies, options, operation );
+    return start_install( uri, dependencies, options, FALSE, operation );
 }
 
 static HRESULT WINAPI package_manager_UpdatePackageAsync( IPackageManager *iface, IUriRuntimeClass *uri, IIterable_Uri *dependencies,
     DeploymentOptions options, IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
-    FIXME( "iface %p, uri %p, dependencies %p, options %d, operation %p stub!\n", iface, uri, dependencies, options, operation );
-    return start_install( uri, options, FALSE, operation );
+    TRACE( "iface %p, uri %p, dependencies %p, options %d, operation %p\n", iface, uri, dependencies, options, operation );
+    return start_install( uri, dependencies, options, FALSE, operation );
 }
 
 static HRESULT WINAPI package_manager_RemovePackageAsync( IPackageManager *iface, HSTRING name,
@@ -148,8 +148,8 @@ static HRESULT WINAPI package_manager_RemovePackageAsync( IPackageManager *iface
 static HRESULT WINAPI package_manager_StagePackageAsync( IPackageManager *iface, IUriRuntimeClass *uri, IIterable_Uri *dependencies,
     IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
-    FIXME( "iface %p, uri %p, dependencies %p, operation %p stub!\n", iface, uri, dependencies, operation );
-    return start_install( uri, DeploymentOptions_None, TRUE, operation );
+    TRACE( "iface %p, uri %p, dependencies %p, operation %p\n", iface, uri, dependencies, operation );
+    return start_install( uri, dependencies, DeploymentOptions_None, TRUE, operation );
 }
 
 static HRESULT WINAPI package_manager_RegisterPackageAsync( IPackageManager *iface, IUriRuntimeClass *uri, IIterable_Uri *dependencies,
@@ -271,8 +271,8 @@ static HRESULT WINAPI package_manager2_RemovePackageWithOptionsAsync( IPackageMa
 static HRESULT WINAPI package_manager2_StagePackageWithOptionsAsync( IPackageManager2 *iface, IUriRuntimeClass *uri, IIterable_Uri *dependencies,
     DeploymentOptions options, IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress **operation )
 {
-    FIXME( "iface %p, uri %p, dependencies %p, options %d, operation %p stub!\n", iface, uri, dependencies, options, operation );
-    return start_install( uri, options, TRUE, operation );
+    TRACE( "iface %p, uri %p, dependencies %p, options %d, operation %p\n", iface, uri, dependencies, options, operation );
+    return start_install( uri, dependencies, options, TRUE, operation );
 }
 
 static HRESULT WINAPI package_manager2_RegisterPackageByFullNameAsync( IPackageManager2 *iface, HSTRING name, IIterable_HSTRING *dependencies,
@@ -380,7 +380,7 @@ PM6_FAIL( RequestAddPackageByAppInstallerFileAsync, IUriRuntimeClass *uri, AddPa
     static HRESULT WINAPI package_manager6_##name( IPackageManager6 *iface, __VA_ARGS__ ) \
     { \
         TRACE( "iface %p, " #name ".\n", iface ); \
-        return start_install( uri, options, stage, operation ); \
+        return start_install( uri, dependencies, options, stage, operation ); \
     }
 PM6_INSTALL( AddPackageToVolumeAndRelatedSetAsync, FALSE, IUriRuntimeClass *uri, IIterable_Uri *dependencies, DeploymentOptions options,
              IPackageVolume *volume, IIterable_HSTRING *optional_family_names, IIterable_Uri *uris_to_install,

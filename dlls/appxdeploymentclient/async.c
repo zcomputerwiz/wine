@@ -415,6 +415,7 @@ static ULONG WINAPI impl_type##_Release( iface_type *iface )                    
         /* guard against re-entry if inner releases an outer iface */                                               \
         InterlockedIncrement( &impl->ref );                                                                         \
         IAsyncInfoImpl_Release( impl->IAsyncInfoImpl_inner );                                                       \
+        if (impl->progress) progress_type##_Release( impl->progress );                                              \
         free( impl );                                                                                               \
     }                                                                                                               \
                                                                                                                     \
@@ -438,13 +439,20 @@ static HRESULT WINAPI impl_type##_GetTrustLevel( iface_type *iface, TrustLevel *
 }                                                                                                                   \
 static HRESULT WINAPI impl_type##_put_Progress( iface_type *iface, progress_type *handler )                         \
 {                                                                                                                   \
-    FIXME( "iface %p, handler %p stub!\n", iface, handler );                                                        \
-    return E_NOTIMPL;                                                                                               \
+    struct impl_type *impl = impl_from_##iface_type( iface );                                                       \
+                                                                                                                    \
+    TRACE( "iface %p, handler %p.\n", iface, handler );                                                             \
+    if (handler) progress_type##_AddRef( handler );                                                                 \
+    if ((handler = InterlockedExchangePointer( (void **)&impl->progress, handler ))) progress_type##_Release( handler );\
+    return S_OK;                                                                                                    \
 }                                                                                                                   \
 static HRESULT WINAPI impl_type##_get_Progress( iface_type *iface, progress_type **handler )                        \
 {                                                                                                                   \
-    FIXME( "iface %p, handler %p stub!\n", iface, handler );                                                        \
-    return E_NOTIMPL;                                                                                               \
+    struct impl_type *impl = impl_from_##iface_type( iface );                                                       \
+                                                                                                                    \
+    TRACE( "iface %p, handler %p.\n", iface, handler );                                                             \
+    if ((*handler = impl->progress)) progress_type##_AddRef( *handler );                                            \
+    return S_OK;                                                                                                    \
 }                                                                                                                   \
 static HRESULT WINAPI impl_type##_put_Completed( iface_type *iface, completed_type *typed_handler )                 \
 {                                                                                                                   \
@@ -523,6 +531,7 @@ struct async_deployment
 {
     IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_iface;
     IAsyncInfoImpl *IAsyncInfoImpl_inner;
+    IAsyncOperationProgressHandler_DeploymentResult_DeploymentProgress *progress;
     LONG ref;
 };
 
@@ -531,3 +540,16 @@ DEFINE_IASYNCOPERATIONWITHPROGRESS( IAsyncOperationWithProgress_DeploymentResult
         IAsyncOperationWithProgressCompletedHandler_DeploymentResult_DeploymentProgress, \
         "Windows.Management.Deployment.DeploymentResult,Windows.Management.Deployment.DeploymentProgress", async_deployment, \
         IDeploymentResult*, VT_UNKNOWN, punkVal, async_deployment_create )
+
+/* tells the program's handler how far the operation is; the handler is taken out meanwhile, it may be set at any time */
+void async_deployment_report( async_operation *operation, UINT32 percentage )
+{
+    struct async_deployment *impl = impl_from_IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress( operation );
+    IAsyncOperationProgressHandler_DeploymentResult_DeploymentProgress *handler;
+    DeploymentProgress progress = { DeploymentProgressState_Processing, percentage };
+
+    if (!(handler = InterlockedExchangePointer( (void **)&impl->progress, NULL ))) return;
+    IAsyncOperationProgressHandler_DeploymentResult_DeploymentProgress_Invoke( handler, operation, progress );
+    if (InterlockedCompareExchangePointer( (void **)&impl->progress, handler, NULL ))
+        IAsyncOperationProgressHandler_DeploymentResult_DeploymentProgress_Release( handler );
+}
