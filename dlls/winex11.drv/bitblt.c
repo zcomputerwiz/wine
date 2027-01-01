@@ -1836,6 +1836,43 @@ static BYTE *get_unblended_shape( const BITMAPINFO *color_info, const void *colo
     return shape;
 }
 
+/* The same picture has its colours multiplied by their alpha already: a white menu that fades in was dark grey, and the smoothed
+ * corners of one stayed black. Puts the colours themselves into the window. FALSE: nothing to do, all of it is opaque or not
+ * seen, or the pixels have another format. Not by shared memory, which the picture itself may be. */
+static BOOL put_unblended_image( struct x11drv_window_surface *surface, const RECT *rect, const RECT *dirty )
+{
+    XImage image = *surface->image->ximage;
+    int x, y, i, stride = image.bytes_per_line / sizeof(UINT32), width = dirty->right - dirty->left, height = dirty->bottom - dirty->top;
+    const UINT32 *src = (const UINT32 *)image.data + dirty->top * stride + dirty->left;
+    BOOL found = FALSE;
+    UINT32 *bits, *dst;
+
+    if (image.bits_per_pixel != 32 || surface->byteswap || width <= 0 || height <= 0) return FALSE;
+    for (y = 0; y < height && !found; y++)
+        for (x = 0; x < width && !found; x++) found = src[y * stride + x] >> 24 != 0xff && src[y * stride + x] & 0xffffff;
+    if (!found || !(bits = dst = malloc( width * height * sizeof(*bits) ))) return FALSE;
+
+    for (y = 0; y < height; y++, src += stride)
+        for (x = 0; x < width; x++, dst++)
+        {
+            UINT32 color = src[x], alpha = color >> 24;
+
+            *dst = color | 0xff000000;
+            if (!alpha || alpha == 0xff) continue;
+            for (i = 0, *dst = 0xff000000; i < 24; i += 8) *dst |= min( 0xff, ((color >> i & 0xff) * 0xff + alpha / 2) / alpha ) << i;
+        }
+
+    image.width = width;
+    image.height = height;
+    image.xoffset = 0;
+    image.bytes_per_line = width * sizeof(*bits);
+    image.data = (char *)bits;
+    image.obdata = NULL;
+    XPutImage( gdi_display, surface->window, surface->gc, &image, 0, 0, rect->left + dirty->left, rect->top + dirty->top, width, height );
+    free( bits );
+    return TRUE;
+}
+
 /***********************************************************************
  *           x11drv_surface_flush
  */
@@ -1851,6 +1888,7 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
     const unsigned char *src = color_bits;
     unsigned char *dst = (unsigned char *)ximage->data;
     BYTE *cut_shape = NULL;
+    BOOL unblended;
 
     if (alpha_bits == -1)
     {
@@ -1889,7 +1927,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
     surface->shape_synced = TRUE;
 
     /* the shadow can change without the shape, and a compositor can come and go */
-    if (shape_bits && alpha_mask == 0xff000000 && color_info->bmiHeader.biBitCount == 32 && !X11DRV_has_compositor( gdi_display ))
+    unblended = alpha_mask == 0xff000000 && color_info->bmiHeader.biBitCount == 32 && !X11DRV_has_compositor( gdi_display );
+    if (shape_bits && unblended)
         cut_shape = get_unblended_shape( color_info, color_bits, shape_info, shape_bits );
     if (cut_shape && surface->cut_shape && !shape_changed)
         shape_changed = memcmp( cut_shape, surface->cut_shape, shape_info->bmiHeader.biSizeImage );
@@ -1920,7 +1959,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
      * window with alpha has no such picture of its own. */
     if (!window_surface->drawn && !surface->keep_alpha && !alpha_mask) return TRUE;
 
-    if (!put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
+    if (!(unblended && put_unblended_image( surface, rect, dirty )) &&
+        !put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
         XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
                    dirty->top, rect->left + dirty->left, rect->top + dirty->top,
                    dirty->right - dirty->left, dirty->bottom - dirty->top );
