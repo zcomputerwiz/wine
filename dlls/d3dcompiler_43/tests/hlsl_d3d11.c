@@ -513,6 +513,41 @@ static void test_trig(void)
     release_test_context(&test_context);
 }
 
+static void test_casts(void)
+{
+    static const int uniform[4] = {3, 35, 160, -7};
+    struct test_context test_context;
+    ID3D10Blob *ps_code = NULL;
+    ID3D11Buffer *cb;
+    struct vec4 v;
+
+    /* Casts of one vector's components to different types. */
+    static const char ps_source[] =
+        "int4 i;\n"
+        "float4 main(float4 pos : SV_POSITION) : SV_TARGET\n"
+        "{\n"
+        "    return float4((float)i.x, (uint)i.y % 16, (uint)i.z / 16, (float)i.w);\n"
+        "}";
+
+    if (!init_test_context(&test_context))
+        return;
+
+    if ((ps_code = compile_shader(ps_source, "ps_4_0")))
+    {
+        cb = create_buffer(test_context.device, D3D11_BIND_CONSTANT_BUFFER, sizeof(uniform), uniform);
+        ID3D11DeviceContext_PSSetConstantBuffers(test_context.immediate_context, 0, 1, &cb);
+        draw_quad(&test_context, ps_code);
+
+        v = get_color_vec4(&test_context, 0, 0);
+        ok(compare_vec4(&v, 3.0f, 3.0f, 10.0f, -7.0f, 0),
+                "Got {%.8e, %.8e, %.8e, %.8e}.\n", v.x, v.y, v.z, v.w);
+
+        ID3D11Buffer_Release(cb);
+        ID3D10Blob_Release(ps_code);
+    }
+    release_test_context(&test_context);
+}
+
 static void test_sampling(void)
 {
     D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {0};
@@ -2022,6 +2057,7 @@ START_TEST(hlsl_d3d11)
     test_math();
     test_conditionals();
     test_trig();
+    test_casts();
     test_sampling();
 #if D3D_COMPILER_VERSION >= 47
     test_linker();

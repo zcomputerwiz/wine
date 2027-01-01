@@ -4042,6 +4042,11 @@ static bool is_same_vectorizable_expr(struct hlsl_ctx *ctx, struct hlsl_ir_expr 
     if (a->op != b->op)
         return false;
 
+    /* A cast of i.x to float and one of i.y to uint have the same operation
+     * and the same source. */
+    if (a->node.data_type->e.numeric.type != b->node.data_type->e.numeric.type)
+        return false;
+
     for (size_t j = 0; j < HLSL_MAX_OPERANDS; ++j)
     {
         if (!a->operands[j].node)
