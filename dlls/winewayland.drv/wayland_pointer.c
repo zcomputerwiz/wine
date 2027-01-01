@@ -868,6 +868,7 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
     uint32_t shape = 0;
     double scale;
     BOOL reapply_clip = FALSE, inherit = FALSE;
+    CURSORINFO info = {.cbSize = sizeof(info)};
 
     if ((data = wayland_win_data_get(hwnd)))
     {
@@ -896,6 +897,7 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
 
     /* A menu that comes up under the pointer has set none yet, and is not asked before the mouse moves. On Windows the cursor
      * stays as it is then; an empty one hid it. */
+    if (inherit && NtUserGetCursorInfo(&info) && !(info.flags & CURSOR_SHOWING)) inherit = FALSE;   /* ShowCursor(FALSE) */
     if (inherit)
     {
         pthread_mutex_lock(&pointer->mutex);

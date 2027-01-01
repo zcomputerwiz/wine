@@ -6722,6 +6722,9 @@ START_TEST(dcomp)
         return;
     }
 
+    /* a compositor without a hardware cursor paints the pointer into what the tests read from the screen */
+    ShowCursor(FALSE);
+
     pDCompositionCreateDevice = (void *)GetProcAddress(module, "DCompositionCreateDevice");
     pDCompositionCreateDevice2 = (void *)GetProcAddress(module, "DCompositionCreateDevice2");
     pDCompositionCreateDevice3 = (void *)GetProcAddress(module, "DCompositionCreateDevice3");
