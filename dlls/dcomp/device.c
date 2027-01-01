@@ -4609,6 +4609,10 @@ static void dcomp_collect_pending(struct dcomp_visual *visual,
     dcomp_collect_children(ctx->active ? visual->active_children : visual->pending_children, &matrix, opacity, mode,
             interpolation, border, now_100ns, ctx);
     layer->subtree_end = ctx->scene.layer_count;
+    /* A visual that shows nothing, nor any below it, is no layer: its transform, clip or opacity would only keep the scene
+     * from the GPU (Copilot has an empty one, scaled to the size of the window). The root stays, it makes the scene. */
+    if (!state.content && layer != ctx->scene.layers && layer + 1 == &ctx->scene.layers[ctx->scene.layer_count])
+        --ctx->scene.layer_count;
 }
 
 static void dcomp_collect_children(struct dcomp_visual *child,

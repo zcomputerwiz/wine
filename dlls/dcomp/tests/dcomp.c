@@ -2275,6 +2275,7 @@ enum gpu_scene_kind
     GPU_SCENE_SUBPIXEL,
     GPU_SCENE_SCALE,
     GPU_SCENE_GROUP,
+    GPU_SCENE_EMPTY,    /* plain, and a scaled and clipped visual without content, with a faded one below it */
     GPU_SCENE_UNDERLAY,
     /* GPU_SCENE_CLIP in a glass sheet, whose window gets the shape of the scene: with B opaque, with a rounded clip on
      * B (the corner is over A, so the shape is the same), with B at opacity 0.4; then A, still translucent, over the
@@ -2548,6 +2549,25 @@ static BOOL compose_gpu_scene(enum gpu_scene_kind kind, DWORD *pixels, struct dc
             IDCompositionVisual3_SetOpacity(visual3, 0.5f);
             IDCompositionVisual3_Release(visual3);
             break;
+        case GPU_SCENE_EMPTY:
+        {
+            static const D2D_MATRIX_3X2_F stretch = {{{214.0f, 0.0f, 0.0f, 164.0f, 0.5f, 0.0f}}};
+            static const D2D_RECT_F rect = {0.0f, 0.0f, 0.3f, 1.0f};
+            IDCompositionVisual2 *empty, *below;
+
+            IDCompositionDesktopDevice_CreateVisual(desktop_device, &empty);
+            IDCompositionDesktopDevice_CreateVisual(desktop_device, &below);
+            IDCompositionVisual2_SetTransform(empty, &stretch);
+            IDCompositionVisual2_SetClip(empty, &rect);
+            IDCompositionVisual2_QueryInterface(below, &IID_IDCompositionVisual3, (void **)&visual3);
+            IDCompositionVisual3_SetOpacity(visual3, 0.5f);
+            IDCompositionVisual3_Release(visual3);
+            IDCompositionVisual2_AddVisual(empty, (IDCompositionVisual *)below, FALSE, NULL);
+            IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)empty, FALSE, NULL);
+            IDCompositionVisual2_Release(below);
+            IDCompositionVisual2_Release(empty);
+            break;
+        }
         default:
             break;
     }
@@ -2774,6 +2794,12 @@ static void test_gpu_scene(void)
         }
         winetest_pop_context();
     }
+    /* visuals that show nothing do not count */
+    compose_gpu_scene(GPU_SCENE_EMPTY, cpu, &stats);
+    ok(!stats.gpu_scene_reason, "Empty visuals: got reason %u.\n", stats.gpu_scene_reason);
+    ok(stats.gpu_compositions >= 1, "Empty visuals: got %I64u GPU compositions.\n", stats.gpu_compositions);
+    ok(!memcmp(cpu, gpu, size * sizeof(*cpu)), "Empty visuals change the picture.\n");
+
     for (i = 0; i < ARRAY_SIZE(fallbacks); ++i)
     {
         winetest_push_context("%s", fallbacks[i].name);
@@ -2854,7 +2880,10 @@ static void test_gpu_scene_sheet(void)
     for (i = 0; i < ARRAY_SIZE(tests); ++i)
     {
         winetest_push_context("sheet, %s", tests[i].name);
-        compose_gpu_scene(tests[i].kind, pixels, &stats);
+        if (compose_gpu_scene(tests[i].kind, pixels, &stats) && tests[i].kind == GPU_SCENE_SHEET_FULL && !stats.gpu_scene_reason)
+            /* only the frames before the route's program was there: the GPU says that nothing is to be cut */
+            ok(stats.cpu_readbacks <= 2, "Got %I64u readbacks.\n", stats.cpu_readbacks);
+        trace("%I64u readbacks, %I64u GPU compositions.\n", stats.cpu_readbacks, stats.gpu_compositions);
         winetest_pop_context();
     }
     free(pixels);
