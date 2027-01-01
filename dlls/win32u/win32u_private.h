@@ -119,7 +119,7 @@ extern void clear_active_window(void);
 extern BOOL set_ime_composition_rect( HWND hwnd, RECT rect );
 extern void toggle_caret( HWND hwnd );
 extern void update_mouse_tracking_info( HWND hwnd );
-extern void update_current_mouse_window( HWND hwnd, INT hittest, POINT pos );
+extern void update_current_mouse_window( HWND hwnd, INT hittest, POINT pos, BOOL captured );
 extern BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset );
 extern BOOL clip_fullscreen_window( HWND hwnd, BOOL reset );
 extern USHORT map_scan_to_kbd_vkey( USHORT scan, HKL layout, UINT *mapped );

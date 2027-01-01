@@ -2823,7 +2823,7 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
     }
     /* before the hooks, the filters and the double click translation: the island's window sees none of it, also on a peek */
     if (divert_delegated_mouse_message( msg, hw_id )) return FALSE;
-    update_current_mouse_window( msg->hwnd, hittest, msg->pt );
+    update_current_mouse_window( msg->hwnd, hittest, msg->pt, !!info.hwndCapture );
 
     msg->pt = point_phys_to_win_dpi( msg->hwnd, msg->pt );
     set_thread_dpi_awareness_context( get_window_dpi_awareness_context( msg->hwnd ));
