@@ -4200,7 +4200,6 @@ struct wined3d_swapchain
      * for (compiled after a present, never before the first frame) */
     UINT64 dcomp_gpu_scene_fallbacks;
     unsigned int dcomp_gpu_scene_reason;
-    unsigned int dcomp_gpu_scene_pending;
     BOOL dcomp_target_layered;  /* CS: the shown scene's target was layered when it was published */
     RGNDATA *dcomp_shape;   /* region last given to a glass sheet target whose alpha cannot be blended */
     struct wined3d_dcomp_frame *dcomp_frame;

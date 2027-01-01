@@ -887,7 +887,7 @@ struct wined3d_device_gl
 
     /* DirectComposition GPU scene route (D-GPU 1a): one program per number of content layers, ~0u when it failed */
 #define WINED3D_DCOMP_GPU_MAX_LAYERS 8
-    GLuint dcomp_scene_programs[WINED3D_DCOMP_GPU_MAX_LAYERS + 1];
+    GLuint dcomp_scene_programs[2 * (WINED3D_DCOMP_GPU_MAX_LAYERS + 1)];   /* dcomp_gpu_scene_program() */
 };
 
 void wined3d_device_gl_destroy_dcomp_programs(struct wined3d_device_gl *device_gl, struct wined3d_context_gl *context_gl);
