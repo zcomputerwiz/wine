@@ -20,6 +20,7 @@ SOURCES = \
 	dataobject.c \
 	dde.c \
 	debughlp.c \
+	desktop_wallpaper.c \
 	dialogs.c \
 	dragdrophelper.c \
 	drive.c \
