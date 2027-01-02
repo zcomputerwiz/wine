@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include "d3dcompiler.h"
 #include "d2d1_3.h"
+#include "d2d1svg.h"
 #include "d2d1effectauthor.h"
 #include "d3d11.h"
 #include "dxgi1_2.h"
@@ -21069,6 +21070,106 @@ static void test_push_layer(BOOL d3d11)
     release_test_context(&ctx);
 }
 
+static void test_svg_document(BOOL d3d11)
+{
+    static const struct
+    {
+        const char *text;
+        D2D1_SIZE_F viewport;
+        struct { unsigned int x, y; DWORD colour; } pixels[6];
+    }
+    tests[] =
+    {
+        /* as large as the viewport, without a size of its own */
+        {"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><path d=\"M2 2h6v6H2z\" fill=\"#f00\"/></svg>",
+                {100.0f, 100.0f}, {{50, 50, 0xffff0000}, {25, 25, 0xffff0000}, {75, 75, 0xffff0000}, {15, 15, 0xff0000ff}, {85, 50, 0xff0000ff}, {150, 150, 0xff0000ff}}},
+        {"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\" width=\"100%\" height=\"100%\"><path d=\"M2 2h6v6H2z\" fill=\"#f00\"/></svg>",
+                {100.0f, 100.0f}, {{50, 50, 0xffff0000}, {25, 25, 0xffff0000}, {75, 75, 0xffff0000}, {15, 15, 0xff0000ff}, {85, 50, 0xff0000ff}, {150, 150, 0xff0000ff}}},
+        /* in the middle of a wide one */
+        {"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><path d=\"M2 2h6v6H2z\" fill=\"#f00\"/></svg>",
+                {200.0f, 100.0f}, {{100, 50, 0xffff0000}, {75, 25, 0xffff0000}, {125, 75, 0xffff0000}, {65, 50, 0xff0000ff}, {135, 50, 0xff0000ff}, {25, 25, 0xff0000ff}}},
+        /* its own size */
+        {"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\" width=\"20\" height=\"20\"><path d=\"M2 2h6v6H2z\" fill=\"#f00\"/></svg>",
+                {100.0f, 100.0f}, {{10, 10, 0xffff0000}, {5, 5, 0xffff0000}, {14, 14, 0xffff0000}, {2, 2, 0xff0000ff}, {18, 10, 0xff0000ff}, {50, 50, 0xff0000ff}}},
+        /* no fill is black; fill rules, a stroke, a group with a transform */
+        {"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><path fill-rule=\"evenodd\" d=\"M10 10h40v40H10zM20 20h20v20H20z\"/>"
+                "<g transform=\"translate(50,50)\"><rect x=\"10\" y=\"10\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"#0f0\" stroke-width=\"6\"/></g></svg>",
+                {100.0f, 100.0f}, {{15, 15, 0xff000000}, {30, 30, 0xff0000ff}, {45, 30, 0xff000000}, {60, 75, 0xff00ff00}, {75, 75, 0xff0000ff}, {90, 90, 0xff00ff00}}},
+        /* half of it; outside the gradient's ends */
+        {"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><defs><linearGradient id=\"a\" gradientUnits=\"userSpaceOnUse\" x1=\"40\" y1=\"0\" x2=\"60\" y2=\"0\">"
+                "<stop offset=\"0\" stop-color=\"#f00\"/><stop offset=\"1\" stop-color=\"#0f0\"/></linearGradient></defs>"
+                "<rect width=\"100\" height=\"50\" fill=\"url(#a)\"/></svg>",
+                {100.0f, 100.0f}, {{10, 10, 0xffff0000}, {35, 40, 0xffff0000}, {65, 10, 0xff00ff00}, {95, 45, 0xff00ff00}, {50, 60, 0xff0000ff}, {10, 90, 0xff0000ff}}},
+    };
+    static const D2D1_COLOR_F blue = {0.0f, 0.0f, 1.0f, 1.0f};
+    ID2D1SvgDocument *document;
+    struct resource_readback rb;
+    struct d2d1_test_context ctx;
+    ID2D1DeviceContext5 *context;
+    unsigned int i, j;
+    D2D1_SIZE_F size;
+    IStream *stream;
+    HGLOBAL memory;
+    DWORD colour;
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    if (FAILED(ID2D1DeviceContext_QueryInterface(ctx.context, &IID_ID2D1DeviceContext5, (void **)&context)))
+    {
+        win_skip("ID2D1DeviceContext5 is not supported.\n");
+        release_test_context(&ctx);
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        winetest_push_context("Test %u", i);
+
+        memory = GlobalAlloc(GMEM_MOVEABLE, strlen(tests[i].text));
+        memcpy(GlobalLock(memory), tests[i].text, strlen(tests[i].text));
+        GlobalUnlock(memory);
+        hr = CreateStreamOnHGlobal(memory, TRUE, &stream);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        hr = ID2D1DeviceContext5_CreateSvgDocument(context, stream, tests[i].viewport, &document);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        IStream_Release(stream);
+        if (SUCCEEDED(hr))
+        {
+            size = ID2D1SvgDocument_GetViewportSize(document);
+            ok(size.width == tests[i].viewport.width && size.height == tests[i].viewport.height,
+                    "Got unexpected size %.8ex%.8e.\n", size.width, size.height);
+
+            ID2D1DeviceContext5_BeginDraw(context);
+            ID2D1DeviceContext5_Clear(context, &blue);
+            ID2D1DeviceContext5_DrawSvgDocument(context, document);
+            hr = ID2D1DeviceContext5_EndDraw(context, NULL, NULL);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            get_surface_readback(&ctx, &rb);
+            for (j = 0; j < ARRAY_SIZE(tests[i].pixels); ++j)
+            {
+                colour = get_readback_colour(&rb, tests[i].pixels[j].x, tests[i].pixels[j].y);
+                ok(compare_colour(colour, tests[i].pixels[j].colour, 1), "Got unexpected colour 0x%08lx at %u,%u, expected 0x%08lx.\n",
+                        colour, tests[i].pixels[j].x, tests[i].pixels[j].y, tests[i].pixels[j].colour);
+            }
+            release_resource_readback(&rb);
+            ID2D1SvgDocument_Release(document);
+        }
+
+        winetest_pop_context();
+    }
+
+    /* an empty document */
+    size.width = size.height = 10.0f;
+    hr = ID2D1DeviceContext5_CreateSvgDocument(context, NULL, size, &document);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    if (SUCCEEDED(hr)) ID2D1SvgDocument_Release(document);
+
+    ID2D1DeviceContext5_Release(context);
+    release_test_context(&ctx);
+}
+
 START_TEST(d2d1)
 {
     HMODULE d2d1_dll = GetModuleHandleA("d2d1.dll");
@@ -21138,6 +21239,7 @@ START_TEST(d2d1)
     queue_test(test_wic_gdi_interop);
     queue_test(test_layer);
     queue_test(test_bezier_intersect);
+    queue_test(test_svg_document);
     queue_test(test_create_device);
     queue_test(test_create_device_context);
     queue_test(test_bitmap_surface);
