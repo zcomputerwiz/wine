@@ -38,6 +38,7 @@
 #define WIDL_using_Windows_UI_Composition_Desktop
 #include "windows.ui.composition.interop.h"
 #include "d3d11.h"
+#include "d2d1_1.h"
 
 #include "wine/test.h"
 
@@ -364,9 +365,10 @@ static void test_visual_tree( ICompositor *compositor, ICompositor *compositor_o
 }
 
 /* a surface of 20x20 pixels that the program's device has filled: green, its right half white */
-static ICompositionSurface *create_surface( ICompositor *compositor )
+/* 20x20: the left half green, or for a mask transparent, the right half white */
+static ICompositionSurface *create_surface( ICompositor *compositor, BOOL mask, BOOL direct2d )
 {
-    static const float green[] = { 0.0f, 1.0f, 0.0f, 1.0f };
+    static const float green[] = { 0.0f, 1.0f, 0.0f, 1.0f }, transparent[4];
     static const SIZE half = { 10, 20 };
     HRESULT (WINAPI *create_device)( IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *, UINT, UINT,
                                      ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext ** );
@@ -375,6 +377,7 @@ static ICompositionSurface *create_surface( ICompositor *compositor )
     ICompositionGraphicsDevice *graphics_device;
     ICompositionSurface *surface = NULL;
     ICompositorInterop *interop;
+    ID2D1Device *d2d_device = NULL;
     ID3D11DeviceContext *context;
     ID3D11RenderTargetView *view;
     ID3D11Texture2D *texture;
@@ -393,7 +396,19 @@ static ICompositionSurface *create_surface( ICompositor *compositor )
 
     hr = ICompositor_QueryInterface( compositor, &iid_compositor_interop, (void **)&interop );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    hr = ICompositorInterop_CreateGraphicsDevice( interop, (IUnknown *)device, &graphics_device );
+    if (direct2d)
+    {
+        HRESULT (WINAPI *create_d2d_device)( IDXGIDevice *, const D2D1_CREATION_PROPERTIES *, ID2D1Device ** );
+        IDXGIDevice *dxgi_device;
+
+        create_d2d_device = (void *)GetProcAddress( LoadLibraryW( L"d2d1.dll" ), "D2D1CreateDevice" );
+        hr = ID3D11Device_QueryInterface( device, &IID_IDXGIDevice, (void **)&dxgi_device );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        hr = create_d2d_device( dxgi_device, NULL, &d2d_device );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        IDXGIDevice_Release( dxgi_device );
+    }
+    hr = ICompositorInterop_CreateGraphicsDevice( interop, d2d_device ? (IUnknown *)d2d_device : (IUnknown *)device, &graphics_device );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     hr = ICompositionGraphicsDevice_CreateDrawingSurface( graphics_device, size, (DirectXPixelFormat)DXGI_FORMAT_B8G8R8A8_UNORM,
                                                           DirectXAlphaMode_Premultiplied, &drawing_surface );
@@ -407,13 +422,40 @@ static ICompositionSurface *create_surface( ICompositor *compositor )
 
     hr = ICompositionDrawingSurface_QueryInterface( drawing_surface, &iid_surface_interop, (void **)&surface_interop );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
-    hr = ICompositionDrawingSurfaceInterop_BeginDraw( surface_interop, NULL, &IID_ID3D11Texture2D, (void **)&texture, &offset );
-    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (direct2d)
+    {
+        static const D2D1_COLOR_F white_color = { 1.0f, 1.0f, 1.0f, 1.0f };
+        ID2D1DeviceContext *d2d_context;
+        ID2D1SolidColorBrush *brush;
+        D2D1_RECT_F rect;
+
+        hr = ICompositionDrawingSurfaceInterop_BeginDraw( surface_interop, NULL, &IID_ID2D1DeviceContext, (void **)&d2d_context, &offset );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ID2D1DeviceContext_Clear( d2d_context, NULL );
+        hr = ID2D1DeviceContext_CreateSolidColorBrush( d2d_context, &white_color, NULL, &brush );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        rect.left = offset.x + half.cx;
+        rect.right = rect.left + half.cx;
+        rect.top = offset.y;
+        rect.bottom = rect.top + half.cy;
+        ID2D1DeviceContext_FillRectangle( d2d_context, &rect, (ID2D1Brush *)brush );
+        ID2D1SolidColorBrush_Release( brush );
+        ID2D1DeviceContext_Release( d2d_context );
+        hr = ICompositionDrawingSurfaceInterop_EndDraw( surface_interop );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+        ID2D1Device_Release( d2d_device );
+        hr = E_NOTIMPL;
+    }
+    else
+    {
+        hr = ICompositionDrawingSurfaceInterop_BeginDraw( surface_interop, NULL, &IID_ID3D11Texture2D, (void **)&texture, &offset );
+        ok( hr == S_OK, "got hr %#lx.\n", hr );
+    }
     if (SUCCEEDED(hr))
     {
         hr = ID3D11Device_CreateRenderTargetView( device, (ID3D11Resource *)texture, NULL, &view );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
-        ID3D11DeviceContext_ClearRenderTargetView( context, view, green );
+        ID3D11DeviceContext_ClearRenderTargetView( context, view, mask ? transparent : green );
         ID3D11RenderTargetView_Release( view );
         memset( pixels, 0xff, sizeof(pixels) );
         box.left = offset.x + half.cx;
@@ -470,6 +512,99 @@ static void check_pixels_( int line, HWND hwnd, const struct pixel *pixels, unsi
 #define BLUE   RGB( 0, 0, 255 )
 #define YELLOW RGB( 255, 255, 0 )
 #define WHITE  RGB( 255, 255, 255 )
+
+/* a red sprite through the picture, which is as large as it */
+static ISpriteVisual *create_masked_sprite( ICompositor *compositor, float x, float y, BOOL direct2d, ICompositionColorBrush **color, IVisual **visual )
+{
+    ICompositionSurfaceBrush *surface_brush;
+    ICompositionMaskBrush *mask_brush;
+    ICompositionSurface *surface;
+    ICompositionBrush *brush;
+    ICompositor2 *compositor2;
+    ISpriteVisual *sprite;
+    HRESULT hr;
+
+    sprite = create_sprite( compositor, NULL, x, y, 20, 20, visual );
+    hr = ICompositor_QueryInterface( compositor, &IID_ICompositor2, (void **)&compositor2 );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICompositor2_CreateMaskBrush( compositor2, &mask_brush );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICompositor2_Release( compositor2 );
+    hr = ICompositor_CreateColorBrushWithColor( compositor, red, color );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICompositionColorBrush_QueryInterface( *color, &IID_ICompositionBrush, (void **)&brush );
+    hr = ICompositionMaskBrush_put_Source( mask_brush, brush );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICompositionBrush_Release( brush );
+    hr = ICompositionMaskBrush_QueryInterface( mask_brush, &IID_ICompositionBrush, (void **)&brush );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ISpriteVisual_put_Brush( sprite, brush );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICompositionBrush_Release( brush );
+    surface = create_surface( compositor, TRUE, direct2d );
+    hr = ICompositor_CreateSurfaceBrushWithSurface( compositor, surface, &surface_brush );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    if (surface) ICompositionSurface_Release( surface );
+    ICompositionSurfaceBrush_QueryInterface( surface_brush, &IID_ICompositionBrush, (void **)&brush );
+    hr = ICompositionMaskBrush_put_Mask( mask_brush, brush );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    ICompositionBrush_Release( brush );
+    ICompositionSurfaceBrush_Release( surface_brush );
+    ICompositionMaskBrush_Release( mask_brush );
+    return sprite;
+}
+
+static void test_mask_brush( ICompositor *compositor )
+{
+    static const struct pixel first[] = { { 13, 15, BLUE }, { 27, 25, RED }, { 53, 15, BLUE }, { 67, 25, RED }, { 80, 50, BLUE } };
+    static const struct pixel second[] = { { 13, 15, BLUE }, { 27, 25, YELLOW }, { 53, 15, BLUE }, { 67, 25, RED } };
+    IVisual *root, *direct3d_visual, *direct2d_visual;
+    ISpriteVisual *root_sprite, *direct3d, *direct2d;
+    ICompositionColorBrush *color, *color2;
+    IDesktopWindowTarget *window_target;
+    ICompositorDesktopInterop *interop;
+    IContainerVisual *container;
+    IVisualCollection *children;
+    ICompositionTarget *target;
+    HWND hwnd;
+    HRESULT hr;
+
+    if (FAILED(ICompositor_QueryInterface( compositor, &iid_desktop_interop, (void **)&interop ))) return;
+    hwnd = CreateWindowExW( WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, L"static", L"masks", WS_POPUP | WS_VISIBLE, 300, 60, 100, 60, NULL, NULL, NULL, NULL );
+    hr = ICompositorDesktopInterop_CreateDesktopWindowTarget( interop, hwnd, TRUE, &window_target );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IDesktopWindowTarget_QueryInterface( window_target, &IID_ICompositionTarget, (void **)&target );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    root_sprite = create_sprite( compositor, &blue, 0, 0, 100, 60, &root );
+    ISpriteVisual_QueryInterface( root_sprite, &IID_IContainerVisual, (void **)&container );
+    hr = IContainerVisual_get_Children( container, &children );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = ICompositionTarget_put_Root( target, root );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    pump_for( 100 );
+    direct3d = create_masked_sprite( compositor, 10, 10, FALSE, &color, &direct3d_visual );
+    direct2d = create_masked_sprite( compositor, 50, 10, TRUE, &color2, &direct2d_visual );
+    hr = IVisualCollection_InsertAtTop( children, direct3d_visual );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    hr = IVisualCollection_InsertAtTop( children, direct2d_visual );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_pixels( hwnd, first, "masks" );
+    hr = ICompositionColorBrush_put_Color( color, yellow );
+    ok( hr == S_OK, "got hr %#lx.\n", hr );
+    check_pixels( hwnd, second, "another colour" );
+
+    ICompositionTarget_put_Root( target, NULL );
+    ICompositionColorBrush_Release( color ); ICompositionColorBrush_Release( color2 );
+    IVisual_Release( direct3d_visual ); ISpriteVisual_Release( direct3d );
+    IVisual_Release( direct2d_visual ); ISpriteVisual_Release( direct2d );
+    IVisualCollection_Release( children );
+    IContainerVisual_Release( container );
+    IVisual_Release( root ); ISpriteVisual_Release( root_sprite );
+    ICompositionTarget_Release( target );
+    IDesktopWindowTarget_Release( window_target );
+    ICompositorDesktopInterop_Release( interop );
+    DestroyWindow( hwnd );
+}
 
 static void test_window_target( ICompositor *compositor )
 {
@@ -563,7 +698,7 @@ static void test_window_target( ICompositor *compositor )
     hr = IVisual2_put_RelativeOffsetAdjustment( visual2, bottom );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
 
-    surface = create_surface( compositor );
+    surface = create_surface( compositor, FALSE, FALSE );
     hr = ICompositor_CreateSurfaceBrushWithSurface( compositor, surface, &surface_brush );
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     if (surface) ICompositionSurface_Release( surface );
@@ -732,6 +867,7 @@ static void test_Compositor(void)
         ok( hr == S_OK, "got hr %#lx.\n", hr );
         test_visual_tree( icompositor, other );
         test_window_target( icompositor );
+        test_mask_brush( icompositor );
         ICompositor_Release( other );
         ICompositor_Release( icompositor );
     }
