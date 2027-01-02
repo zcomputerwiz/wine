@@ -787,13 +787,29 @@ LONG WINAPI UnhandledExceptionFilter( EXCEPTION_POINTERS *epointers )
 }
 
 
+/* what WerSetFlags was called with; there is no error reporting that looks at it */
+static DWORD wer_flags;
+
 /***********************************************************************
  *         WerGetFlags   (kernelbase.@)
  */
 HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerGetFlags( HANDLE process, DWORD *flags )
 {
-    FIXME( "(%p, %p) stub\n", process, flags );
-    return E_NOTIMPL;
+    DWORD pid;
+
+    TRACE( "%p, %p\n", process, flags );
+
+    if (!process || !flags) return E_INVALIDARG;
+    if (!(pid = GetProcessId( process ))) return HRESULT_FROM_WIN32( GetLastError() );
+    if (pid != GetCurrentProcessId())
+    {
+        FIXME( "not supported for another process\n" );
+        return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+    }
+    /* Windows has no flags before the first registration of any kind (ERROR_NOT_FOUND). Something of the system makes one in
+     * Microsoft Teams, which ends when this fails. */
+    *flags = wer_flags;
+    return S_OK;
 }
 
 
@@ -843,7 +859,9 @@ HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerRegisterRuntimeExceptionModule( const 
  */
 HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerSetFlags( DWORD flags )
 {
-    FIXME("(%ld) stub\n", flags);
+    TRACE( "%#lx\n", flags );
+
+    wer_flags = flags;
     return S_OK;
 }
 

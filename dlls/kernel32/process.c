@@ -526,10 +526,24 @@ BOOL WINAPI CmdBatNotification( BOOL bBatchRunning )
 /***********************************************************************
  *           RegisterApplicationRestart       (KERNEL32.@)
  */
-HRESULT WINAPI RegisterApplicationRestart(PCWSTR pwzCommandLine, DWORD dwFlags)
+HRESULT WINAPI RegisterApplicationRestart( PCWSTR cmdline, DWORD flags )
 {
-    FIXME("(%s,%ld)\n", debugstr_w(pwzCommandLine), dwFlags);
+    /* read by GetApplicationRestartSettings in kernelbase; nothing restarts a program yet */
+    struct { DWORD flags; WCHAR cmdline[1]; } *data, *old;
+    SIZE_T len = cmdline ? wcslen( cmdline ) : 0;
 
+    TRACE( "%s, %#lx\n", debugstr_w(cmdline), flags );
+
+    if (len >= RESTART_MAX_CMD_LINE) return E_INVALIDARG;
+    if (!(data = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*data) + len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
+    data->flags = flags;
+    if (len) memcpy( data->cmdline, cmdline, len * sizeof(WCHAR) );
+
+    RtlAcquirePebLock();
+    old = NtCurrentTeb()->Peb->WerRegistrationData;
+    NtCurrentTeb()->Peb->WerRegistrationData = data;
+    RtlReleasePebLock();
+    HeapFree( GetProcessHeap(), 0, old );
     return S_OK;
 }
 
@@ -937,8 +951,15 @@ BOOL WINAPI GetProcessDEPPolicy(HANDLE process, LPDWORD flags, PBOOL permanent)
  */
 HRESULT WINAPI UnregisterApplicationRestart(void)
 {
-    FIXME(": stub\n");
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    void *old;
+
+    TRACE( "\n" );
+
+    RtlAcquirePebLock();
+    old = NtCurrentTeb()->Peb->WerRegistrationData;
+    NtCurrentTeb()->Peb->WerRegistrationData = NULL;
+    RtlReleasePebLock();
+    HeapFree( GetProcessHeap(), 0, old );
     return S_OK;
 }
 

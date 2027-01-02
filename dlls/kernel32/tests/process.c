@@ -34,6 +34,7 @@
 #include "winnls.h"
 #include "winternl.h"
 #include "tlhelp32.h"
+#include "werapi.h"
 
 #include "wine/test.h"
 
@@ -5956,6 +5957,87 @@ static void test_ProtectedProcess(void)
     CloseHandle( never );
 }
 
+static void test_error_reporting_flags(void)
+{
+    static const DWORD values[] = { 1, 4, 0x80000000, 0 };
+    DWORD flags, i;
+    HRESULT hr;
+
+    flags = 0xdead;
+    hr = WerGetFlags( GetCurrentProcess(), &flags );
+    todo_wine ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got %#lx\n", hr );
+    ok( hr == S_OK ? !flags : flags == 0xdead, "got %#lx\n", flags );
+    for (i = 0; i < ARRAY_SIZE(values); i++)
+    {
+        hr = WerSetFlags( values[i] );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        flags = 0xdead;
+        hr = WerGetFlags( GetCurrentProcess(), &flags );
+        ok( hr == S_OK, "got %#lx\n", hr );
+        ok( flags == values[i], "got %#lx, not %#lx\n", flags, values[i] );
+    }
+    hr = WerGetFlags( NULL, &flags );
+    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
+    hr = WerGetFlags( (HANDLE)0x1234, &flags );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_HANDLE ), "got %#lx\n", hr );
+}
+
+static void test_restart_settings(void)
+{
+    WCHAR buffer[RESTART_MAX_CMD_LINE + 1];
+    DWORD size, flags, i;
+    HRESULT hr;
+
+    size = ARRAY_SIZE(buffer);
+    hr = GetApplicationRestartSettings( GetCurrentProcess(), buffer, &size, &flags );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got %#lx\n", hr );
+
+    hr = RegisterApplicationRestart( L"/again now", RESTART_NO_CRASH | RESTART_NO_HANG );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    size = 11;
+    flags = 0xdead;
+    hr = GetApplicationRestartSettings( GetCurrentProcess(), buffer, &size, &flags );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( size == 11, "got %lu\n", size );
+    ok( flags == (RESTART_NO_CRASH | RESTART_NO_HANG), "got %#lx\n", flags );
+    ok( !wcscmp( buffer, L"/again now" ), "got %s\n", debugstr_w(buffer) );
+    size = 10;
+    hr = GetApplicationRestartSettings( GetCurrentProcess(), buffer, &size, NULL );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER ), "got %#lx\n", hr );
+    ok( size == 11, "got %lu\n", size );
+    ok( !buffer[0], "got %s\n", debugstr_w(buffer) );
+    size = 0;
+    hr = GetApplicationRestartSettings( GetCurrentProcess(), NULL, &size, NULL );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( size == 11, "got %lu\n", size );
+    size = 11;
+    hr = GetApplicationRestartSettings( GetCurrentProcess(), NULL, &size, NULL );
+    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
+    hr = GetApplicationRestartSettings( GetCurrentProcess(), NULL, NULL, NULL );
+    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
+
+    hr = RegisterApplicationRestart( NULL, 0 );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    size = ARRAY_SIZE(buffer);
+    hr = GetApplicationRestartSettings( GetCurrentProcess(), buffer, &size, &flags );
+    ok( hr == S_OK, "got %#lx\n", hr );
+    ok( size == 1 && !buffer[0] && !flags, "got %lu, %s, %#lx\n", size, debugstr_w(buffer), flags );
+
+    for (i = 0; i < RESTART_MAX_CMD_LINE; i++) buffer[i] = 'a';
+    buffer[RESTART_MAX_CMD_LINE] = 0;
+    hr = RegisterApplicationRestart( buffer, 0 );
+    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
+    buffer[RESTART_MAX_CMD_LINE - 1] = 0;
+    hr = RegisterApplicationRestart( buffer, 0 );
+    ok( hr == S_OK, "got %#lx\n", hr );
+
+    hr = UnregisterApplicationRestart();
+    ok( hr == S_OK, "got %#lx\n", hr );
+    size = ARRAY_SIZE(buffer);
+    hr = GetApplicationRestartSettings( GetCurrentProcess(), buffer, &size, &flags );
+    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got %#lx\n", hr );
+}
+
 START_TEST(process)
 {
     HANDLE job, hproc, h, h2;
@@ -6061,6 +6143,8 @@ START_TEST(process)
         win_skip("PROCESS_QUERY_LIMITED_INFORMATION is not supported on this platform\n");
     test_process_info(GetCurrentProcess());
     test_TerminateProcess();
+    test_error_reporting_flags();
+    test_restart_settings();
     test_Startup();
     test_CommandLine();
     test_Directory();
