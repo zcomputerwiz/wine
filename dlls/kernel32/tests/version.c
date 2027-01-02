@@ -28,6 +28,7 @@
 static BOOL (WINAPI * pGetProductInfo)(DWORD, DWORD, DWORD, DWORD, DWORD *);
 static UINT (WINAPI * pEnumSystemFirmwareTables)(DWORD, void *, DWORD);
 static UINT (WINAPI * pGetSystemFirmwareTable)(DWORD, DWORD, void *, DWORD);
+static LONG (WINAPI * pFormatApplicationUserModelId)(const WCHAR *, const WCHAR *, UINT32 *, WCHAR *);
 static LONG (WINAPI * pGetCurrentApplicationUserModelId)(UINT32 *, WCHAR *);
 static LONG (WINAPI * pGetCurrentPackageFamilyName)(UINT32 *, WCHAR *);
 static LONG (WINAPI * pGetCurrentPackageFullName)(UINT32 *, WCHAR *);
@@ -61,6 +62,7 @@ static void init_function_pointers(void)
     GET_PROC(GetProductInfo);
     GET_PROC(EnumSystemFirmwareTables);
     GET_PROC(GetSystemFirmwareTable);
+    GET_PROC(FormatApplicationUserModelId);
     GET_PROC(GetCurrentApplicationUserModelId);
     GET_PROC(GetCurrentPackageFamilyName);
     GET_PROC(GetCurrentPackageFullName);
@@ -1578,6 +1580,60 @@ static void test_package_identity_unpackaged(void)
     if (proc_limited) CloseHandle(proc_limited);
 }
 
+static void test_FormatApplicationUserModelId(void)
+{
+    static const WCHAR family[] = L"Wine.Test_8wekyb3d8bbwe";
+    WCHAR buffer[200], long_app[70];
+    UINT32 length, expected;
+    unsigned int i;
+    LONG ret;
+
+    if (!pFormatApplicationUserModelId)
+    {
+        win_skip( "FormatApplicationUserModelId is not available\n" );
+        return;
+    }
+    expected = ARRAY_SIZE(family) + ARRAY_SIZE(L"App");
+
+    length = 0;
+    ret = pFormatApplicationUserModelId( family, L"App", &length, NULL );
+    ok( ret == ERROR_INSUFFICIENT_BUFFER, "got %lu.\n", ret );
+    ok( length == expected, "got %u, expected %u.\n", length, expected );
+    length = expected - 1;
+    wcscpy( buffer, L"x" );
+    ret = pFormatApplicationUserModelId( family, L"App", &length, buffer );
+    ok( ret == ERROR_INSUFFICIENT_BUFFER, "got %lu.\n", ret );
+    ok( length == expected, "got %u.\n", length );
+    ret = pFormatApplicationUserModelId( family, L"App", &length, buffer );
+    ok( !ret, "got %lu.\n", ret );
+    ok( length == expected, "got %u.\n", length );
+    ok( !wcscmp( buffer, L"Wine.Test_8wekyb3d8bbwe!App" ), "got %s.\n", debugstr_w(buffer) );
+
+    length = ARRAY_SIZE(buffer);
+    ret = pFormatApplicationUserModelId( L"Wine.Test", L"App", &length, buffer );
+    ok( ret == ERROR_INVALID_PARAMETER, "got %lu.\n", ret );
+    length = ARRAY_SIZE(buffer);
+    ret = pFormatApplicationUserModelId( family, L"", &length, buffer );
+    ok( ret == ERROR_INVALID_PARAMETER, "got %lu.\n", ret );
+    length = ARRAY_SIZE(buffer);
+    ret = pFormatApplicationUserModelId( NULL, L"App", &length, buffer );
+    ok( ret == ERROR_INVALID_PARAMETER, "got %lu.\n", ret );
+    length = ARRAY_SIZE(buffer);
+    ret = pFormatApplicationUserModelId( family, NULL, &length, buffer );
+    ok( ret == ERROR_INVALID_PARAMETER, "got %lu.\n", ret );
+    length = 1;
+    ret = pFormatApplicationUserModelId( family, L"App", &length, NULL );
+    ok( ret == ERROR_INVALID_PARAMETER, "got %lu.\n", ret );
+    for (i = 63; i < 67; i++)
+    {
+        for (length = 0; length < i; length++) long_app[length] = 'a';
+        long_app[i] = 0;
+        length = ARRAY_SIZE(buffer);
+        ret = pFormatApplicationUserModelId( family, long_app, &length, buffer );
+        ok( ret == (i < 65 ? 0 : ERROR_INVALID_PARAMETER), "%u characters: got %lu.\n", i, ret );
+    }
+}
+
 START_TEST(version)
 {
     char **argv;
@@ -1606,6 +1662,7 @@ START_TEST(version)
     test_SystemFirmwareTable();
     test_PackageIdFromFullName();
     test_PackageFullNameFromId();
+    test_FormatApplicationUserModelId();
     test_package_identity_unpackaged();
     test_app_policy_unpackaged();
 }
