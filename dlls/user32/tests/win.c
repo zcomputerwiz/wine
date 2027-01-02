@@ -10337,6 +10337,56 @@ static void test_FlashWindowEx(void)
     DestroyWindow( hwnd );
 }
 
+static HWND nccreate_found, nccreate_sibling;
+
+static LRESULT WINAPI find_in_nccreate_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == WM_NCCREATE || msg == WM_NCDESTROY)
+    {
+        /* the window has no place in the Z-order yet, or any more; the search has to end all the same */
+        HWND parent = GetAncestor( hwnd, GA_PARENT );
+
+        if (nccreate_sibling)  /* its place behind this window is none either */
+        {
+            SetWindowPos( nccreate_sibling, hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+            FindWindowExA( parent, nccreate_sibling, "FindInNcCreate", NULL );
+            ok( GetWindow( parent, GW_CHILD ) == nccreate_sibling, "the sibling is not a child any more\n" );
+        }
+        nccreate_found = FindWindowExA( parent, hwnd, "FindInNcCreate", NULL );
+    }
+    return DefWindowProcA( hwnd, msg, wp, lp );
+}
+
+static void test_FindWindowEx_nccreate(void)
+{
+    WNDCLASSA cls = { .lpfnWndProc = find_in_nccreate_proc, .lpszClassName = "FindInNcCreate" };
+    HWND hwnd, child;
+
+    cls.hInstance = GetModuleHandleA( NULL );
+    ok( RegisterClassA( &cls ), "RegisterClassA failed %lu\n", GetLastError() );
+
+    nccreate_found = (HWND)0xdeadbeef;
+    hwnd = CreateWindowA( "FindInNcCreate", NULL, WS_POPUP, 0, 0, 10, 10, 0, 0, cls.hInstance, NULL );
+    ok( !!hwnd, "CreateWindowA failed %lu\n", GetLastError() );
+    ok( !nccreate_found, "found %p\n", nccreate_found );
+
+    nccreate_sibling = CreateWindowA( "static", NULL, WS_CHILD, 0, 0, 10, 10, hwnd, 0, 0, NULL );
+    ok( !!nccreate_sibling, "CreateWindowA failed %lu\n", GetLastError() );
+    nccreate_found = (HWND)0xdeadbeef;
+    child = CreateWindowA( "FindInNcCreate", NULL, WS_CHILD, 0, 0, 10, 10, hwnd, 0, cls.hInstance, NULL );
+    ok( !!child, "CreateWindowA failed %lu\n", GetLastError() );
+    ok( !nccreate_found, "found %p\n", nccreate_found );
+    nccreate_found = (HWND)0xdeadbeef;
+    DestroyWindow( child );
+    ok( !nccreate_found, "found %p\n", nccreate_found );
+    nccreate_sibling = 0;
+
+    nccreate_found = (HWND)0xdeadbeef;
+    DestroyWindow( hwnd );
+    ok( !nccreate_found, "found %p\n", nccreate_found );
+    UnregisterClassA( "FindInNcCreate", cls.hInstance );
+}
+
 static void test_FindWindowEx(void)
 {
     HWND hwnd, found;
@@ -16912,6 +16962,7 @@ START_TEST(win)
 
     /* make sure that these tests are executed first */
     test_FindWindowEx();
+    test_FindWindowEx_nccreate();
     test_FindWindow();
     test_SetParent();
 

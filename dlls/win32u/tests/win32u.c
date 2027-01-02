@@ -880,6 +880,35 @@ static BOOL WINAPI count_win( HWND hwnd, LPARAM lparam )
     return TRUE;
 }
 
+static LRESULT WINAPI build_list_nccreate_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    if (msg == WM_NCCREATE || msg == WM_NCDESTROY)
+    {
+        /* start from a window that has no place in the Z-order (yet, or any more): this must come to an end */
+        NTSTATUS status;
+        HWND buf[512];
+        ULONG size = 0xdeadbeef;
+
+        status = NtUserBuildHwndList( 0, hwnd, FALSE, TRUE, 0, ARRAYSIZE(buf), buf, &size );
+        ok( !status, "NtUserBuildHwndList failed: %#lx\n", status );
+        ok( size && size <= ARRAYSIZE(buf), "size = %lu\n", size );
+    }
+    return DefWindowProcA( hwnd, msg, wp, lp );
+}
+
+static void test_NtUserBuildHwndList_nccreate(void)
+{
+    WNDCLASSA cls = { .lpfnWndProc = build_list_nccreate_proc, .lpszClassName = "BuildListNcCreate" };
+    HWND hwnd;
+
+    cls.hInstance = GetModuleHandleA( NULL );
+    ok( RegisterClassA( &cls ), "RegisterClassA failed %lu\n", GetLastError() );
+    hwnd = CreateWindowA( "BuildListNcCreate", NULL, WS_POPUP, 0, 0, 10, 10, 0, 0, cls.hInstance, NULL );
+    ok( !!hwnd, "CreateWindowA failed %lu\n", GetLastError() );
+    DestroyWindow( hwnd );
+    UnregisterClassA( "BuildListNcCreate", cls.hInstance );
+}
+
 static void test_NtUserBuildHwndList(void)
 {
     ULONG i, size, count, desktop_windows_cnt;
@@ -3258,6 +3287,7 @@ START_TEST(win32u)
     test_NtUserCreateInputContext();
     test_NtUserBuildHimcList();
     test_NtUserBuildHwndList();
+    test_NtUserBuildHwndList_nccreate();
     test_NtUserBuildNameList();
     test_cursoricon();
     test_message_call();

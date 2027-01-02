@@ -1323,7 +1323,9 @@ static void get_window_list( struct desktop *desktop, struct window *win, struct
     }
     else if (!is_desktop_window( win ))  /* siblings starting from specified window */
     {
-        for (child = win; child; child = get_next_window( child ))
+        /* A window that is not in the Z-order list has no next one: get_next_window() would never come to an end. The caller
+         * got it as the first child and it has been destroyed since: start from the one that is first now. */
+        for (child = win->is_linked ? win : get_first_child( win->parent ); child; child = get_next_window( child ))
             append_window_to_list( child, thread, 0, handles, count, max_count );
     }
     else  /* desktop window siblings */
@@ -3080,6 +3082,7 @@ DECL_HANDLER(get_class_windows)
         if (!parent) parent = get_desktop_window( current );
         if (!(win = get_window( req->child ))) return;
         if (win->parent != parent) return;
+        if (!win->is_linked) return;  /* not in the Z-order list (yet, or any more): nothing comes after it */
         if (!(win = get_next_window( win ))) return;
     }
     else if (parent && !(win = get_first_child( parent ))) return;
@@ -3208,6 +3211,8 @@ DECL_HANDLER(set_window_pos)
                 set_error( STATUS_INVALID_PARAMETER );
                 return;
             }
+            /* behind one that is not in the Z-order list, the window would leave it too: it stays where it is */
+            if (!previous->is_linked) previous = win->is_linked ? win : WINPTR_TOP;
             break;
         }
         if (previous == win) flags |= SWP_NOZORDER;  /* nothing to do */
