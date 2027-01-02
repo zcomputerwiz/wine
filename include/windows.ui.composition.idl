@@ -45,6 +45,21 @@ namespace Windows.UI.Composition {
     typedef enum CompositionStretch CompositionStretch;
 
     interface IAnimationObject;
+    interface ICompositor2;
+    interface IAmbientLight;
+    interface ICompositionLight;
+    interface ICompositionAnimationGroup;
+    interface IDistantLight;
+    interface ICompositionShadow;
+    interface IDropShadow;
+    interface IImplicitAnimationCollection;
+    interface ILayerVisual;
+    interface ICompositionMaskBrush;
+    interface ICompositionNineGridBrush;
+    interface IPointLight;
+    interface ISpotLight;
+    interface IStepEasingFunction;
+    interface IVisualUnorderedCollection;
     interface IColorKeyFrameAnimation;
     interface ICompositionAnimation;
     interface ICompositionAnimation2;
@@ -125,6 +140,20 @@ interface ICompositionCapabilitiesStatics;
     interface IVisualCollection;
     interface IVisualFactory;
 
+    runtimeclass CompositionLight;
+    runtimeclass AmbientLight;
+    runtimeclass CompositionAnimationGroup;
+    runtimeclass DistantLight;
+    runtimeclass CompositionShadow;
+    runtimeclass DropShadow;
+    runtimeclass ImplicitAnimationCollection;
+    runtimeclass LayerVisual;
+    runtimeclass CompositionMaskBrush;
+    runtimeclass CompositionNineGridBrush;
+    runtimeclass PointLight;
+    runtimeclass SpotLight;
+    runtimeclass StepEasingFunction;
+    runtimeclass VisualUnorderedCollection;
     runtimeclass ColorKeyFrameAnimation;
     runtimeclass CompositionAnimation;
     runtimeclass CompositionBackdropBrush;
@@ -990,6 +1019,259 @@ runtimeclass CompositionCapabilities;
     }
 
     [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.Compositor),
+        uuid(735081dc-5e24-45da-a38f-e32cc349a9a0)
+    ]
+    interface ICompositor2 : IInspectable
+    {
+        HRESULT CreateAmbientLight([out, retval] Windows.UI.Composition.AmbientLight **result);
+        HRESULT CreateAnimationGroup([out, retval] Windows.UI.Composition.CompositionAnimationGroup **result);
+        HRESULT CreateBackdropBrush([out, retval] Windows.UI.Composition.CompositionBackdropBrush **result);
+        HRESULT CreateDistantLight([out, retval] Windows.UI.Composition.DistantLight **result);
+        HRESULT CreateDropShadow([out, retval] Windows.UI.Composition.DropShadow **result);
+        HRESULT CreateImplicitAnimationCollection([out, retval] Windows.UI.Composition.ImplicitAnimationCollection **result);
+        HRESULT CreateLayerVisual([out, retval] Windows.UI.Composition.LayerVisual **result);
+        HRESULT CreateMaskBrush([out, retval] Windows.UI.Composition.CompositionMaskBrush **result);
+        HRESULT CreateNineGridBrush([out, retval] Windows.UI.Composition.CompositionNineGridBrush **result);
+        HRESULT CreatePointLight([out, retval] Windows.UI.Composition.PointLight **result);
+        HRESULT CreateSpotLight([out, retval] Windows.UI.Composition.SpotLight **result);
+        [overload("CreateStepEasingFunction")] HRESULT CreateStepEasingFunction([out, retval] Windows.UI.Composition.StepEasingFunction **result);
+        [overload("CreateStepEasingFunction")] HRESULT CreateStepEasingFunctionWithStepCount([in] INT32 stepCount, [out, retval] Windows.UI.Composition.StepEasingFunction **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.AmbientLight),
+        uuid(a48130a1-b7c4-46f7-b9bf-daf43a44e6ee)
+    ]
+    interface IAmbientLight : IInspectable
+    {
+        [propget] HRESULT Color([out, retval] Windows.UI.Color *value);
+        [propput] HRESULT Color([in] Windows.UI.Color value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.CompositionLight),
+        uuid(41a6d7c2-2e5d-4bc1-b09e-8f0a03e3d8d3)
+    ]
+    interface ICompositionLight : IInspectable
+    {
+        [propget] HRESULT Targets([out, retval] Windows.UI.Composition.VisualUnorderedCollection **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.CompositionAnimationGroup),
+        uuid(5e7cc90c-cd14-4e07-8a55-c72527aabdac)
+    ]
+    interface ICompositionAnimationGroup : IInspectable
+    {
+        [propget] HRESULT Count([out, retval] INT32 *value);
+        HRESULT Add([in] Windows.UI.Composition.CompositionAnimation *value);
+        HRESULT Remove([in] Windows.UI.Composition.CompositionAnimation *value);
+        HRESULT RemoveAll();
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.DistantLight),
+        uuid(318cfafc-5ce3-4b55-ab5d-07a00353ac99)
+    ]
+    interface IDistantLight : IInspectable
+    {
+        [propget] HRESULT Color([out, retval] Windows.UI.Color *value);
+        [propput] HRESULT Color([in] Windows.UI.Color value);
+        [propget] HRESULT CoordinateSpace([out, retval] Windows.UI.Composition.Visual **value);
+        [propput] HRESULT CoordinateSpace([in] Windows.UI.Composition.Visual *value);
+        [propget] HRESULT Direction([out, retval] Windows.Foundation.Numerics.Vector3 *value);
+        [propput] HRESULT Direction([in] Windows.Foundation.Numerics.Vector3 value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.CompositionShadow),
+        uuid(329e52e2-4335-49cc-b14a-37782d10f0c4)
+    ]
+    interface ICompositionShadow : IInspectable
+    {
+
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.DropShadow),
+        uuid(cb977c07-a154-4851-85e7-a8924c84fad8)
+    ]
+    interface IDropShadow : IInspectable
+    {
+        [propget] HRESULT BlurRadius([out, retval] FLOAT *value);
+        [propput] HRESULT BlurRadius([in] FLOAT value);
+        [propget] HRESULT Color([out, retval] Windows.UI.Color *value);
+        [propput] HRESULT Color([in] Windows.UI.Color value);
+        [propget] HRESULT Mask([out, retval] Windows.UI.Composition.CompositionBrush **value);
+        [propput] HRESULT Mask([in] Windows.UI.Composition.CompositionBrush *value);
+        [propget] HRESULT Offset([out, retval] Windows.Foundation.Numerics.Vector3 *value);
+        [propput] HRESULT Offset([in] Windows.Foundation.Numerics.Vector3 value);
+        [propget] HRESULT Opacity([out, retval] FLOAT *value);
+        [propput] HRESULT Opacity([in] FLOAT value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.ImplicitAnimationCollection),
+        uuid(0598a3ff-0a92-4c9d-a427-b25519250dbf)
+    ]
+    interface IImplicitAnimationCollection : IInspectable
+    {
+
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.LayerVisual),
+        uuid(af843985-0444-4887-8e83-b40b253f822c)
+    ]
+    interface ILayerVisual : IInspectable
+    {
+        [propget] HRESULT Effect([out, retval] Windows.UI.Composition.CompositionEffectBrush **value);
+        [propput] HRESULT Effect([in] Windows.UI.Composition.CompositionEffectBrush *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.CompositionMaskBrush),
+        uuid(522cf09e-be6b-4f41-be49-f9226d471b4a)
+    ]
+    interface ICompositionMaskBrush : IInspectable
+    {
+        [propget] HRESULT Mask([out, retval] Windows.UI.Composition.CompositionBrush **value);
+        [propput] HRESULT Mask([in] Windows.UI.Composition.CompositionBrush *value);
+        [propget] HRESULT Source([out, retval] Windows.UI.Composition.CompositionBrush **value);
+        [propput] HRESULT Source([in] Windows.UI.Composition.CompositionBrush *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.CompositionNineGridBrush),
+        uuid(f25154e4-bc8c-4be7-b80f-8685b83c0186)
+    ]
+    interface ICompositionNineGridBrush : IInspectable
+    {
+        [propget] HRESULT BottomInset([out, retval] FLOAT *value);
+        [propput] HRESULT BottomInset([in] FLOAT value);
+        [propget] HRESULT BottomInsetScale([out, retval] FLOAT *value);
+        [propput] HRESULT BottomInsetScale([in] FLOAT value);
+        [propget] HRESULT IsCenterHollow([out, retval] boolean *value);
+        [propput] HRESULT IsCenterHollow([in] boolean value);
+        [propget] HRESULT LeftInset([out, retval] FLOAT *value);
+        [propput] HRESULT LeftInset([in] FLOAT value);
+        [propget] HRESULT LeftInsetScale([out, retval] FLOAT *value);
+        [propput] HRESULT LeftInsetScale([in] FLOAT value);
+        [propget] HRESULT RightInset([out, retval] FLOAT *value);
+        [propput] HRESULT RightInset([in] FLOAT value);
+        [propget] HRESULT RightInsetScale([out, retval] FLOAT *value);
+        [propput] HRESULT RightInsetScale([in] FLOAT value);
+        [propget] HRESULT Source([out, retval] Windows.UI.Composition.CompositionBrush **value);
+        [propput] HRESULT Source([in] Windows.UI.Composition.CompositionBrush *value);
+        [propget] HRESULT TopInset([out, retval] FLOAT *value);
+        [propput] HRESULT TopInset([in] FLOAT value);
+        [propget] HRESULT TopInsetScale([out, retval] FLOAT *value);
+        [propput] HRESULT TopInsetScale([in] FLOAT value);
+        [overload("SetInsets")] HRESULT SetInsets([in] FLOAT inset);
+        [overload("SetInsets")] HRESULT SetInsetsWithValues([in] FLOAT left, [in] FLOAT top, [in] FLOAT right, [in] FLOAT bottom);
+        [overload("SetInsetScales")] HRESULT SetInsetScales([in] FLOAT scale);
+        [overload("SetInsetScales")] HRESULT SetInsetScalesWithValues([in] FLOAT left, [in] FLOAT top, [in] FLOAT right, [in] FLOAT bottom);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.PointLight),
+        uuid(b18545b3-0c5a-4ab0-bedc-4f3546948272)
+    ]
+    interface IPointLight : IInspectable
+    {
+        [propget] HRESULT Color([out, retval] Windows.UI.Color *value);
+        [propput] HRESULT Color([in] Windows.UI.Color value);
+        [propget] HRESULT ConstantAttenuation([out, retval] FLOAT *value);
+        [propput] HRESULT ConstantAttenuation([in] FLOAT value);
+        [propget] HRESULT CoordinateSpace([out, retval] Windows.UI.Composition.Visual **value);
+        [propput] HRESULT CoordinateSpace([in] Windows.UI.Composition.Visual *value);
+        [propget] HRESULT LinearAttenuation([out, retval] FLOAT *value);
+        [propput] HRESULT LinearAttenuation([in] FLOAT value);
+        [propget] HRESULT Offset([out, retval] Windows.Foundation.Numerics.Vector3 *value);
+        [propput] HRESULT Offset([in] Windows.Foundation.Numerics.Vector3 value);
+        [propget] HRESULT QuadraticAttenuation([out, retval] FLOAT *value);
+        [propput] HRESULT QuadraticAttenuation([in] FLOAT value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.SpotLight),
+        uuid(5a9fe273-44a1-4f95-a422-8fa5116bdb44)
+    ]
+    interface ISpotLight : IInspectable
+    {
+        [propget] HRESULT ConstantAttenuation([out, retval] FLOAT *value);
+        [propput] HRESULT ConstantAttenuation([in] FLOAT value);
+        [propget] HRESULT CoordinateSpace([out, retval] Windows.UI.Composition.Visual **value);
+        [propput] HRESULT CoordinateSpace([in] Windows.UI.Composition.Visual *value);
+        [propget] HRESULT Direction([out, retval] Windows.Foundation.Numerics.Vector3 *value);
+        [propput] HRESULT Direction([in] Windows.Foundation.Numerics.Vector3 value);
+        [propget] HRESULT InnerConeAngle([out, retval] FLOAT *value);
+        [propput] HRESULT InnerConeAngle([in] FLOAT value);
+        [propget] HRESULT InnerConeAngleInDegrees([out, retval] FLOAT *value);
+        [propput] HRESULT InnerConeAngleInDegrees([in] FLOAT value);
+        [propget] HRESULT InnerConeColor([out, retval] Windows.UI.Color *value);
+        [propput] HRESULT InnerConeColor([in] Windows.UI.Color value);
+        [propget] HRESULT LinearAttenuation([out, retval] FLOAT *value);
+        [propput] HRESULT LinearAttenuation([in] FLOAT value);
+        [propget] HRESULT Offset([out, retval] Windows.Foundation.Numerics.Vector3 *value);
+        [propput] HRESULT Offset([in] Windows.Foundation.Numerics.Vector3 value);
+        [propget] HRESULT OuterConeAngle([out, retval] FLOAT *value);
+        [propput] HRESULT OuterConeAngle([in] FLOAT value);
+        [propget] HRESULT OuterConeAngleInDegrees([out, retval] FLOAT *value);
+        [propput] HRESULT OuterConeAngleInDegrees([in] FLOAT value);
+        [propget] HRESULT OuterConeColor([out, retval] Windows.UI.Color *value);
+        [propput] HRESULT OuterConeColor([in] Windows.UI.Color value);
+        [propget] HRESULT QuadraticAttenuation([out, retval] FLOAT *value);
+        [propput] HRESULT QuadraticAttenuation([in] FLOAT value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.StepEasingFunction),
+        uuid(d0caa74b-560c-4a0b-a5f6-206ca8c3ecd6)
+    ]
+    interface IStepEasingFunction : IInspectable
+    {
+        [propget] HRESULT FinalStep([out, retval] INT32 *value);
+        [propput] HRESULT FinalStep([in] INT32 value);
+        [propget] HRESULT InitialStep([out, retval] INT32 *value);
+        [propput] HRESULT InitialStep([in] INT32 value);
+        [propget] HRESULT IsFinalStepSingleFrame([out, retval] boolean *value);
+        [propput] HRESULT IsFinalStepSingleFrame([in] boolean value);
+        [propget] HRESULT IsInitialStepSingleFrame([out, retval] boolean *value);
+        [propput] HRESULT IsInitialStepSingleFrame([in] boolean value);
+        [propget] HRESULT StepCount([out, retval] INT32 *value);
+        [propput] HRESULT StepCount([in] INT32 value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.VisualUnorderedCollection),
+        uuid(338faa70-54c8-40a7-8029-c9ceeb0aa250)
+    ]
+    interface IVisualUnorderedCollection : IInspectable
+    {
+        [propget] HRESULT Count([out, retval] INT32 *value);
+        HRESULT Add([in] Windows.UI.Composition.Visual *newVisual);
+        HRESULT Remove([in] Windows.UI.Composition.Visual *visual);
+        HRESULT RemoveAll();
+    }
+
+    [
         contract(Windows.Foundation.UniversalApiContract, 2.0),
         marshaling_behavior(agile),
         threading(both)
@@ -1249,7 +1531,7 @@ runtimeclass CompositionCapabilities;
     runtimeclass Compositor
     {
         [default] interface Windows.UI.Composition.ICompositor;
-        /* [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.UI.Composition.ICompositor2; */
+        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.UI.Composition.ICompositor2;
         [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Composition.ICompositor3;
         /* [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.UI.Composition.ICompositor4; */
         /* [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.UI.Composition.ICompositor5; */
@@ -1407,5 +1689,160 @@ runtimeclass CompositionCapabilities;
     {
         [default] interface Windows.UI.Composition.IVisualCollection;
         interface Windows.Foundation.Collections.IIterable<Windows.UI.Composition.Visual *>;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass CompositionLight : Windows.UI.Composition.CompositionObject
+    {
+        [default] interface Windows.UI.Composition.ICompositionLight;
+        /* [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.UI.Composition.ICompositionLight2; */
+        /* [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.UI.Composition.ICompositionLight3; */
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass AmbientLight : Windows.UI.Composition.CompositionLight
+    {
+        [default] interface Windows.UI.Composition.IAmbientLight;
+        /* [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.UI.Composition.IAmbientLight2; */
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass CompositionAnimationGroup : Windows.UI.Composition.CompositionObject
+    {
+        [default] interface Windows.UI.Composition.ICompositionAnimationGroup;
+        /* interface Windows.Foundation.Collections.IIterable<Windows.UI.Composition.CompositionAnimation*>; */
+        interface Windows.UI.Composition.ICompositionAnimationBase;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass DistantLight : Windows.UI.Composition.CompositionLight
+    {
+        [default] interface Windows.UI.Composition.IDistantLight;
+        /* [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.UI.Composition.IDistantLight2; */
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass CompositionShadow : Windows.UI.Composition.CompositionObject
+    {
+        [default] interface Windows.UI.Composition.ICompositionShadow;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass DropShadow : Windows.UI.Composition.CompositionShadow
+    {
+        [default] interface Windows.UI.Composition.IDropShadow;
+        /* [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.UI.Composition.IDropShadow2; */
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass ImplicitAnimationCollection : Windows.UI.Composition.CompositionObject
+    {
+        [default] interface Windows.UI.Composition.IImplicitAnimationCollection;
+        /* interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, Windows.UI.Composition.ICompositionAnimationBase*>*>; */
+        /* interface Windows.Foundation.Collections.IMap<HSTRING, Windows.UI.Composition.ICompositionAnimationBase*>; */
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass LayerVisual : Windows.UI.Composition.ContainerVisual
+    {
+        [default] interface Windows.UI.Composition.ILayerVisual;
+        /* [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.UI.Composition.ILayerVisual2; */
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass CompositionMaskBrush : Windows.UI.Composition.CompositionBrush
+    {
+        [default] interface Windows.UI.Composition.ICompositionMaskBrush;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass CompositionNineGridBrush : Windows.UI.Composition.CompositionBrush
+    {
+        [default] interface Windows.UI.Composition.ICompositionNineGridBrush;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass PointLight : Windows.UI.Composition.CompositionLight
+    {
+        [default] interface Windows.UI.Composition.IPointLight;
+        /* [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.UI.Composition.IPointLight2; */
+        /* [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.UI.Composition.IPointLight3; */
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass SpotLight : Windows.UI.Composition.CompositionLight
+    {
+        [default] interface Windows.UI.Composition.ISpotLight;
+        /* [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.UI.Composition.ISpotLight2; */
+        /* [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.UI.Composition.ISpotLight3; */
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass StepEasingFunction : Windows.UI.Composition.CompositionEasingFunction
+    {
+        [default] interface Windows.UI.Composition.IStepEasingFunction;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        marshaling_behavior(agile),
+        threading(both)
+    ]
+    runtimeclass VisualUnorderedCollection : Windows.UI.Composition.CompositionObject
+    {
+        [default] interface Windows.UI.Composition.IVisualUnorderedCollection;
+        /* interface Windows.Foundation.Collections.IIterable<Windows.UI.Composition.Visual*>; */
     }
 }

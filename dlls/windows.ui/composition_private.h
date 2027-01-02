@@ -36,6 +36,10 @@
 #include "dcommon.h"
 #include "dcompanimation.h"
 #include "dcomptypes.h"
+struct wined3d_resource;
+struct wined3d_texture;
+struct wined3d_device_parent;
+#include "wine/winedxgi.h"
 #ifdef DEFINE_DCOMP_GUIDS     /* the interface ids of dcomp.h are in no import library */
 #include "initguid.h"
 #endif
@@ -124,6 +128,7 @@ struct comp_brush;
 struct compositor
 {
     ICompositor ICompositor_iface;
+    ICompositor2 ICompositor2_iface;
     ICompositor3 ICompositor3_iface;
     IClosable IClosable_iface;
     ICompositorInterop ICompositorInterop_iface;
@@ -248,6 +253,7 @@ extern HRESULT visual_sync( struct visual *visual, Vector2 parent_size, IDCompos
 /* compositionbrush.c */
 extern HRESULT color_brush_create( struct compositor *compositor, Color color, ICompositionColorBrush **out );
 extern HRESULT surface_brush_create( struct compositor *compositor, ICompositionSurface *surface, ICompositionSurfaceBrush **out );
+extern HRESULT mask_brush_create( struct compositor *compositor, ICompositionMaskBrush **out );
 extern HRESULT swapchain_surface_create( struct compositor *compositor, IUnknown *swapchain, ICompositionSurface **out );
 extern HRESULT graphics_device_create( struct compositor *compositor, IUnknown *device, ICompositionGraphicsDevice **out );
 extern struct comp_brush *brush_from_iface( ICompositionBrush *iface, struct compositor *compositor );

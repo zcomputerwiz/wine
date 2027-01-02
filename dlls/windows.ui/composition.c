@@ -573,6 +573,8 @@ static HRESULT WINAPI compositor_QueryInterface( ICompositor *iface, REFIID iid,
     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
         IsEqualGUID( iid, &IID_ICompositor ))
         *out = &impl->ICompositor_iface;
+    else if (IsEqualGUID( iid, &IID_ICompositor2 ))
+        *out = &impl->ICompositor2_iface;
     else if (IsEqualGUID( iid, &IID_ICompositor3 ))
         *out = &impl->ICompositor3_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
@@ -741,6 +743,58 @@ static const ICompositorVtbl compositor_vtbl =
     compositor_GetCommitBatch,
 };
 
+DEFINE_IINSPECTABLE( compositor2, ICompositor2, struct compositor, ICompositor_iface )
+
+#define COMPOSITOR2_STUB( name, type )                                                   \
+    static HRESULT WINAPI compositor2_##name( ICompositor2 *iface, type **result )       \
+    {                                                                                    \
+        FIXME( "iface %p, result %p stub!\n", iface, result );                         \
+        if (result) *result = NULL;                                                      \
+        return E_NOTIMPL;                                                                \
+    }
+
+COMPOSITOR2_STUB( CreateAmbientLight, IAmbientLight )
+COMPOSITOR2_STUB( CreateAnimationGroup, ICompositionAnimationGroup )
+COMPOSITOR2_STUB( CreateBackdropBrush, ICompositionBackdropBrush )
+COMPOSITOR2_STUB( CreateDistantLight, IDistantLight )
+COMPOSITOR2_STUB( CreateDropShadow, IDropShadow )
+COMPOSITOR2_STUB( CreateImplicitAnimationCollection, IImplicitAnimationCollection )
+COMPOSITOR2_STUB( CreateLayerVisual, ILayerVisual )
+COMPOSITOR2_STUB( CreateNineGridBrush, ICompositionNineGridBrush )
+COMPOSITOR2_STUB( CreatePointLight, IPointLight )
+COMPOSITOR2_STUB( CreateSpotLight, ISpotLight )
+COMPOSITOR2_STUB( CreateStepEasingFunction, IStepEasingFunction )
+
+static HRESULT WINAPI compositor2_CreateStepEasingFunctionWithStepCount( ICompositor2 *iface, INT32 count, IStepEasingFunction **result )
+{
+    FIXME( "iface %p, count %d, result %p stub!\n", iface, count, result );
+    if (result) *result = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI compositor2_CreateMaskBrush( ICompositor2 *iface, ICompositionMaskBrush **result )
+{
+    return mask_brush_create( impl_from_ICompositor2( iface ), result );
+}
+
+static const ICompositor2Vtbl compositor2_vtbl =
+{
+    COMP_INTERFACE_METHODS( compositor2 ),
+    compositor2_CreateAmbientLight,
+    compositor2_CreateAnimationGroup,
+    compositor2_CreateBackdropBrush,
+    compositor2_CreateDistantLight,
+    compositor2_CreateDropShadow,
+    compositor2_CreateImplicitAnimationCollection,
+    compositor2_CreateLayerVisual,
+    compositor2_CreateMaskBrush,
+    compositor2_CreateNineGridBrush,
+    compositor2_CreatePointLight,
+    compositor2_CreateSpotLight,
+    compositor2_CreateStepEasingFunction,
+    compositor2_CreateStepEasingFunctionWithStepCount,
+};
+
 DEFINE_IINSPECTABLE( compositor3, ICompositor3, struct compositor, ICompositor_iface )
 
 static HRESULT WINAPI compositor3_CreateHostBackdropBrush( ICompositor3 *iface, ICompositionBackdropBrush **result )
@@ -888,6 +942,7 @@ HRESULT composition_compositor_create( IInspectable **out )
     InitOnceExecuteOnce( &once, register_compositor_class, NULL, NULL );
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->ICompositor_iface.lpVtbl = &compositor_vtbl;
+    impl->ICompositor2_iface.lpVtbl = &compositor2_vtbl;
     impl->ICompositor3_iface.lpVtbl = &compositor3_vtbl;
     impl->IClosable_iface.lpVtbl = &compositor_closable_vtbl;
     impl->ICompositorInterop_iface.lpVtbl = &compositor_interop_vtbl;
