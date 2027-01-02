@@ -39,6 +39,7 @@
 #include "wine/debug.h"
 #include "wine/appservice_broker.h"
 #include "wine/wex_shell_start.h"
+#include "wine/wex_uwp.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
@@ -74,19 +75,6 @@ static inline struct manager *impl_from_IApplicationActivationManager( IApplicat
 static inline struct manager *impl_from_IMarshal( IMarshal *iface )
 {
     return CONTAINING_RECORD( iface, struct manager, IMarshal_iface );
-}
-
-/* The compatibility gate: exactly the DWORD 1; absent, another type or another value leave it off. It is a switch of
- * the user's, no boundary (every program of the user can set it), and is read here only: a user's server may hold an
- * older copy of the hive than session 0, which has the live one. */
-static BOOL uwp_compatibility_enabled(void)
-{
-    DWORD value = 0, type = REG_NONE, size = sizeof(value);
-
-    if (RegGetValueW( HKEY_CURRENT_USER, L"Software\\WineExplorer\\Shell", L"UwpCompatibility",
-                      RRF_RT_REG_DWORD, &type, &value, &size ))
-        return FALSE;
-    return type == REG_DWORD && size == sizeof(value) && value == 1;
 }
 
 /* a first start is slow; an answer that comes later is lost, although the application runs */
@@ -281,9 +269,9 @@ static HRESULT activate_application( const WCHAR *aumid, const WCHAR *group, con
     NTSTATUS status;
     HRESULT hr;
 
-    if (!uwp_compatibility_enabled())
+    if (!wex_uwp_enabled())
     {
-        WARN( "UWP compatibility is not enabled.\n" );
+        WARN( "Packaged applications are switched off.\n" );
         return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
     }
 
