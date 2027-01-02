@@ -19,6 +19,7 @@
  */
 
 #include "private.h"
+#include "roapi.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
 
@@ -280,10 +281,11 @@ static HRESULT splash_create( ISplashScreen **out )
     return S_OK;
 }
 
-/* ---- the arguments of a launch activation --------------------------------------------------------- */
+/* ---- the arguments of an activation: a launch, or a link (protocol) ------------------------------- */
 
-/* as on Windows 11 (tests/uwp/xaml/cx-probe, LaunchProbe.cpp): the user of the launch, no prelaunch, no tile
- * information, no view switcher, CurrentlyShownApplicationViewId 0 */
+/* A launch as on Windows 11 (tests/uwp/xaml/cx-probe, LaunchProbe.cpp): the user of the launch, no prelaunch, no tile
+ * information, no view switcher, CurrentlyShownApplicationViewId 0. The two kinds are different runtime classes with some
+ * interfaces in common; each answers for its own only. */
 struct launch_args
 {
     IActivatedEventArgs IActivatedEventArgs_iface;
@@ -293,7 +295,13 @@ struct launch_args
     IPrelaunchActivatedEventArgs IPrelaunchActivatedEventArgs_iface;
     IApplicationViewActivatedEventArgs IApplicationViewActivatedEventArgs_iface;
     IViewSwitcherProvider IViewSwitcherProvider_iface;
+    IProtocolActivatedEventArgs IProtocolActivatedEventArgs_iface;
+    IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData_iface;
     LONG ref;
+    ActivationKind kind;     /* Launch or Protocol */
+    ApplicationExecutionState previous;
+    IUriRuntimeClass *uri;   /* a link's */
+    HSTRING caller;          /* a link's: the package family of the caller, empty for a program without a package */
     HSTRING arguments;
     HSTRING tile_id;
     ISplashScreen *splash;
@@ -310,19 +318,34 @@ static inline struct launch_args *impl_from_ILaunchActivatedEventArgs( ILaunchAc
     return CONTAINING_RECORD( iface, struct launch_args, ILaunchActivatedEventArgs_iface );
 }
 
+static HRESULT launch_args_class_name( const struct launch_args *args, HSTRING *name )
+{
+    static const WCHAR launch[] = L"Windows.ApplicationModel.Activation.LaunchActivatedEventArgs";
+    static const WCHAR protocol[] = L"Windows.ApplicationModel.Activation.ProtocolActivatedEventArgs";
+
+    if (args->kind == ActivationKind_Protocol) return WindowsCreateString( protocol, ARRAY_SIZE(protocol) - 1, name );
+    return WindowsCreateString( launch, ARRAY_SIZE(launch) - 1, name );
+}
+
 static HRESULT launch_args_query( struct launch_args *args, REFIID iid, void **out )
 {
+    BOOL launch = args->kind == ActivationKind_Launch;
+
     /* agile, as the class is on Windows: they are fixed when made */
     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
         IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivatedEventArgs ))
         *out = &args->IActivatedEventArgs_iface;
-    else if (IsEqualGUID( iid, &IID_ILaunchActivatedEventArgs ))
+    else if (launch && IsEqualGUID( iid, &IID_ILaunchActivatedEventArgs ))
         *out = &args->ILaunchActivatedEventArgs_iface;
-    else if (IsEqualGUID( iid, &IID_ILaunchActivatedEventArgs2 ))
+    else if (launch && IsEqualGUID( iid, &IID_ILaunchActivatedEventArgs2 ))
         *out = &args->ILaunchActivatedEventArgs2_iface;
     else if (IsEqualGUID( iid, &IID_IActivatedEventArgsWithUser ))
         *out = &args->IActivatedEventArgsWithUser_iface;
-    else if (IsEqualGUID( iid, &IID_IPrelaunchActivatedEventArgs ))
+    else if (!launch && IsEqualGUID( iid, &IID_IProtocolActivatedEventArgs ))
+        *out = &args->IProtocolActivatedEventArgs_iface;
+    else if (!launch && IsEqualGUID( iid, &IID_IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData ))
+        *out = &args->IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData_iface;
+    else if (launch && IsEqualGUID( iid, &IID_IPrelaunchActivatedEventArgs ))
         *out = &args->IPrelaunchActivatedEventArgs_iface;
     else if (IsEqualGUID( iid, &IID_IApplicationViewActivatedEventArgs ))
         *out = &args->IApplicationViewActivatedEventArgs_iface;
@@ -345,6 +368,8 @@ static ULONG launch_args_release( struct launch_args *args )
     {
         WindowsDeleteString( args->arguments );
         WindowsDeleteString( args->tile_id );
+        WindowsDeleteString( args->caller );
+        if (args->uri) IUriRuntimeClass_Release( args->uri );
         if (args->splash) ISplashScreen_Release( args->splash );
         if (args->user) IUser_Release( args->user );
         free( args );
@@ -374,7 +399,7 @@ static HRESULT WINAPI activated_args_GetIids( IActivatedEventArgs *iface, ULONG 
 
 static HRESULT WINAPI activated_args_GetRuntimeClassName( IActivatedEventArgs *iface, HSTRING *name )
 {
-    return WindowsCreateString( L"Windows.ApplicationModel.Activation.LaunchActivatedEventArgs", 59, name );
+    return launch_args_class_name( impl_from_IActivatedEventArgs( iface ), name );
 }
 
 static HRESULT WINAPI activated_args_GetTrustLevel( IActivatedEventArgs *iface, TrustLevel *level )
@@ -385,14 +410,14 @@ static HRESULT WINAPI activated_args_GetTrustLevel( IActivatedEventArgs *iface, 
 
 static HRESULT WINAPI activated_args_get_Kind( IActivatedEventArgs *iface, ActivationKind *value )
 {
-    *value = ActivationKind_Launch;
+    *value = impl_from_IActivatedEventArgs( iface )->kind;
     return S_OK;
 }
 
 static HRESULT WINAPI activated_args_get_PreviousExecutionState( IActivatedEventArgs *iface,
                                                                  ApplicationExecutionState *value )
 {
-    *value = ApplicationExecutionState_NotRunning;
+    *value = impl_from_IActivatedEventArgs( iface )->previous;
     return S_OK;
 }
 
@@ -440,7 +465,7 @@ static HRESULT WINAPI launch_args_GetIids( ILaunchActivatedEventArgs *iface, ULO
 
 static HRESULT WINAPI launch_args_GetRuntimeClassName( ILaunchActivatedEventArgs *iface, HSTRING *name )
 {
-    return WindowsCreateString( L"Windows.ApplicationModel.Activation.LaunchActivatedEventArgs", 59, name );
+    return launch_args_class_name( impl_from_ILaunchActivatedEventArgs( iface ), name );
 }
 
 static HRESULT WINAPI launch_args_GetTrustLevel( ILaunchActivatedEventArgs *iface, TrustLevel *level )
@@ -569,12 +594,67 @@ static const IViewSwitcherProviderVtbl view_switcher_vtbl =
     view_switcher_get_ViewSwitcher,
 };
 
-HRESULT launch_args_create( const WCHAR *arguments, const WCHAR *tile_id, IActivatedEventArgs **out )
+DEFINE_IINSPECTABLE( protocol_args, IProtocolActivatedEventArgs, struct launch_args, IActivatedEventArgs_iface )
+
+static HRESULT WINAPI protocol_args_get_Uri( IProtocolActivatedEventArgs *iface, IUriRuntimeClass **value )
+{
+    struct launch_args *args = impl_from_IProtocolActivatedEventArgs( iface );
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+    IUriRuntimeClass_AddRef( *value = args->uri );
+    return S_OK;
+}
+
+static const IProtocolActivatedEventArgsVtbl protocol_args_vtbl =
+{
+    protocol_args_QueryInterface,
+    protocol_args_AddRef,
+    protocol_args_Release,
+    protocol_args_GetIids,
+    protocol_args_GetRuntimeClassName,
+    protocol_args_GetTrustLevel,
+    protocol_args_get_Uri,
+};
+
+DEFINE_IINSPECTABLE( protocol_caller, IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData, struct launch_args,
+                     IActivatedEventArgs_iface )
+
+static HRESULT WINAPI protocol_caller_get_CallerPackageFamilyName(
+        IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData *iface, HSTRING *value )
+{
+    struct launch_args *args = impl_from_IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData( iface );
+    return WindowsDuplicateString( args->caller, value );
+}
+
+/* only LaunchUriAsync with a ValueSet gives any, which does not exist here */
+static HRESULT WINAPI protocol_caller_get_Data( IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData *iface,
+                                                IPropertySet **value )
+{
+    *value = NULL;
+    return S_OK;
+}
+
+static const IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndDataVtbl protocol_caller_vtbl =
+{
+    protocol_caller_QueryInterface,
+    protocol_caller_AddRef,
+    protocol_caller_Release,
+    protocol_caller_GetIids,
+    protocol_caller_GetRuntimeClassName,
+    protocol_caller_GetTrustLevel,
+    protocol_caller_get_CallerPackageFamilyName,
+    protocol_caller_get_Data,
+};
+
+/* The arguments of a kind, without what is its own. A launch says NotRunning, as before. */
+static HRESULT activation_args_create( ActivationKind kind, ApplicationExecutionState previous, struct launch_args **out )
 {
     struct launch_args *args;
     HRESULT hr;
 
     if (!(args = calloc( 1, sizeof(*args) ))) return E_OUTOFMEMORY;
+    args->kind = kind;
+    args->previous = previous;
     args->IActivatedEventArgs_iface.lpVtbl = &activated_args_vtbl;
     args->ILaunchActivatedEventArgs_iface.lpVtbl = &launch_args_vtbl;
     args->ILaunchActivatedEventArgs2_iface.lpVtbl = &launch_args2_vtbl;
@@ -582,11 +662,59 @@ HRESULT launch_args_create( const WCHAR *arguments, const WCHAR *tile_id, IActiv
     args->IPrelaunchActivatedEventArgs_iface.lpVtbl = &prelaunch_vtbl;
     args->IApplicationViewActivatedEventArgs_iface.lpVtbl = &view_activated_vtbl;
     args->IViewSwitcherProvider_iface.lpVtbl = &view_switcher_vtbl;
+    args->IProtocolActivatedEventArgs_iface.lpVtbl = &protocol_args_vtbl;
+    args->IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData_iface.lpVtbl = &protocol_caller_vtbl;
     args->ref = 1;
+    if (FAILED(hr = splash_create( &args->splash )) || FAILED(hr = user_create( &args->user )))
+    {
+        launch_args_release( args );
+        return hr;
+    }
+    *out = args;
+    return S_OK;
+}
+
+HRESULT launch_args_create( const WCHAR *arguments, const WCHAR *tile_id, IActivatedEventArgs **out )
+{
+    struct launch_args *args;
+    HRESULT hr;
+
+    if (FAILED(hr = activation_args_create( ActivationKind_Launch, ApplicationExecutionState_NotRunning, &args ))) return hr;
     if (FAILED(hr = WindowsCreateString( arguments, wcslen( arguments ), &args->arguments )) ||
-        FAILED(hr = WindowsCreateString( tile_id, wcslen( tile_id ), &args->tile_id )) ||
-        FAILED(hr = splash_create( &args->splash )) ||
-        FAILED(hr = user_create( &args->user )))
+        FAILED(hr = WindowsCreateString( tile_id, wcslen( tile_id ), &args->tile_id )))
+    {
+        launch_args_release( args );
+        return hr;
+    }
+    *out = &args->IActivatedEventArgs_iface;
+    return S_OK;
+}
+
+/* A link: uri and caller (a package family name, or empty) are counted and come from the app-service broker. The text of the
+ * link is never traced: links carry sign-in codes. One that is no URI fails, and the activation with it. */
+HRESULT protocol_args_create( const WCHAR *uri, UINT32 uri_len, const WCHAR *caller, UINT32 caller_len,
+                              ApplicationExecutionState previous, IActivatedEventArgs **out )
+{
+    static const WCHAR class_name[] = L"Windows.Foundation.Uri";
+    IUriRuntimeClassFactory *factory = NULL;
+    HSTRING name = NULL, text = NULL;
+    struct launch_args *args;
+    HRESULT hr;
+
+    TRACE( "a link of %u characters, caller %s, previous state %d.\n", uri_len, debugstr_wn( caller, caller_len ), previous );
+
+    if (FAILED(hr = activation_args_create( ActivationKind_Protocol, previous, &args ))) return hr;
+    if (SUCCEEDED(hr = WindowsCreateString( caller, caller_len, &args->caller )) &&
+        SUCCEEDED(hr = WindowsCreateString( uri, uri_len, &text )) &&
+        SUCCEEDED(hr = WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, &name )) &&
+        SUCCEEDED(hr = RoGetActivationFactory( name, &IID_IUriRuntimeClassFactory, (void **)&factory )))
+    {
+        hr = IUriRuntimeClassFactory_CreateUri( factory, text, &args->uri );
+        IUriRuntimeClassFactory_Release( factory );
+    }
+    WindowsDeleteString( name );
+    WindowsDeleteString( text );
+    if (FAILED(hr))
     {
         launch_args_release( args );
         return hr;
@@ -1023,21 +1151,18 @@ void core_view_detach( ICoreApplicationView *iface )
 
 /* Observed on Windows 11: the launch activation is raised on the view thread after Load and before Run,
  * not while the thread processes events. */
-void core_view_raise_launch( ICoreApplicationView *iface, const WCHAR *arguments, const WCHAR *tile_id )
+void core_view_raise_activated( ICoreApplicationView *iface, IActivatedEventArgs *args )
 {
     struct core_view *view = impl_from_ICoreApplicationView( iface );
-    IActivatedEventArgs *args;
     IUnknown **handlers;
     unsigned int i, count;
 
-    if (FAILED(launch_args_create( arguments, tile_id, &args ))) return;
     handlers = handler_list_snapshot( &view->activated_handlers, &view->cs, &count );
     for (i = 0; i < count; i++)
         ITypedEventHandler_CoreApplicationView_IActivatedEventArgs_Invoke(
             (ITypedEventHandler_CoreApplicationView_IActivatedEventArgs *)handlers[i],
             &view->ICoreApplicationView_iface, args );
     handler_list_snapshot_free( handlers, count );
-    IActivatedEventArgs_Release( args );
 }
 
 /* Run a function on the thread of every view. */

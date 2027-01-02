@@ -1213,6 +1213,7 @@ SOURCES = \
 	wine/wex_accounts_map.h \
 	wine/wex_accounts_status.h \
 	wine/wex_accounts_wire.h \
+	wine/wex_activation.h \
 	wine/wex_appx_record.h \
 	wine/wex_bootmode.h \
 	wine/wex_caller.h \
@@ -1222,6 +1223,7 @@ SOURCES = \
 	wine/wex_hotkey.h \
 	wine/wex_journal.h \
 	wine/wex_layout_keys.h \
+	wine/wex_link.h \
 	wine/wex_msisys.h \
 	wine/wex_session0.h \
 	wine/wex_session0_use.h \

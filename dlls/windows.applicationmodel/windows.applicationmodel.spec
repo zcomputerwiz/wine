@@ -4,5 +4,8 @@
 @ stdcall -private WexAppServiceHost(ptr ptr)
 @ stdcall -private WexAppServiceHostEx(ptr ptr ptr long ptr)
 @ stdcall -private WexAppServiceAccept(ptr)
+@ stdcall -private WexActivationRequest(wstr long ptr long ptr)
+@ stdcall -private WexActivationListen(ptr long ptr)
+@ stdcall -private WexActivationDone(long long)
 @ stdcall -private WexApplicationName(wstr wstr ptr long)
 @ stdcall -private WexPackageCreate(wstr ptr)

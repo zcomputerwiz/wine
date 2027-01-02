@@ -2,6 +2,7 @@ MODULE  = windows.applicationmodel.dll
 IMPORTS = combase kernelbase advapi32 xmllite shlwapi shcore
 
 SOURCES = \
+	activation_link.c \
 	appinfo.c \
 	appservice.c \
 	appservice_link.c \

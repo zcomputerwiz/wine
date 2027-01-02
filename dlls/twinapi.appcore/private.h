@@ -119,8 +119,15 @@ extern void appservice_host_if_declared(void);
 extern ICoreApplicationView *core_view_for_current_thread(void);
 extern ICoreApplicationView *core_view_main(void);
 extern void core_view_detach( ICoreApplicationView *view );
-extern void core_view_raise_launch( ICoreApplicationView *view, const WCHAR *arguments, const WCHAR *tile_id );
+extern void core_view_raise_activated( ICoreApplicationView *view, IActivatedEventArgs *args );
 extern HRESULT launch_args_create( const WCHAR *arguments, const WCHAR *tile_id, IActivatedEventArgs **out );
+/* activation.c: a link in the place of a launch, or while the application runs */
+extern void activation_read_marker(void);
+extern HRESULT activation_get_first( const WCHAR *arguments, const WCHAR *id, IActivatedEventArgs **args );
+extern void activation_begin( ICoreApplicationView *view, ICoreDispatcher *dispatcher );
+extern BOOL activation_get_start( IActivatedEventArgs **args );
+extern HRESULT protocol_args_create( const WCHAR *uri, UINT32 uri_len, const WCHAR *caller, UINT32 caller_len,
+                                     ApplicationExecutionState previous, IActivatedEventArgs **out );
 extern const WCHAR *launch_arguments(void);
 extern BOOL get_application_id( WCHAR *id, UINT32 size );
 extern void core_view_for_each( void (*callback)( void *context ), void *context );

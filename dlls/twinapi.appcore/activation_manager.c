@@ -38,6 +38,8 @@
 
 #include "wine/debug.h"
 #include "wine/appservice_broker.h"
+#include "wine/wex_activation.h"
+#include "wine/wex_link.h"
 #include "wine/wex_shell_start.h"
 #include "wine/wex_uwp.h"
 
@@ -103,23 +105,27 @@ static HRESULT activate_through_shell( const WCHAR *aumid, const WCHAR *argument
     return hr;
 }
 
-static BOOL is_background_marker( const WCHAR *var )
+static BOOL is_variable( const WCHAR *var, const WCHAR *name )
 {
-    size_t len = wcslen( APPSERVICE_BACKGROUND_VARIABLE );
+    size_t len = wcslen( name );
 
-    return !wcsnicmp( var, APPSERVICE_BACKGROUND_VARIABLE, len ) && var[len] == '=';
+    return !wcsnicmp( var, name, len ) && var[len] == '=';
+}
+
+static BOOL is_start_marker( const WCHAR *var )
+{
+    return is_variable( var, APPSERVICE_BACKGROUND_VARIABLE ) || is_variable( var, APPSERVICE_ACTIVATION_VARIABLE );
 }
 
 /*
  * The environment of the started process: that of the caller, with the folders of the packages the application
  * depends on (its direct dependencies, the framework packages) in front of PATH, so that the libraries of a framework
- * are found by name like those of the application. The background marker (APPSERVICE_BACKGROUND_VARIABLE) is never
- * passed on from the caller; a start for an app service (background) gets it. NULL (the caller's environment) when
- * nothing changes.
+ * are found by name like those of the application. The markers of the app-service broker's starts (APPSERVICE_BACKGROUND_VARIABLE,
+ * APPSERVICE_ACTIVATION_VARIABLE) are never passed on from the caller; marker (or NULL) is the one of this start, "NAME=1". NULL
+ * (the caller's environment) when nothing changes.
  */
-static WCHAR *build_environment( const WCHAR *full_name, BOOL background )
+static WCHAR *build_environment( const WCHAR *full_name, const WCHAR *marker )
 {
-    static const WCHAR marker[] = APPSERVICE_BACKGROUND_VARIABLE L"=1";
     PACKAGE_INFO_REFERENCE reference = NULL;
     UINT32 length = 0, count = 0, i;
     BYTE *buffer = NULL;
@@ -147,18 +153,18 @@ static WCHAR *build_environment( const WCHAR *full_name, BOOL background )
     for (p = old_env; *p; p += wcslen( p ) + 1)
     {
         if (!wcsnicmp( p, L"PATH=", 5 )) old_path = p + 5;
-        if (is_background_marker( p )) have_marker = TRUE;
+        if (is_start_marker( p )) have_marker = TRUE;
         env_len += wcslen( p ) + 1;
     }
-    if ((dirs || background || have_marker) &&
-        (new_env = malloc( (env_len + dirs_len + ARRAY_SIZE(marker) + 16) * sizeof(WCHAR) )))
+    if ((dirs || marker || have_marker) &&
+        (new_env = malloc( (env_len + dirs_len + (marker ? wcslen( marker ) + 1 : 0) + 16) * sizeof(WCHAR) )))
     {
         WCHAR *out = new_env;
         BOOL have_path = FALSE;
 
         for (p = old_env; *p; p += wcslen( p ) + 1)
         {
-            if (is_background_marker( p )) continue;
+            if (is_start_marker( p )) continue;
             if (dirs && !wcsnicmp( p, L"PATH=", 5 ))
             {
                 have_path = TRUE;
@@ -175,7 +181,7 @@ static WCHAR *build_environment( const WCHAR *full_name, BOOL background )
             wcscat( out, dirs );
             out += wcslen( out ) + 1;
         }
-        if (background)
+        if (marker)
         {
             wcscpy( out, marker );
             out += wcslen( out ) + 1;
@@ -252,11 +258,24 @@ static ULONG WINAPI manager_Release( IApplicationActivationManager *iface )
     return ref;
 }
 
+/* A program of the desktop world: no EntryPoint, or one of these. It has no view and gets a file or a link on its command line. */
+static BOOL is_desktop_program( const WINE_TOKEN_PACKAGE_INFORMATION *info )
+{
+    static const WCHAR full_trust[] = L"Windows.FullTrustApplication", partial_trust[] = L"Windows.PartialTrustApplication";
+    const WCHAR *entry = info->data + (info->full_name_len + info->family_name_len + info->app_id_len + info->root_len +
+                                       info->executable_len) / sizeof(WCHAR);
+    UINT32 len = info->entry_point_len / sizeof(WCHAR);
+
+    if (!len) return TRUE;
+    return (len == ARRAY_SIZE(full_trust) - 1 && !wcsnicmp( entry, full_trust, len )) ||
+           (len == ARRAY_SIZE(partial_trust) - 1 && !wcsnicmp( entry, partial_trust, len ));
+}
+
 /* Start the application aumid with a duplicate of this process's token, its package context from the server's
- * catalog; background: for an app service (the marker in its environment); group (not NULL, "" for the default):
+ * catalog; marker: the broker's start for an app service or an activation (build_environment), else NULL; group (not NULL, "" for the default):
  * the application's full-trust process of that parameter group instead (its own executable, from the catalog). On
  * success *process (if given) is the process handle. */
-static HRESULT activate_application( const WCHAR *aumid, const WCHAR *group, const WCHAR *arguments, BOOL background,
+static HRESULT activate_application( const WCHAR *aumid, const WCHAR *group, const WCHAR *arguments, const WCHAR *marker,
                                      HANDLE *process, DWORD *pid )
 {
     WINE_TOKEN_PACKAGE_INFORMATION *info = NULL;
@@ -281,7 +300,7 @@ static HRESULT activate_application( const WCHAR *aumid, const WCHAR *group, con
     {
         CloseHandle( process_token );
         /* the app-service broker's starts (a full-trust process, a background start) never come from an elevated program */
-        if (group || background || process) return E_ACCESSDENIED;
+        if (group || marker || process) return E_ACCESSDENIED;
         return activate_through_shell( aumid, arguments, pid );
     }
     if (!DuplicateTokenEx( process_token, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY |
@@ -336,6 +355,12 @@ static HRESULT activate_application( const WCHAR *aumid, const WCHAR *group, con
         hr = HRESULT_FROM_NT( status );
         goto done;
     }
+    if (marker && is_variable( marker, APPSERVICE_ACTIVATION_VARIABLE ) && is_desktop_program( info ))
+    {
+        WARN( "%s is a desktop program.\n", debugstr_w( aumid ) );
+        hr = E_APPLICATION_NOT_REGISTERED;
+        goto done;
+    }
     root_str = info->data + (info->full_name_len + info->family_name_len + info->app_id_len) / sizeof(WCHAR);
     root_len = info->root_len / sizeof(WCHAR);
     exe_str = root_str + root_len;
@@ -375,7 +400,7 @@ static HRESULT activate_application( const WCHAR *aumid, const WCHAR *group, con
         {
             memcpy( full_name, info->data, info->full_name_len );
             full_name[info->full_name_len / sizeof(WCHAR)] = 0;
-            environment = build_environment( full_name, background );
+            environment = build_environment( full_name, marker );
             free( full_name );
         }
     }
@@ -412,7 +437,22 @@ static HRESULT WINAPI manager_ActivateApplication( IApplicationActivationManager
     if (!aumid || !pid) return E_INVALIDARG;
     *pid = 0;
     if (options) FIXME( "options %#x are ignored.\n", options );
-    return activate_application( aumid, NULL, arguments, FALSE, NULL, pid );
+    return activate_application( aumid, NULL, arguments, NULL, NULL, pid );
+}
+
+static HRESULT broker_handle( HANDLE handle, HANDLE *process )
+{
+    HRESULT hr = S_OK;
+
+    /* only what the broker needs: wait for it, end it, ask who it is */
+    if (!DuplicateHandle( GetCurrentProcess(), handle, GetCurrentProcess(), process,
+                          SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0 ))
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        TerminateProcess( handle, 1 );
+    }
+    CloseHandle( handle );
+    return hr;
 }
 
 /* the app-service broker's start of a provider (wine/appservice_host.h): the same path, the marker, the handle */
@@ -425,16 +465,22 @@ HRESULT WINAPI WexActivateForAppService( const WCHAR *aumid, const WCHAR *argume
 
     if (!aumid || !process) return E_INVALIDARG;
     *process = NULL;
-    if (FAILED(hr = activate_application( aumid, NULL, arguments, TRUE, &handle, NULL ))) return hr;
-    /* only what the broker needs: wait for it, end it, ask who it is */
-    if (!DuplicateHandle( GetCurrentProcess(), handle, GetCurrentProcess(), process,
-                          SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0 ))
-    {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
-        TerminateProcess( handle, 1 );
-    }
-    CloseHandle( handle );
-    return hr;
+    if (FAILED(hr = activate_application( aumid, NULL, arguments, APPSERVICE_BACKGROUND_VARIABLE L"=1", &handle, NULL ))) return hr;
+    return broker_handle( handle, process );
+}
+
+/* the app-service broker's start of a view application for an activation (wine/wex_activation.h) */
+HRESULT WINAPI WexActivateForActivation( const WCHAR *aumid, HANDLE *process )
+{
+    HANDLE handle = NULL;
+    HRESULT hr;
+
+    TRACE( "aumid %s, process %p.\n", debugstr_w( aumid ), process );
+
+    if (!aumid || !process) return E_INVALIDARG;
+    *process = NULL;
+    if (FAILED(hr = activate_application( aumid, NULL, NULL, APPSERVICE_ACTIVATION_VARIABLE L"=1", &handle, NULL ))) return hr;
+    return broker_handle( handle, process );
 }
 
 /* the app-service broker's start of a full-trust process (FullTrustProcessLauncher, wine/appservice_host.h): the
@@ -450,7 +496,7 @@ HRESULT WINAPI WexActivateFullTrust( const WCHAR *aumid, const WCHAR *group, con
 
     if (!aumid || !group) return E_INVALIDARG;
     if (process) *process = NULL;
-    if (FAILED(hr = activate_application( aumid, group, arguments, FALSE, &handle, NULL ))) return hr;
+    if (FAILED(hr = activate_application( aumid, group, arguments, NULL, &handle, NULL ))) return hr;
     /* the process runs either way: a missing handle only means the caller cannot wait on it */
     if (process && !DuplicateHandle( GetCurrentProcess(), handle, GetCurrentProcess(), process,
                                      SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0 ))
@@ -467,11 +513,84 @@ static HRESULT WINAPI manager_ActivateForFile( IApplicationActivationManager *if
     return E_NOTIMPL;
 }
 
+struct front_search
+{
+    DWORD pid;
+    HWND hwnd;
+};
+
+static BOOL CALLBACK front_proc( HWND hwnd, LPARAM param )
+{
+    struct front_search *search = (struct front_search *)param;
+    WCHAR class[32];
+    DWORD pid;
+
+    if (!IsWindowVisible( hwnd ) || !GetWindowThreadProcessId( hwnd, &pid ) || pid != search->pid) return TRUE;
+    if (!GetClassNameW( hwnd, class, ARRAY_SIZE(class) ) || wcscmp( class, L"Windows.UI.Core.CoreWindow" )) return TRUE;
+    search->hwnd = hwnd;
+    return FALSE;
+}
+
+/* The program in front opens a link with an application that runs: its window comes to the front. The application may not take
+ * the front from another program, and AllowSetForegroundWindow, which would let it, does nothing here; the program that has the
+ * front may give it away. One that does not have it is refused by the server, as on Windows. An application that was started for
+ * the link shows its first window itself. */
+static void bring_to_front( DWORD pid )
+{
+    struct front_search search = { pid };
+
+    EnumWindows( front_proc, (LPARAM)&search );
+    if (search.hwnd) SetForegroundWindow( search.hwnd );
+}
+
+/* wine/wex_activation.h. The text of the link is never traced. */
+HRESULT WINAPI WexActivateLink( const WCHAR *aumid, const WCHAR *link, UINT32 len, DWORD *pid )
+{
+    PFN_WexActivationRequest request;
+    HMODULE module;
+    HANDLE token;
+    BOOL elevated;
+    HRESULT hr;
+
+    TRACE( "aumid %s, a link of %u characters, pid %p.\n", debugstr_w( aumid ), len, pid );
+
+    if (!aumid || !link || !pid) return E_INVALIDARG;
+    *pid = 0;
+    if (!uwp_compatibility_enabled()) return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
+    if (!wex_link_scheme( link, len )) return E_INVALIDARG;
+    if (!OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return HRESULT_FROM_WIN32( GetLastError() );
+    elevated = token_is_elevated( token );
+    CloseHandle( token );
+    if (elevated)
+    {
+        WARN( "An elevated program opens no link with %s.\n", debugstr_w( aumid ) );
+        return E_ACCESSDENIED;
+    }
+    if (!(module = LoadLibraryW( L"windows.applicationmodel.dll" )) ||
+        !(request = (PFN_WexActivationRequest)GetProcAddress( module, "WexActivationRequest" )))
+        return E_NOTIMPL;
+    if (SUCCEEDED(hr = request( aumid, APPSERVICE_ACTIVATION_PROTOCOL, link, len, pid ))) bring_to_front( *pid );
+    return hr;
+}
+
 static HRESULT WINAPI manager_ActivateForProtocol( IApplicationActivationManager *iface, const WCHAR *aumid,
                                                    IShellItemArray *items, DWORD *pid )
 {
-    FIXME( "iface %p, aumid %s, items %p, pid %p stub!\n", iface, debugstr_w( aumid ), items, pid );
-    return E_NOTIMPL;
+    IShellItem *item;
+    WCHAR *link;
+    HRESULT hr;
+
+    TRACE( "iface %p, aumid %s, items %p, pid %p.\n", iface, debugstr_w( aumid ), items, pid );
+
+    if (!aumid || !items || !pid) return E_INVALIDARG;
+    *pid = 0;
+    if (FAILED(hr = IShellItemArray_GetItemAt( items, 0, &item ))) return hr;
+    hr = IShellItem_GetDisplayName( item, SIGDN_URL, &link );
+    IShellItem_Release( item );
+    if (FAILED(hr)) return hr;
+    hr = WexActivateLink( aumid, link, wcslen( link ), pid );
+    CoTaskMemFree( link );
+    return hr;
 }
 
 static const IApplicationActivationManagerVtbl manager_vtbl =

@@ -52,11 +52,14 @@ namespace Windows.ApplicationModel.Activation {
     interface ILaunchActivatedEventArgs;
     interface ILaunchActivatedEventArgs2;
     interface IPrelaunchActivatedEventArgs;
+    interface IProtocolActivatedEventArgs;
+    interface IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData;
     interface ISplashScreen;
     interface ITileActivatedInfo;
     interface IViewSwitcherProvider;
 
     runtimeclass BackgroundActivatedEventArgs;
+    runtimeclass ProtocolActivatedEventArgs;
     runtimeclass SplashScreen;
     runtimeclass TileActivatedInfo;
 
@@ -217,6 +220,27 @@ namespace Windows.ApplicationModel.Activation {
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
+        uuid(6095f4dd-b7c0-46ab-81fe-d90f36d00d24)
+    ]
+    interface IProtocolActivatedEventArgs : IInspectable
+        requires Windows.ApplicationModel.Activation.IActivatedEventArgs
+    {
+        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        uuid(d84a0c12-5c8f-438c-83cb-c28fcc0b2fdb)
+    ]
+    interface IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData : IInspectable
+        requires Windows.ApplicationModel.Activation.IActivatedEventArgs
+    {
+        [propget] HRESULT CallerPackageFamilyName([out, retval] HSTRING *value);
+        [propget] HRESULT Data([out, retval] Windows.Foundation.Collections.ValueSet **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
         uuid(33f288a6-5c2c-4d27-bac7-7536088f1219)
     ]
     interface IViewSwitcherProvider : IInspectable
@@ -244,6 +268,20 @@ namespace Windows.ApplicationModel.Activation {
     runtimeclass BackgroundActivatedEventArgs
     {
         [default] interface Windows.ApplicationModel.Activation.IBackgroundActivatedEventArgs;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass ProtocolActivatedEventArgs
+    {
+        [default] interface Windows.ApplicationModel.Activation.IProtocolActivatedEventArgs;
+        interface Windows.ApplicationModel.Activation.IActivatedEventArgs;
+        interface Windows.ApplicationModel.Activation.IProtocolActivatedEventArgsWithCallerPackageFamilyNameAndData;
+        interface Windows.ApplicationModel.Activation.IApplicationViewActivatedEventArgs;
+        interface Windows.ApplicationModel.Activation.IViewSwitcherProvider;
+        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.ApplicationModel.Activation.IActivatedEventArgsWithUser;
     }
 
     [

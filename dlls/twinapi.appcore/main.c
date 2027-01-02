@@ -28,6 +28,7 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
         DisableThreadLibraryCalls( instance );
         /* the app-service broker's start marker: read once, and gone before the application can start a child */
         appservice_read_marker();
+        activation_read_marker();
     }
     return TRUE;
 }

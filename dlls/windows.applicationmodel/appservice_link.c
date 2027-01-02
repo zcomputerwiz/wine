@@ -90,6 +90,7 @@ static CRITICAL_SECTION connect_cs = { &connect_cs_debug, -1, 0, 0, 0, 0 };
 #define LINK_WRITE_TIMEOUT_MS   30000
 #define LINK_START_WAIT_MS      10000   /* a broker the session starter starts is a new Wine process */
 #define LINK_CONTROL_WAIT_MS    75000   /* an open waits up to 60 s at the broker for its provider to accept */
+#define LINK_ACTIVATE_WAIT_MS   120000  /* an activation 10 s for its text, 60 s for the application to ask, 30 s for its answer, and the start */
 
 /* an OPEN or HOST waiting for its answer */
 struct ctl_wait
@@ -100,7 +101,8 @@ struct ctl_wait
     HANDLE         event;
     BOOL           done;
     UINT32         status;
-    UINT32         flags;           /* HOSTED: APPSERVICE_HOSTED_BACKGROUND */
+    UINT32         flags;           /* HOSTED: APPSERVICE_HOSTED_BACKGROUND; LISTENING */
+    UINT64         total;           /* ACTIVATED: the process id */
     struct as_end *end;             /* OPEN: the end the reader opens on success */
 };
 
@@ -815,12 +817,19 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
         handle_incoming( hdr, payload, len );
         return;
     }
+    if (hdr->kind == APPSERVICE_ACTIVATION)
+    {
+        as_activation_chunk( hdr, payload, len );
+        return;
+    }
     EnterCriticalSection( &as_cs );
     switch (hdr->kind)
     {
     case APPSERVICE_OPENED:
     case APPSERVICE_HOSTED:
     case APPSERVICE_LAUNCHED:
+    case APPSERVICE_ACTIVATED:
+    case APPSERVICE_LISTENING:
         if (!(ctl = find_ctl( hdr->request_id, hdr->kind ))) break;
         list_remove( &ctl->entry );
         list_init( &ctl->entry );
@@ -837,6 +846,7 @@ static void dispatch( const struct appservice_header *hdr, const BYTE *payload, 
         }
         ctl->status = hdr->status;
         ctl->flags = hdr->flags;
+        ctl->total = hdr->total;
         /* the end opens here, before any chunk of its can be read */
         if (hdr->kind == APPSERVICE_OPENED && !hdr->status && ctl->end)
         {
@@ -958,6 +968,7 @@ static DWORD WINAPI reader_thread( void *arg )
         }
         dispatch( hdr, buffer + sizeof(*hdr), size - sizeof(*hdr) );
     }
+    as_activation_broken();     /* first: after link_broken another thread may connect again, and its reader uses the same buffer */
     link_broken();
     EnterCriticalSection( &write_cs );
     if (link_pipe == pipe) link_pipe = NULL;
@@ -1061,9 +1072,26 @@ failed:
     return FALSE;
 }
 
-/* send a control message and wait for its answer: the answer's status (and flags), or *status untouched on failure */
-static BOOL control( UINT16 kind, UINT16 answer, const void *payload, UINT32 len, UINT64 total, struct as_end *end,
-                     UINT32 *status, UINT32 *flags )
+/* a request that may be longer than a pipe message, in chunks (APPSERVICE_ACTIVATE) */
+static BOOL write_chunks( UINT16 kind, UINT32 request_id, const BYTE *data, UINT32 size )
+{
+    const UINT32 chunk = APPSERVICE_PIPE_MESSAGE - sizeof(struct appservice_header);
+    UINT32 sent = 0, n;
+
+    do
+    {
+        n = min( size - sent, chunk );
+        if (!link_write( kind, 0, request_id, 0, (sent ? 0 : APPSERVICE_FLAG_FIRST) | (sent + n == size ? APPSERVICE_FLAG_LAST : 0),
+                         size, data + sent, n ))
+            return FALSE;
+        sent += n;
+    } while (sent < size);
+    return TRUE;
+}
+
+/* send a control message and wait for its answer: the answer's status (and flags, and total), or *status untouched on failure */
+static BOOL control_ex( UINT16 kind, UINT16 answer, const void *payload, UINT32 len, UINT64 total, struct as_end *end,
+                        UINT32 *status, UINT32 *flags, UINT64 *answer_total )
 {
     struct ctl_wait wait = { 0 };
     BOOL ok;
@@ -1076,16 +1104,45 @@ static BOOL control( UINT16 kind, UINT16 answer, const void *payload, UINT32 len
     if (!next_ctl_request) next_ctl_request = 1;
     list_add_tail( &ctl_waits, &wait.entry );
     LeaveCriticalSection( &as_cs );
-    ok = link_write( kind, 0, wait.request_id, 0, 0, total, payload, len ) &&
-         WaitForSingleObject( wait.event, LINK_CONTROL_WAIT_MS ) == WAIT_OBJECT_0;
+    ok = (kind == APPSERVICE_ACTIVATE ? write_chunks( kind, wait.request_id, payload, len )
+                                      : link_write( kind, 0, wait.request_id, 0, 0, total, payload, len )) &&
+         WaitForSingleObject( wait.event, kind == APPSERVICE_ACTIVATE ? LINK_ACTIVATE_WAIT_MS : LINK_CONTROL_WAIT_MS ) == WAIT_OBJECT_0;
     EnterCriticalSection( &as_cs );
     list_remove( &wait.entry );
     if (wait.done) *status = wait.status;
     if (wait.done && flags) *flags = wait.flags;
+    if (wait.done && answer_total) *answer_total = wait.total;
     ok = ok && wait.done;
     LeaveCriticalSection( &as_cs );
     CloseHandle( wait.event );
     return ok;
+}
+
+static BOOL control( UINT16 kind, UINT16 answer, const void *payload, UINT32 len, UINT64 total, struct as_end *end,
+                     UINT32 *status, UINT32 *flags )
+{
+    return control_ex( kind, answer, payload, len, total, end, status, flags, NULL );
+}
+
+/* the activations' requests (activation_link.c) */
+HRESULT as_link_control( UINT16 kind, UINT16 answer, const void *data, UINT32 size, UINT32 *flags, UINT64 *total )
+{
+    UINT32 status;
+
+    if (process_is_elevated())
+    {
+        WARN( "an elevated program neither asks for activations nor takes them\n" );
+        return E_ACCESSDENIED;
+    }
+    if (!link_get( &status )) return HRESULT_FROM_WIN32( ERROR_SERVICE_NOT_ACTIVE );
+    status = E_FAIL;
+    if (!control_ex( kind, answer, data, size, 0, NULL, &status, flags, total )) return E_FAIL;
+    return status;
+}
+
+void as_link_activation_done( UINT32 id, HRESULT hr )
+{
+    link_write( APPSERVICE_ACTIVATION_DONE, 0, id, hr, 0, 0, NULL, 0 );
 }
 
 /* ---- the ends ---- */
@@ -1321,10 +1378,9 @@ static int compare_app_ids( const struct wex_record_field *a, const struct wex_r
     return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
 }
 
-/* WEX_APPSERVICE_HOST_IF_DECLARED: whether this process's application hosts its package's in-process services, by its
- * own catalog record (the broker's rule: the first in-process declarer by Id, ordinal, ignoring case). Only a hint
- * against starting a broker for nothing: the broker checks HOST again. */
-static BOOL host_declared(void)
+/* Whether this process's application has a line of a kind ("keyword", application, value) in the catalog record of its own package;
+ * first: whether it is the first by Id that has one. */
+static BOOL own_record_names( const char *keyword, BOOL first )
 {
     WCHAR full_name[WEX_RECORD_FULL_NAME_MAX + 1], aumid[WEX_RECORD_FULL_NAME_MAX + WEX_RECORD_APP_ID_MAX + 2];
     WCHAR path[MAX_PATH + WEX_RECORD_FULL_NAME_MAX + 32], *text = NULL, *bang;
@@ -1362,14 +1418,28 @@ static BOOL host_declared(void)
         end = text + text_len;
         while ((count = wex_record_next_line( &pos, end, fields )) > 0)
         {
-            if (!wex_record_is_keyword( &fields[0], "appservice" ) || count != 3) continue;
+            if (!wex_record_is_keyword( &fields[0], keyword ) || count != 3) continue;
+            if (!first && !compare_app_ids( &fields[1], &own )) ret = TRUE;
             if (!host.str || compare_app_ids( &fields[1], &host ) < 0) host = fields[1];
         }
-        ret = host.str && !compare_app_ids( &host, &own );
+        if (first) ret = host.str && !compare_app_ids( &host, &own );
     }
     free( text );
-    TRACE( "%s hosts the in-process services of %s: %d\n", debugstr_w( own.str ), debugstr_w( full_name ), ret );
+    TRACE( "%s of %s has %s lines: %d\n", debugstr_w( own.str ), debugstr_w( full_name ), keyword, ret );
     return ret;
+}
+
+/* WEX_APPSERVICE_HOST_IF_DECLARED: whether this process's application hosts its package's in-process services, by its
+ * own catalog record (the broker's rule: the first in-process declarer by Id, ordinal, ignoring case). Only a hint
+ * against starting a broker for nothing: the broker checks HOST again. */
+static BOOL host_declared(void)
+{
+    return own_record_names( "appservice", TRUE );
+}
+
+BOOL as_own_record_names( const char *keyword )
+{
+    return own_record_names( keyword, FALSE );
 }
 
 struct host_async
