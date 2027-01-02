@@ -61,44 +61,48 @@ static inline struct color_brush *impl_from_ICompositionColorBrush( IComposition
 DEFINE_IINSPECTABLE_( color_brush, ICompositionColorBrush, struct color_brush, color_brush_from_iface, ICompositionColorBrush_iface,
                       &impl->brush.obj.ICompositionObject_iface )
 
-static HRESULT color_brush_fill( struct color_brush *brush, DWORD color )
+/* fills a surface of the compositor's own, which is made on first use, with pixels of premultiplied BGRA */
+static HRESULT write_surface( struct compositor *compositor, IDCompositionSurface **surface, UINT width, UINT height, const DWORD *pixels )
 {
-    struct compositor *compositor = brush->brush.obj.compositor;
     ID3D11DeviceContext *context;
     ID3D11Texture2D *texture;
     D3D11_BOX box;
     POINT offset;
     HRESULT hr;
 
-    if (!brush->surface && FAILED(hr = IDCompositionDesktopDevice_CreateSurface( compositor->dcomp_device, 1, 1,
-                                                                                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED,
-                                                                                &brush->surface )))
+    if (!*surface && FAILED(hr = IDCompositionDesktopDevice_CreateSurface( compositor->dcomp_device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                                                          DXGI_ALPHA_MODE_PREMULTIPLIED, surface )))
         return hr;
-    if (FAILED(hr = IDCompositionSurface_BeginDraw( brush->surface, NULL, &IID_ID3D11Texture2D, (void **)&texture, &offset ))) return hr;
+    if (FAILED(hr = IDCompositionSurface_BeginDraw( *surface, NULL, &IID_ID3D11Texture2D, (void **)&texture, &offset ))) return hr;
     box.left = offset.x;
     box.top = offset.y;
     box.front = 0;
-    box.right = offset.x + 1;
-    box.bottom = offset.y + 1;
+    box.right = offset.x + width;
+    box.bottom = offset.y + height;
     box.back = 1;
     ID3D11Device_GetImmediateContext( compositor->d3d_device, &context );
-    ID3D11DeviceContext_UpdateSubresource( context, (ID3D11Resource *)texture, 0, &box, &color, sizeof(color), sizeof(color) );
+    ID3D11DeviceContext_UpdateSubresource( context, (ID3D11Resource *)texture, 0, &box, pixels, width * sizeof(*pixels), 0 );
     ID3D11DeviceContext_Release( context );
     ID3D11Texture2D_Release( texture );
-    return IDCompositionSurface_EndDraw( brush->surface );
+    return IDCompositionSurface_EndDraw( *surface );
+}
+
+static DWORD premultiply( Color c, BYTE alpha )
+{
+    DWORD a = c.A * alpha / 255;
+    return a << 24 | (c.R * a / 255) << 16 | (c.G * a / 255) << 8 | (c.B * a / 255);
 }
 
 static BOOL color_brush_get_content( struct comp_brush *iface, Vector2 size, struct brush_content *content )
 {
     struct color_brush *brush = CONTAINING_RECORD( iface, struct color_brush, brush );
-    Color c = brush->color;
-    DWORD color = c.A << 24 | (c.R * c.A / 255) << 16 | (c.G * c.A / 255) << 8 | (c.B * c.A / 255);
+    DWORD color = premultiply( brush->color, 255 );
     HRESULT hr;
 
-    if (!c.A) return FALSE;
+    if (!color) return FALSE;
     if (color != brush->shown)
     {
-        if (FAILED(hr = color_brush_fill( brush, color )))
+        if (FAILED(hr = write_surface( brush->brush.obj.compositor, &brush->surface, 1, 1, &color )))
         {
             ERR( "brush %p: no surface for colour %#lx, hr %#lx\n", brush, color, hr );
             return FALSE;
@@ -550,6 +554,249 @@ HRESULT surface_brush_create( struct compositor *compositor, ICompositionSurface
     impl->transform.M11 = impl->transform.M22 = 1.0f;
     if (surface) surface_brush_put_Surface( &impl->ICompositionSurfaceBrush_iface, surface );
     *out = &impl->ICompositionSurfaceBrush_iface;
+    return S_OK;
+}
+
+/*
+ * CompositionMaskBrush: the colour of one brush through the transparency of another. dcomp cannot do that, so the picture is copied in
+ * that colour whenever one of the two has changed.
+ *
+ * ponytail: by the processor, which is enough for the symbols on the buttons of a title bar; a shader when a large picture changes often
+ */
+
+struct mask_brush
+{
+    struct comp_brush brush;
+    ICompositionMaskBrush ICompositionMaskBrush_iface;
+    ICompositionBrush *mask, *source;   /* references, or NULL */
+
+    IDCompositionSurface *surface;      /* the copy, and what it was made from */
+    ID3D11Texture2D *texture;           /* only compared */
+    LONG generation;
+    DWORD color;
+    SIZE size;
+};
+
+static inline struct mask_brush *impl_from_ICompositionMaskBrush( ICompositionMaskBrush *iface )
+{
+    return CONTAINING_RECORD( iface, struct mask_brush, ICompositionMaskBrush_iface );
+}
+
+DEFINE_IINSPECTABLE_( mask_brush, ICompositionMaskBrush, struct mask_brush, mask_brush_from_iface, ICompositionMaskBrush_iface,
+                      &impl->brush.obj.ICompositionObject_iface )
+
+/* IID_IWineDCompSurface (wine/winedxgi.idl), which is in no import library */
+static const GUID iid_wine_dcomp_surface = { 0x2c4d5e6f, 0x8a1b, 0x4c3d, { 0x9e, 0x0f, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f } };
+
+/* the alpha of each pixel, for the caller to free */
+static BYTE *read_alpha( ID3D11Texture2D *texture, const D3D11_TEXTURE2D_DESC *desc )
+{
+    D3D11_TEXTURE2D_DESC staging_desc = *desc;
+    unsigned int x, y, size, position;
+    ID3D11DeviceContext *context;
+    D3D11_MAPPED_SUBRESOURCE map;
+    ID3D11Texture2D *staging;
+    ID3D11Device *device;
+    BYTE *alpha = NULL;
+    HRESULT hr;
+
+    switch (desc->Format)
+    {
+    case DXGI_FORMAT_A8_UNORM:
+        size = 1;
+        position = 0;
+        break;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+        size = 4;
+        position = 3;
+        break;
+    default:
+        FIXME( "format %#x is not supported\n", desc->Format );
+        return NULL;
+    }
+    staging_desc.Usage = D3D11_USAGE_STAGING;
+    staging_desc.BindFlags = 0;
+    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    staging_desc.MiscFlags = 0;
+    ID3D11Texture2D_GetDevice( texture, &device );
+    ID3D11Device_GetImmediateContext( device, &context );
+    if (SUCCEEDED(hr = ID3D11Device_CreateTexture2D( device, &staging_desc, NULL, &staging )))
+    {
+        ID3D11DeviceContext_CopyResource( context, (ID3D11Resource *)staging, (ID3D11Resource *)texture );
+        if (SUCCEEDED(hr = ID3D11DeviceContext_Map( context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map )))
+        {
+            if ((alpha = malloc( desc->Width * desc->Height )))
+                for (y = 0; y < desc->Height; y++)
+                    for (x = 0; x < desc->Width; x++)
+                        alpha[y * desc->Width + x] = ((const BYTE *)map.pData)[y * map.RowPitch + x * size + position];
+            ID3D11DeviceContext_Unmap( context, (ID3D11Resource *)staging, 0 );
+        }
+        ID3D11Texture2D_Release( staging );
+    }
+    if (FAILED(hr)) WARN( "texture %p was not read, hr %#lx\n", texture, hr );
+    ID3D11DeviceContext_Release( context );
+    ID3D11Device_Release( device );
+    return alpha;
+}
+
+static BOOL mask_brush_get_content( struct comp_brush *iface, Vector2 size, struct brush_content *content )
+{
+    struct mask_brush *brush = CONTAINING_RECORD( iface, struct mask_brush, brush );
+    struct comp_brush *mask = brush_from_iface( brush->mask, iface->obj.compositor ), *source = brush_from_iface( brush->source, iface->obj.compositor );
+    IWineDCompSurface *wine_surface;
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D *texture;
+    BOOL valid = FALSE;
+    DWORD *pixels;
+    unsigned int i;
+    BYTE *alpha;
+    Color color;
+    HRESULT hr;
+    LONG generation;
+
+    if (!mask || !source || !mask->get_content( mask, size, content )) return FALSE;
+    if (source->get_content != color_brush_get_content || mask->get_content != surface_brush_get_content)
+    {
+        FIXME( "brush %p: only a colour through a surface is shown\n", brush );
+        return FALSE;
+    }
+    color = CONTAINING_RECORD( source, struct color_brush, brush )->color;
+    if (FAILED(IUnknown_QueryInterface( content->content, &iid_wine_dcomp_surface, (void **)&wine_surface )))
+    {
+        FIXME( "brush %p: its mask is a swap chain\n", brush );
+        return FALSE;
+    }
+    IWineDCompSurface_get_content_valid( wine_surface, &valid );
+    IWineDCompSurface_get_generation( wine_surface, &generation );
+    IWineDCompSurface_get_physical_texture( wine_surface, &texture );
+    IWineDCompSurface_Release( wine_surface );
+    if (valid && (texture != brush->texture || generation != brush->generation || premultiply( color, 255 ) != brush->color))
+    {
+        ID3D11Texture2D_GetDesc( texture, &desc );
+        if (brush->surface && (brush->size.cx != desc.Width || brush->size.cy != desc.Height))
+        {
+            IDCompositionSurface_Release( brush->surface );
+            brush->surface = NULL;
+        }
+        valid = FALSE;
+        if ((alpha = read_alpha( texture, &desc )))
+        {
+            if ((pixels = malloc( desc.Width * desc.Height * sizeof(*pixels) )))
+            {
+                for (i = 0; i < desc.Width * desc.Height; i++) pixels[i] = premultiply( color, alpha[i] );
+                hr = write_surface( iface->obj.compositor, &brush->surface, desc.Width, desc.Height, pixels );
+                if (FAILED(hr)) WARN( "brush %p: hr %#lx\n", brush, hr );
+                valid = SUCCEEDED(hr);
+                free( pixels );
+            }
+            free( alpha );
+        }
+        if (valid)
+        {
+            brush->texture = texture;
+            brush->generation = generation;
+            brush->color = premultiply( color, 255 );
+            brush->size.cx = desc.Width;
+            brush->size.cy = desc.Height;
+        }
+    }
+    ID3D11Texture2D_Release( texture );
+    content->content = (IUnknown *)brush->surface;
+    return valid;
+}
+
+static HRESULT mask_brush_get( struct mask_brush *brush, ICompositionBrush **member, ICompositionBrush **value )
+{
+    if (!value) return E_POINTER;
+    EnterCriticalSection( &brush->brush.obj.compositor->cs );
+    if ((*value = *member)) ICompositionBrush_AddRef( *value );
+    LeaveCriticalSection( &brush->brush.obj.compositor->cs );
+    return S_OK;
+}
+
+static HRESULT mask_brush_put( struct mask_brush *brush, ICompositionBrush **member, ICompositionBrush *value )
+{
+    ICompositionBrush *old;
+
+    if (value) ICompositionBrush_AddRef( value );
+    EnterCriticalSection( &brush->brush.obj.compositor->cs );
+    old = *member;
+    *member = value;
+    compositor_changed( brush->brush.obj.compositor );
+    LeaveCriticalSection( &brush->brush.obj.compositor->cs );
+    if (old) ICompositionBrush_Release( old );
+    return S_OK;
+}
+
+static HRESULT WINAPI mask_brush_get_Mask( ICompositionMaskBrush *iface, ICompositionBrush **value )
+{
+    struct mask_brush *impl = impl_from_ICompositionMaskBrush( iface );
+    return mask_brush_get( impl, &impl->mask, value );
+}
+
+static HRESULT WINAPI mask_brush_put_Mask( ICompositionMaskBrush *iface, ICompositionBrush *value )
+{
+    struct mask_brush *impl = impl_from_ICompositionMaskBrush( iface );
+    TRACE( "iface %p, value %p\n", iface, value );
+    return mask_brush_put( impl, &impl->mask, value );
+}
+
+static HRESULT WINAPI mask_brush_get_Source( ICompositionMaskBrush *iface, ICompositionBrush **value )
+{
+    struct mask_brush *impl = impl_from_ICompositionMaskBrush( iface );
+    return mask_brush_get( impl, &impl->source, value );
+}
+
+static HRESULT WINAPI mask_brush_put_Source( ICompositionMaskBrush *iface, ICompositionBrush *value )
+{
+    struct mask_brush *impl = impl_from_ICompositionMaskBrush( iface );
+    TRACE( "iface %p, value %p\n", iface, value );
+    return mask_brush_put( impl, &impl->source, value );
+}
+
+static const ICompositionMaskBrushVtbl mask_brush_vtbl =
+{
+    COMP_INTERFACE_METHODS( mask_brush ),
+    mask_brush_get_Mask, mask_brush_put_Mask,
+    mask_brush_get_Source, mask_brush_put_Source,
+};
+
+static void *mask_brush_query( struct comp_object *object, REFIID iid )
+{
+    struct mask_brush *impl = CONTAINING_RECORD( object, struct mask_brush, brush.obj );
+
+    if (IsEqualGUID( iid, &IID_ICompositionMaskBrush )) return &impl->ICompositionMaskBrush_iface;
+    if (IsEqualGUID( iid, &IID_ICompositionBrush )) return &impl->brush.ICompositionBrush_iface;
+    return NULL;
+}
+
+static void mask_brush_destroy( struct comp_object *object )
+{
+    struct mask_brush *impl = CONTAINING_RECORD( object, struct mask_brush, brush.obj );
+
+    if (impl->mask) ICompositionBrush_Release( impl->mask );
+    if (impl->source) ICompositionBrush_Release( impl->source );
+    if (impl->surface) IDCompositionSurface_Release( impl->surface );
+}
+
+static const struct comp_class mask_brush_class =
+{
+    L"Windows.UI.Composition.CompositionMaskBrush", mask_brush_query, mask_brush_destroy,
+};
+
+HRESULT mask_brush_create( struct compositor *compositor, ICompositionMaskBrush **out )
+{
+    struct mask_brush *impl;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (FAILED(hr = comp_object_create( sizeof(*impl), compositor, &mask_brush_class, (void **)&impl ))) return hr;
+    impl->brush.ICompositionBrush_iface.lpVtbl = &brush_vtbl;
+    impl->brush.get_content = mask_brush_get_content;
+    impl->ICompositionMaskBrush_iface.lpVtbl = &mask_brush_vtbl;
+    *out = &impl->ICompositionMaskBrush_iface;
     return S_OK;
 }
 
