@@ -630,6 +630,8 @@ Please install mingw-w64, clang/llvm-dlltool/lld, or llvm-mingw.])
             WINE_TRY_PE_CFLAGS([-mpreferred-stack-boundary=2])
             WINE_TRY_PE_CFLAGS([-mlong-double-64])
             WINE_TRY_PE_CFLAGS([-msse2])
+            dnl not the x87 unit, whose precision a program can lower: Windows' modules use SSE2 as well
+            WINE_TRY_PE_CFLAGS([-mfpmath=sse])
             WINE_TRY_PE_CFLAGS([-Wl,--disable-stdcall-fixup],
                                [AS_VAR_APPEND([${wine_arch}_LDFLAGS],[" -Wl,--disable-stdcall-fixup"])]) ;;
       x86_64) WINE_TRY_PE_CFLAGS([-Wformat-overflow])
