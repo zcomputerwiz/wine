@@ -556,7 +556,7 @@ HRESULT WINAPI WexActivateLink( const WCHAR *aumid, const WCHAR *link, UINT32 le
 
     if (!aumid || !link || !pid) return E_INVALIDARG;
     *pid = 0;
-    if (!uwp_compatibility_enabled()) return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
+    if (!wex_uwp_enabled()) return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
     if (!wex_link_scheme( link, len )) return E_INVALIDARG;
     if (!OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token )) return HRESULT_FROM_WIN32( GetLastError() );
     elevated = token_is_elevated( token );
