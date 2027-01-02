@@ -92,6 +92,7 @@ static const WCHAR wine_dcomp_argbW[] =
  * (window_surface_create). */
 static inline BOOL dcomp_target_wants_argb( HWND hwnd, BOOL composited )
 {
+    const DWORD layered = WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP;
     HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
     BOOL alpha, sheet;
 
@@ -99,7 +100,8 @@ static inline BOOL dcomp_target_wants_argb( HWND hwnd, BOOL composited )
     alpha = !!NtUserGetProp( root, WINE_DWM_ALPHA_PROP );
     if (root != hwnd && alpha) return TRUE;
     sheet = !!NtUserGetProp( root, WINE_DWM_SHEET_PROP );
-    if (root != hwnd) return composited && sheet;
+    /* another process's window may be below a layered child without a redirection bitmap (Microsoft Teams' title bar over its page) */
+    if (root != hwnd) return composited && (sheet || (NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & layered) == layered);
     return alpha && sheet && (NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP);
 }
 #endif
