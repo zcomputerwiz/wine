@@ -462,6 +462,70 @@ static struct d3d11_command_list *unsafe_impl_from_ID3D11CommandList(ID3D11Comma
     return impl_from_ID3D11CommandList(iface);
 }
 
+/* Only the device that created a texture writes it back: a device that opened it has nothing newer. */
+static void d3d11_device_context_write_back(struct d3d11_device_context *context, struct d3d_texture2d *texture)
+{
+    struct d3d_device *device = context->device;
+
+    if (!texture->shared_memory && texture->dxgi_resource)
+    {
+        IDXGIResource1 *dxgi_res = NULL;
+        if (SUCCEEDED(IUnknown_QueryInterface(texture->dxgi_resource, &IID_IDXGIResource1, (void **)&dxgi_res)))
+        {
+            struct wine_dxgi_shared_data sdata;
+            UINT size = sizeof(sdata);
+            if (SUCCEEDED(IDXGIResource1_GetPrivateData(dxgi_res, &IID_WineDXGISharedData, &size, &sdata)))
+            {
+                texture->shared_mapping = sdata.shared_mapping;
+                texture->shared_memory = sdata.shared_memory;
+                texture->shared_memory_size = sdata.shared_memory_size;
+                texture->shared_pitch = sdata.shared_pitch;
+            }
+            IDXGIResource1_Release(dxgi_res);
+        }
+    }
+
+    if (texture->shared_memory && !texture->opened && texture->desc.Usage == D3D11_USAGE_DEFAULT)
+    {
+        D3D11_TEXTURE2D_DESC staging_desc = texture->desc;
+        ID3D11Texture2D *staging = texture->shared_staging;
+        HRESULT hr = S_OK;
+
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.BindFlags = 0;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        staging_desc.MiscFlags = 0;
+
+        if (!staging)
+        {
+            hr = ID3D11Device5_CreateTexture2D(&device->ID3D11Device5_iface, &staging_desc, NULL, &staging);
+            texture->shared_staging = SUCCEEDED(hr) ? staging : NULL;
+        }
+        if (SUCCEEDED(hr) && staging)
+        {
+            struct wined3d_resource *dst = wined3d_resource_from_d3d11_resource((ID3D11Resource *)staging);
+            struct wined3d_resource *src = wined3d_texture_get_resource(texture->wined3d_texture);
+            struct wined3d_map_desc map_desc;
+
+            wined3d_device_context_copy_resource(context->wined3d_context, dst, src);
+            wined3d_device_context_flush(context->wined3d_context);
+
+            if (SUCCEEDED(wined3d_device_context_map(context->wined3d_context, dst, 0,
+                    &map_desc, NULL, WINED3D_MAP_READ)))
+            {
+                BYTE *dst_mem = texture->shared_memory;
+                const BYTE *src_mem = map_desc.data;
+                DWORD row_pitch = min(texture->shared_pitch, map_desc.row_pitch);
+                DWORD y;
+                for (y = 0; y < texture->desc.Height; ++y)
+                    memcpy(dst_mem + y * texture->shared_pitch, src_mem + y * map_desc.row_pitch, row_pitch);
+                wined3d_device_context_unmap(context->wined3d_context, dst, 0);
+                InterlockedIncrement(wine_dxgi_shared_sequence(texture->shared_memory));
+            }
+        }
+    }
+}
+
 void d3d11_device_context_flush_shared_resources(struct d3d11_device_context *context)
 {
     struct d3d_device *device = context->device;
@@ -476,66 +540,7 @@ void d3d11_device_context_flush_shared_resources(struct d3d11_device_context *co
     context->shared_dirty = FALSE;
 
     LIST_FOR_EACH_ENTRY(texture, &device->shared_textures, struct d3d_texture2d, entry)
-    {
-        if (!texture->shared_memory && texture->dxgi_resource)
-        {
-            IDXGIResource1 *dxgi_res = NULL;
-            if (SUCCEEDED(IUnknown_QueryInterface(texture->dxgi_resource, &IID_IDXGIResource1, (void **)&dxgi_res)))
-            {
-                struct wine_dxgi_shared_data sdata;
-                UINT size = sizeof(sdata);
-                if (SUCCEEDED(IDXGIResource1_GetPrivateData(dxgi_res, &IID_WineDXGISharedData, &size, &sdata)))
-                {
-                    texture->shared_mapping = sdata.shared_mapping;
-                    texture->shared_memory = sdata.shared_memory;
-                    texture->shared_memory_size = sdata.shared_memory_size;
-                    texture->shared_pitch = sdata.shared_pitch;
-                }
-                IDXGIResource1_Release(dxgi_res);
-            }
-        }
-
-        /* Only the device that created the texture writes it back: a device that opened it has nothing newer. */
-        if (texture->shared_memory && !texture->opened && texture->desc.Usage == D3D11_USAGE_DEFAULT)
-        {
-            D3D11_TEXTURE2D_DESC staging_desc = texture->desc;
-            ID3D11Texture2D *staging = texture->shared_staging;
-            HRESULT hr = S_OK;
-
-            staging_desc.Usage = D3D11_USAGE_STAGING;
-            staging_desc.BindFlags = 0;
-            staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            staging_desc.MiscFlags = 0;
-
-            if (!staging)
-            {
-                hr = ID3D11Device5_CreateTexture2D(&device->ID3D11Device5_iface, &staging_desc, NULL, &staging);
-                texture->shared_staging = SUCCEEDED(hr) ? staging : NULL;
-            }
-            if (SUCCEEDED(hr) && staging)
-            {
-                struct wined3d_resource *dst = wined3d_resource_from_d3d11_resource((ID3D11Resource *)staging);
-                struct wined3d_resource *src = wined3d_texture_get_resource(texture->wined3d_texture);
-                struct wined3d_map_desc map_desc;
-
-                wined3d_device_context_copy_resource(context->wined3d_context, dst, src);
-                wined3d_device_context_flush(context->wined3d_context);
-
-                if (SUCCEEDED(wined3d_device_context_map(context->wined3d_context, dst, 0,
-                        &map_desc, NULL, WINED3D_MAP_READ)))
-                {
-                    BYTE *dst_mem = texture->shared_memory;
-                    const BYTE *src_mem = map_desc.data;
-                    DWORD row_pitch = min(texture->shared_pitch, map_desc.row_pitch);
-                    DWORD y;
-                    for (y = 0; y < texture->desc.Height; ++y)
-                        memcpy(dst_mem + y * texture->shared_pitch, src_mem + y * map_desc.row_pitch, row_pitch);
-                    wined3d_device_context_unmap(context->wined3d_context, dst, 0);
-                    InterlockedIncrement(wine_dxgi_shared_sequence(texture->shared_memory));
-                }
-            }
-        }
-    }
+        d3d11_device_context_write_back(context, texture);
 }
 
 /* The other half: a texture this device opened has its copy of the frame loaded again when the creator has written a
@@ -6874,8 +6879,10 @@ static HRESULT STDMETHODCALLTYPE d3d11_compositor_private_method7(void *iface, I
     ID3D11Texture2D_SetPrivateData(texture, &wine_d3d11_update_rect, 0, NULL);
     /* The update is handed over. XAML does not flush; the compositor reads the texture on its own device, through an NT
      * handle. Windows does not show the update to such a device either (it goes to the compositor some other way), but here
-     * sharing is a write-back to shared memory, which a Flush does. */
-    ID3D11DeviceContext4_Flush(&impl_from_compositor_private(iface)->immediate_context.ID3D11DeviceContext4_iface);
+     * sharing is a write-back to shared memory. A page is drawn in many small updates, one for each run of text: only this
+     * texture is written. */
+    d3d11_device_context_write_back(&impl_from_compositor_private(iface)->immediate_context,
+            unsafe_impl_from_ID3D11Texture2D(texture));
     return S_OK;
 }
 
