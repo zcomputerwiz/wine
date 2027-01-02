@@ -902,8 +902,35 @@ BOOL WINAPI DECLSPEC_HOTPATCH DuplicateHandle( HANDLE source_process, HANDLE sou
 HRESULT WINAPI /* DECLSPEC_HOTPATCH */ GetApplicationRestartSettings( HANDLE process, WCHAR *cmdline,
                                                                       DWORD *size, DWORD *flags )
 {
-    FIXME( "%p, %p, %p, %p)\n", process, cmdline, size, flags );
-    return E_NOTIMPL;
+    const struct { DWORD flags; WCHAR cmdline[1]; } *data;  /* of RegisterApplicationRestart in kernel32 */
+    HRESULT hr = S_OK;
+    DWORD len;
+
+    TRACE( "%p, %p, %p, %p\n", process, cmdline, size, flags );
+
+    if (!process || !size || (!cmdline && *size)) return E_INVALIDARG;
+    if (GetProcessId( process ) != GetCurrentProcessId())
+    {
+        FIXME( "not supported for another process\n" );
+        return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+    }
+
+    RtlAcquirePebLock();
+    if ((data = NtCurrentTeb()->Peb->WerRegistrationData))
+    {
+        len = wcslen( data->cmdline ) + 1;
+        if (cmdline && *size >= len) memcpy( cmdline, data->cmdline, len * sizeof(WCHAR) );
+        else if (cmdline)
+        {
+            if (*size) *cmdline = 0;
+            hr = HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
+        }
+        *size = len;
+        if (flags) *flags = data->flags;
+    }
+    else hr = HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+    RtlReleasePebLock();
+    return hr;
 }
 
 
