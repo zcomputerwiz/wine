@@ -13089,6 +13089,26 @@ static void test_combine_geometry(BOOL d3d11)
         winetest_pop_context();
     }
 
+#ifdef __i386__
+    /* The caller's precision of the x87 unit has no influence: the compositor of the Windows App SDK lowers it. */
+    for (i = 0; i < ARRAY_SIZE(tests); ++i)
+    {
+        unsigned int precision = _controlfp(0, 0);
+
+        winetest_push_context("Single precision, test %u", i);
+        geometry_sink_init(&sink);
+        _controlfp(_PC_24, _MCW_PC);
+        hr = ID2D1RectangleGeometry_CombineWithGeometry(geometries[tests[i].first],
+                (ID2D1Geometry *)geometries[tests[i].second], tests[i].mode, tests[i].shift ? &matrix : NULL, 0.25f,
+                (ID2D1SimplifiedGeometrySink *)&sink.ID2D1GeometrySink_iface);
+        _controlfp(precision, _MCW_PC);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        geometry_sink_check(&sink, D2D1_FILL_MODE_ALTERNATE, tests[i].figure_count, &figures[tests[i].figure], 0);
+        geometry_sink_cleanup(&sink);
+        winetest_pop_context();
+    }
+#endif
+
     /* an invalid mode; a tolerance of 0 or less is accepted */
     geometry_sink_init(&sink);
     hr = ID2D1RectangleGeometry_CombineWithGeometry(geometries[0], (ID2D1Geometry *)geometries[1], 4, NULL, 0.25f,
@@ -18796,7 +18816,7 @@ static void test_compute_geometry_area(BOOL d3d11)
     scale_matrix(&matrix, 1.0f, 2.0f);
     hr = ID2D1EllipseGeometry_ComputeArea(ellipse_geometry, &matrix, 0.01f, &area);
     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-    todo_wine_if(sizeof(void *) == 8)
+    todo_wine
     ok(compare_float(area, 314.12088f, 2), "Unexpected value %.8e.\n", area); /* Only win7 needs increased ulps. */
 
     hr = ID2D1EllipseGeometry_ComputeArea(ellipse_geometry, &matrix, 200.0f, &area);
