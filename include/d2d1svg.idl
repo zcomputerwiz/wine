@@ -1,0 +1,128 @@
+/*
+ * Copyright 2027 WineExplorer contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+import "d2d1_3.idl";
+
+interface ID2D1SvgElement;
+interface ID2D1SvgPaint;
+interface ID2D1SvgPathData;
+interface ID2D1SvgPointCollection;
+interface ID2D1SvgStrokeDashArray;
+
+typedef enum D2D1_SVG_PAINT_TYPE
+{
+    D2D1_SVG_PAINT_TYPE_NONE = 0,
+    D2D1_SVG_PAINT_TYPE_COLOR = 1,
+    D2D1_SVG_PAINT_TYPE_CURRENT_COLOR = 2,
+    D2D1_SVG_PAINT_TYPE_URI = 3,
+    D2D1_SVG_PAINT_TYPE_URI_NONE = 4,
+    D2D1_SVG_PAINT_TYPE_URI_COLOR = 5,
+    D2D1_SVG_PAINT_TYPE_URI_CURRENT_COLOR = 6,
+    D2D1_SVG_PAINT_TYPE_FORCE_DWORD = 0xffffffff
+} D2D1_SVG_PAINT_TYPE;
+
+typedef enum D2D1_SVG_LENGTH_UNITS
+{
+    D2D1_SVG_LENGTH_UNITS_NUMBER = 0,
+    D2D1_SVG_LENGTH_UNITS_PERCENTAGE = 1,
+    D2D1_SVG_LENGTH_UNITS_FORCE_DWORD = 0xffffffff
+} D2D1_SVG_LENGTH_UNITS;
+
+typedef enum D2D1_SVG_PATH_COMMAND
+{
+    D2D1_SVG_PATH_COMMAND_CLOSE_PATH = 0,
+    D2D1_SVG_PATH_COMMAND_MOVE_ABSOLUTE = 1,
+    D2D1_SVG_PATH_COMMAND_MOVE_RELATIVE = 2,
+    D2D1_SVG_PATH_COMMAND_LINE_ABSOLUTE = 3,
+    D2D1_SVG_PATH_COMMAND_LINE_RELATIVE = 4,
+    D2D1_SVG_PATH_COMMAND_CUBIC_ABSOLUTE = 5,
+    D2D1_SVG_PATH_COMMAND_CUBIC_RELATIVE = 6,
+    D2D1_SVG_PATH_COMMAND_QUADRADIC_ABSOLUTE = 7,
+    D2D1_SVG_PATH_COMMAND_QUADRADIC_RELATIVE = 8,
+    D2D1_SVG_PATH_COMMAND_ARC_ABSOLUTE = 9,
+    D2D1_SVG_PATH_COMMAND_ARC_RELATIVE = 10,
+    D2D1_SVG_PATH_COMMAND_HORIZONTAL_ABSOLUTE = 11,
+    D2D1_SVG_PATH_COMMAND_HORIZONTAL_RELATIVE = 12,
+    D2D1_SVG_PATH_COMMAND_VERTICAL_ABSOLUTE = 13,
+    D2D1_SVG_PATH_COMMAND_VERTICAL_RELATIVE = 14,
+    D2D1_SVG_PATH_COMMAND_CUBIC_SMOOTH_ABSOLUTE = 15,
+    D2D1_SVG_PATH_COMMAND_CUBIC_SMOOTH_RELATIVE = 16,
+    D2D1_SVG_PATH_COMMAND_QUADRADIC_SMOOTH_ABSOLUTE = 17,
+    D2D1_SVG_PATH_COMMAND_QUADRADIC_SMOOTH_RELATIVE = 18,
+    D2D1_SVG_PATH_COMMAND_FORCE_DWORD = 0xffffffff
+} D2D1_SVG_PATH_COMMAND;
+
+typedef struct D2D1_SVG_LENGTH
+{
+    FLOAT value;
+    D2D1_SVG_LENGTH_UNITS units;
+} D2D1_SVG_LENGTH;
+
+[
+    object,
+    uuid(86b88e4d-afa4-4d7b-88e4-68a51c4a0aec),
+    local,
+]
+interface ID2D1SvgDocument : ID2D1Resource
+{
+    HRESULT SetViewportSize(
+        [in] D2D1_SIZE_F viewport_size
+    );
+    D2D1_SIZE_F GetViewportSize();
+    HRESULT SetRoot(
+        [in, optional] ID2D1SvgElement *root
+    );
+    void GetRoot(
+        [out] ID2D1SvgElement **root
+    );
+    HRESULT FindElementById(
+        [in] const WCHAR *id,
+        [out] ID2D1SvgElement **element
+    );
+    HRESULT Serialize(
+        [in] IStream *output_xml_stream,
+        [in, optional] ID2D1SvgElement *subtree
+    );
+    HRESULT Deserialize(
+        [in] IStream *input_xml_stream,
+        [out] ID2D1SvgElement **subtree
+    );
+    HRESULT CreatePaint(
+        [in] D2D1_SVG_PAINT_TYPE paint_type,
+        [in, optional] const D2D1_COLOR_F *color,
+        [in, optional] const WCHAR *id,
+        [out] ID2D1SvgPaint **paint
+    );
+    HRESULT CreateStrokeDashArray(
+        [in, optional] const D2D1_SVG_LENGTH *dashes,
+        [in] UINT32 dashes_count,
+        [out] ID2D1SvgStrokeDashArray **stroke_dash_array
+    );
+    HRESULT CreatePointCollection(
+        [in, optional] const D2D1_POINT_2F *points,
+        [in] UINT32 points_count,
+        [out] ID2D1SvgPointCollection **point_collection
+    );
+    HRESULT CreatePathData(
+        [in, optional] const FLOAT *segment_data,
+        [in] UINT32 segment_data_count,
+        [in, optional] const D2D1_SVG_PATH_COMMAND *commands,
+        [in] UINT32 commands_count,
+        [out] ID2D1SvgPathData **path_data
+    );
+}

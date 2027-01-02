@@ -29,6 +29,7 @@
 #include <math.h>
 #define COBJMACROS
 #include "d2d1_3.h"
+#include "d2d1svg.h"
 #include "d2d1effectauthor.h"
 #include "d3d11_1.h"
 #ifdef D2D1_INIT_GUID
@@ -697,6 +698,10 @@ struct d2d_geometry_realization
     ID2D1StrokeStyle *stroke_style;
     float stroke_width;
 };
+
+HRESULT d2d_svg_document_create(ID2D1Factory *factory, IStream *stream, D2D1_SIZE_F viewport_size,
+        ID2D1SvgDocument **document);
+void d2d_svg_document_draw(ID2D1SvgDocument *document, ID2D1DeviceContext *context);
 
 HRESULT d2d_geometry_realization_init(struct d2d_geometry_realization *realization,
         ID2D1Factory *factory, ID2D1Geometry *geometry);
