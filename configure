@@ -1283,6 +1283,7 @@ enable_mfmp4srcsnk
 enable_mfplat
 enable_mfplay
 enable_mfreadwrite
+enable_mfsensorgroup
 enable_mfsrcsnk
 enable_mfwmaaec
 enable_mgmtapi
@@ -22546,6 +22547,7 @@ wine_fn_config_makefile dlls/mfplay enable_mfplay
 wine_fn_config_makefile dlls/mfplay/tests enable_tests
 wine_fn_config_makefile dlls/mfreadwrite enable_mfreadwrite
 wine_fn_config_makefile dlls/mfreadwrite/tests enable_tests
+wine_fn_config_makefile dlls/mfsensorgroup enable_mfsensorgroup
 wine_fn_config_makefile dlls/mfsrcsnk enable_mfsrcsnk
 wine_fn_config_makefile dlls/mfsrcsnk/tests enable_tests
 wine_fn_config_makefile dlls/mfwmaaec enable_mfwmaaec

@@ -2756,6 +2756,25 @@ LONG WINAPI ParseApplicationUserModelId( const WCHAR *aumid, UINT32 *family_leng
 }
 
 /***********************************************************************
+ *         FormatApplicationUserModelId   (kernelbase.@)
+ */
+LONG WINAPI FormatApplicationUserModelId( const WCHAR *family, const WCHAR *app, UINT32 *length, WCHAR *aumid )
+{
+    UINT32 capacity;
+
+    TRACE( "(%s %s %p %p)\n", debugstr_w( family ), debugstr_w( app ), length, aumid );
+
+    if (!length || (!aumid && *length) || !package_family_is_valid( family ) || !app || !*app ||
+        wcslen( app ) >= PACKAGE_RELATIVE_APPLICATION_ID_MAX_LENGTH)
+        return ERROR_INVALID_PARAMETER;
+    capacity = *length;
+    *length = wcslen( family ) + 1 + wcslen( app ) + 1;
+    if (!aumid || capacity < *length) return ERROR_INSUFFICIENT_BUFFER;
+    swprintf( aumid, capacity, L"%s!%s", family, app );
+    return ERROR_SUCCESS;
+}
+
+/***********************************************************************
  *         GetApplicationUserModelId   (kernelbase.@)
  */
 LONG WINAPI GetApplicationUserModelId( HANDLE process, UINT32 *length, WCHAR *aumid )

@@ -37,6 +37,7 @@ typedef enum EFFECTIVE_POWER_MODE
 typedef void WINAPI EFFECTIVE_POWER_MODE_CALLBACK(EFFECTIVE_POWER_MODE mode, void *context);
 
 HRESULT WINAPI PowerRegisterForEffectivePowerModeNotifications(ULONG, EFFECTIVE_POWER_MODE_CALLBACK*, void*, void**);
+HRESULT WINAPI PowerUnregisterFromEffectivePowerModeNotifications(void*);
 
 #ifdef __cplusplus
 }

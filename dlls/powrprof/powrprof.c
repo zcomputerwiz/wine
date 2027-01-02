@@ -297,6 +297,12 @@ DWORD WINAPI PowerSetActiveScheme(HKEY UserRootPowerKey, GUID *polguid)
    return ERROR_SUCCESS;
 }
 
+DWORD WINAPI PowerReadACValue(HKEY key, const GUID *scheme, const GUID *subgroup, const GUID *setting, ULONG *type, BYTE *buffer, DWORD *size)
+{
+   FIXME("(%p,%s,%s,%s,%p,%p,%p) stub!\n", key, debugstr_guid(scheme), debugstr_guid(subgroup), debugstr_guid(setting), type, buffer, size);
+   return ERROR_CALL_NOT_IMPLEMENTED;
+}
+
 DWORD WINAPI PowerReadDCValue(HKEY RootPowerKey, const GUID *Scheme, const GUID *SubGroup, const GUID *PowerSettings, PULONG Type, PUCHAR Buffer, DWORD *BufferSize)
 {
    FIXME("(%p,%s,%s,%s,%p,%p,%p) stub!\n", RootPowerKey, debugstr_guid(Scheme), debugstr_guid(SubGroup), debugstr_guid(PowerSettings), Type, Buffer, BufferSize);
@@ -372,6 +378,12 @@ DWORD WINAPI PowerWriteACValueIndex(HKEY key, const GUID *scheme, const GUID *su
 HRESULT WINAPI PowerRegisterForEffectivePowerModeNotifications(ULONG version, EFFECTIVE_POWER_MODE_CALLBACK *callback, void *context, void **handle)
 {
     FIXME("(%lu,%p,%p,%p) stub!\n", version, callback, context, handle);
+    return E_NOTIMPL;
+}
+
+HRESULT WINAPI PowerUnregisterFromEffectivePowerModeNotifications(void *handle)
+{
+    FIXME("(%p) stub!\n", handle);
     return E_NOTIMPL;
 }
 

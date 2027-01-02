@@ -8,7 +8,7 @@
 @ stub WinUsb_GetOverlappedResult
 @ stub WinUsb_GetPipePolicy
 @ stub WinUsb_GetPowerPolicy
-@ stub WinUsb_Initialize
+@ stdcall WinUsb_Initialize(ptr ptr)
 @ stub WinUsb_ParseConfigurationDescriptor
 @ stub WinUsb_ParseDescriptors
 @ stub WinUsb_QueryDeviceInformation

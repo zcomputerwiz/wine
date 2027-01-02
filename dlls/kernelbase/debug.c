@@ -907,6 +907,76 @@ HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerUnregisterRuntimeExceptionModule( cons
 
 
 /***********************************************************************
+ *         WerRegisterAdditionalProcess   (kernelbase.@)
+ */
+HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerRegisterAdditionalProcess( DWORD pid, DWORD tid )
+{
+    FIXME( "(%lu, %lu) stub\n", pid, tid );
+    return S_OK;
+}
+
+
+/***********************************************************************
+ *         WerRegisterAppLocalDump   (kernelbase.@)
+ */
+HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerRegisterAppLocalDump( const WCHAR *path )
+{
+    FIXME( "(%s) stub\n", debugstr_w(path) );
+    return S_OK;
+}
+
+
+/***********************************************************************
+ *         WerRegisterExcludedMemoryBlock   (kernelbase.@)
+ */
+HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerRegisterExcludedMemoryBlock( const void *block, DWORD size )
+{
+    FIXME( "(%p, %lu) stub\n", block, size );
+    return S_OK;
+}
+
+
+/***********************************************************************
+ *         WerSetMaxProcessHoldMilliseconds   (kernelbase.@)
+ */
+HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerSetMaxProcessHoldMilliseconds( DWORD timeout )
+{
+    FIXME( "(%lu) stub\n", timeout );
+    return S_OK;
+}
+
+
+/***********************************************************************
+ *         WerUnregisterAdditionalProcess   (kernelbase.@)
+ */
+HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerUnregisterAdditionalProcess( DWORD pid )
+{
+    FIXME( "(%lu) stub\n", pid );
+    return S_OK;
+}
+
+
+/***********************************************************************
+ *         WerUnregisterAppLocalDump   (kernelbase.@)
+ */
+HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerUnregisterAppLocalDump( void )
+{
+    FIXME( "() stub\n" );
+    return S_OK;
+}
+
+
+/***********************************************************************
+ *         WerUnregisterExcludedMemoryBlock   (kernelbase.@)
+ */
+HRESULT WINAPI /* DECLSPEC_HOTPATCH */ WerUnregisterExcludedMemoryBlock( const void *block )
+{
+    FIXME( "(%p) stub\n", block );
+    return S_OK;
+}
+
+
+/***********************************************************************
  * psapi functions
  ***********************************************************************/
 
