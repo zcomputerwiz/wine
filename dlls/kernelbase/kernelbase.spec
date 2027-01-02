@@ -1840,3 +1840,5 @@
 
 # Wine internal: ntdll calls it once the process's DLLs are attached (BNPAD-23)
 @ stdcall -private __wine_package_process_start()
+# the package manager asks it (appxdeploymentclient)
+@ stdcall -private __wine_package_full_names()

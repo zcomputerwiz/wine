@@ -42,13 +42,30 @@ typedef IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress async_op
 HRESULT async_deployment_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback, async_operation **out );
 void async_deployment_report( async_operation *operation, UINT32 percentage );
 
-/* stage.c: install the package a file Uri names with wexappx, on a thread pool thread; stage: other versions stay beside it */
+/* stage.c: install the package a file Uri names with wexappx, on a thread pool thread; stage: it is staged only */
 HRESULT start_install( IUriRuntimeClass *uri, IIterable_Uri *dependencies, DeploymentOptions options, BOOL stage, async_operation **out );
+HRESULT start_register( HSTRING full_name, DeploymentOptions options, async_operation **out );
 
 HRESULT start_provision( HSTRING family_name, async_operation **out );
 
+/* find.c: the packages of kernelbase as objects of windows.applicationmodel */
+struct package_search
+{
+    BOOL all_users;         /* else those of the user sid, the caller for an empty one */
+    HSTRING sid;
+    BOOL by_family, by_name;
+    HSTRING family;         /* with by_family */
+    HSTRING name, publisher;    /* with by_name */
+    PackageTypes types;
+};
+HRESULT find_packages( const struct package_search *search, IIterable_Package **packages );
+HRESULT find_package( BOOL all_users, HSTRING sid, HSTRING full_name, IPackage **package );
+
 #ifndef PACKAGE_FAMILY_NAME_MAX_LENGTH
 #define PACKAGE_FAMILY_NAME_MAX_LENGTH 64
+#endif
+#ifndef PACKAGE_FULL_NAME_MAX_LENGTH
+#define PACKAGE_FULL_NAME_MAX_LENGTH 127
 #endif
 
 extern IActivationFactory *package_manager_factory;

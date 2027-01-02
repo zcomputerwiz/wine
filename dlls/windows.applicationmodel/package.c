@@ -25,6 +25,8 @@
 #include "roapi.h"
 #include "asyncinfo.h"
 #include "initguid.h"
+#define WIDL_using_Windows_Management_Deployment
+#include "windows.management.deployment.h"     /* IVector<Package> */
 #include "xmllite.h"
 #include "shlwapi.h"
 
@@ -379,11 +381,106 @@ static const struct IStorageItemVtbl storage_item_vtbl =
     storage_item_IsOfType,
 };
 
+/* what is known of a package, as it was when its object was made: it stays right when the package is updated or removed */
+struct package_data
+{
+    LONG ref;
+    BOOL current;           /* the package of the process */
+    PACKAGE_ID *id;
+    WCHAR *full_name;
+    WCHAR *family_name;
+    WCHAR *publisher;       /* may be NULL */
+    WCHAR *root;
+};
+
+static void package_data_release( struct package_data *data )
+{
+    if (!data || InterlockedDecrement( &data->ref )) return;
+    free( data->id );
+    free( data->full_name );
+    free( data->family_name );
+    free( data->publisher );
+    free( data->root );
+    free( data );
+}
+
+static struct package_data *package_data_addref( struct package_data *data )
+{
+    if (data) InterlockedIncrement( &data->ref );
+    return data;
+}
+
+/* the PACKAGE_INFO structures of a package, or with direct of those it depends on; NULL when there are none */
+static PACKAGE_INFO *package_infos( const WCHAR *full_name, BOOL direct, UINT32 *count )
+{
+    const UINT32 flags = direct ? PACKAGE_FILTER_DIRECT : PACKAGE_FILTER_HEAD;
+    PACKAGE_INFO_REFERENCE reference;
+    PACKAGE_INFO *infos = NULL;
+    UINT32 length = 0;
+
+    *count = 0;
+    if (OpenPackageInfoByFullName( full_name, 0, &reference )) return NULL;
+    if (GetPackageInfo( reference, flags, &length, NULL, count ) == ERROR_INSUFFICIENT_BUFFER && (infos = malloc( length )) &&
+        GetPackageInfo( reference, flags, &length, (BYTE *)infos, count ))
+    {
+        free( infos );
+        infos = NULL;
+    }
+    ClosePackageInfo( reference );
+    if (!infos) *count = 0;
+    return infos;
+}
+
+/* of an installed package, or with NULL of the package of the process */
+static HRESULT package_data_create( const WCHAR *full_name, struct package_data **out )
+{
+    WCHAR name[PACKAGE_FULL_NAME_MAX_LENGTH + 1], family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], root[MAX_PATH];
+    UINT32 name_length = ARRAY_SIZE(name), family_length = ARRAY_SIZE(family), root_length = ARRAY_SIZE(root), length = 0, count;
+    struct package_data *data;
+    PACKAGE_INFO *info;
+    LONG error;
+
+    *out = NULL;
+    if (full_name) error = GetPackagePathByFullName( full_name, &root_length, root );
+    else if (!(error = GetCurrentPackageFullName( &name_length, name ))) error = GetCurrentPackagePath( &root_length, root );
+    if (error) return HRESULT_FROM_WIN32( error );
+    if (!full_name) full_name = name;
+    if ((error = PackageFamilyNameFromFullName( full_name, &family_length, family ))) return HRESULT_FROM_WIN32( error );
+    if ((error = PackageIdFromFullName( full_name, 0, &length, NULL )) != ERROR_INSUFFICIENT_BUFFER)
+        return HRESULT_FROM_WIN32( error ? error : ERROR_INVALID_DATA );
+
+    if (!(data = calloc( 1, sizeof(*data) ))) return E_OUTOFMEMORY;
+    data->ref = 1;
+    data->current = full_name == name;
+    data->full_name = wcsdup( full_name );
+    data->family_name = wcsdup( family );
+    data->root = wcsdup( root );
+    if (!(data->id = malloc( length )) || !data->full_name || !data->family_name || !data->root)
+    {
+        package_data_release( data );
+        return E_OUTOFMEMORY;
+    }
+    if ((error = PackageIdFromFullName( full_name, 0, &length, (BYTE *)data->id )))
+    {
+        package_data_release( data );
+        return HRESULT_FROM_WIN32( error );
+    }
+    /* the full name has only the hash of the publisher */
+    if ((info = package_infos( full_name, FALSE, &count )))
+    {
+        if (count && info->packageId.publisher) data->publisher = wcsdup( info->packageId.publisher );
+        free( info );
+    }
+    *out = data;
+    return S_OK;
+}
+
 struct package
 {
     IPackage IPackage_iface;
     IPackage2 IPackage2_iface;
     LONG ref;
+    struct package_data *data;  /* NULL for a process without a package */
 };
 
 static inline struct package *impl_from_IPackage( IPackage *iface )
@@ -434,7 +531,11 @@ static ULONG WINAPI package_Release( IPackage *iface )
 
     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
 
-    if (!ref) free( impl );
+    if (!ref)
+    {
+        package_data_release( impl->data );
+        free( impl );
+    }
     return ref;
 }
 
@@ -446,24 +547,22 @@ static HRESULT WINAPI package_GetIids( IPackage *iface, ULONG *iid_count, IID **
 
 static HRESULT WINAPI package_GetRuntimeClassName( IPackage *iface, HSTRING *class_name )
 {
-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
-    return E_NOTIMPL;
+    return WindowsCreateString( RuntimeClass_Windows_ApplicationModel_Package,
+                                wcslen( RuntimeClass_Windows_ApplicationModel_Package ), class_name );
 }
 
 static HRESULT WINAPI package_GetTrustLevel( IPackage *iface, TrustLevel *trust_level )
 {
-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
-    return E_NOTIMPL;
+    *trust_level = BaseTrust;
+    return S_OK;
 }
 
-/* PackageId of the package of the process, from the package identity of kernelbase (WineExplorer UWP U1.6) */
+/* PackageId, from the package identity of kernelbase (WineExplorer UWP U1.6) */
 struct package_id
 {
     IPackageId IPackageId_iface;
     LONG ref;
-    PACKAGE_ID *id;     /* in the buffer of GetCurrentPackageId */
-    WCHAR *full_name;
-    WCHAR *family_name;
+    struct package_data *data;
 };
 
 static inline struct package_id *impl_from_IPackageId( IPackageId *iface )
@@ -497,9 +596,7 @@ static ULONG WINAPI package_id_Release( IPackageId *iface )
 
     if (!ref)
     {
-        free( impl->id );
-        free( impl->full_name );
-        free( impl->family_name );
+        package_data_release( impl->data );
         free( impl );
     }
     return ref;
@@ -531,12 +628,12 @@ static HRESULT package_id_string( const WCHAR *text, HSTRING *value )
 
 static HRESULT WINAPI package_id_get_Name( IPackageId *iface, HSTRING *value )
 {
-    return package_id_string( impl_from_IPackageId( iface )->id->name, value );
+    return package_id_string( impl_from_IPackageId( iface )->data->id->name, value );
 }
 
 static HRESULT WINAPI package_id_get_Version( IPackageId *iface, PackageVersion *value )
 {
-    PACKAGE_ID *id = impl_from_IPackageId( iface )->id;
+    PACKAGE_ID *id = impl_from_IPackageId( iface )->data->id;
 
     if (!value) return E_POINTER;
     value->Major = id->version.Major;
@@ -550,33 +647,33 @@ static HRESULT WINAPI package_id_get_Architecture( IPackageId *iface, __x_ABI_CW
 {
     if (!value) return E_POINTER;
     /* both use the numbers of PROCESSOR_ARCHITECTURE_* (x86 0, arm 5, x64 9, neutral 11, arm64 12) */
-    *value = impl_from_IPackageId( iface )->id->processorArchitecture;
+    *value = impl_from_IPackageId( iface )->data->id->processorArchitecture;
     return S_OK;
 }
 
 static HRESULT WINAPI package_id_get_ResourceId( IPackageId *iface, HSTRING *value )
 {
-    return package_id_string( impl_from_IPackageId( iface )->id->resourceId, value );
+    return package_id_string( impl_from_IPackageId( iface )->data->id->resourceId, value );
 }
 
 static HRESULT WINAPI package_id_get_Publisher( IPackageId *iface, HSTRING *value )
 {
-    return package_id_string( impl_from_IPackageId( iface )->id->publisher, value );
+    return package_id_string( impl_from_IPackageId( iface )->data->publisher, value );
 }
 
 static HRESULT WINAPI package_id_get_PublisherId( IPackageId *iface, HSTRING *value )
 {
-    return package_id_string( impl_from_IPackageId( iface )->id->publisherId, value );
+    return package_id_string( impl_from_IPackageId( iface )->data->id->publisherId, value );
 }
 
 static HRESULT WINAPI package_id_get_FullName( IPackageId *iface, HSTRING *value )
 {
-    return package_id_string( impl_from_IPackageId( iface )->full_name, value );
+    return package_id_string( impl_from_IPackageId( iface )->data->full_name, value );
 }
 
 static HRESULT WINAPI package_id_get_FamilyName( IPackageId *iface, HSTRING *value )
 {
-    return package_id_string( impl_from_IPackageId( iface )->family_name, value );
+    return package_id_string( impl_from_IPackageId( iface )->data->family_name, value );
 }
 
 static const struct IPackageIdVtbl package_id_vtbl =
@@ -599,52 +696,27 @@ static const struct IPackageIdVtbl package_id_vtbl =
     package_id_get_FamilyName,
 };
 
-/* a string of a package API that takes a length and a buffer */
-static WCHAR *package_api_string( LONG (WINAPI *get)( UINT32 *, WCHAR * ) )
-{
-    UINT32 length = 0;
-    WCHAR *text;
-
-    if (get( &length, NULL ) != ERROR_INSUFFICIENT_BUFFER || !(text = malloc( length * sizeof(WCHAR) ))) return NULL;
-    if (get( &length, text )) { free( text ); return NULL; }
-    return text;
-}
-
 static HRESULT WINAPI package_get_Id( IPackage *iface, IPackageId **value )
 {
+    struct package *package = impl_from_IPackage( iface );
     struct package_id *impl;
-    UINT32 length = 0;
-    LONG error;
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
     if (!value) return E_POINTER;
     *value = NULL;
-    if ((error = GetCurrentPackageId( &length, NULL )) != ERROR_INSUFFICIENT_BUFFER)
-        return HRESULT_FROM_WIN32( error == ERROR_SUCCESS ? ERROR_INVALID_DATA : error );
+    if (!package->data) return HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE );
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->IPackageId_iface.lpVtbl = &package_id_vtbl;
     impl->ref = 1;
-    if (!(impl->id = malloc( length )))
-    {
-        free( impl );
-        return E_OUTOFMEMORY;
-    }
-    if ((error = GetCurrentPackageId( &length, (BYTE *)impl->id )))
-    {
-        free( impl->id );
-        free( impl );
-        return HRESULT_FROM_WIN32( error );
-    }
-    impl->full_name = package_api_string( GetCurrentPackageFullName );
-    impl->family_name = package_api_string( GetCurrentPackageFamilyName );
+    impl->data = package_data_addref( package->data );
     *value = &impl->IPackageId_iface;
     return S_OK;
 }
 
-/* a StorageFolder of Windows.Storage for the folder of the program, so that the install location has every
- * StorageFolder method (opening the package's files, IStorageItem2); NULL if it cannot be made */
-static IStorageFolder *storage_folder_of_program(void)
+/* a StorageFolder of Windows.Storage for the folder of a package, or with NULL of the program, so that the install location
+ * has every StorageFolder method (opening the package's files, IStorageItem2); NULL if it cannot be made */
+static IStorageFolder *storage_folder_create( const WCHAR *root )
 {
     IAsyncOperation_StorageFolder *operation;
     IStorageFolderStatics *statics;
@@ -656,13 +728,17 @@ static IStorageFolder *storage_folder_of_program(void)
     HSTRING name, path;
     HRESULT hr;
 
-    if (!GetModuleFileNameW( NULL, buffer, MAX_PATH ) || FAILED(PathCchRemoveFileSpec( buffer, ARRAY_SIZE(buffer) )))
-        return NULL;
+    if (!root)
+    {
+        if (!GetModuleFileNameW( NULL, buffer, MAX_PATH ) || FAILED(PathCchRemoveFileSpec( buffer, ARRAY_SIZE(buffer) )))
+            return NULL;
+        root = buffer;
+    }
     if (FAILED(WindowsCreateString( L"Windows.Storage.StorageFolder", 29, &name ))) return NULL;
     hr = RoGetActivationFactory( name, &IID_IStorageFolderStatics, (void **)&statics );
     WindowsDeleteString( name );
     if (FAILED(hr)) return NULL;
-    if (SUCCEEDED(hr = WindowsCreateString( buffer, wcslen( buffer ), &path )))
+    if (SUCCEEDED(hr = WindowsCreateString( root, wcslen( root ), &path )))
     {
         hr = IStorageFolderStatics_GetFolderFromPathAsync( statics, path, &operation );
         WindowsDeleteString( path );
@@ -682,12 +758,14 @@ static IStorageFolder *storage_folder_of_program(void)
 
 static HRESULT WINAPI package_get_InstalledLocation( IPackage *iface, IStorageFolder **value )
 {
+    struct package_data *data = impl_from_IPackage( iface )->data;
     struct storage_folder *impl;
 
     TRACE( "iface %p, value %p\n", iface, value );
 
     if (!value) return E_INVALIDARG;
-    if ((*value = storage_folder_of_program())) return S_OK;
+    if ((*value = storage_folder_create( data ? data->root : NULL ))) return S_OK;
+    if (data && !data->current) return HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND );
     WARN( "no Windows.Storage folder, returning the minimal one.\n" );
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
 
@@ -700,42 +778,11 @@ static HRESULT WINAPI package_get_InstalledLocation( IPackage *iface, IStorageFo
     return S_OK;
 }
 
-static HRESULT WINAPI package_get_IsFramework( IPackage *iface, boolean *value )
-{
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI package_get_Dependencies( IPackage *iface, IVectorView_Package **value )
-{
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
-}
-
-static const struct IPackageVtbl package_vtbl =
-{
-    package_QueryInterface,
-    package_AddRef,
-    package_Release,
-    /* IInspectable methods */
-    package_GetIids,
-    package_GetRuntimeClassName,
-    package_GetTrustLevel,
-    /* IPackage methods */
-    package_get_Id,
-    package_get_InstalledLocation,
-    package_get_IsFramework,
-    package_get_Dependencies,
-};
-
-DEFINE_IINSPECTABLE( package2, IPackage2, struct package, IPackage_iface )
-
-/* The text of Package/Properties/<name> in the manifest of the package of the process, or NULL */
-static WCHAR *manifest_property( const WCHAR *name )
+/* The text of Package/Properties/<name> in the manifest of a package, or NULL */
+static WCHAR *manifest_property( const struct package_data *data, const WCHAR *name )
 {
     const WCHAR *names[3] = { L"Package", L"Properties", name };
     WCHAR path[MAX_PATH + 32], *ret = NULL;
-    UINT32 length = MAX_PATH;
     IXmlReader *reader = NULL;
     IStream *stream = NULL;
     const WCHAR *local, *text;
@@ -743,8 +790,7 @@ static WCHAR *manifest_property( const WCHAR *name )
     XmlNodeType type;
     BOOL matched;
 
-    if (GetCurrentPackagePath( &length, path )) return NULL;
-    wcscat( path, L"\\AppxManifest.xml" );
+    if (!data || swprintf( path, ARRAY_SIZE(path), L"%s\\AppxManifest.xml", data->root ) < 0) return NULL;
     if (FAILED(SHCreateStreamOnFileEx( path, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, NULL, &stream ))) return NULL;
     if (SUCCEEDED(CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL )) &&
         SUCCEEDED(IXmlReader_SetInput( reader, (IUnknown *)stream )))
@@ -779,16 +825,90 @@ static WCHAR *manifest_property( const WCHAR *name )
     return ret;
 }
 
-/* A string property of the manifest, with an ms-resource name resolved; a package without it gives an empty string */
-static HRESULT package2_manifest_string( const WCHAR *name, HSTRING *value )
+static BOOL manifest_flag( const struct package_data *data, const WCHAR *name )
 {
+    WCHAR *text = manifest_property( data, name );
+    BOOL ret = text && (!wcscmp( text, L"true" ) || !wcscmp( text, L"1" ));
+
+    free( text );
+    return ret;
+}
+
+static HRESULT WINAPI package_get_IsFramework( IPackage *iface, boolean *value )
+{
+    TRACE( "iface %p, value %p.\n", iface, value );
+    if (!value) return E_POINTER;
+    *value = manifest_flag( impl_from_IPackage( iface )->data, L"Framework" );
+    return S_OK;
+}
+
+static HRESULT package_create( struct package_data *data, IPackage **out );
+
+/* the direct ones that are installed. Windows adds the resource packages of a bundle, which are no packages of their own here. */
+static HRESULT WINAPI package_get_Dependencies( IPackage *iface, IVectorView_Package **value )
+{
+    static const struct vector_iids iids =
+    {
+        &IID_IIterable_Package, &IID_IIterator_Package, &IID_IVector_Package, &IID_IVectorView_Package,
+    };
+    struct package_data *data = impl_from_IPackage( iface )->data, *other;
+    IVectorView_IInspectable *view;
+    IVector_IInspectable *vector;
+    PACKAGE_INFO *infos = NULL;
+    UINT32 count = 0, i;
+    IPackage *package;
+    HRESULT hr;
+
+    TRACE( "iface %p, value %p.\n", iface, value );
+
+    if (!value) return E_POINTER;
+    *value = NULL;
+    if (FAILED(hr = vector_inspectable_create( &iids, &vector ))) return hr;
+    if (data) infos = package_infos( data->full_name, TRUE, &count );
+    for (i = 0; i < count && SUCCEEDED(hr); i++)
+    {
+        if (FAILED(package_data_create( infos[i].packageFullName, &other ))) continue;
+        hr = package_create( other, &package );
+        package_data_release( other );
+        if (FAILED(hr)) break;
+        hr = IVector_IInspectable_Append( vector, (IInspectable *)package );
+        IPackage_Release( package );
+    }
+    free( infos );
+    if (SUCCEEDED(hr) && SUCCEEDED(hr = IVector_IInspectable_GetView( vector, &view ))) *value = (IVectorView_Package *)view;
+    IVector_IInspectable_Release( vector );
+    return hr;
+}
+
+static const struct IPackageVtbl package_vtbl =
+{
+    package_QueryInterface,
+    package_AddRef,
+    package_Release,
+    /* IInspectable methods */
+    package_GetIids,
+    package_GetRuntimeClassName,
+    package_GetTrustLevel,
+    /* IPackage methods */
+    package_get_Id,
+    package_get_InstalledLocation,
+    package_get_IsFramework,
+    package_get_Dependencies,
+};
+
+DEFINE_IINSPECTABLE( package2, IPackage2, struct package, IPackage_iface )
+
+/* A string property of the manifest, with an ms-resource name resolved; a package without it gives an empty string */
+static HRESULT package2_manifest_string( IPackage2 *iface, const WCHAR *name, HSTRING *value )
+{
+    struct package_data *data = impl_from_IPackage2( iface )->data;
     WCHAR *text;
     HRESULT hr;
 
     if (!value) return E_POINTER;
     *value = NULL;
-    if (!(text = manifest_property( name ))) return S_OK;
-    hr = resource_manifest_string( text, value );
+    if (!(text = manifest_property( data, name ))) return S_OK;
+    hr = data->current ? resource_manifest_string( text, value ) : resource_package_string( data->root, text, value );
     TRACE( "%s %s -> %s, hr %#lx.\n", debugstr_w( name ), debugstr_w( text ), debugstr_hstring( *value ), hr );
     free( text );
     return hr;
@@ -799,19 +919,19 @@ static HRESULT package2_manifest_string( const WCHAR *name, HSTRING *value )
 static HRESULT WINAPI package2_get_DisplayName( IPackage2 *iface, HSTRING *value )
 {
     TRACE( "iface %p, value %p.\n", iface, value );
-    return package2_manifest_string( L"DisplayName", value );
+    return package2_manifest_string( iface, L"DisplayName", value );
 }
 
 static HRESULT WINAPI package2_get_PublisherDisplayName( IPackage2 *iface, HSTRING *value )
 {
     TRACE( "iface %p, value %p.\n", iface, value );
-    return package2_manifest_string( L"PublisherDisplayName", value );
+    return package2_manifest_string( iface, L"PublisherDisplayName", value );
 }
 
 static HRESULT WINAPI package2_get_Description( IPackage2 *iface, HSTRING *value )
 {
     TRACE( "iface %p, value %p.\n", iface, value );
-    return package2_manifest_string( L"Description", value );
+    return package2_manifest_string( iface, L"Description", value );
 }
 
 /* Measured on Windows 11: a file:/// URI (percent-encoded, forward slashes, the case on disk) of the file that exists for the
@@ -869,24 +989,58 @@ static const struct IPackage2Vtbl package2_vtbl =
     package2_get_IsDevelopmentMode,
 };
 
+static HRESULT package_create( struct package_data *data, IPackage **out )
+{
+    struct package *impl;
+
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    impl->IPackage_iface.lpVtbl = &package_vtbl;
+    impl->IPackage2_iface.lpVtbl = &package2_vtbl;
+    impl->ref = 1;
+    impl->data = package_data_addref( data );
+
+    *out = &impl->IPackage_iface;
+    TRACE( "created IPackage %p for %s.\n", *out, debugstr_w( data ? data->full_name : NULL ) );
+    return S_OK;
+}
+
+/***********************************************************************
+ *         WexPackageCreate   (windows.applicationmodel.@)
+ *
+ * For the package manager (appxdeploymentclient): the object of an installed package.
+ */
+HRESULT WINAPI WexPackageCreate( const WCHAR *full_name, IPackage **package )
+{
+    struct package_data *data;
+    HRESULT hr;
+
+    TRACE( "full_name %s, package %p.\n", debugstr_w( full_name ), package );
+
+    *package = NULL;
+    if (!full_name) return E_INVALIDARG;
+    if (FAILED(hr = package_data_create( full_name, &data ))) return hr;
+    hr = package_create( data, package );
+    package_data_release( data );
+    return hr;
+}
+
 DEFINE_IINSPECTABLE( package_statics, IPackageStatics, struct package_statics, IActivationFactory_iface )
 
 static HRESULT WINAPI package_statics_get_Current( IPackageStatics *iface, IPackage **value )
 {
-    struct package *impl;
+    static struct package_data *current;    /* a process keeps its package: read once */
+    struct package_data *data;
 
     TRACE( "iface %p, value %p\n", iface, value );
 
     if (!value) return E_INVALIDARG;
-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
-
-    impl->IPackage_iface.lpVtbl = &package_vtbl;
-    impl->IPackage2_iface.lpVtbl = &package2_vtbl;
-    impl->ref = 1;
-
-    *value = &impl->IPackage_iface;
-    TRACE( "created IPackage %p.\n", *value );
-    return S_OK;
+    if (!(data = ReadPointerAcquire( (void **)&current )) && SUCCEEDED(package_data_create( NULL, &data )) &&
+        InterlockedCompareExchangePointer( (void **)&current, data, NULL ))
+    {
+        package_data_release( data );
+        data = current;
+    }
+    return package_create( data, value );
 }
 
 static const struct IPackageStaticsVtbl package_statics_vtbl =
