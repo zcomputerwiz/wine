@@ -802,7 +802,7 @@ static void _check_txgetnaturalsize(HRESULT res, LONG width, LONG height, HDC hd
     expected_width = expected_rect.right - expected_rect.left;
     expected_height = expected_rect.bottom - expected_rect.top;
     ok_(__FILE__,line)(res == S_OK, "ITextServices_TxGetNaturalSize failed: 0x%08lx.\n", res);
-    todo_wine ok_(__FILE__,line)(width >= expected_width && width <= expected_width + 1,
+    ok_(__FILE__,line)(width >= expected_width && width <= expected_width + 1,
                        "got wrong width: %ld, expected: %ld {+1}.\n", width, expected_width);
     ok_(__FILE__,line)(height == expected_height, "got wrong height: %ld, expected: %ld.\n",
                        height, expected_height);

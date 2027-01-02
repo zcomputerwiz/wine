@@ -84,15 +84,19 @@ static void teardown(void)
         IEnumBackgroundCopyJobs_Release(test_enumJobsB);
     test_enumJobsB = NULL;
     if (test_jobB)
+    {
         IBackgroundCopyJob_Cancel(test_jobB);
         IBackgroundCopyJob_Release(test_jobB);
+    }
     test_jobB = NULL;
     if (test_enumJobsA)
         IEnumBackgroundCopyJobs_Release(test_enumJobsA);
     test_enumJobsA = NULL;
     if (test_jobA)
+    {
         IBackgroundCopyJob_Cancel(test_jobA);
         IBackgroundCopyJob_Release(test_jobA);
+    }
     test_jobA = NULL;
     if (test_manager)
         IBackgroundCopyManager_Release(test_manager);
