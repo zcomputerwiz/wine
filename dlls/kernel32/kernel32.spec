@@ -532,6 +532,7 @@
 @ stdcall -import FlushViewOfFile(ptr long)
 @ stdcall FoldStringA(long str long ptr long)
 @ stdcall -import FoldStringW(long wstr long ptr long)
+@ stdcall -import FormatApplicationUserModelId(wstr wstr ptr ptr)
 @ stdcall -import FormatMessageA(long ptr long long ptr long ptr)
 @ stdcall -import FormatMessageW(long ptr long long ptr long ptr)
 @ stdcall -import FreeConsole()
@@ -1603,7 +1604,7 @@
 @ stdcall -import UnlockFileEx(long long long long ptr)
 @ stdcall -import UnmapViewOfFile(ptr)
 @ stdcall -import UnmapViewOfFileEx(ptr long)
-# @ stub UnregisterApplicationRecoveryCallback
+@ stdcall UnregisterApplicationRecoveryCallback()
 @ stdcall UnregisterApplicationRestart()
 # @ stub UnregisterConsoleIME
 @ stdcall UnregisterWait(long)
@@ -1652,12 +1653,19 @@
 @ stdcall WakeAllConditionVariable(ptr) NTDLL.RtlWakeAllConditionVariable
 @ stdcall WakeConditionVariable(ptr) NTDLL.RtlWakeConditionVariable
 @ stdcall -import WerGetFlags(ptr ptr)
+@ stdcall -import WerRegisterAdditionalProcess(long long)
+@ stdcall -import WerRegisterAppLocalDump(wstr)
 @ stdcall -import WerRegisterCustomMetadata(wstr wstr)
+@ stdcall -import WerRegisterExcludedMemoryBlock(ptr long)
 @ stdcall -import WerRegisterFile(wstr long long)
 @ stdcall -import WerRegisterMemoryBlock(ptr long)
 @ stdcall -import WerRegisterRuntimeExceptionModule(wstr ptr)
 @ stdcall -import WerSetFlags(long)
+@ stdcall -import WerSetMaxProcessHoldMilliseconds(long)
+@ stdcall -import WerUnregisterAdditionalProcess(long)
+@ stdcall -import WerUnregisterAppLocalDump()
 @ stdcall -import WerUnregisterCustomMetadata(wstr)
+@ stdcall -import WerUnregisterExcludedMemoryBlock(ptr)
 @ stdcall -import WerUnregisterFile(wstr)
 @ stdcall -import WerUnregisterMemoryBlock(ptr)
 @ stdcall -import WerUnregisterRuntimeExceptionModule(wstr ptr)

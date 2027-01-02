@@ -160,6 +160,7 @@ LONG WINAPI AppPolicyGetThreadInitializationType(HANDLE token, AppPolicyThreadIn
 LONG WINAPI AppPolicyGetWindowingModel(HANDLE processToken, AppPolicyWindowingModel *policy);
 LONG WINAPI ClosePackageInfo(PACKAGE_INFO_REFERENCE reference);
 LONG WINAPI FindPackagesByPackageFamily(const WCHAR *family, UINT32 flags, UINT32 *count, WCHAR **full_names, UINT32 *buffer_length, WCHAR *buffer, UINT32 *properties);
+LONG WINAPI FormatApplicationUserModelId(const WCHAR *family, const WCHAR *app, UINT32 *length, WCHAR *id);
 LONG WINAPI GetApplicationUserModelId(HANDLE process, UINT32 *length, WCHAR *id);
 LONG WINAPI GetCurrentPackageInfo(UINT32 flags, UINT32 *length, BYTE *buffer, UINT32 *count);
 LONG WINAPI GetPackageApplicationIds(PACKAGE_INFO_REFERENCE reference, UINT32 *length, BYTE *buffer, UINT32 *count);

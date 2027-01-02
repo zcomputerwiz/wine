@@ -396,7 +396,7 @@
 @ stdcall FlushViewOfFile(ptr long)
 @ stdcall FoldStringW(long wstr long ptr long)
 # @ stub ForceSyncFgPolicyInternal
-# @ stub FormatApplicationUserModelId
+@ stdcall FormatApplicationUserModelId(wstr wstr ptr ptr)
 @ stdcall FormatMessageA(long ptr long long ptr long ptr)
 @ stdcall FormatMessageW(long ptr long long ptr long ptr)
 @ stdcall FreeConsole()
@@ -1757,12 +1757,19 @@
 @ stdcall WakeByAddressSingle(ptr) ntdll.RtlWakeAddressSingle
 @ stdcall WakeConditionVariable(ptr) ntdll.RtlWakeConditionVariable
 @ stdcall WerGetFlags(ptr ptr)
+@ stdcall WerRegisterAdditionalProcess(long long)
+@ stdcall WerRegisterAppLocalDump(wstr)
 @ stdcall WerRegisterCustomMetadata(wstr wstr)
+@ stdcall WerRegisterExcludedMemoryBlock(ptr long)
 @ stdcall WerRegisterFile(wstr long long)
 @ stdcall WerRegisterMemoryBlock(ptr long)
 @ stdcall WerRegisterRuntimeExceptionModule(wstr ptr)
 @ stdcall WerSetFlags(long)
+@ stdcall WerSetMaxProcessHoldMilliseconds(long)
+@ stdcall WerUnregisterAdditionalProcess(long)
+@ stdcall WerUnregisterAppLocalDump()
 @ stdcall WerUnregisterCustomMetadata(wstr)
+@ stdcall WerUnregisterExcludedMemoryBlock(ptr)
 @ stdcall WerUnregisterFile(wstr)
 @ stdcall WerUnregisterMemoryBlock(ptr)
 @ stdcall WerUnregisterRuntimeExceptionModule(wstr ptr)

@@ -34,3 +34,13 @@ BOOL WINAPI WinUsb_Free(WINUSB_INTERFACE_HANDLE handle)
     FIXME( "(%p) - stub\n", handle );
     return TRUE;
 }
+
+/***********************************************************************
+ *           WinUsb_Initialize (winusb.@)
+ */
+BOOL WINAPI WinUsb_Initialize(HANDLE device, WINUSB_INTERFACE_HANDLE *handle)
+{
+    FIXME( "(%p, %p) - stub\n", device, handle );
+    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
+    return FALSE;
+}
