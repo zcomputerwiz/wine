@@ -186,6 +186,9 @@ typedef struct {
     } default_protocol_handler;
     IInternetProtocol *protocol_handler;
     IInternetProtocolSink *protocol_sink_handler;
+    LONG handler_locks;
+    BOOL filtered;
+    LONG terminated;
 
     LONG priority;
 
@@ -213,6 +216,8 @@ typedef struct {
 
 HRESULT create_binding_protocol(BindProtocol**);
 void set_binding_sink(BindProtocol*,IInternetProtocolSink*,IInternetBindInfo*);
+void lock_protocol_handler(BindProtocol*);
+void unlock_protocol_handler(BindProtocol*);
 
 typedef struct {
     HWND notif_hwnd;

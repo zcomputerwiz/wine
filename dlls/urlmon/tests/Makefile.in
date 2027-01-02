@@ -2,6 +2,7 @@ TESTDLL   = urlmon.dll
 IMPORTS   = urlmon wininet ole32 oleaut32 shlwapi user32 advapi32
 
 SOURCES = \
+	filter.c \
 	generated.c \
 	misc.c \
 	protocol.c \

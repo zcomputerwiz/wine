@@ -33,6 +33,7 @@ typedef struct {
     LONG ref;
 
     IInternetProtocolEx *protocol;
+    BindProtocol *bind_protocol;
 
     HANDLE file;
     HRESULT hres;
@@ -375,6 +376,7 @@ static ULONG WINAPI StgMedUnk_Release(IUnknown *iface)
     if(!ref) {
         if(This->file != INVALID_HANDLE_VALUE)
             CloseHandle(This->file);
+        unlock_protocol_handler(This->bind_protocol);
         IInternetProtocolEx_Release(This->protocol);
         free(This->cache_file);
         free(This);
@@ -391,7 +393,7 @@ static const IUnknownVtbl StgMedUnkVtbl = {
     StgMedUnk_Release
 };
 
-static stgmed_buf_t *create_stgmed_buf(IInternetProtocolEx *protocol)
+static stgmed_buf_t *create_stgmed_buf(BindProtocol *protocol)
 {
     stgmed_buf_t *ret = malloc(sizeof(*ret));
 
@@ -401,8 +403,10 @@ static stgmed_buf_t *create_stgmed_buf(IInternetProtocolEx *protocol)
     ret->hres = S_OK;
     ret->cache_file = NULL;
 
-    IInternetProtocolEx_AddRef(protocol);
-    ret->protocol = protocol;
+    ret->bind_protocol = protocol;
+    ret->protocol = &protocol->IInternetProtocolEx_iface;
+    IInternetProtocolEx_AddRef(ret->protocol);
+    lock_protocol_handler(protocol);
 
     URLMON_LockModule();
 
@@ -1529,7 +1533,7 @@ static HRESULT Binding_Create(IMoniker *mon, Binding *binding_ctx, IUri *uri, IB
         IUnknown_AddRef(&ret->stgmed_buf->IUnknown_iface);
         ret->clipboard_format = binding_ctx->clipboard_format;
     }else {
-        ret->stgmed_buf = create_stgmed_buf(&ret->protocol->IInternetProtocolEx_iface);
+        ret->stgmed_buf = create_stgmed_buf(ret->protocol);
     }
 
     if(to_obj) {
