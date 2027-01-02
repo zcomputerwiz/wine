@@ -985,8 +985,9 @@ static void subsurface_stack_add(struct subsurface_stack *stack, struct wl_surfa
     stack->count++;
 }
 
-/* the window at first and the windows below it with the same parent, topmost first, ending with HWND_BOTTOM */
-static HWND *list_siblings_from(HWND first)
+/* the window at first and the windows below it with the same parent, or with children all windows inside of it; topmost first, ending
+ * with HWND_BOTTOM */
+static HWND *list_windows_from(HWND first, BOOL children)
 {
     ULONG count = 32;
     NTSTATUS status;
@@ -995,11 +996,16 @@ static HWND *list_siblings_from(HWND first)
     for (;;)
     {
         if (!(list = malloc(count * sizeof(*list)))) return NULL;
-        status = NtUserBuildHwndList(0, first, FALSE, TRUE, 0, count, list, &count);
+        status = NtUserBuildHwndList(0, first, children, TRUE, 0, count, list, &count);
         if (!status) return list;
         free(list);
         if (status != STATUS_BUFFER_TOO_SMALL) return NULL;
     }
+}
+
+static HWND *list_siblings_from(HWND first)
+{
+    return list_windows_from(first, FALSE);
 }
 
 static void subsurface_stack_add_layer(void *context, struct wl_surface *wl_surface, struct wl_subsurface *wl_subsurface)
@@ -1796,6 +1802,34 @@ static struct wl_surface *wayland_client_surface_create_holder(struct wayland_cl
     return client->wex_render_holder;
 }
 
+static BOOL is_foreign_window(HWND hwnd)
+{
+    return HandleToULong(NtUserQueryWindow(hwnd, WindowProcess)) != GetCurrentProcessId() && NtUserIsWindowVisible(hwnd);
+}
+
+/* Is there a window of another process among those that this one lies above, as WebView2's below the title bar of Microsoft Teams?
+ * What that one shows is no subsurface of ours: the compositor puts it above all of them. */
+static BOOL is_above_foreign_window(HWND hwnd, HWND toplevel)
+{
+    HWND parent, next, *list, *inside;
+    BOOL found = FALSE;
+    UINT i, j;
+
+    for (; !found && hwnd && hwnd != toplevel; hwnd = parent)
+    {
+        parent = NtUserGetAncestor(hwnd, GA_PARENT);
+        if (!(next = NtUserGetWindowRelative(hwnd, GW_HWNDNEXT)) || !(list = list_windows_from(next, FALSE))) continue;
+        for (i = 0; !found && list[i] != HWND_BOTTOM; i++)
+        {
+            if ((found = is_foreign_window(list[i])) || !(inside = list_windows_from(list[i], TRUE))) continue;
+            for (j = 0; !found && inside[j] != HWND_BOTTOM; j++) found = is_foreign_window(inside[j]);
+            free(inside);
+        }
+        free(list);
+    }
+    return found;
+}
+
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel, const RECT *rect)
 {
     struct wayland_win_data *toplevel_data;
@@ -1819,8 +1853,18 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         return;
     }
 
+    /* Then it becomes such a surface too; of those the compositor keeps the ones of the toplevel's own process on top. Once is enough,
+     * and it costs calls: not at each frame. */
+    if (!client->wex_render_surface && !client->above_foreign && process_wayland.wex_manager &&
+        wex_window_manager_v1_get_version(process_wayland.wex_manager) >= 11 && client->client.hwnd != toplevel &&
+        (client->toplevel != toplevel || NtGetTickCount() - client->foreign_checked >= 250))
+    {
+        client->above_foreign = is_above_foreign_window(client->client.hwnd, toplevel);
+        client->foreign_checked = NtGetTickCount();
+    }
+
     toplevel_data = wayland_win_data_get(toplevel);
-    if (client->wex_render_surface || !toplevel_data || !toplevel_data->wayland_surface)
+    if (client->wex_render_surface || client->above_foreign || !toplevel_data || !toplevel_data->wayland_surface)
     {
         char handle[33];
         double scale;

@@ -296,6 +296,8 @@ struct wayland_client_surface
     struct wl_subsurface *wex_render_inner;
     char wex_render_parent[33];
     RECT wex_render_rect;
+    BOOL above_foreign;                      /* lies above a window of another process (is_above_foreign_window) */
+    DWORD foreign_checked;                   /* when that was looked at last */
     struct wp_viewport *wp_viewport;
     struct wp_color_management_surface_v1 *color_management;
     BOOL argb;                               /* its frames keep their alpha (dcomp_target_wants_argb) */

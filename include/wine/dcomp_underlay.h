@@ -92,13 +92,17 @@ static const WCHAR wine_dcomp_argbW[] =
 #ifdef WINE_UNIX_LIB
 /* For the display drivers: a DirectComposition target (it has dxgi's repaint sink) that is a child of a glass window
  * (DwmAlpha). Its frame has alpha that only the compositor can blend. composited: there always is one (Wayland), so
- * the child of a sheet of glass keeps its alpha without DwmAlpha as well. */
+ * the child of a sheet of glass keeps its alpha without DwmAlpha as well, and so does a layered child without a
+ * redirection bitmap: another process's window may be below it (the title bar of Microsoft Teams over its page). */
 static inline BOOL dcomp_target_wants_argb( HWND hwnd, BOOL composited )
 {
+    const DWORD layered = WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP;
     HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
 
     return root && root != hwnd && NtUserGetProp( hwnd, WINE_DCOMP_REPAINT_SINK_PROP ) &&
-           (NtUserGetProp( root, WINE_DWM_ALPHA_PROP ) || (composited && NtUserGetProp( root, WINE_DWM_SHEET_PROP )));
+           (NtUserGetProp( root, WINE_DWM_ALPHA_PROP ) ||
+            (composited && (NtUserGetProp( root, WINE_DWM_SHEET_PROP ) ||
+                            (NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & layered) == layered)));
 }
 #endif
 
