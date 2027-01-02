@@ -1,6 +1,6 @@
-/* Windows.UI.Composition: a minimal system compositor
+/* Windows.UI.Composition: the system compositor and its targets
  *
- * Copyright 2026 WineExplorer contributors
+ * Copyright 2026-2027 WineExplorer contributors
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -17,20 +17,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#define WIDL_using_Windows_Foundation_Numerics
-#define WIDL_using_Windows_Graphics_Effects
-#define WIDL_using_Windows_UI_Composition
-#include "private.h"
-#include "windows.ui.composition.h"
-
-#include "d3d11.h"
-#include "d2d1_1.h"
-#include "dcommon.h"
-#include "dcompanimation.h"
-#include "dcomptypes.h"
-#include "initguid.h"   /* the interface ids of dcomp.h (only those: its imports come first) are in no import library */
-#include "dcomp.h"
-
+#define DEFINE_DCOMP_GUIDS
 #include "composition_private.h"
 #include "wine/dcomp_shared.h"
 
@@ -39,119 +26,196 @@
 WINE_DEFAULT_DEBUG_CHANNEL(ui);
 
 /*
- * What the Windows App SDK asks of the system compositor for the backdrop of a popup (Notepad's menu flyouts, measured at
- * the interface boundary on Windows 10 19045 and Windows 11 26300, tests/uwp/alpc/compositor-target-probe.cpp):
+ * A tree of visuals (compositionvisual.c) is the root of a target. What a program changes is shown together, when its thread
+ * gets back to its message loop: the objects here keep the state, and then give DirectComposition (dcomp) what it has become.
  *
- *   a colour brush (CreateColorBrushWithColor) and a sprite visual (CreateSpriteVisual, RelativeSizeAdjustment (1,1), Brush),
- *   and a target made from a DirectComposition shared visual handle of the lifted compositor (the private interface below,
- *   slot 8, as on Windows 10), whose root the visual becomes (slot 4 of the target's private interface).
- *
- * Such a target is a portal of dcomp: what it shows appears inside the visual that the lifted compositor opened from the same
- * handle. Here it is opened as a dcomp target on a device of the compositor's own, and a solid colour root is shown as a one
- * pixel surface scaled to cover the portal visual, which clips it (the system side does not know the visual's size).
+ * A target is a window (ICompositorDesktopInterop), or a DirectComposition shared visual handle, which the Windows App SDK uses
+ * for the backdrop of a popup (Notepad's menu flyouts, measured at the interface boundary on Windows 10 19045 and Windows 11
+ * 26300, tests/uwp/alpc/compositor-target-probe.cpp): through the private interface in composition_private.h, slot 8, as on
+ * Windows 10, and slot 4 of the target's. What such a target shows appears inside the visual that the lifted compositor opened
+ * from the same handle, which clips it. Its size is not known on this side, so it is taken to be this large: */
+#define SHARED_TARGET_SIZE 4096.0f
+
+#define WM_COMPOSITOR_CHANGED WM_APP
+
+struct target
+{
+    struct comp_object obj;
+    ICompositionTarget ICompositionTarget_iface;
+    IDesktopWindowTarget IDesktopWindowTarget_iface;
+    IDesktopWindowTargetInterop IDesktopWindowTargetInterop_iface;
+    IWineCompositorSharedTarget IWineCompositorSharedTarget_iface;
+    struct list entry;                  /* in the compositor's targets, no reference */
+    IDCompositionTarget *dcomp_target;
+    struct visual *root;                /* a reference, or NULL */
+    BOOL root_changed, topmost;
+    HWND hwnd;                          /* or a shared handle */
+};
+
+static CRITICAL_SECTION window_cs;      /* for the way from a message to its compositor */
+static CRITICAL_SECTION_DEBUG window_cs_debug =
+{
+    0, 0, &window_cs, { &window_cs_debug.ProcessLocksList, &window_cs_debug.ProcessLocksList },
+    0, 0, { (DWORD_PTR)(__FILE__ ": window_cs") }
+};
+static CRITICAL_SECTION window_cs = { &window_cs_debug, -1, 0, 0, 0, 0 };
+
+/*
+ * what all objects have
  */
 
-/* the one-pixel colour surface scaled to cover a portal visual of up to 4096x4096 (popups are smaller) */
-static const D2D_MATRIX_3X2_F cover_matrix = { { { 4096.0f, 0.0f, 0.0f, 4096.0f, 0.0f, 0.0f } } };
-
-struct compositor
+static inline struct comp_object *impl_from_ICompositionObject( ICompositionObject *iface )
 {
-    ICompositor ICompositor_iface;
-    ICompositor3 ICompositor3_iface;
-    IClosable IClosable_iface;
-    IWineCompositorSharedTargetFactory IWineCompositorSharedTargetFactory_iface;
-    LONG ref;
-
-    CRITICAL_SECTION cs;
-    ID3D11Device *d3d_device;
-    IDCompositionDesktopDevice *dcomp_device;
-    BOOL closed;
-};
-
-struct color_brush
-{
-    ICompositionColorBrush ICompositionColorBrush_iface;
-    ICompositionBrush ICompositionBrush_iface;
-    ICompositionObject ICompositionObject_iface;
-    IClosable IClosable_iface;
-    LONG ref;
-
-    struct compositor *compositor;
-    Color color;
-};
-
-struct visual_target;
-
-struct sprite_visual
-{
-    ISpriteVisual ISpriteVisual_iface;
-    IContainerVisual IContainerVisual_iface;
-    IVisual IVisual_iface;
-    IVisual2 IVisual2_iface;
-    ICompositionObject ICompositionObject_iface;
-    IClosable IClosable_iface;
-    LONG ref;
-
-    struct compositor *compositor;
-    struct color_brush *brush;          /* a reference, or NULL */
-    ICompositionBrush *other_brush;     /* a brush of another kind (a reference), not shown */
-    struct visual_target *target;       /* the target whose root it is, no reference (cleared by the target) */
-
-    Vector2 anchor_point, size, relative_size;
-    Vector3 center_point, offset, rotation_axis, scale, relative_offset;
-    Quaternion orientation;
-    Matrix4x4 transform;
-    CompositionBackfaceVisibility backface_visibility;
-    CompositionBorderMode border_mode;
-    CompositionCompositeMode composite_mode;
-    ICompositionClip *clip;
-    IVisual *parent_for_transform;
-    boolean is_visible;
-    FLOAT opacity, rotation_angle;
-};
-
-struct visual_target
-{
-    ICompositionTarget ICompositionTarget_iface;
-    ICompositionObject ICompositionObject_iface;
-    IClosable IClosable_iface;
-    IWineCompositorSharedTarget IWineCompositorSharedTarget_iface;
-    LONG ref;
-
-    struct compositor *compositor;
-    IDCompositionTarget *dcomp_target;
-    IDCompositionVisual2 *dcomp_visual;
-    IDCompositionSurface *dcomp_surface;
-    struct sprite_visual *root;          /* a reference, or NULL */
-    IVisual *other_root;                 /* a root of another kind (a reference), not shown */
-    DWORD shown_color;                   /* premultiplied BGRA of the surface, 0 for none */
-};
-
-static HRESULT get_class_name( const WCHAR *name, HSTRING *out )
-{
-    if (!out) return E_POINTER;
-    return WindowsCreateString( name, wcslen( name ), out );
+    return CONTAINING_RECORD( iface, struct comp_object, ICompositionObject_iface );
 }
 
-static HRESULT empty_iids( ULONG *count, IID **iids )
+static HRESULT WINAPI object_QueryInterface( ICompositionObject *iface, REFIID iid, void **out )
+{
+    struct comp_object *impl = impl_from_ICompositionObject( iface );
+
+    TRACE( "iface %p, iid %s, out %p\n", iface, debugstr_guid( iid ), out );
+
+    if (!out) return E_POINTER;
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_ICompositionObject ))
+        *out = &impl->ICompositionObject_iface;
+    else if (IsEqualGUID( iid, &IID_IClosable ))
+        *out = &impl->IClosable_iface;
+    else if (!(*out = impl->class->query( impl, iid )))
+    {
+        FIXME( "%s: %s not implemented, returning E_NOINTERFACE.\n", debugstr_w( impl->class->name ), debugstr_guid( iid ) );
+        return E_NOINTERFACE;
+    }
+    IUnknown_AddRef( (IUnknown *)*out );
+    return S_OK;
+}
+
+static ULONG WINAPI object_AddRef( ICompositionObject *iface )
+{
+    struct comp_object *impl = impl_from_ICompositionObject( iface );
+    ULONG ref = InterlockedIncrement( &impl->ref );
+    TRACE( "iface %p, ref %lu.\n", iface, ref );
+    return ref;
+}
+
+static ULONG WINAPI object_Release( ICompositionObject *iface )
+{
+    struct comp_object *impl = impl_from_ICompositionObject( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    TRACE( "iface %p, ref %lu.\n", iface, ref );
+    if (!ref)
+    {
+        struct compositor *compositor = impl->compositor;
+
+        if (impl->class->destroy) impl->class->destroy( impl );
+        free( impl );
+        ICompositor_Release( &compositor->ICompositor_iface );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI object_GetIids( ICompositionObject *iface, ULONG *count, IID **iids )
 {
     *count = 0;
     *iids = NULL;
     return S_OK;
 }
 
-static const char *debugstr_color( Color c )
+static HRESULT WINAPI object_GetRuntimeClassName( ICompositionObject *iface, HSTRING *name )
 {
-    return wine_dbg_sprintf( "#%02x%02x%02x%02x", c.A, c.R, c.G, c.B );
+    const WCHAR *class_name = impl_from_ICompositionObject( iface )->class->name;
+
+    if (!name) return E_POINTER;
+    return WindowsCreateString( class_name, wcslen( class_name ), name );
+}
+
+static HRESULT WINAPI object_GetTrustLevel( ICompositionObject *iface, TrustLevel *level )
+{
+    *level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI object_get_Compositor( ICompositionObject *iface, ICompositor **value )
+{
+    if (!value) return E_POINTER;
+    *value = &impl_from_ICompositionObject( iface )->compositor->ICompositor_iface;
+    ICompositor_AddRef( *value );
+    return S_OK;
+}
+
+static HRESULT WINAPI object_get_Dispatcher( ICompositionObject *iface, ICoreDispatcher **value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    if (!value) return E_POINTER;
+    *value = NULL;
+    return S_OK;
+}
+
+static HRESULT WINAPI object_get_Properties( ICompositionObject *iface, ICompositionPropertySet **value )
+{
+    FIXME( "iface %p, value %p stub!\n", iface, value );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI object_StartAnimation( ICompositionObject *iface, HSTRING name, ICompositionAnimation *animation )
+{
+    FIXME( "iface %p, name %s, animation %p stub!\n", iface, debugstr_hstring( name ), animation );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI object_StopAnimation( ICompositionObject *iface, HSTRING name )
+{
+    FIXME( "iface %p, name %s stub!\n", iface, debugstr_hstring( name ) );
+    return E_NOTIMPL;
+}
+
+static const ICompositionObjectVtbl object_vtbl =
+{
+    COMP_INTERFACE_METHODS( object ),
+    object_get_Compositor, object_get_Dispatcher, object_get_Properties, object_StartAnimation, object_StopAnimation,
+};
+
+DEFINE_IINSPECTABLE( object_closable, IClosable, struct comp_object, ICompositionObject_iface )
+
+static HRESULT WINAPI object_closable_Close( IClosable *iface )
+{
+    struct comp_object *impl = impl_from_IClosable( iface );
+
+    TRACE( "iface %p\n", iface );
+    if (impl->class->close) impl->class->close( impl );
+    return S_OK;
+}
+
+static const IClosableVtbl object_closable_vtbl =
+{
+    COMP_INTERFACE_METHODS( object_closable ),
+    object_closable_Close,
+};
+
+HRESULT comp_object_create( size_t size, struct compositor *compositor, const struct comp_class *class, void **out )
+{
+    struct comp_object *object;
+
+    if (!(object = calloc( 1, size ))) return E_OUTOFMEMORY;
+    object->ICompositionObject_iface.lpVtbl = &object_vtbl;
+    object->IClosable_iface.lpVtbl = &object_closable_vtbl;
+    object->ref = 1;
+    object->compositor = compositor;
+    object->class = class;
+    ICompositor_AddRef( &compositor->ICompositor_iface );
+    *out = object;
+    TRACE( "%p: %s\n", object, debugstr_w( class->name ) );
+    return S_OK;
 }
 
 /*
- * the compositor's dcomp device (under the compositor's lock)
+ * the compositor's devices
  */
 
 /* Makes the compositor's devices on first use. They are created without the compositor's lock (device creation and the
  * dcomp load take the loader lock); a racing caller's pair is dropped if another one was installed first. */
-static HRESULT compositor_ensure_devices( struct compositor *compositor )
+HRESULT compositor_ensure_devices( struct compositor *compositor )
 {
     static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
     HRESULT (WINAPI *create_device)( IUnknown *rendering_device, REFIID iid, void **device );
@@ -203,856 +267,215 @@ static HRESULT compositor_ensure_devices( struct compositor *compositor )
     return S_OK;
 }
 
-/* the private OpenSharedObject of dcomp (include/wine/dcomp_shared.h) opens the shared visual handle as a portal target */
-static HRESULT dcomp_open_shared_target( IDCompositionDesktopDevice *device, HANDLE handle, IDCompositionTarget **target )
-{
-    return wine_dcomp_open_shared_object( device )( device, handle, &IID_IDCompositionTarget, (void **)target );
-}
-
 /*
- * what a target shows (under the compositor's lock)
+ * what was changed is shown
  */
 
-static DWORD target_wanted_color( struct visual_target *target )
+void compositor_changed( struct compositor *compositor )
 {
-    struct sprite_visual *root = target->root;
-    Color c;
-    DWORD a;
-
-    if (!root || !root->is_visible || !root->brush) return 0;
-    /* an empty root shows nothing; only X is looked at, the root covers the whole portal visual anyway */
-    if (root->relative_size.X <= 0.0f && root->size.X <= 0.0f) return 0;
-    c = root->brush->color;
-    a = (DWORD)(c.A * root->opacity + 0.5f);
-    if (a > 255) a = 255;
-    if (!a) return 0;
-    /* premultiplied B8G8R8A8 */
-    return a << 24 | (c.R * a / 255) << 16 | (c.G * a / 255) << 8 | (c.B * a / 255);
+    if (compositor->changed || compositor->closed) return;
+    compositor->changed = PostMessageW( compositor->hwnd, WM_COMPOSITOR_CHANGED, 0, 0 );
 }
 
-static HRESULT target_fill_surface( struct visual_target *target, DWORD color )
+/* ponytail: a target with a relative root follows its window's size at the next change only; watch the window when a program
+ * is seen that relies on it */
+static HRESULT target_sync( struct target *target )
 {
-    struct compositor *compositor = target->compositor;
-    ID3D11DeviceContext *context;
-    ID3D11Texture2D *texture;
-    D3D11_BOX box;
-    POINT offset;
+    Vector2 size = { SHARED_TARGET_SIZE, SHARED_TARGET_SIZE };
+    IDCompositionVisual *dcomp_visual = NULL;
+    HRESULT hr;
+    RECT rect;
+
+    if (!target->dcomp_target) return S_OK;
+    if (target->hwnd)
+    {
+        if (!GetClientRect( target->hwnd, &rect )) return S_OK;
+        size.X = rect.right;
+        size.Y = rect.bottom;
+    }
+    if (target->root && FAILED(hr = visual_sync( target->root, size, &dcomp_visual ))) return hr;
+    if (target->root_changed && FAILED(hr = IDCompositionTarget_SetRoot( target->dcomp_target, dcomp_visual ))) return hr;
+    target->root_changed = FALSE;
+    return S_OK;
+}
+
+static void compositor_show_changes( struct compositor *compositor )
+{
+    struct target *target;
     HRESULT hr;
 
-    if (!target->dcomp_surface
-            && FAILED(hr = IDCompositionDesktopDevice_CreateSurface( compositor->dcomp_device, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM,
-                                                                      DXGI_ALPHA_MODE_PREMULTIPLIED, &target->dcomp_surface )))
-        return hr;
-    if (FAILED(hr = IDCompositionSurface_BeginDraw( target->dcomp_surface, NULL, &IID_ID3D11Texture2D, (void **)&texture,
-                                                    &offset )))
-        return hr;
-    box.left = offset.x;
-    box.top = offset.y;
-    box.front = 0;
-    box.right = offset.x + 1;
-    box.bottom = offset.y + 1;
-    box.back = 1;
-    ID3D11Device_GetImmediateContext( compositor->d3d_device, &context );
-    ID3D11DeviceContext_UpdateSubresource( context, (ID3D11Resource *)texture, 0, &box, &color, sizeof(color), sizeof(color) );
-    ID3D11DeviceContext_Release( context );
-    ID3D11Texture2D_Release( texture );
-    return IDCompositionSurface_EndDraw( target->dcomp_surface );
+    EnterCriticalSection( &compositor->cs );
+    compositor->changed = FALSE;
+    if (compositor->dcomp_device && !compositor->closed)
+    {
+        LIST_FOR_EACH_ENTRY( target, &compositor->targets, struct target, entry )
+            if (FAILED(hr = target_sync( target ))) ERR( "target %p: hr %#lx\n", target, hr );
+        if (FAILED(hr = IDCompositionDesktopDevice_Commit( compositor->dcomp_device ))) ERR( "no commit, hr %#lx\n", hr );
+    }
+    LeaveCriticalSection( &compositor->cs );
 }
 
-static void target_update( struct visual_target *target )
+static LRESULT WINAPI compositor_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
 {
-    struct compositor *compositor = target->compositor;
-    DWORD color;
+    struct compositor *compositor;
+    LONG ref = 0;
+
+    if (msg != WM_COMPOSITOR_CHANGED) return DefWindowProcW( hwnd, msg, wparam, lparam );
+
+    EnterCriticalSection( &window_cs );
+    /* one that has no reference any more is about to take its address away from here */
+    if ((compositor = (struct compositor *)GetWindowLongPtrW( hwnd, GWLP_USERDATA )))
+        while ((ref = compositor->ref) && InterlockedCompareExchange( &compositor->ref, ref + 1, ref ) != ref) ;
+    LeaveCriticalSection( &window_cs );
+    if (!compositor || !ref) return 0;
+    compositor_show_changes( compositor );
+    ICompositor_Release( &compositor->ICompositor_iface );
+    return 0;
+}
+
+static BOOL WINAPI register_compositor_class( INIT_ONCE *once, void *param, void **context )
+{
+    WNDCLASSW class = { .lpfnWndProc = compositor_wndproc, .lpszClassName = L"Wine_UICompositor" };
+    HMODULE module;
+
+    /* the class lasts as long as the process, and the library with it */
+    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (const WCHAR *)compositor_wndproc, &module );
+    class.hInstance = module;
+    return !!RegisterClassW( &class );
+}
+
+/*
+ * targets
+ */
+
+static void target_replace_root( struct target *target, struct visual *root )
+{
+    struct compositor *compositor = target->obj.compositor;
+    struct visual *old;
+
+    EnterCriticalSection( &compositor->cs );
+    /* at once: a visual that is a root cannot have a parent, which the old one may get before the next turn */
+    if ((old = target->root))
+    {
+        visual_set_root( old, FALSE );
+        if (target->dcomp_target) IDCompositionTarget_SetRoot( target->dcomp_target, NULL );
+    }
+    target->root = root;
+    target->root_changed = TRUE;
+    compositor_changed( compositor );
+    LeaveCriticalSection( &compositor->cs );
+    visual_release( old );
+}
+
+/* A visual of another compositor is refused with E_ACCESSDENIED, as on Windows 10. */
+static HRESULT target_set_root( struct target *target, IUnknown *root )
+{
+    struct compositor *compositor = target->obj.compositor;
+    struct visual *visual;
+    BOOL same, free;
     HRESULT hr;
 
-    if (!target->dcomp_target || compositor->closed) return;
-    color = target_wanted_color( target );
-    if (color == target->shown_color) return;
-    TRACE( "target %p: colour %#lx -> %#lx\n", target, target->shown_color, color );
-
-    if (color)
+    if (FAILED(hr = visual_from_unknown( root, compositor, &visual )))
     {
-        if (!target->dcomp_visual)
-        {
-            if (FAILED(hr = IDCompositionDesktopDevice_CreateVisual( compositor->dcomp_device, &target->dcomp_visual ))) goto failed;
-            IDCompositionVisual2_SetTransform( target->dcomp_visual, &cover_matrix );
-            IDCompositionVisual2_SetBitmapInterpolationMode( target->dcomp_visual,
-                                                             DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR );
-        }
-        if (FAILED(hr = target_fill_surface( target, color ))) goto failed;
-        IDCompositionVisual2_SetContent( target->dcomp_visual, (IUnknown *)target->dcomp_surface );
-        hr = IDCompositionTarget_SetRoot( target->dcomp_target, (IDCompositionVisual *)target->dcomp_visual );
-    }
-    else hr = IDCompositionTarget_SetRoot( target->dcomp_target, NULL );
-    if (FAILED(hr)) goto failed;
-    if (FAILED(hr = IDCompositionDesktopDevice_Commit( compositor->dcomp_device ))) goto failed;
-    target->shown_color = color;
-    return;
-
-failed:
-    ERR( "target %p: could not show colour %#lx, hr %#lx\n", target, color, hr );
-}
-
-/*
- * ICompositionObject, shared by the objects made by a compositor
- */
-
-static HRESULT object_get_Compositor( struct compositor *compositor, ICompositor **value )
-{
-    if (!value) return E_POINTER;
-    *value = &compositor->ICompositor_iface;
-    ICompositor_AddRef( *value );
-    return S_OK;
-}
-
-#define DEFINE_COMPOSITION_OBJECT( pfx, impl_type, base_iface )                                     \
-    DEFINE_IINSPECTABLE_( pfx, ICompositionObject, impl_type, pfx##_impl_from, ICompositionObject_iface, \
-                          &impl->base_iface )                                                       \
-    static HRESULT WINAPI pfx##_get_Compositor( ICompositionObject *iface, ICompositor **value )     \
-    {                                                                                               \
-        return object_get_Compositor( pfx##_impl_from( iface )->compositor, value );                \
-    }                                                                                               \
-    static HRESULT WINAPI pfx##_get_Dispatcher( ICompositionObject *iface, ICoreDispatcher **value ) \
-    {                                                                                               \
-        FIXME( "iface %p, value %p stub!\n", iface, value );                                       \
-        if (!value) return E_POINTER;                                                               \
-        *value = NULL;                                                                              \
-        return S_OK;                                                                                \
-    }                                                                                               \
-    static HRESULT WINAPI pfx##_get_Properties( ICompositionObject *iface, ICompositionPropertySet **value ) \
-    {                                                                                               \
-        FIXME( "iface %p, value %p stub!\n", iface, value );                                       \
-        return E_NOTIMPL;                                                                           \
-    }                                                                                               \
-    static HRESULT WINAPI pfx##_StartAnimation( ICompositionObject *iface, HSTRING name, ICompositionAnimation *animation ) \
-    {                                                                                               \
-        FIXME( "iface %p, name %s, animation %p stub!\n", iface, debugstr_hstring( name ), animation ); \
-        return E_NOTIMPL;                                                                           \
-    }                                                                                               \
-    static HRESULT WINAPI pfx##_StopAnimation( ICompositionObject *iface, HSTRING name )            \
-    {                                                                                               \
-        FIXME( "iface %p, name %s stub!\n", iface, debugstr_hstring( name ) );                     \
-        return E_NOTIMPL;                                                                           \
-    }                                                                                               \
-    static const ICompositionObjectVtbl pfx##_vtbl =                                                \
-    {                                                                                               \
-        pfx##_QueryInterface, pfx##_AddRef, pfx##_Release,                                          \
-        pfx##_GetIids, pfx##_GetRuntimeClassName, pfx##_GetTrustLevel,                              \
-        pfx##_get_Compositor, pfx##_get_Dispatcher, pfx##_get_Properties,                           \
-        pfx##_StartAnimation, pfx##_StopAnimation,                                                  \
-    };
-
-#define DEFINE_CLOSABLE( pfx, impl_type, base_iface, close_fn )                                     \
-    DEFINE_IINSPECTABLE_( pfx, IClosable, impl_type, pfx##_impl_from, IClosable_iface, &impl->base_iface ) \
-    static HRESULT WINAPI pfx##_Close( IClosable *iface )                                           \
-    {                                                                                               \
-        close_fn( pfx##_impl_from( iface ) );                                                       \
-        return S_OK;                                                                                \
-    }                                                                                               \
-    static const IClosableVtbl pfx##_vtbl =                                                         \
-    {                                                                                               \
-        pfx##_QueryInterface, pfx##_AddRef, pfx##_Release,                                          \
-        pfx##_GetIids, pfx##_GetRuntimeClassName, pfx##_GetTrustLevel,                              \
-        pfx##_Close,                                                                                \
-    };
-
-/*
- * CompositionColorBrush
- */
-
-static inline struct color_brush *impl_from_ICompositionColorBrush( ICompositionColorBrush *iface )
-{
-    return CONTAINING_RECORD( iface, struct color_brush, ICompositionColorBrush_iface );
-}
-
-static void color_brush_close( struct color_brush *brush )
-{
-    TRACE( "brush %p\n", brush );
-}
-
-static HRESULT WINAPI color_brush_QueryInterface( ICompositionColorBrush *iface, REFIID iid, void **out )
-{
-    struct color_brush *impl = impl_from_ICompositionColorBrush( iface );
-
-    TRACE( "iface %p, iid %s, out %p\n", iface, debugstr_guid( iid ), out );
-
-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
-        IsEqualGUID( iid, &IID_ICompositionColorBrush ))
-        *out = &impl->ICompositionColorBrush_iface;
-    else if (IsEqualGUID( iid, &IID_ICompositionBrush ))
-        *out = &impl->ICompositionBrush_iface;
-    else if (IsEqualGUID( iid, &IID_ICompositionObject ))
-        *out = &impl->ICompositionObject_iface;
-    else if (IsEqualGUID( iid, &IID_IClosable ))
-        *out = &impl->IClosable_iface;
-    else
-    {
-        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
-        *out = NULL;
-        return E_NOINTERFACE;
-    }
-    IInspectable_AddRef( (IInspectable *)*out );
-    return S_OK;
-}
-
-static ULONG WINAPI color_brush_AddRef( ICompositionColorBrush *iface )
-{
-    struct color_brush *impl = impl_from_ICompositionColorBrush( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
-    TRACE( "iface %p, ref %lu.\n", iface, ref );
-    return ref;
-}
-
-static ULONG WINAPI color_brush_Release( ICompositionColorBrush *iface )
-{
-    struct color_brush *impl = impl_from_ICompositionColorBrush( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
-
-    TRACE( "iface %p, ref %lu.\n", iface, ref );
-    if (!ref)
-    {
-        ICompositor_Release( &impl->compositor->ICompositor_iface );
-        free( impl );
-    }
-    return ref;
-}
-
-static HRESULT WINAPI color_brush_GetIids( ICompositionColorBrush *iface, ULONG *count, IID **iids )
-{
-    return empty_iids( count, iids );
-}
-
-static HRESULT WINAPI color_brush_GetRuntimeClassName( ICompositionColorBrush *iface, HSTRING *name )
-{
-    return get_class_name( L"Windows.UI.Composition.CompositionColorBrush", name );
-}
-
-static HRESULT WINAPI color_brush_GetTrustLevel( ICompositionColorBrush *iface, TrustLevel *level )
-{
-    *level = BaseTrust;
-    return S_OK;
-}
-
-static HRESULT WINAPI color_brush_get_Color( ICompositionColorBrush *iface, Color *value )
-{
-    struct color_brush *impl = impl_from_ICompositionColorBrush( iface );
-    if (!value) return E_POINTER;
-    EnterCriticalSection( &impl->compositor->cs );
-    *value = impl->color;
-    LeaveCriticalSection( &impl->compositor->cs );
-    return S_OK;
-}
-
-static HRESULT WINAPI color_brush_put_Color( ICompositionColorBrush *iface, Color value )
-{
-    struct color_brush *impl = impl_from_ICompositionColorBrush( iface );
-    TRACE( "iface %p, value %s\n", iface, debugstr_color( value ) );
-    EnterCriticalSection( &impl->compositor->cs );
-    impl->color = value;
-    LeaveCriticalSection( &impl->compositor->cs );
-    /* a target shows the colour its root's brush had when the root or the brush was set (a later change is not shown) */
-    return S_OK;
-}
-
-static const ICompositionColorBrushVtbl color_brush_vtbl =
-{
-    color_brush_QueryInterface,
-    color_brush_AddRef,
-    color_brush_Release,
-    color_brush_GetIids,
-    color_brush_GetRuntimeClassName,
-    color_brush_GetTrustLevel,
-    color_brush_get_Color,
-    color_brush_put_Color,
-};
-
-DEFINE_IINSPECTABLE( color_brush_brush, ICompositionBrush, struct color_brush, ICompositionColorBrush_iface )
-
-static const ICompositionBrushVtbl color_brush_brush_vtbl =
-{
-    color_brush_brush_QueryInterface, color_brush_brush_AddRef, color_brush_brush_Release,
-    color_brush_brush_GetIids, color_brush_brush_GetRuntimeClassName, color_brush_brush_GetTrustLevel,
-};
-
-DEFINE_COMPOSITION_OBJECT( color_brush_object, struct color_brush, ICompositionColorBrush_iface )
-DEFINE_CLOSABLE( color_brush_closable, struct color_brush, ICompositionColorBrush_iface, color_brush_close )
-
-/* a colour brush of this compositor; a brush of another kind or of another compositor is kept and not shown (it would be
- * shown with that compositor's device, outside this compositor's lock) */
-static struct color_brush *color_brush_from_brush( ICompositionBrush *brush, struct compositor *compositor )
-{
-    struct color_brush *impl;
-
-    if (!brush || brush->lpVtbl != &color_brush_brush_vtbl) return NULL;
-    impl = impl_from_ICompositionBrush( brush );
-    return impl->compositor == compositor ? impl : NULL;
-}
-
-static HRESULT color_brush_create( struct compositor *compositor, Color color, ICompositionColorBrush **out )
-{
-    struct color_brush *impl;
-
-    if (!out) return E_POINTER;
-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
-    impl->ICompositionColorBrush_iface.lpVtbl = &color_brush_vtbl;
-    impl->ICompositionBrush_iface.lpVtbl = &color_brush_brush_vtbl;
-    impl->ICompositionObject_iface.lpVtbl = &color_brush_object_vtbl;
-    impl->IClosable_iface.lpVtbl = &color_brush_closable_vtbl;
-    impl->ref = 1;
-    impl->compositor = compositor;
-    ICompositor_AddRef( &compositor->ICompositor_iface );
-    impl->color = color;
-    *out = &impl->ICompositionColorBrush_iface;
-    TRACE( "brush %p, colour %s\n", impl, debugstr_color( color ) );
-    return S_OK;
-}
-
-/*
- * SpriteVisual
- */
-
-static inline struct sprite_visual *impl_from_ISpriteVisual( ISpriteVisual *iface )
-{
-    return CONTAINING_RECORD( iface, struct sprite_visual, ISpriteVisual_iface );
-}
-
-static void sprite_changed( struct sprite_visual *sprite )
-{
-    if (sprite->target) target_update( sprite->target );
-}
-
-static void sprite_close( struct sprite_visual *sprite )
-{
-    TRACE( "visual %p\n", sprite );
-}
-
-static HRESULT WINAPI sprite_QueryInterface( ISpriteVisual *iface, REFIID iid, void **out )
-{
-    struct sprite_visual *impl = impl_from_ISpriteVisual( iface );
-
-    TRACE( "iface %p, iid %s, out %p\n", iface, debugstr_guid( iid ), out );
-
-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
-        IsEqualGUID( iid, &IID_ISpriteVisual ))
-        *out = &impl->ISpriteVisual_iface;
-    else if (IsEqualGUID( iid, &IID_IContainerVisual ))
-        *out = &impl->IContainerVisual_iface;
-    else if (IsEqualGUID( iid, &IID_IVisual ))
-        *out = &impl->IVisual_iface;
-    else if (IsEqualGUID( iid, &IID_IVisual2 ))
-        *out = &impl->IVisual2_iface;
-    else if (IsEqualGUID( iid, &IID_ICompositionObject ))
-        *out = &impl->ICompositionObject_iface;
-    else if (IsEqualGUID( iid, &IID_IClosable ))
-        *out = &impl->IClosable_iface;
-    else
-    {
-        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
-        *out = NULL;
-        return E_NOINTERFACE;
-    }
-    IInspectable_AddRef( (IInspectable *)*out );
-    return S_OK;
-}
-
-static ULONG WINAPI sprite_AddRef( ISpriteVisual *iface )
-{
-    struct sprite_visual *impl = impl_from_ISpriteVisual( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
-    TRACE( "iface %p, ref %lu.\n", iface, ref );
-    return ref;
-}
-
-static ULONG WINAPI sprite_Release( ISpriteVisual *iface )
-{
-    struct sprite_visual *impl = impl_from_ISpriteVisual( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
-
-    TRACE( "iface %p, ref %lu.\n", iface, ref );
-    if (!ref)
-    {
-        /* a target holds a reference to its root, so no target points here any more */
-        if (impl->brush) ICompositionColorBrush_Release( &impl->brush->ICompositionColorBrush_iface );
-        if (impl->other_brush) ICompositionBrush_Release( impl->other_brush );
-        if (impl->clip) ICompositionClip_Release( impl->clip );
-        if (impl->parent_for_transform) IVisual_Release( impl->parent_for_transform );
-        ICompositor_Release( &impl->compositor->ICompositor_iface );
-        free( impl );
-    }
-    return ref;
-}
-
-static HRESULT WINAPI sprite_GetIids( ISpriteVisual *iface, ULONG *count, IID **iids )
-{
-    return empty_iids( count, iids );
-}
-
-static HRESULT WINAPI sprite_GetRuntimeClassName( ISpriteVisual *iface, HSTRING *name )
-{
-    return get_class_name( L"Windows.UI.Composition.SpriteVisual", name );
-}
-
-static HRESULT WINAPI sprite_GetTrustLevel( ISpriteVisual *iface, TrustLevel *level )
-{
-    *level = BaseTrust;
-    return S_OK;
-}
-
-static HRESULT WINAPI sprite_get_Brush( ISpriteVisual *iface, ICompositionBrush **value )
-{
-    struct sprite_visual *impl = impl_from_ISpriteVisual( iface );
-
-    if (!value) return E_POINTER;
-    EnterCriticalSection( &impl->compositor->cs );
-    if (impl->brush) *value = &impl->brush->ICompositionBrush_iface;
-    else *value = impl->other_brush;
-    if (*value) ICompositionBrush_AddRef( *value );
-    LeaveCriticalSection( &impl->compositor->cs );
-    return S_OK;
-}
-
-static HRESULT WINAPI sprite_put_Brush( ISpriteVisual *iface, ICompositionBrush *value )
-{
-    struct sprite_visual *impl = impl_from_ISpriteVisual( iface );
-    struct color_brush *brush = color_brush_from_brush( value, impl->compositor ), *old_brush;
-    ICompositionBrush *old_other;
-
-    TRACE( "iface %p, value %p\n", iface, value );
-
-    if (value && !brush) FIXME( "brush %p is not a colour brush of this compositor, it is not shown\n", value );
-    /* a brush of another kind may be another compositor's: its AddRef and Release run outside the lock */
-    if (value) ICompositionBrush_AddRef( value );
-    EnterCriticalSection( &impl->compositor->cs );
-    old_brush = impl->brush;
-    old_other = impl->other_brush;
-    impl->brush = brush;
-    impl->other_brush = brush ? NULL : value;
-    sprite_changed( impl );
-    LeaveCriticalSection( &impl->compositor->cs );
-    if (old_brush) ICompositionColorBrush_Release( &old_brush->ICompositionColorBrush_iface );
-    if (old_other) ICompositionBrush_Release( old_other );
-    return S_OK;
-}
-
-static const ISpriteVisualVtbl sprite_vtbl =
-{
-    sprite_QueryInterface,
-    sprite_AddRef,
-    sprite_Release,
-    sprite_GetIids,
-    sprite_GetRuntimeClassName,
-    sprite_GetTrustLevel,
-    sprite_get_Brush,
-    sprite_put_Brush,
-};
-
-DEFINE_IINSPECTABLE( sprite_container, IContainerVisual, struct sprite_visual, ISpriteVisual_iface )
-
-static HRESULT WINAPI sprite_container_get_Children( IContainerVisual *iface, IVisualCollection **value )
-{
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
-}
-
-static const IContainerVisualVtbl sprite_container_vtbl =
-{
-    sprite_container_QueryInterface, sprite_container_AddRef, sprite_container_Release,
-    sprite_container_GetIids, sprite_container_GetRuntimeClassName, sprite_container_GetTrustLevel,
-    sprite_container_get_Children,
-};
-
-DEFINE_IINSPECTABLE( sprite_visual, IVisual, struct sprite_visual, ISpriteVisual_iface )
-
-/* a stored property of a visual; changed is called with the compositor's lock held */
-#define DEFINE_VISUAL_PROPERTY( iface_type, pfx, name, type, field, changed )               \
-    static HRESULT WINAPI pfx##_get_##name( iface_type *iface, type *value )                    \
-    {                                                                                           \
-        struct sprite_visual *impl = impl_from_##iface_type( iface );                           \
-        if (!value) return E_POINTER;                                                           \
-        EnterCriticalSection( &impl->compositor->cs );                                          \
-        *value = impl->field;                                                                   \
-        LeaveCriticalSection( &impl->compositor->cs );                                          \
-        return S_OK;                                                                            \
-    }                                                                                           \
-    static HRESULT WINAPI pfx##_put_##name( iface_type *iface, type value )                     \
-    {                                                                                           \
-        struct sprite_visual *impl = impl_from_##iface_type( iface );                           \
-        TRACE( "iface %p\n", iface );                                                           \
-        EnterCriticalSection( &impl->compositor->cs );                                          \
-        impl->field = value;                                                                    \
-        if (changed) sprite_changed( impl );                                                    \
-        LeaveCriticalSection( &impl->compositor->cs );                                          \
-        return S_OK;                                                                            \
-    }
-
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, AnchorPoint, Vector2, anchor_point, FALSE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, BackfaceVisibility, CompositionBackfaceVisibility, backface_visibility, FALSE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, BorderMode, CompositionBorderMode, border_mode, FALSE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, CenterPoint, Vector3, center_point, FALSE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, CompositeMode, CompositionCompositeMode, composite_mode, FALSE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, IsVisible, boolean, is_visible, TRUE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, Offset, Vector3, offset, FALSE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, Opacity, FLOAT, opacity, TRUE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, Orientation, Quaternion, orientation, FALSE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, RotationAngle, FLOAT, rotation_angle, FALSE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, RotationAxis, Vector3, rotation_axis, FALSE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, Scale, Vector3, scale, FALSE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, Size, Vector2, size, TRUE )
-DEFINE_VISUAL_PROPERTY( IVisual, sprite_visual, TransformMatrix, Matrix4x4, transform, FALSE )
-
-static HRESULT WINAPI sprite_visual_get_RotationAngleInDegrees( IVisual *iface, FLOAT *value )
-{
-    struct sprite_visual *impl = impl_from_IVisual( iface );
-    if (!value) return E_POINTER;
-    EnterCriticalSection( &impl->compositor->cs );
-    *value = impl->rotation_angle * 180.0f / 3.14159265358979f;
-    LeaveCriticalSection( &impl->compositor->cs );
-    return S_OK;
-}
-
-static HRESULT WINAPI sprite_visual_put_RotationAngleInDegrees( IVisual *iface, FLOAT value )
-{
-    struct sprite_visual *impl = impl_from_IVisual( iface );
-    EnterCriticalSection( &impl->compositor->cs );
-    impl->rotation_angle = value * 3.14159265358979f / 180.0f;
-    LeaveCriticalSection( &impl->compositor->cs );
-    return S_OK;
-}
-
-static HRESULT WINAPI sprite_visual_get_Clip( IVisual *iface, ICompositionClip **value )
-{
-    struct sprite_visual *impl = impl_from_IVisual( iface );
-    if (!value) return E_POINTER;
-    EnterCriticalSection( &impl->compositor->cs );
-    if ((*value = impl->clip)) ICompositionClip_AddRef( *value );
-    LeaveCriticalSection( &impl->compositor->cs );
-    return S_OK;
-}
-
-static HRESULT WINAPI sprite_visual_put_Clip( IVisual *iface, ICompositionClip *value )
-{
-    struct sprite_visual *impl = impl_from_IVisual( iface );
-    ICompositionClip *old;
-
-    if (value) FIXME( "iface %p, clip %p is kept but not applied\n", iface, value );
-    if (value) ICompositionClip_AddRef( value );   /* another compositor's object: outside the lock */
-    EnterCriticalSection( &impl->compositor->cs );
-    old = impl->clip;
-    impl->clip = value;
-    LeaveCriticalSection( &impl->compositor->cs );
-    if (old) ICompositionClip_Release( old );
-    return S_OK;
-}
-
-static HRESULT WINAPI sprite_visual_get_Parent( IVisual *iface, IContainerVisual **value )
-{
-    if (!value) return E_POINTER;
-    *value = NULL;   /* the visuals here have no parent: a sprite visual is a target's root or nothing */
-    return S_OK;
-}
-
-static const IVisualVtbl sprite_visual_vtbl =
-{
-    sprite_visual_QueryInterface, sprite_visual_AddRef, sprite_visual_Release,
-    sprite_visual_GetIids, sprite_visual_GetRuntimeClassName, sprite_visual_GetTrustLevel,
-    sprite_visual_get_AnchorPoint, sprite_visual_put_AnchorPoint,
-    sprite_visual_get_BackfaceVisibility, sprite_visual_put_BackfaceVisibility,
-    sprite_visual_get_BorderMode, sprite_visual_put_BorderMode,
-    sprite_visual_get_CenterPoint, sprite_visual_put_CenterPoint,
-    sprite_visual_get_Clip, sprite_visual_put_Clip,
-    sprite_visual_get_CompositeMode, sprite_visual_put_CompositeMode,
-    sprite_visual_get_IsVisible, sprite_visual_put_IsVisible,
-    sprite_visual_get_Offset, sprite_visual_put_Offset,
-    sprite_visual_get_Opacity, sprite_visual_put_Opacity,
-    sprite_visual_get_Orientation, sprite_visual_put_Orientation,
-    sprite_visual_get_Parent,
-    sprite_visual_get_RotationAngle, sprite_visual_put_RotationAngle,
-    sprite_visual_get_RotationAngleInDegrees, sprite_visual_put_RotationAngleInDegrees,
-    sprite_visual_get_RotationAxis, sprite_visual_put_RotationAxis,
-    sprite_visual_get_Scale, sprite_visual_put_Scale,
-    sprite_visual_get_Size, sprite_visual_put_Size,
-    sprite_visual_get_TransformMatrix, sprite_visual_put_TransformMatrix,
-};
-
-DEFINE_IINSPECTABLE( sprite_visual2, IVisual2, struct sprite_visual, ISpriteVisual_iface )
-
-DEFINE_VISUAL_PROPERTY( IVisual2, sprite_visual2, RelativeOffsetAdjustment, Vector3, relative_offset, FALSE )
-DEFINE_VISUAL_PROPERTY( IVisual2, sprite_visual2, RelativeSizeAdjustment, Vector2, relative_size, TRUE )
-
-static HRESULT WINAPI sprite_visual2_get_ParentForTransform( IVisual2 *iface, IVisual **value )
-{
-    struct sprite_visual *impl = impl_from_IVisual2( iface );
-    if (!value) return E_POINTER;
-    EnterCriticalSection( &impl->compositor->cs );
-    if ((*value = impl->parent_for_transform)) IVisual_AddRef( *value );
-    LeaveCriticalSection( &impl->compositor->cs );
-    return S_OK;
-}
-
-static HRESULT WINAPI sprite_visual2_put_ParentForTransform( IVisual2 *iface, IVisual *value )
-{
-    struct sprite_visual *impl = impl_from_IVisual2( iface );
-    IVisual *old;
-
-    if (value) IVisual_AddRef( value );   /* another compositor's object: outside the lock */
-    EnterCriticalSection( &impl->compositor->cs );
-    old = impl->parent_for_transform;
-    impl->parent_for_transform = value;
-    LeaveCriticalSection( &impl->compositor->cs );
-    if (old) IVisual_Release( old );
-    return S_OK;
-}
-
-static const IVisual2Vtbl sprite_visual2_vtbl =
-{
-    sprite_visual2_QueryInterface, sprite_visual2_AddRef, sprite_visual2_Release,
-    sprite_visual2_GetIids, sprite_visual2_GetRuntimeClassName, sprite_visual2_GetTrustLevel,
-    sprite_visual2_get_ParentForTransform, sprite_visual2_put_ParentForTransform,
-    sprite_visual2_get_RelativeOffsetAdjustment, sprite_visual2_put_RelativeOffsetAdjustment,
-    sprite_visual2_get_RelativeSizeAdjustment, sprite_visual2_put_RelativeSizeAdjustment,
-};
-
-DEFINE_COMPOSITION_OBJECT( sprite_object, struct sprite_visual, ISpriteVisual_iface )
-DEFINE_CLOSABLE( sprite_closable, struct sprite_visual, ISpriteVisual_iface, sprite_close )
-
-/* a sprite visual of this compositor, with a reference; called without the compositor's lock (it queries the caller's object,
- * which may be another compositor's) */
-static struct sprite_visual *sprite_from_unknown( IUnknown *unknown, struct compositor *compositor, BOOL *foreign )
-{
-    ISpriteVisual *sprite;
-    struct sprite_visual *impl;
-
-    *foreign = FALSE;
-    if (!unknown || FAILED(IUnknown_QueryInterface( unknown, &IID_ISpriteVisual, (void **)&sprite ))) return NULL;
-    if (sprite->lpVtbl == &sprite_vtbl && impl_from_ISpriteVisual( sprite )->compositor == compositor)
-        return impl_from_ISpriteVisual( sprite );
-    /* a sprite visual of another of our compositors */
-    *foreign = sprite->lpVtbl == &sprite_vtbl;
-    impl = NULL;
-    ISpriteVisual_Release( sprite );
-    return impl;
-}
-
-static HRESULT sprite_create( struct compositor *compositor, ISpriteVisual **out )
-{
-    static const Matrix4x4 identity = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
-    static const Quaternion no_rotation = { 0, 0, 0, 1 };
-    struct sprite_visual *impl;
-
-    if (!out) return E_POINTER;
-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
-    impl->ISpriteVisual_iface.lpVtbl = &sprite_vtbl;
-    impl->IContainerVisual_iface.lpVtbl = &sprite_container_vtbl;
-    impl->IVisual_iface.lpVtbl = &sprite_visual_vtbl;
-    impl->IVisual2_iface.lpVtbl = &sprite_visual2_vtbl;
-    impl->ICompositionObject_iface.lpVtbl = &sprite_object_vtbl;
-    impl->IClosable_iface.lpVtbl = &sprite_closable_vtbl;
-    impl->ref = 1;
-    impl->compositor = compositor;
-    ICompositor_AddRef( &compositor->ICompositor_iface );
-    impl->is_visible = TRUE;
-    impl->opacity = 1.0f;
-    impl->scale.X = impl->scale.Y = impl->scale.Z = 1.0f;
-    impl->rotation_axis.Z = 1.0f;
-    impl->orientation = no_rotation;
-    impl->transform = identity;
-    *out = &impl->ISpriteVisual_iface;
-    TRACE( "visual %p\n", impl );
-    return S_OK;
-}
-
-/*
- * the target of a shared visual handle
- */
-
-static inline struct visual_target *impl_from_ICompositionTarget( ICompositionTarget *iface )
-{
-    return CONTAINING_RECORD( iface, struct visual_target, ICompositionTarget_iface );
-}
-
-/* Sets the root; a sprite visual of another compositor is refused with E_ACCESSDENIED, as Windows 10 does (other kinds of
- * visuals are kept and not shown). The caller's object is classified (and, if it is not a sprite visual of this compositor, queried) before the
- * compositor's lock is taken, and the old roots are released after it is left: a root of another kind may be another
- * compositor's object, whose QueryInterface or Release may take that compositor's lock. A sprite visual is the root of one
- * target: setting it as the root of another one moves its changes there (Windows refuses a visual that has a parent; not
- * measured for targets). */
-static HRESULT target_set_root( struct visual_target *target, IUnknown *root )
-{
-    struct compositor *compositor = target->compositor;
-    struct sprite_visual *sprite, *old_sprite;
-    IVisual *other = NULL, *old_other;
-    BOOL foreign;
-
-    sprite = sprite_from_unknown( root, compositor, &foreign );
-    /* Windows 10 refuses a visual of another compositor (measured with a sprite visual) */
-    if (foreign)
-    {
-        WARN( "root %p belongs to another compositor\n", root );
-        return E_ACCESSDENIED;
-    }
-    if (root && !sprite)
-    {
-        FIXME( "root %p is not a sprite visual of this compositor, it is not shown\n", root );
-        IUnknown_QueryInterface( root, &IID_IVisual, (void **)&other );
+        WARN( "root %p: hr %#lx\n", root, hr );
+        return hr;
     }
     EnterCriticalSection( &compositor->cs );
-    old_sprite = target->root;
-    old_other = target->other_root;
-    if (old_sprite && old_sprite->target == target) old_sprite->target = NULL;
-    target->root = sprite;
-    target->other_root = other;
-    if (sprite) sprite->target = target;
-    target_update( target );
+    same = visual == target->root;
+    free = same || !visual || visual_set_root( visual, TRUE );
     LeaveCriticalSection( &compositor->cs );
-    if (old_sprite) ISpriteVisual_Release( &old_sprite->ISpriteVisual_iface );
-    if (old_other) IVisual_Release( old_other );
+    if (same || !free)
+    {
+        visual_release( visual );
+        return free ? S_OK : E_INVALIDARG;
+    }
+    target_replace_root( target, visual );
     return S_OK;
 }
 
-static void target_close( struct visual_target *target )
+static void target_close( struct comp_object *object )
 {
-    struct compositor *compositor = target->compositor;
-    IDCompositionVisual2 *visual;
-    IDCompositionSurface *surface;
+    struct target *impl = CONTAINING_RECORD( object, struct target, obj );
+    struct compositor *compositor = object->compositor;
     IDCompositionTarget *dcomp_target;
 
-    TRACE( "target %p\n", target );
-    target_set_root( target, NULL );
+    target_replace_root( impl, NULL );
     EnterCriticalSection( &compositor->cs );
-    visual = target->dcomp_visual;
-    surface = target->dcomp_surface;
-    dcomp_target = target->dcomp_target;
-    target->dcomp_visual = NULL;
-    target->dcomp_surface = NULL;
-    target->dcomp_target = NULL;
+    if ((dcomp_target = impl->dcomp_target))
+    {
+        impl->dcomp_target = NULL;
+        IDCompositionDesktopDevice_Commit( compositor->dcomp_device );
+    }
     LeaveCriticalSection( &compositor->cs );
-    if (visual) IDCompositionVisual2_Release( visual );
-    if (surface) IDCompositionSurface_Release( surface );
     if (dcomp_target) IDCompositionTarget_Release( dcomp_target );
 }
 
-static HRESULT WINAPI target_QueryInterface( ICompositionTarget *iface, REFIID iid, void **out )
+static void target_destroy( struct comp_object *object )
 {
-    struct visual_target *impl = impl_from_ICompositionTarget( iface );
+    struct target *impl = CONTAINING_RECORD( object, struct target, obj );
 
-    TRACE( "iface %p, iid %s, out %p\n", iface, debugstr_guid( iid ), out );
-
-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
-        IsEqualGUID( iid, &IID_ICompositionTarget ))
-        *out = &impl->ICompositionTarget_iface;
-    else if (IsEqualGUID( iid, &IID_ICompositionObject ))
-        *out = &impl->ICompositionObject_iface;
-    else if (IsEqualGUID( iid, &IID_IClosable ))
-        *out = &impl->IClosable_iface;
-    else if (IsEqualGUID( iid, &IID_IWineCompositorSharedTarget ))
-        *out = &impl->IWineCompositorSharedTarget_iface;
-    else
-    {
-        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
-        *out = NULL;
-        return E_NOINTERFACE;
-    }
-    IUnknown_AddRef( (IUnknown *)*out );
-    return S_OK;
+    target_close( object );
+    EnterCriticalSection( &object->compositor->cs );
+    list_remove( &impl->entry );
+    LeaveCriticalSection( &object->compositor->cs );
 }
 
-static ULONG WINAPI target_AddRef( ICompositionTarget *iface )
-{
-    struct visual_target *impl = impl_from_ICompositionTarget( iface );
-    ULONG ref = InterlockedIncrement( &impl->ref );
-    TRACE( "iface %p, ref %lu.\n", iface, ref );
-    return ref;
-}
-
-static ULONG WINAPI target_Release( ICompositionTarget *iface )
-{
-    struct visual_target *impl = impl_from_ICompositionTarget( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
-
-    TRACE( "iface %p, ref %lu.\n", iface, ref );
-    if (!ref)
-    {
-        target_close( impl );
-        ICompositor_Release( &impl->compositor->ICompositor_iface );
-        free( impl );
-    }
-    return ref;
-}
-
-static HRESULT WINAPI target_GetIids( ICompositionTarget *iface, ULONG *count, IID **iids )
-{
-    return empty_iids( count, iids );
-}
-
-static HRESULT WINAPI target_GetRuntimeClassName( ICompositionTarget *iface, HSTRING *name )
-{
-    return get_class_name( L"Windows.UI.Composition.CompositionTarget", name );
-}
-
-static HRESULT WINAPI target_GetTrustLevel( ICompositionTarget *iface, TrustLevel *level )
-{
-    *level = BaseTrust;
-    return S_OK;
-}
+DEFINE_COMP_INTERFACE( target, ICompositionTarget, struct target )
 
 static HRESULT WINAPI target_get_Root( ICompositionTarget *iface, IVisual **value )
 {
-    struct visual_target *impl = impl_from_ICompositionTarget( iface );
+    struct target *impl = impl_from_ICompositionTarget( iface );
 
     if (!value) return E_POINTER;
-    EnterCriticalSection( &impl->compositor->cs );
-    if (impl->root) *value = &impl->root->IVisual_iface;
-    else *value = impl->other_root;
-    if (*value) IVisual_AddRef( *value );
-    LeaveCriticalSection( &impl->compositor->cs );
+    EnterCriticalSection( &impl->obj.compositor->cs );
+    if ((*value = visual_get_IVisual( impl->root ))) IVisual_AddRef( *value );
+    LeaveCriticalSection( &impl->obj.compositor->cs );
     return S_OK;
 }
 
 static HRESULT WINAPI target_put_Root( ICompositionTarget *iface, IVisual *value )
 {
-    struct visual_target *impl = impl_from_ICompositionTarget( iface );
-
     TRACE( "iface %p, value %p\n", iface, value );
-    return target_set_root( impl, (IUnknown *)value );
+    return target_set_root( impl_from_ICompositionTarget( iface ), (IUnknown *)value );
 }
 
 static const ICompositionTargetVtbl target_vtbl =
 {
-    target_QueryInterface,
-    target_AddRef,
-    target_Release,
-    target_GetIids,
-    target_GetRuntimeClassName,
-    target_GetTrustLevel,
-    target_get_Root,
-    target_put_Root,
+    COMP_INTERFACE_METHODS( target ),
+    target_get_Root, target_put_Root,
 };
 
-DEFINE_COMPOSITION_OBJECT( target_object, struct visual_target, ICompositionTarget_iface )
-DEFINE_CLOSABLE( target_closable, struct visual_target, ICompositionTarget_iface, target_close )
+DEFINE_COMP_INTERFACE( window_target, IDesktopWindowTarget, struct target )
 
-static inline struct visual_target *impl_from_IWineCompositorSharedTarget( IWineCompositorSharedTarget *iface )
+static HRESULT WINAPI window_target_get_IsTopmost( IDesktopWindowTarget *iface, boolean *value )
 {
-    return CONTAINING_RECORD( iface, struct visual_target, IWineCompositorSharedTarget_iface );
+    if (!value) return E_POINTER;
+    *value = impl_from_IDesktopWindowTarget( iface )->topmost;
+    return S_OK;
 }
 
-static HRESULT WINAPI shared_target_QueryInterface( IWineCompositorSharedTarget *iface, REFIID iid, void **out )
+static const IDesktopWindowTargetVtbl window_target_vtbl =
 {
-    struct visual_target *impl = impl_from_IWineCompositorSharedTarget( iface );
-    return ICompositionTarget_QueryInterface( &impl->ICompositionTarget_iface, iid, out );
+    COMP_INTERFACE_METHODS( window_target ),
+    window_target_get_IsTopmost,
+};
+
+DEFINE_COMP_UNKNOWN( window_target_interop, IDesktopWindowTargetInterop, struct target, obj.ICompositionObject_iface )
+
+static HRESULT WINAPI window_target_interop_get_Hwnd( IDesktopWindowTargetInterop *iface, HWND *value )
+{
+    if (!value) return E_POINTER;
+    *value = impl_from_IDesktopWindowTargetInterop( iface )->hwnd;
+    return S_OK;
 }
 
-static ULONG WINAPI shared_target_AddRef( IWineCompositorSharedTarget *iface )
+static const IDesktopWindowTargetInteropVtbl window_target_interop_vtbl =
 {
-    struct visual_target *impl = impl_from_IWineCompositorSharedTarget( iface );
-    return ICompositionTarget_AddRef( &impl->ICompositionTarget_iface );
-}
+    window_target_interop_QueryInterface, window_target_interop_AddRef, window_target_interop_Release,
+    window_target_interop_get_Hwnd,
+};
 
-static ULONG WINAPI shared_target_Release( IWineCompositorSharedTarget *iface )
-{
-    struct visual_target *impl = impl_from_IWineCompositorSharedTarget( iface );
-    return ICompositionTarget_Release( &impl->ICompositionTarget_iface );
-}
+DEFINE_COMP_UNKNOWN( shared_target, IWineCompositorSharedTarget, struct target, obj.ICompositionObject_iface )
 
 static HRESULT WINAPI shared_target_Unknown3( IWineCompositorSharedTarget *iface )
 {
@@ -1062,61 +485,73 @@ static HRESULT WINAPI shared_target_Unknown3( IWineCompositorSharedTarget *iface
 
 static HRESULT WINAPI shared_target_SetRoot( IWineCompositorSharedTarget *iface, IUnknown *visual )
 {
-    struct visual_target *impl = impl_from_IWineCompositorSharedTarget( iface );
-
     TRACE( "iface %p, visual %p\n", iface, visual );
-    return target_set_root( impl, visual );
+    return target_set_root( impl_from_IWineCompositorSharedTarget( iface ), visual );
 }
 
 static const IWineCompositorSharedTargetVtbl shared_target_vtbl =
 {
-    shared_target_QueryInterface,
-    shared_target_AddRef,
-    shared_target_Release,
-    shared_target_Unknown3,
-    shared_target_SetRoot,
+    shared_target_QueryInterface, shared_target_AddRef, shared_target_Release,
+    shared_target_Unknown3, shared_target_SetRoot,
 };
 
-static HRESULT target_create( struct compositor *compositor, HANDLE handle, IWineCompositorSharedTarget **out )
+static void *target_query( struct comp_object *object, REFIID iid )
 {
-    IDCompositionDesktopDevice *device;
-    IDCompositionTarget *dcomp_target;
-    struct visual_target *impl;
+    struct target *impl = CONTAINING_RECORD( object, struct target, obj );
+
+    if (IsEqualGUID( iid, &IID_ICompositionTarget )) return &impl->ICompositionTarget_iface;
+    if (!impl->hwnd) return IsEqualGUID( iid, &IID_IWineCompositorSharedTarget ) ? &impl->IWineCompositorSharedTarget_iface : NULL;
+    if (IsEqualGUID( iid, &IID_IDesktopWindowTarget )) return &impl->IDesktopWindowTarget_iface;
+    if (IsEqualGUID( iid, &IID_IDesktopWindowTargetInterop )) return &impl->IDesktopWindowTargetInterop_iface;
+    return NULL;
+}
+
+static const struct comp_class shared_target_class =
+{
+    L"Windows.UI.Composition.CompositionTarget", target_query, target_destroy, target_close,
+};
+
+static const struct comp_class window_target_class =
+{
+    L"Windows.UI.Composition.Desktop.DesktopWindowTarget", target_query, target_destroy, target_close,
+};
+
+/* hwnd or handle */
+static HRESULT target_create( struct compositor *compositor, HWND hwnd, BOOL topmost, HANDLE handle, struct target **out )
+{
+    IDCompositionTarget *dcomp_target = NULL;
+    struct target *impl;
     HRESULT hr;
 
-    if (SUCCEEDED(hr = compositor_ensure_devices( compositor )))
-    {
-        EnterCriticalSection( &compositor->cs );
-        if (compositor->closed) hr = RO_E_CLOSED;
-        else
-        {
-            device = compositor->dcomp_device;
-            hr = dcomp_open_shared_target( device, handle, &dcomp_target );
-        }
-        LeaveCriticalSection( &compositor->cs );
-    }
+    if (FAILED(hr = compositor_ensure_devices( compositor ))) return hr;
+    EnterCriticalSection( &compositor->cs );
+    if (hwnd) hr = IDCompositionDesktopDevice_CreateTargetForHwnd( compositor->dcomp_device, hwnd, topmost, &dcomp_target );
+    else hr = wine_dcomp_open_shared_object( compositor->dcomp_device )( compositor->dcomp_device, handle, &IID_IDCompositionTarget,
+                                                                         (void **)&dcomp_target );
+    LeaveCriticalSection( &compositor->cs );
     if (FAILED(hr))
     {
-        /* Windows fail-fasts for a handle that is not a shared visual handle (a window, a composition surface handle) */
-        WARN( "handle %p is not a shared visual handle, hr %#lx\n", handle, hr );
+        /* Windows 10 fail-fasts for a handle that is not a shared visual handle (a window, a composition surface handle) */
+        WARN( "no target for window %p or handle %p, hr %#lx\n", hwnd, handle, hr );
         return hr;
     }
-
-    if (!(impl = calloc( 1, sizeof(*impl) )))
+    if (FAILED(hr = comp_object_create( sizeof(*impl), compositor, hwnd ? &window_target_class : &shared_target_class, (void **)&impl )))
     {
         IDCompositionTarget_Release( dcomp_target );
-        return E_OUTOFMEMORY;
+        return hr;
     }
     impl->ICompositionTarget_iface.lpVtbl = &target_vtbl;
-    impl->ICompositionObject_iface.lpVtbl = &target_object_vtbl;
-    impl->IClosable_iface.lpVtbl = &target_closable_vtbl;
+    impl->IDesktopWindowTarget_iface.lpVtbl = &window_target_vtbl;
+    impl->IDesktopWindowTargetInterop_iface.lpVtbl = &window_target_interop_vtbl;
     impl->IWineCompositorSharedTarget_iface.lpVtbl = &shared_target_vtbl;
-    impl->ref = 1;
-    impl->compositor = compositor;
-    ICompositor_AddRef( &compositor->ICompositor_iface );
     impl->dcomp_target = dcomp_target;
-    *out = &impl->IWineCompositorSharedTarget_iface;
-    TRACE( "target %p for handle %p\n", impl, handle );
+    impl->hwnd = hwnd;
+    impl->topmost = topmost;
+    EnterCriticalSection( &compositor->cs );
+    list_add_tail( &compositor->targets, &impl->entry );
+    LeaveCriticalSection( &compositor->cs );
+    TRACE( "target %p for window %p or handle %p\n", impl, hwnd, handle );
+    *out = impl;
     return S_OK;
 }
 
@@ -1127,14 +562,6 @@ static HRESULT target_create( struct compositor *compositor, HANDLE handle, IWin
 static inline struct compositor *impl_from_ICompositor( ICompositor *iface )
 {
     return CONTAINING_RECORD( iface, struct compositor, ICompositor_iface );
-}
-
-static void compositor_close( struct compositor *compositor )
-{
-    TRACE( "compositor %p\n", compositor );
-    EnterCriticalSection( &compositor->cs );
-    compositor->closed = TRUE;
-    LeaveCriticalSection( &compositor->cs );
 }
 
 static HRESULT WINAPI compositor_QueryInterface( ICompositor *iface, REFIID iid, void **out )
@@ -1150,6 +577,10 @@ static HRESULT WINAPI compositor_QueryInterface( ICompositor *iface, REFIID iid,
         *out = &impl->ICompositor3_iface;
     else if (IsEqualGUID( iid, &IID_IClosable ))
         *out = &impl->IClosable_iface;
+    else if (IsEqualGUID( iid, &IID_ICompositorInterop ))
+        *out = &impl->ICompositorInterop_iface;
+    else if (IsEqualGUID( iid, &IID_ICompositorDesktopInterop ))
+        *out = &impl->ICompositorDesktopInterop_iface;
     else if (IsEqualGUID( iid, &IID_IWineCompositorSharedTargetFactory ))
         *out = &impl->IWineCompositorSharedTargetFactory_iface;
     else
@@ -1158,7 +589,7 @@ static HRESULT WINAPI compositor_QueryInterface( ICompositor *iface, REFIID iid,
         *out = NULL;
         return E_NOINTERFACE;
     }
-    IInspectable_AddRef( (IInspectable *)*out );
+    IUnknown_AddRef( (IUnknown *)*out );
     return S_OK;
 }
 
@@ -1178,6 +609,10 @@ static ULONG WINAPI compositor_Release( ICompositor *iface )
     TRACE( "iface %p, ref %lu.\n", iface, ref );
     if (!ref)
     {
+        EnterCriticalSection( &window_cs );
+        SetWindowLongPtrW( impl->hwnd, GWLP_USERDATA, 0 );
+        LeaveCriticalSection( &window_cs );
+        PostMessageW( impl->hwnd, WM_CLOSE, 0, 0 );     /* it may belong to another thread */
         if (impl->dcomp_device) IDCompositionDesktopDevice_Release( impl->dcomp_device );
         if (impl->d3d_device) ID3D11Device_Release( impl->d3d_device );
         impl->cs.DebugInfo->Spare[0] = 0;
@@ -1189,12 +624,17 @@ static ULONG WINAPI compositor_Release( ICompositor *iface )
 
 static HRESULT WINAPI compositor_GetIids( ICompositor *iface, ULONG *count, IID **iids )
 {
-    return empty_iids( count, iids );
+    *count = 0;
+    *iids = NULL;
+    return S_OK;
 }
 
 static HRESULT WINAPI compositor_GetRuntimeClassName( ICompositor *iface, HSTRING *name )
 {
-    return get_class_name( L"Windows.UI.Composition.Compositor", name );
+    static const WCHAR class_name[] = L"Windows.UI.Composition.Compositor";
+
+    if (!name) return E_POINTER;
+    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
 }
 
 static HRESULT WINAPI compositor_GetTrustLevel( ICompositor *iface, TrustLevel *level )
@@ -1212,22 +652,17 @@ static HRESULT WINAPI compositor_GetTrustLevel( ICompositor *iface, TrustLevel *
     }
 
 COMPOSITOR_STUB( CreateColorKeyFrameAnimation, IColorKeyFrameAnimation **result )
-COMPOSITOR_STUB( CreateContainerVisual, IContainerVisual **result )
 COMPOSITOR_STUB( CreateCubicBezierEasingFunction, Vector2 point1, Vector2 point2, ICubicBezierEasingFunction **result )
 COMPOSITOR_STUB( CreateEffectFactory, IGraphicsEffect *effect, ICompositionEffectFactory **result )
 COMPOSITOR_STUB( CreateEffectFactoryWithProperties, IGraphicsEffect *effect, IIterable_HSTRING *animatable,
                  ICompositionEffectFactory **result )
 COMPOSITOR_STUB( CreateExpressionAnimation, IExpressionAnimation **result )
 COMPOSITOR_STUB( CreateExpressionAnimationWithExpression, HSTRING expression, IExpressionAnimation **result )
-COMPOSITOR_STUB( CreateInsetClip, IInsetClip **result )
-COMPOSITOR_STUB( CreateInsetClipWithInsets, FLOAT left, FLOAT top, FLOAT right, FLOAT bottom, IInsetClip **result )
 COMPOSITOR_STUB( CreateLinearEasingFunction, ILinearEasingFunction **result )
 COMPOSITOR_STUB( CreatePropertySet, ICompositionPropertySet **result )
 COMPOSITOR_STUB( CreateQuaternionKeyFrameAnimation, IQuaternionKeyFrameAnimation **result )
 COMPOSITOR_STUB( CreateScalarKeyFrameAnimation, IScalarKeyFrameAnimation **result )
 COMPOSITOR_STUB( CreateScopedBatch, CompositionBatchTypes type, ICompositionScopedBatch **result )
-COMPOSITOR_STUB( CreateSurfaceBrush, ICompositionSurfaceBrush **result )
-COMPOSITOR_STUB( CreateSurfaceBrushWithSurface, ICompositionSurface *surface, ICompositionSurfaceBrush **result )
 COMPOSITOR_STUB( CreateTargetForCurrentView, ICompositionTarget **result )
 COMPOSITOR_STUB( CreateVector2KeyFrameAnimation, IVector2KeyFrameAnimation **result )
 COMPOSITOR_STUB( CreateVector3KeyFrameAnimation, IVector3KeyFrameAnimation **result )
@@ -1245,19 +680,41 @@ static HRESULT WINAPI compositor_CreateColorBrushWithColor( ICompositor *iface, 
     return color_brush_create( impl_from_ICompositor( iface ), color, result );
 }
 
+static HRESULT WINAPI compositor_CreateContainerVisual( ICompositor *iface, IContainerVisual **result )
+{
+    return visual_create( impl_from_ICompositor( iface ), VISUAL_CONTAINER, &IID_IContainerVisual, (void **)result );
+}
+
+static HRESULT WINAPI compositor_CreateInsetClip( ICompositor *iface, IInsetClip **result )
+{
+    return inset_clip_create( impl_from_ICompositor( iface ), 0.0f, 0.0f, 0.0f, 0.0f, result );
+}
+
+static HRESULT WINAPI compositor_CreateInsetClipWithInsets( ICompositor *iface, FLOAT left, FLOAT top, FLOAT right, FLOAT bottom,
+                                                            IInsetClip **result )
+{
+    return inset_clip_create( impl_from_ICompositor( iface ), left, top, right, bottom, result );
+}
+
 static HRESULT WINAPI compositor_CreateSpriteVisual( ICompositor *iface, ISpriteVisual **result )
 {
-    return sprite_create( impl_from_ICompositor( iface ), result );
+    return visual_create( impl_from_ICompositor( iface ), VISUAL_SPRITE, &IID_ISpriteVisual, (void **)result );
+}
+
+static HRESULT WINAPI compositor_CreateSurfaceBrush( ICompositor *iface, ICompositionSurfaceBrush **result )
+{
+    return surface_brush_create( impl_from_ICompositor( iface ), NULL, result );
+}
+
+static HRESULT WINAPI compositor_CreateSurfaceBrushWithSurface( ICompositor *iface, ICompositionSurface *surface,
+                                                                ICompositionSurfaceBrush **result )
+{
+    return surface_brush_create( impl_from_ICompositor( iface ), surface, result );
 }
 
 static const ICompositorVtbl compositor_vtbl =
 {
-    compositor_QueryInterface,
-    compositor_AddRef,
-    compositor_Release,
-    compositor_GetIids,
-    compositor_GetRuntimeClassName,
-    compositor_GetTrustLevel,
+    COMP_INTERFACE_METHODS( compositor ),
     compositor_CreateColorKeyFrameAnimation,
     compositor_CreateColorBrush,
     compositor_CreateColorBrushWithColor,
@@ -1295,12 +752,96 @@ static HRESULT WINAPI compositor3_CreateHostBackdropBrush( ICompositor3 *iface, 
 
 static const ICompositor3Vtbl compositor3_vtbl =
 {
-    compositor3_QueryInterface, compositor3_AddRef, compositor3_Release,
-    compositor3_GetIids, compositor3_GetRuntimeClassName, compositor3_GetTrustLevel,
+    COMP_INTERFACE_METHODS( compositor3 ),
     compositor3_CreateHostBackdropBrush,
 };
 
-DEFINE_CLOSABLE( compositor_closable, struct compositor, ICompositor_iface, compositor_close )
+DEFINE_IINSPECTABLE_( compositor_closable, IClosable, struct compositor, compositor_from_IClosable, IClosable_iface, &impl->ICompositor_iface )
+
+static HRESULT WINAPI compositor_closable_Close( IClosable *iface )
+{
+    struct compositor *compositor = compositor_from_IClosable( iface );
+
+    TRACE( "compositor %p\n", compositor );
+    EnterCriticalSection( &compositor->cs );
+    compositor->closed = TRUE;
+    LeaveCriticalSection( &compositor->cs );
+    return S_OK;
+}
+
+static const IClosableVtbl compositor_closable_vtbl =
+{
+    COMP_INTERFACE_METHODS( compositor_closable ),
+    compositor_closable_Close,
+};
+
+DEFINE_COMP_UNKNOWN( compositor_interop, ICompositorInterop, struct compositor, ICompositor_iface )
+
+static HRESULT WINAPI compositor_interop_CreateCompositionSurfaceForHandle( ICompositorInterop *iface, HANDLE swapchain,
+                                                                            ICompositionSurface **result )
+{
+    FIXME( "iface %p, swapchain %p, result %p stub!\n", iface, swapchain, result );
+    if (!result) return E_POINTER;
+    *result = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI compositor_interop_CreateCompositionSurfaceForSwapChain( ICompositorInterop *iface, IUnknown *swapchain,
+                                                                               ICompositionSurface **result )
+{
+    TRACE( "iface %p, swapchain %p, result %p\n", iface, swapchain, result );
+    if (!result) return E_POINTER;
+    *result = NULL;
+    return swapchain_surface_create( impl_from_ICompositorInterop( iface ), swapchain, result );
+}
+
+static HRESULT WINAPI compositor_interop_CreateGraphicsDevice( ICompositorInterop *iface, IUnknown *device,
+                                                               ICompositionGraphicsDevice **result )
+{
+    TRACE( "iface %p, device %p, result %p\n", iface, device, result );
+    if (!result) return E_POINTER;
+    *result = NULL;
+    return graphics_device_create( impl_from_ICompositorInterop( iface ), device, result );
+}
+
+static const ICompositorInteropVtbl compositor_interop_vtbl =
+{
+    compositor_interop_QueryInterface, compositor_interop_AddRef, compositor_interop_Release,
+    compositor_interop_CreateCompositionSurfaceForHandle,
+    compositor_interop_CreateCompositionSurfaceForSwapChain,
+    compositor_interop_CreateGraphicsDevice,
+};
+
+DEFINE_COMP_UNKNOWN( desktop_interop, ICompositorDesktopInterop, struct compositor, ICompositor_iface )
+
+static HRESULT WINAPI desktop_interop_CreateDesktopWindowTarget( ICompositorDesktopInterop *iface, HWND hwnd, BOOL topmost,
+                                                                 IDesktopWindowTarget **result )
+{
+    struct target *target;
+    HRESULT hr;
+
+    TRACE( "iface %p, hwnd %p, topmost %d, result %p\n", iface, hwnd, topmost, result );
+
+    if (!result) return E_POINTER;
+    *result = NULL;
+    if (!hwnd) return E_INVALIDARG;
+    if (SUCCEEDED(hr = target_create( impl_from_ICompositorDesktopInterop( iface ), hwnd, topmost, NULL, &target )))
+        *result = &target->IDesktopWindowTarget_iface;
+    return hr;
+}
+
+static HRESULT WINAPI desktop_interop_EnsureOnThread( ICompositorDesktopInterop *iface, DWORD thread )
+{
+    FIXME( "iface %p, thread %#lx stub!\n", iface, thread );
+    return S_OK;
+}
+
+static const ICompositorDesktopInteropVtbl desktop_interop_vtbl =
+{
+    desktop_interop_QueryInterface, desktop_interop_AddRef, desktop_interop_Release,
+    desktop_interop_CreateDesktopWindowTarget,
+    desktop_interop_EnsureOnThread,
+};
 
 DEFINE_IINSPECTABLE( target_factory, IWineCompositorSharedTargetFactory, struct compositor, ICompositor_iface )
 
@@ -1317,21 +858,23 @@ static HRESULT WINAPI target_factory_Unknown7( IWineCompositorSharedTargetFactor
 }
 
 static HRESULT WINAPI target_factory_CreateTargetForSharedVisual( IWineCompositorSharedTargetFactory *iface, HANDLE handle,
-                                                                  IWineCompositorSharedTarget **target )
+                                                                  IWineCompositorSharedTarget **result )
 {
-    struct compositor *impl = impl_from_IWineCompositorSharedTargetFactory( iface );
+    struct target *target;
+    HRESULT hr;
 
-    TRACE( "iface %p, handle %p, target %p\n", iface, handle, target );
+    TRACE( "iface %p, handle %p, result %p\n", iface, handle, result );
 
-    if (!target) return E_POINTER;
-    *target = NULL;
-    return target_create( impl, handle, target );
+    if (!result) return E_POINTER;
+    *result = NULL;
+    if (SUCCEEDED(hr = target_create( impl_from_IWineCompositorSharedTargetFactory( iface ), NULL, FALSE, handle, &target )))
+        *result = &target->IWineCompositorSharedTarget_iface;
+    return hr;
 }
 
 static const IWineCompositorSharedTargetFactoryVtbl target_factory_vtbl =
 {
-    target_factory_QueryInterface, target_factory_AddRef, target_factory_Release,
-    target_factory_GetIids, target_factory_GetRuntimeClassName, target_factory_GetTrustLevel,
+    COMP_INTERFACE_METHODS( target_factory ),
     target_factory_Unknown6,
     target_factory_Unknown7,
     target_factory_CreateTargetForSharedVisual,
@@ -1339,16 +882,24 @@ static const IWineCompositorSharedTargetFactoryVtbl target_factory_vtbl =
 
 HRESULT composition_compositor_create( IInspectable **out )
 {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     struct compositor *impl;
 
+    InitOnceExecuteOnce( &once, register_compositor_class, NULL, NULL );
     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
     impl->ICompositor_iface.lpVtbl = &compositor_vtbl;
     impl->ICompositor3_iface.lpVtbl = &compositor3_vtbl;
     impl->IClosable_iface.lpVtbl = &compositor_closable_vtbl;
+    impl->ICompositorInterop_iface.lpVtbl = &compositor_interop_vtbl;
+    impl->ICompositorDesktopInterop_iface.lpVtbl = &desktop_interop_vtbl;
     impl->IWineCompositorSharedTargetFactory_iface.lpVtbl = &target_factory_vtbl;
     impl->ref = 1;
+    list_init( &impl->targets );
     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": compositor.cs");
+    if (!(impl->hwnd = CreateWindowExW( 0, L"Wine_UICompositor", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL )))
+        ERR( "no window, nothing will be shown, error %lu\n", GetLastError() );
+    SetWindowLongPtrW( impl->hwnd, GWLP_USERDATA, (LONG_PTR)impl );
     *out = (IInspectable *)&impl->ICompositor_iface;
     TRACE( "compositor %p\n", impl );
     return S_OK;

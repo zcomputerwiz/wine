@@ -8,8 +8,10 @@ SOURCES = \
 	classes.idl \
 	closerequested.c \
 	composition.c \
+	compositionbrush.c \
 	compositioncapabilities.c \
 	compositioneffect.c \
+	compositionvisual.c \
 	compositor_stub.c \
 	corecursor.c \
 	corewindow.c \
