@@ -945,8 +945,6 @@ done:
 
 void run_dbus_loop( BOOL do_automount )
 {
-    const char *session = getenv( "XDG_SESSION_CLASS" );
-
     static const char udisks_match[] = "type='signal',"
                                        "interface='org.freedesktop.UDisks',"
                                        "sender='org.freedesktop.UDisks'";
@@ -976,8 +974,7 @@ void run_dbus_loop( BOOL do_automount )
     /* or libdbus ends this process, and the drives with it, when the bus is started again */
     p_dbus_connection_set_exit_on_disconnect( connection, FALSE );
 
-    /* what the logon screen mounts would belong to it, not to the user */
-    automount = do_automount && !(session && !strcmp( session, "greeter" ));
+    automount = do_automount;
 
     /* first try UDisks2 */
 
