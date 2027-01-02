@@ -315,6 +315,7 @@ struct dcomp_surface
     /* what a partial BeginDraw handed out (dcomp_surface_create_update_texture()); EndDraw copies its draw_rect into
      * physical_surface */
     ID3D11Texture2D *update_texture;
+    ID2D1DeviceContext *d2d_context;   /* what BeginDraw handed out for Direct2D, which EndDraw ends */
     UINT width;
     UINT height;
     DXGI_FORMAT pixel_format;
@@ -409,6 +410,7 @@ static void dcomp_target_release_aux_producer(struct dcomp_target *target);
 
 static const struct IDCompositionVirtualSurfaceVtbl dcomp_virtual_surface_vtbl;
 static void dcomp_surface_drop_update_texture(struct dcomp_surface *surface);
+static HRESULT dcomp_surface_end_d2d_context(ID2D1DeviceContext *context);
 
 /* =====================================================================
  * Surface helpers
@@ -635,6 +637,7 @@ static ULONG STDMETHODCALLTYPE dcomp_surface_Release(IDCompositionSurface *iface
          * snapshot), and the device's own users set this pointer only to surfaces with references */
         InterlockedCompareExchangePointer((void **)&device->drawing_surface, NULL, &surface->IDCompositionSurface_iface);
 
+        dcomp_surface_end_d2d_context(surface->d2d_context);
         dcomp_surface_drop_update_texture(surface);
         if (surface->physical_surface)
         {
@@ -717,6 +720,65 @@ static HRESULT dcomp_surface_create_update_texture(struct dcomp_surface *surface
     return S_OK;
 }
 
+/* As on Windows the context draws on the texture already, and has begun. The update rectangle confines it too
+ * (dcomp_surface_set_update_rect()). */
+static HRESULT dcomp_surface_create_d2d_context(struct dcomp_surface *surface, ID3D11Texture2D *texture, ID2D1DeviceContext **out)
+{
+    D2D1_BITMAP_PROPERTIES1 properties = {0};
+    ID2D1DeviceContext *context;
+    IDXGISurface *dxgi_surface;
+    D3D11_TEXTURE2D_DESC desc;
+    ID2D1Device *d2d_device;
+    ID2D1Bitmap1 *bitmap;
+    HRESULT hr;
+
+    if (FAILED(hr = IUnknown_QueryInterface(surface->rendering_device, &IID_ID2D1Device, (void **)&d2d_device)))
+        return hr;
+    hr = ID2D1Device_CreateDeviceContext(d2d_device, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context);
+    ID2D1Device_Release(d2d_device);
+    if (FAILED(hr))
+        return hr;
+
+    ID3D11Texture2D_GetDesc(texture, &desc);
+    properties.pixelFormat.format = desc.Format;
+    properties.pixelFormat.alphaMode = surface->alpha_mode == DXGI_ALPHA_MODE_PREMULTIPLIED || desc.Format == DXGI_FORMAT_A8_UNORM
+            ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE;
+    properties.dpiX = properties.dpiY = 96.0f;
+    properties.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+    if (SUCCEEDED(hr = ID3D11Texture2D_QueryInterface(texture, &IID_IDXGISurface, (void **)&dxgi_surface)))
+    {
+        if (SUCCEEDED(hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(context, dxgi_surface, &properties, &bitmap)))
+        {
+            ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)bitmap);
+            ID2D1Bitmap1_Release(bitmap);
+            ID2D1DeviceContext_BeginDraw(context);
+        }
+        IDXGISurface_Release(dxgi_surface);
+    }
+    if (FAILED(hr))
+    {
+        WARN("No Direct2D target for surface %p, hr %#lx.\n", surface, hr);
+        ID2D1DeviceContext_Release(context);
+        context = NULL;
+    }
+    *out = context;
+    return hr;
+}
+
+/* Ends what the caller drew; the caller may still hold the context, which has no target any more. Not with the device's lock. */
+static HRESULT dcomp_surface_end_d2d_context(ID2D1DeviceContext *context)
+{
+    HRESULT hr;
+
+    if (!context)
+        return S_OK;
+    if (FAILED(hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL)))
+        WARN("Direct2D drawing failed, hr %#lx.\n", hr);
+    ID2D1DeviceContext_SetTarget(context, NULL);
+    ID2D1DeviceContext_Release(context);
+    return hr;
+}
+
 /* Called with the device's lock held, or from the last Release. The update rectangle comes off the texture first: a caller
  * may still hold it. */
 static void dcomp_surface_drop_update_texture(struct dcomp_surface *surface)
@@ -762,7 +824,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
     struct dcomp_device *device = impl_from_IDCompositionDevice(surface->device);
     ID3D11Texture2D *update_texture = NULL;
     RECT whole_rect;
-    BOOL nested;
+    ID2D1DeviceContext *dropped;
+    BOOL nested, d2d;
     HRESULT hr;
 
     TRACE("iface %p, rect %s, iid %s, object %p, offset %p.\n", iface, wine_dbgstr_rect(rect),
@@ -795,23 +858,27 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
             || rect->bottom > surface->height)
         return E_INVALIDARG;
 
-    if (IsEqualGUID(iid, &IID_ID2D1DeviceContext))
+    if ((d2d = IsEqualGUID(iid, &IID_ID2D1DeviceContext)) && !IsEqualGUID(&surface->rendering_device_iid, &IID_ID2D1Device))
+        return E_NOINTERFACE;
+
+    if (d2d && nested && surface->d2d_context)
     {
-        ID2D1Device *d2d_device;
-
-        if (!IsEqualGUID(&surface->rendering_device_iid, &IID_ID2D1Device))
-            return E_NOINTERFACE;
-
-        if (FAILED(hr = IUnknown_QueryInterface(surface->rendering_device, &IID_ID2D1Device,
-                (void **)&d2d_device)))
-            return hr;
-        hr = ID2D1Device_CreateDeviceContext(d2d_device, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-                (ID2D1DeviceContext **)object);
-        ID2D1Device_Release(d2d_device);
-        if (FAILED(hr))
-            return hr;
+        EnterCriticalSection(&device->cs);
+        if (!surface->d2d_context)
+        {
+            LeaveCriticalSection(&device->cs);
+            return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+        }
+        ID2D1DeviceContext_AddRef(surface->d2d_context);
+        *object = surface->d2d_context;
+        if (surface->update_texture)
+            dcomp_surface_grow_update(surface, rect);
+        LeaveCriticalSection(&device->cs);
+        offset->x = rect->left;
+        offset->y = rect->top;
+        return S_OK;
     }
-    else if (nested && surface->update_texture)
+    else if (!d2d && nested && surface->update_texture)
     {
         /* a BeginDraw during a draw of the same surface hands out the same object (tests), here the update texture */
         EnterCriticalSection(&device->cs);
@@ -843,7 +910,11 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
                 return hr;
             texture = update_texture;
         }
-        if (FAILED(hr = IUnknown_QueryInterface((IUnknown *)texture, iid, object)))
+        if (d2d)
+            hr = dcomp_surface_create_d2d_context(surface, texture, (ID2D1DeviceContext **)object);
+        else
+            hr = IUnknown_QueryInterface((IUnknown *)texture, iid, object);
+        if (FAILED(hr))
         {
             if (update_texture)
                 ID3D11Texture2D_Release(update_texture);
@@ -865,6 +936,9 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
     surface->suspended = FALSE;
     surface->draw_rect = *rect;
     /* a draw that was suspended and not ended is dropped */
+    dropped = surface->d2d_context;
+    if ((surface->d2d_context = d2d ? *object : NULL))
+        ID2D1DeviceContext_AddRef(surface->d2d_context);
     dcomp_surface_drop_update_texture(surface);
     surface->update_texture = update_texture;
     /* with an update texture the surface keeps showing its content until EndDraw */
@@ -873,6 +947,7 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_BeginDraw(IDCompositionSurface *i
     dcomp_surface_changed(surface);
     dcomp_surface_set_update_rect(surface, rect);
     LeaveCriticalSection(&device->cs);
+    dcomp_surface_end_d2d_context(dropped);
 
     offset->x = rect->left;
     offset->y = rect->top;
@@ -883,6 +958,8 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_EndDraw(IDCompositionSurface *ifa
 {
     struct dcomp_surface *surface = impl_from_IDCompositionSurface(iface);
     struct dcomp_device *device = impl_from_IDCompositionDevice(surface->device);
+    ID2D1DeviceContext *context;
+    HRESULT hr;
 
     TRACE("iface %p.\n", iface);
 
@@ -892,6 +969,16 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_EndDraw(IDCompositionSurface *ifa
         LeaveCriticalSection(&device->cs);
         return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED;
     }
+    context = surface->d2d_context;
+    surface->d2d_context = NULL;
+    if (context)
+    {
+        /* its drawing goes into the texture first; the surface is still the one that is drawn to */
+        LeaveCriticalSection(&device->cs);
+        hr = dcomp_surface_end_d2d_context(context);
+        EnterCriticalSection(&device->cs);
+    }
+    else hr = S_OK;
     device->drawing_surface = NULL;
     if (surface->update_texture)
     {
@@ -905,7 +992,7 @@ static HRESULT STDMETHODCALLTYPE dcomp_surface_EndDraw(IDCompositionSurface *ifa
     dcomp_surface_set_update_rect(surface, NULL);
     SetRectEmpty(&surface->draw_rect);
     LeaveCriticalSection(&device->cs);
-    return S_OK;
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE dcomp_surface_SuspendDraw(IDCompositionSurface *iface)
