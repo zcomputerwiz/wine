@@ -6701,6 +6701,176 @@ static void test_connection_break(int port)
     CHECK_NOTIFIED(INTERNET_STATUS_CONNECTION_CLOSED);
 }
 
+struct chunked_end_server
+{
+    SOCKET listener;
+    const char *first, *second; /* the end of the answer, in two pieces */
+};
+
+static DWORD CALLBACK chunked_end_server_thread(void *arg)
+{
+    static const char answer[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+    static const char next_answer[] = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+    struct chunked_end_server *server = arg;
+    BOOL first_connection = TRUE;
+    char buf[2048];
+    int len, size, one = 1;
+    SOCKET s;
+
+    while ((s = accept(server->listener, NULL, NULL)) != INVALID_SOCKET)
+    {
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+        for (;;)
+        {
+            for (size = 0, buf[0] = 0; size < sizeof(buf) - 1 && !strstr(buf, "\r\n\r\n"); buf[size] = 0)
+            {
+                if ((len = recv(s, buf + size, sizeof(buf) - 1 - size, 0)) <= 0) break;
+                size += len;
+            }
+            if (!strstr(buf, "\r\n\r\n")) break;
+            if (strstr(buf, "GET /next"))
+            {
+                send(s, next_answer, strlen(next_answer), 0);
+                send(s, first_connection ? "same" : "new ", 4, 0);
+                closesocket(s);
+                return 0;
+            }
+            send(s, answer, strlen(answer), 0);
+            Sleep(50);
+            send(s, server->first, strlen(server->first), 0);
+            Sleep(150);
+            send(s, server->second, strlen(server->second), 0);
+        }
+        closesocket(s);
+        first_connection = FALSE;
+    }
+    return 0;
+}
+
+static HANDLE chunked_end_event;
+static DWORD chunked_end_error;
+
+static void CALLBACK chunked_end_callback(HINTERNET handle, DWORD_PTR context, DWORD status, void *info, DWORD size)
+{
+    if (status != INTERNET_STATUS_REQUEST_COMPLETE) return;
+    chunked_end_error = ((INTERNET_ASYNC_RESULT *)info)->dwError;
+    SetEvent(chunked_end_event);
+}
+
+/* the error of a call, after its end if it goes on in the background */
+static DWORD chunked_end_result(BOOL ret)
+{
+    DWORD err = ret ? ERROR_SUCCESS : GetLastError();
+
+    if (err != ERROR_IO_PENDING) return err;
+    if (WaitForSingleObject(chunked_end_event, 10000)) return WAIT_TIMEOUT;
+    return chunked_end_error;
+}
+
+static void test_chunked_end(void)
+{
+    static const struct
+    {
+        const char *first, *second;
+        BOOL todo_same;
+    }
+    tests[] =
+    {
+        { "0\r\n\r\n",  "" },
+        { "",           "0\r\n\r\n" },
+        { "0",          "\r\n\r\n" },
+        { "0\r",        "\n\r\n",     TRUE },
+        { "0;x",        "=1\r\n\r\n", TRUE },
+        { "0\r\n",      "\r\n",       TRUE },
+        { "0\r\n\r",    "\n",         TRUE },
+    };
+    static const DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_KEEP_CONNECTION;
+    static DWORD size; /* may be written after a wait that ended too early */
+    static char buf[64], data[64];
+    unsigned int i, mode, ends;
+    struct chunked_end_server server;
+    HINTERNET ses, con, req;
+    struct sockaddr_in addr;
+    int len = sizeof(addr);
+    WSADATA wsa_data;
+    HANDLE thread;
+    DWORD err;
+
+    WSAStartup(MAKEWORD(1,1), &wsa_data);
+    chunked_end_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    for (i = 0; i < ARRAY_SIZE(tests); i++) for (mode = 0; mode < 4; mode++)
+    {
+        BOOL async = mode & 1, query = mode & 2;
+
+        winetest_push_context("%u %s %s", i, async ? "async" : "sync", query ? "query" : "read");
+        server.first = tests[i].first;
+        server.second = tests[i].second;
+        server.listener = socket(AF_INET, SOCK_STREAM, 0);
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ok(!bind(server.listener, (struct sockaddr *)&addr, sizeof(addr)), "bind failed\n");
+        ok(!listen(server.listener, 2), "listen failed\n");
+        ok(!getsockname(server.listener, (struct sockaddr *)&addr, &len), "getsockname failed\n");
+        thread = CreateThread(NULL, 0, chunked_end_server_thread, &server, 0, NULL);
+
+        ses = InternetOpenA("winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, async ? INTERNET_FLAG_ASYNC : 0);
+        ok(ses != NULL, "InternetOpenA failed %lu\n", GetLastError());
+        pInternetSetStatusCallbackA(ses, chunked_end_callback);
+        con = InternetConnectA(ses, "127.0.0.1", ntohs(addr.sin_port), NULL, NULL, INTERNET_SERVICE_HTTP, 0, 1);
+        ok(con != NULL, "InternetConnectA failed %lu\n", GetLastError());
+        req = HttpOpenRequestA(con, NULL, "/first", NULL, NULL, NULL, flags, 1);
+        ok(req != NULL, "HttpOpenRequestA failed %lu\n", GetLastError());
+        err = chunked_end_result(HttpSendRequestA(req, NULL, 0, NULL, 0));
+        ok(!err, "send got error %lu\n", err);
+
+        /* read all, and go on for one more time at the end */
+        data[0] = 0;
+        for (ends = 0; ends < 2;)
+        {
+            size = 0;
+            memset(buf, 0, sizeof(buf));
+            if (query)
+            {
+                err = chunked_end_result(InternetQueryDataAvailable(req, &size, 0, 0));
+                ok(!err, "end %u: query got error %lu\n", ends, err);
+                if (err) break;
+                if (!size) { ends++; continue; }
+            }
+            err = chunked_end_result(InternetReadFile(req, buf, sizeof(buf) - 1, &size));
+            ok(!err, "end %u: read got error %lu\n", ends, err);
+            if (err) break;
+            buf[size] = 0; /* what follows may have been used */
+            if (!size) ends++;
+            else if (strlen(data) + size < sizeof(data)) strcat(data, buf);
+            else break;
+        }
+        ok(!strcmp(data, "hello"), "got data %s\n", debugstr_a(data));
+        InternetCloseHandle(req);
+
+        req = HttpOpenRequestA(con, NULL, "/next", NULL, NULL, NULL, flags, 1);
+        ok(req != NULL, "HttpOpenRequestA failed %lu\n", GetLastError());
+        err = chunked_end_result(HttpSendRequestA(req, NULL, 0, NULL, 0));
+        ok(!err, "next: send got error %lu\n", err);
+        size = 0;
+        memset(buf, 0, sizeof(buf));
+        err = chunked_end_result(InternetReadFile(req, buf, 4, &size));
+        ok(!err, "next: read got error %lu\n", err);
+        todo_wine_if(tests[i].todo_same)
+        ok(!strcmp(buf, "same"), "next: got %s\n", debugstr_a(buf));
+
+        InternetCloseHandle(req);
+        InternetCloseHandle(con);
+        InternetCloseHandle(ses);
+        closesocket(server.listener);
+        ok(!WaitForSingleObject(thread, 10000), "the server goes on\n");
+        CloseHandle(thread);
+        winetest_pop_context();
+    }
+    CloseHandle(chunked_end_event);
+    WSACleanup();
+}
+
 static void test_long_url(int port)
 {
     char long_path[INTERNET_MAX_PATH_LENGTH*2] = "/echo_request?";
@@ -9262,6 +9432,7 @@ START_TEST(http)
     test_user_agent_header();
     test_bogus_accept_types_array();
     InternetReadFile_chunked_test();
+    test_chunked_end();
     HttpSendRequestEx_test();
     InternetReadFile_test(INTERNET_FLAG_ASYNC, &test_data[3]);
     InternetSetFilePointer_test("test.winehq.org", "/tests/hello.html");
