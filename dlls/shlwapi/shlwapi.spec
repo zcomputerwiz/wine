@@ -546,6 +546,29 @@
 550 stub -noname GetTemplateInfoFromHandle
 551 stub -noname IShellFolder_CompareIDs
 
+# without these an entry below, which has no number, would get one of them
+621 stub -noname SHCreatePropertyStoreOnXML
+626 stub -noname SHCreatePropertyBagOnCachedProfileSection
+627 stub -noname SHCreateStreamOnDllResourceW
+628 stub -noname SHCreateStreamOnModuleResourceW
+629 stub -noname SHRegGetValueFromHKCUHKLM
+630 stub -noname SHRegGetBoolValueFromHKCUHKLM
+631 stub -noname SHRegSetValue
+632 stdcall -noname SHGlobalCounterGetValueById(long)
+633 stdcall -noname SHGlobalCounterIncrementById(long)
+634 stdcall -noname SHGlobalCounterDecrementById(long)
+635 stub -noname SHGetShellKeyEx
+636 stub -noname SHPropertyBag_ReadUnknown
+637 stub -noname SHPropertyBag_WriteUnknown
+638 stub -noname IUnknown_TranslateAcceleratorGlobal
+639 stub -noname SHInvokeCommandOnContextMenuEx
+640 stub -noname SHInvokeCommandsOnContextMenuEx
+641 stub -noname SHGetSizeShared
+642 stub -noname SHGetSignatureInfoEx
+643 stub -noname PathUnExpandSystemEnvStrings
+644 stub -noname IStream_ReadStrLong
+645 stub -noname IStream_WriteStrLong
+
 @ stdcall AssocCreate(int128 ptr ptr)
 @ stdcall AssocGetPerceivedType(wstr ptr ptr ptr)
 @ stdcall AssocIsDangerous(wstr)

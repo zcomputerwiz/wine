@@ -247,3 +247,53 @@ HANDLE WINAPI SHGlobalCounterCreate (REFGUID guid)
   SHStringFromGUIDA(guid, szName, sizeof(szName) - 1);
   return SHGlobalCounterCreateNamedA(szName, 0);
 }
+
+/* The counters of the shell that its programs share, by their numbers (SHGLOBALCOUNTER); a program that has looked at one keeps it. */
+static HANDLE get_shared_counter( LONG id )
+{
+    static HANDLE counters[59];
+    WCHAR name[32];
+    HANDLE handle;
+
+    if (id < 0 || id >= ARRAY_SIZE(counters)) return NULL;
+    if (!counters[id])
+    {
+        swprintf( name, ARRAY_SIZE(name), L"counter.%ld", id );
+        if (!(handle = SHGlobalCounterCreateNamedW( name, 0 ))) return NULL;
+        if (InterlockedCompareExchangePointer( &counters[id], handle, NULL )) CloseHandle( handle );
+    }
+    return counters[id];
+}
+
+/*************************************************************************
+ *      SHGlobalCounterGetValueById	[SHLWAPI.632]
+ */
+LONG WINAPI SHGlobalCounterGetValueById( LONG id )
+{
+    HANDLE counter = get_shared_counter( id );
+
+    TRACE( "%ld\n", id );
+    return counter ? SHGlobalCounterGetValue( counter ) : 0;
+}
+
+/*************************************************************************
+ *      SHGlobalCounterIncrementById	[SHLWAPI.633]
+ */
+LONG WINAPI SHGlobalCounterIncrementById( LONG id )
+{
+    HANDLE counter = get_shared_counter( id );
+
+    TRACE( "%ld\n", id );
+    return counter ? SHGlobalCounterIncrement( counter ) : 0;
+}
+
+/*************************************************************************
+ *      SHGlobalCounterDecrementById	[SHLWAPI.634]
+ */
+LONG WINAPI SHGlobalCounterDecrementById( LONG id )
+{
+    HANDLE counter = get_shared_counter( id );
+
+    TRACE( "%ld\n", id );
+    return counter ? SHGlobalCounterDecrement( counter ) : 0;
+}

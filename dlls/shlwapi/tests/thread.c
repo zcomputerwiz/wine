@@ -241,6 +241,32 @@ static void test_SHSetThreadRef(void)
 
 }
 
+static void test_shared_counters(void)
+{
+    /* one that nobody uses; those of the shell that runs are left alone */
+    static const int id = 13;
+    LONG (WINAPI *get)(LONG), (WINAPI *increment)(LONG), (WINAPI *decrement)(LONG), value, ret;
+    HMODULE module = GetModuleHandleA("shlwapi.dll");
+
+    get = (void *)GetProcAddress(module, (const char *)632);
+    increment = (void *)GetProcAddress(module, (const char *)633);
+    decrement = (void *)GetProcAddress(module, (const char *)634);
+    if (!get || !increment || !decrement)
+    {
+        win_skip("no shared counters\n");
+        return;
+    }
+    value = get(id);
+    ret = increment(id);
+    ok(ret == value + 1, "got %ld after %ld\n", ret, value);
+    ret = get(id);
+    ok(ret == value + 1, "got %ld after %ld\n", ret, value);
+    ret = decrement(id);
+    ok(ret == value, "got %ld, not %ld\n", ret, value);
+    ret = get(id);
+    ok(ret == value, "got %ld, not %ld\n", ret, value);
+}
+
 START_TEST(thread)
 {
     HMODULE hshlwapi = GetModuleHandleA("shlwapi.dll");
@@ -250,6 +276,7 @@ START_TEST(thread)
     pSHSetThreadRef = (void *) GetProcAddress(hshlwapi, "SHSetThreadRef");
 
     test_SHCreateThreadRef();
+  test_shared_counters();
     test_SHGetThreadRef();
     test_SHSetThreadRef();
 
