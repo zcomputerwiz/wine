@@ -541,21 +541,23 @@ typedef char wex_session0_hive_save_size_check[sizeof(struct wex_session0_hive_s
     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
 
 /* the number of characters of path (count characters) that an ASCII prefix matches, when the match ends with the
- * path or at a backslash; 0 when it does not match. Without regard to case (ASCII letters). */
+ * path or at a backslash; 0 when it does not match. Without regard to case (ASCII letters). Several backslashes are one, as for
+ * the server: win32u has two in the paths of its screens, which were written to one server and read from the other (BGFX-108). */
 static inline unsigned int wex_session_key_match( const WCHAR *path, unsigned int count, const char *prefix )
 {
-    unsigned int i;
+    unsigned int i, pos = 0;
 
+    if (prefix[0] != '\\') while (pos < count && path[pos] == '\\') pos++;
     for (i = 0; prefix[i]; i++)
     {
-        WCHAR ch = path[i];
+        WCHAR ch = pos < count ? path[pos++] : 0;
         unsigned char p = prefix[i];
-        if (i >= count) return 0;
         if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
         if (p >= 'A' && p <= 'Z') p += 'a' - 'A';
         if (ch != p) return 0;
+        if (p == '\\') while (pos < count && path[pos] == '\\') pos++;
     }
-    return (count == i || path[i] == '\\') ? i : 0;
+    return (count == pos || path[pos] == '\\') ? pos : 0;
 }
 
 #endif /* __WINE_WINE_WEX_SESSION0_H */
