@@ -634,6 +634,29 @@ runtimeclass CompositionCapabilities;
     }
 
     [
+        contract(Windows.Foundation.UniversalApiContract, 3.0),
+        exclusiveto(Windows.UI.Composition.CompositionSurfaceBrush),
+        uuid(d27174d5-64f5-4692-9dc7-71b61d7e5880)
+    ]
+    interface ICompositionSurfaceBrush2 : IInspectable
+    {
+        [propget] HRESULT AnchorPoint([out, retval] Windows.Foundation.Numerics.Vector2 *value);
+        [propput] HRESULT AnchorPoint([in] Windows.Foundation.Numerics.Vector2 value);
+        [propget] HRESULT CenterPoint([out, retval] Windows.Foundation.Numerics.Vector2 *value);
+        [propput] HRESULT CenterPoint([in] Windows.Foundation.Numerics.Vector2 value);
+        [propget] HRESULT Offset([out, retval] Windows.Foundation.Numerics.Vector2 *value);
+        [propput] HRESULT Offset([in] Windows.Foundation.Numerics.Vector2 value);
+        [propget] HRESULT RotationAngle([out, retval] FLOAT *value);
+        [propput] HRESULT RotationAngle([in] FLOAT value);
+        [propget] HRESULT RotationAngleInDegrees([out, retval] FLOAT *value);
+        [propput] HRESULT RotationAngleInDegrees([in] FLOAT value);
+        [propget] HRESULT Scale([out, retval] Windows.Foundation.Numerics.Vector2 *value);
+        [propput] HRESULT Scale([in] Windows.Foundation.Numerics.Vector2 value);
+        [propget] HRESULT TransformMatrix([out, retval] Windows.Foundation.Numerics.Matrix3x2 *value);
+        [propput] HRESULT TransformMatrix([in] Windows.Foundation.Numerics.Matrix3x2 value);
+    }
+
+    [
         contract(Windows.Foundation.UniversalApiContract, 2.0),
         exclusiveto(Windows.UI.Composition.CompositionTarget),
         uuid(a1bea8ba-d726-4663-8129-6b5e7927ffa6)
@@ -1201,7 +1224,7 @@ runtimeclass CompositionCapabilities;
     runtimeclass CompositionSurfaceBrush : Windows.UI.Composition.CompositionBrush
     {
         [default] interface Windows.UI.Composition.ICompositionSurfaceBrush;
-        /* [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.UI.Composition.ICompositionSurfaceBrush2; */
+        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.UI.Composition.ICompositionSurfaceBrush2;
         /* [contract(Windows.Foundation.UniversalApiContract, 8.0)] interface Windows.UI.Composition.ICompositionSurfaceBrush3; */
     }
 

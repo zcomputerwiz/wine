@@ -22,6 +22,7 @@
 #define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0x130000
 #include "initguid.h"
 #include "private.h"
+#include "windows.ui.composition.interop.h"
 
 #include "wine/debug.h"
 
