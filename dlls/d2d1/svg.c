@@ -231,6 +231,24 @@ static HRESULT read_stream(IStream *stream, char **text)
         return hr;
     }
     buffer[size] = 0;
+
+    /* the XML is UTF-8, or UTF-16 with a byte order mark or without one; NanoSVG takes the first */
+    if (size >= 2 && (!memcmp(buffer, "\xff\xfe", 2) || (buffer[0] == '<' && !buffer[1])))
+    {
+        const WCHAR *wide = (const WCHAR *)buffer + (buffer[0] != '<');
+        int wide_count = size / sizeof(WCHAR) - (buffer[0] != '<'), length;
+
+        length = WideCharToMultiByte(CP_UTF8, 0, wide, wide_count, NULL, 0, NULL, NULL);
+        if (!(tmp = malloc(length + 1)))
+        {
+            free(buffer);
+            return E_OUTOFMEMORY;
+        }
+        WideCharToMultiByte(CP_UTF8, 0, wide, wide_count, tmp, length, NULL, NULL);
+        tmp[length] = 0;
+        free(buffer);
+        buffer = tmp;
+    }
     *text = buffer;
     return S_OK;
 }

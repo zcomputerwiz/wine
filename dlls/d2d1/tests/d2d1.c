@@ -21106,10 +21106,11 @@ static void test_svg_document(BOOL d3d11)
     struct resource_readback rb;
     struct d2d1_test_context ctx;
     ID2D1DeviceContext5 *context;
-    unsigned int i, j;
+    unsigned int i, j, length;
     D2D1_SIZE_F size;
     IStream *stream;
     HGLOBAL memory;
+    WCHAR *wide;
     DWORD colour;
     HRESULT hr;
 
@@ -21127,8 +21128,20 @@ static void test_svg_document(BOOL d3d11)
     {
         winetest_push_context("Test %u", i);
 
-        memory = GlobalAlloc(GMEM_MOVEABLE, strlen(tests[i].text));
-        memcpy(GlobalLock(memory), tests[i].text, strlen(tests[i].text));
+        /* the later ones in UTF-16 too, without and with a byte order mark */
+        length = strlen(tests[i].text);
+        if (i < 2)
+        {
+            memory = GlobalAlloc(GMEM_MOVEABLE, length);
+            memcpy(GlobalLock(memory), tests[i].text, length);
+        }
+        else
+        {
+            memory = GlobalAlloc(GMEM_MOVEABLE, (length + (i & 1)) * sizeof(WCHAR));
+            wide = GlobalLock(memory);
+            if (i & 1) *wide++ = 0xfeff;
+            for (j = 0; j < length; ++j) wide[j] = tests[i].text[j];
+        }
         GlobalUnlock(memory);
         hr = CreateStreamOnHGlobal(memory, TRUE, &stream);
         ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
